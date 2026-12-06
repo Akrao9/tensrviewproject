@@ -136,7 +136,7 @@ def test_the_command_line_exits_2_with_one_line(tmp_path):
     path = _write(tmp_path / "as6.rank0.jsonl", _records(PAST))
     src = Path(__file__).parents[1] / "src"
     env = {**os.environ, "PYTHONPATH": str(src), "PYTHONWARNINGS": "ignore:Failed to initialize NumPy"}
-    done = subprocess.run([sys.executable, "-m", "tensorquill", str(path), "--detectors", "python",
+    done = subprocess.run([sys.executable, "-m", "tensorquill", str(path),
                            "-o", str(tmp_path / "out.json")], cwd=tmp_path, env=env, capture_output=True, text=True,
                           timeout=120)
     assert done.returncode == 2 and "Traceback" not in done.stderr

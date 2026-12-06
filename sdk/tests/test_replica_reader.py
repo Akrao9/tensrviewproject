@@ -445,7 +445,7 @@ def test_l21_the_evidence_of_one_rank_of_a_shared_file_names_the_ranks_it_held(t
     """Fail before: the evidence said `rank: 1` and nothing of ranks 0 and 2 in the same file, so a
     reader beside it (the run listing) could not tell it was one rank's of three."""
     path = _shared_file(tmp_path)
-    done = _cli(str(path), "--rank", "1", "--detectors", "python")
+    done = _cli(str(path), "--rank", "1")
     assert done.returncode == 0, done.stderr
     written = json.loads(path.with_suffix(".evidence.json").read_text())
     assert written["rank"] == 1 and written["ranks_in_source"] == [0, 1, 2]
@@ -464,7 +464,7 @@ def test_l21_a_file_of_one_rank_and_a_store_get_no_new_key(tmp_path):
 
 def test_l21_a_shared_file_without_a_rank_is_a_usage_error_not_a_traceback(tmp_path):
     """Fail before: `ValueError` from `build_evidence` came out as a traceback."""
-    done = _cli(str(_shared_file(tmp_path)), "--detectors", "python")
+    done = _cli(str(_shared_file(tmp_path)))
     assert done.returncode == 2 and "Traceback" not in done.stderr
     assert "holds ranks 0-2: choose one with --rank N" in done.stderr
 

@@ -178,7 +178,7 @@ def test_the_cases_over_records_are_all_here():
 @pytest.mark.parametrize("name,records", _OVER_RECORDS, ids=[n for n, _ in _OVER_RECORDS])
 def test_a_behaviour_case_gives_its_verdict(name, records):
     records = [{"schema_version": 1, "run_id": "case", "rank": 0, "attempt": 1, **r} for r in _numbers(records)]
-    built = ev.build_evidence(records, detectors="python")
+    built = ev.build_evidence(records)
     incidents, state, not_checked, unavailable, checked, skipped = VERDICTS[name]
     assert [(i["kind"], i.get("step")) for i in built["incidents"]] == incidents
     assert built["run_state"]["state"] == state

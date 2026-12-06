@@ -142,7 +142,7 @@ def test_each_score_over_records_reads_every_value_of_its_window(name):
     hold them: the totals before the step (at most SPIKE_WINDOW), or the module's statistic over its
     ACT_WINDOW records before."""
     records = sorted(CASES[name]["records"], key=lambda r: r["step"])
-    found = ev.build_evidence(records, detectors="python")
+    found = ev.build_evidence(records)
     expected = CASES[name]["expected"]["incident"]
     incident = next(i for i in found["incidents"] if i["kind"] == expected["kind"])
     step = incident["step"]

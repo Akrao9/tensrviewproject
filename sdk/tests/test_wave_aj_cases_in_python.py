@@ -73,8 +73,8 @@ def test_the_python_path_covers_every_case_but_the_senders_own():
 @pytest.mark.parametrize("case", PYTHON, ids=[case["name"] for case in PYTHON])
 def test_the_python_detectors_report_what_the_case_expects_and_what_its_clean_records_give(case):
     thresholds = case.get("thresholds") or {}
-    got = evidence.build_evidence(case["records"], detectors="python", **thresholds)
+    got = evidence.build_evidence(case["records"], **thresholds)
     _check(got, case["expect"], "python")
     if case["clean_records"] is not None:
-        clean = evidence.build_evidence(case["clean_records"], detectors="python", **thresholds)
+        clean = evidence.build_evidence(case["clean_records"], **thresholds)
         assert _text(_part(got)) == _text(_part(clean))

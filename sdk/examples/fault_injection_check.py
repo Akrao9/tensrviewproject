@@ -167,7 +167,7 @@ def tensorquill_reports(files: Mapping[int, Path]) -> tuple[list[dict[str, Any]]
     for rank, path in sorted(files.items()):
         records = _records(path)
         every_record.extend(records)
-        evidence = build_evidence(path, detectors="python")
+        evidence = build_evidence(path)
         for incident in evidence.get("incidents", []):
             steps = incident_steps(incident)
             entry = {"source": "rank_evidence", "kind": incident.get("kind"), "rank": rank}

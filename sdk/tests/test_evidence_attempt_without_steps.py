@@ -102,7 +102,7 @@ def test_l6_the_all_ranks_view(tmp_path):
 def test_l6_detectors_run_here_over_the_earlier_attempts_records(tmp_path):
     status = _status([{"rank": 0, **STARTED_AGAIN}])
     records = [{**r, "rank": 0} for r in moe_records(10)]  # attempt 1, steps 0..9
-    evidence = tensorquill.build_evidence(records, watchdog=status, detectors="python")
+    evidence = tensorquill.build_evidence(records, watchdog=status)
     assert evidence["run_state"]["state"] == "unknown"
 
 

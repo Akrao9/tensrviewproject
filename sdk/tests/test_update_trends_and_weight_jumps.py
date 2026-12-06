@@ -55,7 +55,7 @@ A7_CASES = {
 def test_a_skipped_update_is_neither_baseline_nor_lowest(case):
     records, expected = A7_CASES[case]
     assert evidence.update_trends(copy.deepcopy(records)) == expected
-    assert evidence.build_evidence(copy.deepcopy(records), detectors="python")["update_trends"] == expected
+    assert evidence.build_evidence(copy.deepcopy(records))["update_trends"] == expected
 
 
 def test_only_skipped_updates_give_no_block():
@@ -77,27 +77,27 @@ RELOAD_ONLY_EXPECTED = {"checks": 6, "parameters": 1, "largest": [
 
 
 def test_a_reload_resets_weight_jumps_and_a_real_jump_after_it_is_listed():
-    assert evidence.build_evidence(copy.deepcopy(RELOAD), detectors="python")["weight_jumps"] == RELOAD_EXPECTED
+    assert evidence.build_evidence(copy.deepcopy(RELOAD))["weight_jumps"] == RELOAD_EXPECTED
     resolved = [r for r in RELOAD if r["attempt"] == 2 or r["step"] < 30]
     assert evidence.weight_jumps(copy.deepcopy(resolved)) == RELOAD_EXPECTED
 
 
 def test_a_difference_across_a_reload_alone_is_not_a_jump():
-    assert evidence.build_evidence(copy.deepcopy(RELOAD_ONLY), detectors="python")["weight_jumps"] == RELOAD_ONLY_EXPECTED
+    assert evidence.build_evidence(copy.deepcopy(RELOAD_ONLY))["weight_jumps"] == RELOAD_ONLY_EXPECTED
 
 
 def test_weight_norm_trends_start_again_at_the_reload():
     """Since Dec 2, 2026 the baseline is the first check of the latest attempt (it was the first of the run, so this
     case read a ratio of 150 across a reload that brought other weights). One check after a reload gives no block
     yet; a run that never resumed reads as before."""
-    trends = evidence.build_evidence(copy.deepcopy(RELOAD), detectors="python")["weight_trends"]
+    trends = evidence.build_evidence(copy.deepcopy(RELOAD))["weight_trends"]
     assert (trends["baseline_step"], trends["latest_step"]) == (30, 50)
     assert next(iter(trends["kinds"].values()))["highest"] == {"name": "w", "ratio": 3.0}
     resolved = [r for r in RELOAD if r["attempt"] == 2 or r["step"] < 30]
     assert evidence.weight_norm_trends(copy.deepcopy(resolved)) == trends
     one_after = [r for r in resolved if r["attempt"] == 1 or r["step"] == 30]
     assert evidence.weight_norm_trends(copy.deepcopy(one_after)) is None
-    assert "weight_trends" not in evidence.build_evidence(copy.deepcopy(one_after), detectors="python")
+    assert "weight_trends" not in evidence.build_evidence(copy.deepcopy(one_after))
     never = [r for r in RELOAD if r["attempt"] == 1]
     plain = evidence.weight_norm_trends(copy.deepcopy(never))
     assert (plain["baseline_step"], plain["latest_step"]) == (0, 50)
@@ -109,7 +109,7 @@ def test_a_record_without_an_attempt_is_attempt_0_and_no_reload():
     trends keep their first check as the baseline."""
     records = [{"run_id": "r", "rank": 0, "step": 0, "weight_norms": {"w": 1.0}},
                {"run_id": "r", "rank": 0, "step": 1, "attempt": 0, "weight_norms": {"w": 5.0}}]
-    built = evidence.build_evidence(copy.deepcopy(records), detectors="python")
+    built = evidence.build_evidence(copy.deepcopy(records))
     assert built["weight_jumps"] == {"checks": 2, "parameters": 1, "largest": [
         {"name": "w", "ratio": 5.0, "step": 1, "previous_step": 0, "before": 1.0, "after": 5.0}]}
     assert (built["weight_trends"]["baseline_step"], built["weight_trends"]["latest_step"]) == (0, 1)

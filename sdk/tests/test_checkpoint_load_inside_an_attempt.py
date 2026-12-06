@@ -93,7 +93,7 @@ def test_the_owners_load_inside_one_attempt_raises_resume_incomplete_at_its_step
     [attempt] = {r["attempt"] for r in records}
     [load] = [r for r in records if "load" in (r.get("checkpoint") or {})]
     assert load["step"] == 20 and load["checkpoint"]["load"]["tensors"]["missing"] == {"count": 1, "names": ["2.weight"]}
-    evidence = ev.build_evidence(records, detectors="python")
+    evidence = ev.build_evidence(records)
     hit = _incident(evidence)
     assert hit is not None and hit["step"] == 20 and hit["resumes"] == 1
     [change] = hit["changes"]
@@ -154,7 +154,7 @@ def test_the_owners_case_read_back_from_the_judges_report_is_build_evidence(tmp_
 
 def test_a_complete_load_inside_an_attempt_raises_nothing_and_the_kind_reads_checked():
     records = owner_records(None, complete=True)
-    evidence = ev.build_evidence(records, detectors="python")
+    evidence = ev.build_evidence(records)
     # The optimizer is SGD with momentum: it keeps state and no step counter, so whether it was loaded inside an attempt
     # cannot be told from the records, and that is listed (round 4); the tensors are compared all the same.
     assert evidence["incidents"] == [] and evidence["run_state"]["state"] == "degraded"
@@ -169,7 +169,7 @@ def test_a_complete_load_inside_an_attempt_raises_nothing_and_the_kind_reads_che
     for record in bare:
         if "load" in (record.get("checkpoint") or {}):
             del record["checkpoint"]["load"]["tensors"]
-    without = ev.build_evidence(bare, detectors="python")
+    without = ev.build_evidence(bare)
     assert {k: v for k, v in evidence.items() if k != "checkpoint_tensors"} == without
 
 

@@ -54,7 +54,7 @@ def assert_expected(found: dict, expected: dict) -> None:
 @pytest.mark.parametrize("name", NAMES)
 def test_each_case_with_the_python_detectors(name):
     case = CASES[name]
-    assert_expected(answer(ev.build_evidence(case["given"]["records"], detectors="python")), case["expected"])
+    assert_expected(answer(ev.build_evidence(case["given"]["records"])), case["expected"])
 
 
 def test_every_router_with_no_tokens_is_said_and_its_kinds_are_unavailable():
@@ -108,7 +108,7 @@ def test_the_python_detectors_make_the_entry_once(monkeypatch):
     calls = []
     real = ev.routers_not_read_entry
     monkeypatch.setattr(ev, "routers_not_read_entry", lambda read: calls.append(1) or real(read))
-    ev.build_evidence(CASES["every_router_recorded_with_no_tokens"]["given"]["records"], detectors="python")
+    ev.build_evidence(CASES["every_router_recorded_with_no_tokens"]["given"]["records"])
     assert calls == [1]
 
 
@@ -180,7 +180,7 @@ def test_the_all_ranks_view_of_a_store_and_the_mcp_tools_carry_the_servers_entry
     finally:
         server.terminate()
     report = json.loads((folder / "rank=1" / "incidents.json").read_text())
-    python = ev.build_evidence(unread, detectors="python")
+    python = ev.build_evidence(unread)
     assert _entries_text(report) == _entries_text(python)
     assert not [i for i in json.loads((folder / "rank=0" / "incidents.json").read_text()).get("not_checked") or ()
                 if i.get("check") == "moe_routing"]

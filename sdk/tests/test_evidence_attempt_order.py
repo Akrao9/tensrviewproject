@@ -75,7 +75,7 @@ def test_bug20_merged_scalar_points_takes_the_streams_order():
 
 def test_bug20_the_rerun_export_logs_the_newer_attempts_point(tmp_path, monkeypatch):
     logged = _rerun_recorder(monkeypatch)
-    built = evidence.build_evidence(LATE, detectors="python")
+    built = evidence.build_evidence(LATE)
     evidence.export_rerun(built, tmp_path / "r.rrd", records=evidence.load_records(LATE, scalars=True))
     assert [(step, value[1]) for step, entity, value in logged if entity == "/logged/val"] == [(2, 2.0)]
 
@@ -111,7 +111,7 @@ def test_bug20_the_command_lines_rerun_export_takes_the_order_from_before_the_ro
     attempt 200 first; the order is taken from every record it read."""
     logged = _rerun_recorder(monkeypatch)
     path = _write(tmp_path / "r.rank0.jsonl", FLIPPED)
-    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--detectors", "python", "--rerun",
+    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--rerun",
                                       str(tmp_path / "r.rrd"), "--output", str(tmp_path / "e.json")])
     evidence.main()
     assert [(step, value[1]) for step, entity, value in logged if entity == "/logged/val"] == [(2, 2.0)]
@@ -119,7 +119,7 @@ def test_bug20_the_command_lines_rerun_export_takes_the_order_from_before_the_ro
 
 def test_bug20_the_export_takes_an_order_given_for_records_already_resolved(tmp_path, monkeypatch):
     logged = _rerun_recorder(monkeypatch)
-    built = evidence.build_evidence(LATE, detectors="python")
+    built = evidence.build_evidence(LATE)
     evidence.export_rerun(built, tmp_path / "r.rrd", records=evidence.resolve_attempts(FLIPPED),
                           attempt_order=evidence.attempts_first_seen(FLIPPED))
     assert [(step, value[1]) for step, entity, value in logged if entity == "/logged/val"] == [(2, 2.0)]
@@ -207,17 +207,17 @@ def test_bug29_build_evidence_refuses_a_file_of_two_runs_whose_second_is_scalar_
     with pytest.raises(ValueError, match="more than one run"):
         evidence.scalar_series(path)  # as the series reader already refuses it
     with pytest.raises(ValueError, match="more than one run"):
-        evidence.build_evidence(path, detectors="python")
+        evidence.build_evidence(path)
     with pytest.raises(ValueError, match="more than one run"):
-        evidence.build_evidence(MIXED, detectors="python")
+        evidence.build_evidence(MIXED)
     with pytest.raises(ValueError, match="more than one run"):
-        evidence.build_evidence(path, rank=0, detectors="python")
+        evidence.build_evidence(path, rank=0)
 
 
 def test_bug29_the_command_line_refuses_it_too(tmp_path, monkeypatch, capsys):
     path = _write(tmp_path / "mix.rank0.jsonl", MIXED)
     for extra in ([], ["--rerun", str(tmp_path / "r.rrd")]):
-        monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--detectors", "python", "--output",
+        monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--output",
                                           str(tmp_path / "e.json"), *extra])
         with pytest.raises(SystemExit) as stopped:
             evidence.main()
@@ -227,10 +227,10 @@ def test_bug29_the_command_line_refuses_it_too(tmp_path, monkeypatch, capsys):
 
 def test_bug29_pin_one_runs_scalar_only_records_and_another_ranks_are_taken(tmp_path):
     one_run = [_step(1, 0), _step(1, 1), _point(1, 0, 0, loss=2.0)]
-    assert evidence.build_evidence(_write(tmp_path / "one.jsonl", one_run), detectors="python")["run_state"]["state"]
+    assert evidence.build_evidence(_write(tmp_path / "one.jsonl", one_run))["run_state"]["state"]
     # Another rank's scalar-only record of another run is that rank's, not this one's.
     other_rank = [*one_run, {**_point(1, 0, 0, loss=2.0), "run_id": "r2", "rank": 1}]
-    assert evidence.build_evidence(other_rank, rank=0, detectors="python")["rank"] == 0
+    assert evidence.build_evidence(other_rank, rank=0)["rank"] == 0
 
 
 def test_bug29_the_command_lines_rerun_export_is_the_judged_ranks(tmp_path, monkeypatch):
@@ -238,7 +238,7 @@ def test_bug29_the_command_lines_rerun_export_is_the_judged_ranks(tmp_path, monk
     records = [_step(1, 0, scalars={"loss": 1.0}), _step(1, 1), _point(1, 0, 0, loss=2.0),
                {**_point(1, 0, 0, loss=9.0), "rank": 1}]
     path = _write(tmp_path / "r.rank0.jsonl", records)
-    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--detectors", "python", "--rerun",
+    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--rerun",
                                       str(tmp_path / "r.rrd"), "--output", str(tmp_path / "e.json")])
     evidence.main()
     assert [(step, value[1]) for step, entity, value in logged if entity == "/logged/loss"] == [(0, 2.0)]

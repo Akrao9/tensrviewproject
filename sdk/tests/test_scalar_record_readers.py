@@ -178,12 +178,12 @@ def test_build_evidence_judges_the_training_records_alone(name, tmp_path):
     alone give (case `scalar_not_a_training_step`): the whole evidence is theirs, from a list and
     from the `.jsonl` file."""
     case = _case(name)
-    alone = evidence.build_evidence(copy.deepcopy(_training(case["records"])), detectors="python")
-    built = evidence.build_evidence(copy.deepcopy(case["records"]), detectors="python")
+    alone = evidence.build_evidence(copy.deepcopy(_training(case["records"])))
+    built = evidence.build_evidence(copy.deepcopy(case["records"]))
     assert json.dumps(built, sort_keys=True) == json.dumps(alone, sort_keys=True)
     path = _file(tmp_path, name)
-    from_file = evidence.build_evidence(path, detectors="python")
-    trained = evidence.build_evidence(_write(tmp_path / "training.jsonl", _training(case["records"])), detectors="python")
+    from_file = evidence.build_evidence(path)
+    trained = evidence.build_evidence(_write(tmp_path / "training.jsonl", _training(case["records"])))
     from_file.pop("run_end", None), trained.pop("run_end", None)
     assert json.dumps(from_file, sort_keys=True) == json.dumps(trained, sort_keys=True)
     assert "repeated_steps" not in [i["kind"] for i in built["incidents"]]
@@ -208,7 +208,7 @@ def test_an_incident_s_scalar_context_is_the_training_record_s():
     loaded = evidence.load_records(case["records"])
     assert [r["step"] for r in loaded] == [0, 1]
     assert loaded[0]["scalars"]["eval/loss"] == case["expect"]["step_0_record_eval_loss"]
-    built = evidence.build_evidence(case["records"], detectors="python")
+    built = evidence.build_evidence(case["records"])
     assert built["kind_checks"]["repeated_steps"]["records"] == case["expect"]["steps_judged"]
 
 
@@ -394,7 +394,7 @@ def test_the_rerun_export_logs_each_point_at_its_step(tmp_path, monkeypatch):
     records = [*_records("scalar_baseline_and_step_0_share_a_point"),
                {"schema_version": 2, "record": "scalars", "run_id": "al_share", "rank": 0, "attempt": 1, "step": 9,
                 "seq": 1, "ts": 101.0, "scalars": {"eval/loss": 1.0}}]
-    built = evidence.build_evidence(records, detectors="python")
+    built = evidence.build_evidence(records)
     evidence.export_rerun(built, tmp_path / "r.rrd", records=evidence.load_records(records, scalars=True))
     points = [(step, entity, value[1]) for step, entity, value in logged if entity.startswith("/logged/")]
     assert sorted(points) == [(0, "/logged/eval/loss", 3.0), (0, "/logged/train/loss", 2.9), (1, "/logged/train/loss", 2.7),

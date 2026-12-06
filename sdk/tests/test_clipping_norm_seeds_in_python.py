@@ -81,7 +81,7 @@ TREND = {
 def test_bug09_the_drawn_spike_is_found_on_the_series_the_run_records(seed):
     spike = random.Random(seed).randrange(20, 55)
     clips, skipped, null = seed % 5 == 4, seed % 4 == 1, seed % 3 == 0
-    built = evidence.build_evidence(_random_run(seed), detectors="python")
+    built = evidence.build_evidence(_random_run(seed))
     assert [(i["kind"], i["step"]) for i in built["incidents"] if i["kind"] in ("grad_spike", "update_spike")] == [
         ("grad_spike", spike)]
     assert {k: built["kind_checks"][k]["value"] for k in ("grad_spike", "update_spike")} == {

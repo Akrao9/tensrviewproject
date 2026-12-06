@@ -11,7 +11,7 @@ rest of its map is judged as before:
 A router counts as read when the sum of its counts is above 0. Called directly,
 `detect_non_finite` and `detect_replica_drift` judge their records in step order.
 
-Each case runs `build_evidence(detectors="python")` or the detector it is about; none needs the
+Each case runs `build_evidence()` or the detector it is about; none needs the
 server binary. Until the Rust detectors were retired, the cases that can reach them also ran there,
 and the two engines agreed on each; the Python values held here are the ones they agreed on.
 """
@@ -50,7 +50,7 @@ def checks_of(ev, name):
 def test_a_router_whose_counts_sum_to_zero_or_less_is_not_read(counts):
     records = [rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})]
     assert evidence.routers_not_read_not_checked(records)["routers"] == ["r0"]
-    ev = evidence.build_evidence(records, detectors="python")
+    ev = evidence.build_evidence(records)
     assert [n["routers"] for n in checks_of(ev, "moe_routing")] == [["r0"]]
     assert ev["run_state"]["state"] == "degraded"
     assert evidence.input_counts(records)["moe"] == 0
@@ -70,7 +70,7 @@ def _negative_mid_run() -> list[dict]:
 
 
 def test_a_negative_count_refuses_its_router_from_that_record_on_and_the_others_are_judged():
-    ev = evidence.build_evidence(_negative_mid_run(), detectors="python")
+    ev = evidence.build_evidence(_negative_mid_run())
     assert {i["router"] for i in ev["incidents"] if i["kind"] == "moe_imbalance"} == {"r1"}
     assert [(n["routers"], n["step"]) for n in checks_of(ev, "router")] == [(["r0"], 5)]
     samples = [s for s in ev["samples"] if s["router"] == "r0"]
@@ -97,7 +97,7 @@ def test_the_run_comparison_reads_a_negative_count_by_the_judge_s_rule():
 def test_a_negative_count_changes_no_record_handed_in():
     records = _negative_mid_run()
     held = copy.deepcopy(records)
-    evidence.build_evidence(records, detectors="python")
+    evidence.build_evidence(records)
     judge = evidence.RankJudge()
     for start in range(0, 30, 4):
         judge.feed(records[start:start + 4])
@@ -111,7 +111,7 @@ def test_a_router_with_a_negative_count_is_refused_by_name_and_not_judged(counts
     to 2, was judged as a sample of 2 tokens, and `[5, -5]` read as a router with no tokens): `not_checked` names it
     under `router`, as a router the capture refused, never `moe_routing`."""
     records = [rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})]
-    ev = evidence.build_evidence(records, detectors="python")
+    ev = evidence.build_evidence(records)
     assert ev["incidents"] == [] and ev["run_state"]["state"] == "degraded"
     assert ev["kind_checks"]["moe_imbalance"]["records"] == 0
     assert [(n["routers"], n["step"]) for n in checks_of(ev, "router")] == [(["r0"], 0)]
@@ -129,7 +129,7 @@ def test_an_unreadable_router_beside_a_collapsed_one(bad):
     assert evidence._router_sizes(records) == {"good": 4}
     assert evidence.routers_not_read_not_checked(records) is None
     assert evidence.input_counts(records)["moe"] == 15
-    ev = evidence.build_evidence(records, detectors="python")
+    ev = evidence.build_evidence(records)
     assert kinds(ev) == [("moe_imbalance", 0, "good", 1)]
     assert checks_of(ev, "moe_routing") == []
     assert {s["router"] for s in evidence._moe_samples(records, {"good": 4}, {"good": 1}, evidence.OVERLOAD_THRESHOLD)} == {"good"}
@@ -140,7 +140,7 @@ def test_an_unreadable_router_alone_is_neither_read_nor_warned():
     assert evidence._router_sizes(records) == {}
     assert evidence.routers_not_read_not_checked(records) is None
     assert evidence.input_counts(records)["moe"] == 0
-    ev = evidence.build_evidence(records, detectors="python")
+    ev = evidence.build_evidence(records)
     assert checks_of(ev, "moe_routing") == [] and ev["incidents"] == []
     assert ev["kind_checks"]["moe_imbalance"]["value"] == "not_configured"  # as with no `moe` at all
 
@@ -148,13 +148,13 @@ def test_an_unreadable_router_alone_is_neither_read_nor_warned():
 def test_a_moe_that_is_not_a_map_is_not_read():
     records = [rec(0, moe=["x"]), rec(1, moe={"good": COLLAPSED}, moe_top_k={"good": 1})]
     assert evidence._router_sizes(records) == {"good": 4}
-    evidence.build_evidence(records, detectors="python")
+    evidence.build_evidence(records)
 
 
 def test_capture_word_that_a_router_is_unreadable_is_kept():
     records = [rec(s, moe={"bad": "x", "good": COLLAPSED}, moe_top_k={"good": 1},
                    **({"moe_refused": {"bad": "its output is not expert indices"}} if s == 0 else {})) for s in range(15)]
-    ev = evidence.build_evidence(records, detectors="python")
+    ev = evidence.build_evidence(records)
     assert [(n["routers"], n["step"]) for n in checks_of(ev, "router")] == [(["bad"], 0)]
     assert kinds(ev) == [("moe_imbalance", 0, "good", 1)]
 
@@ -163,7 +163,7 @@ def test_capture_word_that_a_router_is_unreadable_is_kept():
 def test_an_unreadable_top_k_is_absent_and_the_recorded_one_stands(bad):
     records = [rec(s, moe={"good": COLLAPSED}, moe_top_k={"good": 1} if s == 0 else {"good": bad}) for s in range(15)]
     assert evidence._router_top_k(records, ["good"], None) == {"good": 1}
-    assert kinds(evidence.build_evidence(records, detectors="python")) == [("moe_imbalance", 0, "good", 1)]
+    assert kinds(evidence.build_evidence(records)) == [("moe_imbalance", 0, "good", 1)]
 
 
 def _later_valid():
@@ -175,7 +175,7 @@ def _later_valid():
 def test_an_unreadable_router_reserves_no_layer_and_is_judged_once_valid():
     records = _later_valid()
     assert list(evidence._router_sizes(records)) == ["good", "bad"]
-    ev = evidence.build_evidence(records, detectors="python")
+    ev = evidence.build_evidence(records)
     assert kinds(ev) == [("moe_imbalance", 0, "good", 1)]
     assert checks_of(ev, "moe_routing") == []
     samples = evidence._moe_samples(records, evidence._router_sizes(records), {"good": 1, "bad": 1}, evidence.OVERLOAD_THRESHOLD)
@@ -197,7 +197,7 @@ def test_an_unreadable_spread_beside_a_drifting_one(bad):
     records = [rec(0, replica_spread={"bad_param": bad, "valid_param": DRIFTING})]
     found = evidence.detect_replica_drift(records)
     assert found is not None and list(found["parameters"]) == ["valid_param"]
-    ev = evidence.build_evidence(records, detectors="python")
+    ev = evidence.build_evidence(records)
     assert [(i["kind"], sorted(i["parameters"])) for i in ev["incidents"]] == [("replica_drift", ["valid_param"])]
 
 
@@ -205,7 +205,7 @@ def test_an_unreadable_spread_beside_a_drifting_one(bad):
 def test_an_unreadable_spread_alone_raises_nothing(bad):
     records = [rec(0, replica_spread={"w": bad})]
     assert evidence.detect_replica_drift(records) is None
-    assert evidence.build_evidence(records, detectors="python")["incidents"] == []
+    assert evidence.build_evidence(records)["incidents"] == []
 
 
 def test_a_spread_that_is_not_a_map_raises_nothing():
@@ -235,7 +235,7 @@ def test_a_spread_map_with_no_held_entry_reads_as_no_spread():
 def test_detect_non_finite_called_directly_gives_the_earliest_step():
     records = [rec(10, grad_norm=math.nan), rec(5, grad_norm=math.inf)]
     assert evidence.detect_non_finite(records)["step"] == 5
-    built = next(i for i in evidence.build_evidence(records, detectors="python")["incidents"] if i["kind"] == "non_finite")
+    built = next(i for i in evidence.build_evidence(records)["incidents"] if i["kind"] == "non_finite")
     assert built["step"] == 5
 
 
@@ -251,7 +251,7 @@ def test_detect_replica_drift_called_directly_gives_the_earliest_step():
     records = [rec(10, replica_spread={"w2": [1e-3, 0.0, 0.0]}), rec(5, replica_spread={"w1": [1e-4, 0.0, 0.0]})]
     found = evidence.detect_replica_drift(records)
     assert (found["step"], list(found["parameters"])) == (5, ["w1"])
-    built = next(i for i in evidence.build_evidence(records, detectors="python")["incidents"] if i["kind"] == "replica_drift")
+    built = next(i for i in evidence.build_evidence(records)["incidents"] if i["kind"] == "replica_drift")
     assert (built["step"], list(built["parameters"])) == (5, ["w1"])
 
 

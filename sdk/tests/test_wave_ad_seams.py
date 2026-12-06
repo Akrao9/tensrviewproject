@@ -218,13 +218,13 @@ def test_steps_sent_out_of_order_in_one_part_give_the_live_report_the_offline_bl
     kept = [int(r["step"]) for r in stored]
     assert kept == [step for step in range(60) if step not in LATE], kept            # the late rows were not stored
     live = _blocks(report)
-    python = _blocks(ev.build_evidence(stored, detectors="python"))
+    python = _blocks(ev.build_evidence(stored))
     assert all(python[name] is not None for name in BLOCKS), python                 # every block is exercised
     assert _same(live, python), {"live": live, "python": python}
     # And the choice of values does bite: the blocks of every row sent, in step order or as they
     # arrived, are other ones, so a judge that had read a late row would not have agreed.
-    everything = _blocks(ev.build_evidence(sorted(sent, key=lambda r: r["step"]), detectors="python"))
-    as_sent = _blocks(ev.build_evidence([dict(row, step=at) for at, row in enumerate(sent)], detectors="python"))
+    everything = _blocks(ev.build_evidence(sorted(sent, key=lambda r: r["step"])))
+    as_sent = _blocks(ev.build_evidence([dict(row, step=at) for at, row in enumerate(sent)]))
     for name in BLOCKS:
         assert not _same(everything[name], python[name]), name
         assert not _same(as_sent[name], python[name]), name

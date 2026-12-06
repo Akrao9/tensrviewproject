@@ -108,13 +108,13 @@ def test_a_torn_line_in_the_middle_is_skipped_counted_and_said(tmp_path, monkeyp
 
     # The command line's one read.
     out = tmp_path / "one.evidence.json"
-    monkeypatch.setattr("sys.argv", ["tensorquill", str(capture), "-o", str(out), "--detectors", "python"])
+    monkeypatch.setattr("sys.argv", ["tensorquill", str(capture), "-o", str(out)])
     ev.main()
     assert json.loads(out.read_text())["lines_left_out"] == 1 and "Lines left out" in capsys.readouterr().out
 
     # The watcher's tail, which skipped it without a word.
     watched = tmp_path / "watched.evidence.json"
-    ev.watch(capture, watched, polls=1, interval=0.0, server_reports=False, detectors="python")
+    ev.watch(capture, watched, polls=1, interval=0.0, server_reports=False)
     written = json.loads(watched.read_text())
     assert written["lines_left_out"] == 1 and [(i["kind"], i["step"]) for i in written["incidents"]] == [("non_finite", 2)]
 

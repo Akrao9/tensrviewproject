@@ -1,9 +1,7 @@
 """Which detectors run, and which binary `serve` starts.
 
-- The Rust detectors were retired in this version: `detectors="python"` is the default and only value of
-  `build_evidence`, `watch` (one rank or `rank="all"`) and the command line (one read, `--watch`,
-  `--rank all`); "rust" and "auto", which chose between the two engines, are refused with one line that says
-  so (`evidence.RUST_RETIRED`), before anything is read or written. A library call starts no process.
+- The detectors run in Python, here: `build_evidence`, `watch` and the command line (one read, `--watch`) start
+  no process and need no binary, and `--rank all` runs no detector.
 - "The binary reports one protocol number, and the SDK checks it": `tensorquill.judge` finds the
   `tensorquill-server` binary `python -m tensorquill serve` starts (`TENSORQUILL_SERVER_BIN`, then beside the
   interpreter, then `PATH`), asks it its protocol once per file, and refuses any number but `PROTOCOL`, which
@@ -97,9 +95,7 @@ def store(tmp_path: Path) -> Path:
     return run
 
 
-# --- the Rust detectors were retired: "rust" and "auto" are refused everywhere ---------------------
-
-RETIRED = ["rust", "auto"]
+# --- the detectors run here, and need no binary -----------------------------------------------------
 
 
 def test_server_binary_is_refused_by_watch_at_once_as_build_evidence_refuses_it(tmp_path):
@@ -116,76 +112,13 @@ def test_server_binary_is_refused_by_watch_at_once_as_build_evidence_refuses_it(
     assert not (tmp_path / "out.json").exists()
 
 
-def test_a_detectors_value_that_names_no_engine_is_refused_naming_the_one_value():
-    """Not "rust" or "auto" but a name no engine ever had ("server", "", None): refused before anything is read,
-    with the one value allowed, by build_evidence, watch and the all-ranks watcher alike."""
-    for asked in ("server", "", None):
-        with pytest.raises(ValueError, match=re.escape(f"detectors must be 'python', not {asked!r}")):
-            ev.build_evidence([], detectors=asked)
-        with pytest.raises(ValueError, match=re.escape(f"detectors must be 'python', not {asked!r}")):
-            ev.watch("nowhere.jsonl", polls=1, detectors=asked)
-        with pytest.raises(ValueError, match=re.escape(f"detectors must be 'python', not {asked!r}")):
-            ev.watch("nowhere", polls=1, rank="all", detectors=asked)
-
-
-@pytest.mark.parametrize("asked", RETIRED)
-def test_build_evidence_refuses_the_retired_detectors_and_reads_nothing(tmp_path, asked):
-    missing = tmp_path / "not-read.jsonl"  # never opened: the refusal comes first
-    for source in (collapse(), missing):
-        with pytest.raises(ValueError) as refused:
-            tensorquill.build_evidence(source, detectors=asked)
-        assert str(refused.value) == f"detectors={asked!r}: {ev.RUST_RETIRED}"
-    assert ev.RUST_RETIRED.startswith("the Rust detectors were retired in this version")
-    assert tensorquill.build_evidence(collapse(), detectors="python") == tensorquill.build_evidence(collapse())
-
-
-@pytest.mark.parametrize("asked", RETIRED)
-def test_a_watcher_of_one_rank_or_of_all_refuses_them_before_its_first_look(tmp_path, asked):
-    path, run = capture(tmp_path), store(tmp_path)
-    for source, options in ((path, {}), (run, {"rank": "all"})):
-        looked = []
-        with pytest.raises(ValueError, match=re.escape(ev.RUST_RETIRED)):
-            ev.watch(source, tmp_path / "out.json", interval=0.0, polls=1, detectors=asked,
-                     on_update=lambda *a: looked.append(a), **options)
-        assert looked == [] and not (tmp_path / "out.json").exists()
-    # The Python detectors, asked for by name, are the default's.
-    written = ev.watch(path, tmp_path / "python.json", interval=0.0, polls=1, detectors="python")
-    assert [i["kind"] for i in json.loads(Path(written).read_text())["incidents"]] == ["moe_imbalance"]
-
-
-@pytest.mark.parametrize("asked", RETIRED)
-@pytest.mark.parametrize("form", ["one-read", "watch", "rank-all", "rank-all-watch"])
-def test_the_command_line_refuses_them_with_one_line_and_writes_nothing(tmp_path, monkeypatch, capsys, asked, form):
-    path, run = capture(tmp_path), store(tmp_path)
-    monkeypatch.setattr(ev, "watch", lambda *a, **k: pytest.fail("the watcher was started"))
-    source = run if form.startswith("rank-all") else path
-    flags = {"one-read": [], "watch": ["--watch"], "rank-all": ["--rank", "all"],
-             "rank-all-watch": ["--rank", "all", "--watch"]}[form]
-    status, out, err = run_main(monkeypatch, capsys, source, *flags, "--detectors", asked)
-    assert (status, out) == (2, "")
-    assert err.splitlines() == [f"tensorquill: detectors={asked!r}: {ev.RUST_RETIRED}"]
-    assert "Traceback" not in err
-    assert not list(tmp_path.rglob("*.evidence.json")) and sorted(p.name for p in run.iterdir()) == ["rank=0"]
-
-
-def test_the_command_line_takes_detectors_python_and_it_is_the_default(tmp_path, monkeypatch, capsys):
+def test_the_command_line_judges_a_local_file_here(tmp_path, monkeypatch, capsys):
     path = capture(tmp_path)
-    for name, typed in (("default", ()), ("python", ("--detectors", "python"))):
-        status, out, err = run_main(monkeypatch, capsys, path, "-o", tmp_path / f"{name}.json", *typed)
-        assert (status, err) == (0, "") and "wrote evidence" in out
-    default, python = (json.loads((tmp_path / f"{name}.json").read_text()) for name in ("default", "python"))
-    assert default == python and "detectors" not in python
-    assert [i["kind"] for i in python["incidents"]] == ["moe_imbalance"]
-
-
-def test_watch_asks_the_watcher_for_python_whatever_is_typed(tmp_path, monkeypatch, capsys, nowhere):
-    path = capture(tmp_path)
-    asked = []
-    monkeypatch.setattr(ev, "watch", lambda *a, **options: asked.append(options.get("detectors", "python")))
-    for typed in ((), ("--detectors", "python")):
-        status, out, err = run_main(monkeypatch, capsys, path, "--watch", *typed)
-        assert (status, err) == (0, "") and out.startswith("watching ")
-    assert asked == ["python", "python"]
+    status, out, err = run_main(monkeypatch, capsys, path, "-o", tmp_path / "default.json")
+    assert (status, err) == (0, "") and "wrote evidence" in out
+    written = json.loads((tmp_path / "default.json").read_text())
+    assert "detectors" not in written
+    assert [i["kind"] for i in written["incidents"]] == ["moe_imbalance"]
 
 
 def test_a_library_call_keeps_the_python_detectors_and_starts_no_process(tmp_path, monkeypatch):
@@ -207,7 +140,7 @@ def test_a_library_call_keeps_the_python_detectors_and_starts_no_process(tmp_pat
 
 
 @closes_its_files
-def test_watch_with_detectors_python_runs_without_the_binary(tmp_path, nowhere):
+def test_watch_runs_without_the_binary(tmp_path, nowhere):
     """The real command, as a process: it watches, writes the evidence, and is stopped from outside. Both of its
     pipes are closed once read: one left to the collector is a ResourceWarning, which fails this test."""
     path = capture(tmp_path)
@@ -215,7 +148,7 @@ def test_watch_with_detectors_python_runs_without_the_binary(tmp_path, nowhere):
         [str(ROOT / "sdk" / "src"), *filter(None, [os.environ.get("PYTHONPATH")])])}
     env.pop(judge.BINARY_ENV, None)
     child = subprocess.Popen(
-        [sys.executable, "-m", "tensorquill", str(path), "--watch", "--interval", "0.1", "--detectors", "python"],
+        [sys.executable, "-m", "tensorquill", str(path), "--watch", "--interval", "0.1"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=tmp_path, env=env,
     )
     try:

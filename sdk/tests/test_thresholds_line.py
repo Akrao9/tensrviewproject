@@ -350,11 +350,9 @@ def test_one_read_of_a_local_file_prints_the_line_and_at_the_defaults_prints_wha
 @pytest.mark.parametrize("mode", [[], ["--compact"]], ids=["plain", "compact"])
 def test_watching_a_local_file_prints_the_line_and_at_the_defaults_does_not(tmp_path, mode):
     path = capture(tmp_path)
-    # `--detectors python`, the default and only value, typed as a user may type it.
-    python = ("--detectors", "python")
-    loud = watched(path, *mode, *python, *flags(APPLIED), out=tmp_path / "loud.json", cwd=tmp_path)
+    loud = watched(path, *mode, *flags(APPLIED), out=tmp_path / "loud.json", cwd=tmp_path)
     assert loud.count(HERE_LINE + "\n") == 1 and loud.index(HERE_LINE) < loud.index("Run state:")
-    quiet = watched(path, *mode, *python, *flags(TYPED_DEFAULTS), out=tmp_path / "quiet.json", cwd=tmp_path)
+    quiet = watched(path, *mode, *flags(TYPED_DEFAULTS), out=tmp_path / "quiet.json", cwd=tmp_path)
     assert "Run state:" in quiet and PREFIX not in quiet and "(default" not in quiet
     assert "thresholds" not in json.loads((tmp_path / "quiet.json").read_text(encoding="utf-8"))
 

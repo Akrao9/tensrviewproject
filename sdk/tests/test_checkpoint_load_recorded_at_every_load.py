@@ -287,7 +287,7 @@ def test_the_trainers_load_of_the_best_model_at_the_end_is_recorded_and_judged(t
     load = last["checkpoint"]["load"]
     assert load["after_step"] == last["step"] and load["counters"] == {"global_step": int(best.rsplit("-", 1)[1])}
     assert load["tensors"]["missing"] == {"count": 1, "names": [dropped]}
-    evidence = ev.build_evidence(sink.records, detectors="python")
+    evidence = ev.build_evidence(sink.records)
     [hit] = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
     assert hit["changes"][-1]["step"] == last["step"]
     assert {"component": "model", "finding": "missing_tensors", "count": 1, "tensors": [dropped]} in hit["changes"][-1]["findings"]

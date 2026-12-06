@@ -131,7 +131,7 @@ def _brief(incident: dict) -> dict:
 
 
 def _engine(path: str, records: list[dict], kinds: list[str]) -> dict:
-    built = evidence.build_evidence(copy.deepcopy(records), detectors="python")
+    built = evidence.build_evidence(copy.deepcopy(records))
     return {"incidents": [_brief(i) for i in built["incidents"]],
             "kind_checks": {k: (built["kind_checks"].get(k) or {}).get("value") for k in kinds},
             "run_state": (built.get("run_state") or {}).get("state")}

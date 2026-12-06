@@ -50,7 +50,7 @@ _CLI = [next(c for c in ONE if c[1]["expected"]["cli_python"].get("reads")),
 def test_the_command_line_exits_2_with_one_line_and_no_traceback(name, body, tmp_path):
     expected = body["expected"]["cli_python"]
     path, out = one_file(tmp_path, body), tmp_path / "out.json"
-    done = subprocess.run([sys.executable, "-m", "tensorquill", str(path), "--detectors", "python", "--output", str(out)],
+    done = subprocess.run([sys.executable, "-m", "tensorquill", str(path), "--output", str(out)],
                           capture_output=True, text=True, timeout=120, env=ENV)
     if expected.get("reads"):
         assert done.returncode == 0, done.stderr

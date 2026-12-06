@@ -6,7 +6,7 @@ names are the strings of a list, a state is "compared" or "unavailable", and key
 left out. Until now they ran only through `test_both_engines_on_checkpoint_cases.py`, which needs the Rust engine
 for every test. Here Python's
 reading of each is written out: the tensor findings of the resume (`resume_incomplete`) and the
-`checkpoint_tensors` block, as `build_evidence(detectors="python")` gave them on Nov 30, 2026 at commit 9cf4507,
+`checkpoint_tensors` block, as `build_evidence()` gave them on Nov 30, 2026 at commit 9cf4507,
 where both engines agreed. The case file's own records keep their Python holder in
 `test_checkpoint_tensors.py::test_a_records_case_is_what_the_python_detectors_say`.
 
@@ -28,7 +28,7 @@ def _findings(built):
 
 
 def _judged(rows):
-    return ev.build_evidence([{"schema_version": 1, "run_id": "case", **row} for row in rows], detectors="python")
+    return ev.build_evidence([{"schema_version": 1, "run_id": "case", **row} for row in rows])
 
 
 # Copied unchanged from test_both_engines_on_checkpoint_cases.py (Nov 30, 2026).

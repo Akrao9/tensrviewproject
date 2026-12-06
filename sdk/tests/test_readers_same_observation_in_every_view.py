@@ -265,7 +265,7 @@ def test_the_python_detectors_decide_unread_gradients_in_one_place(monkeypatch):
     for name in ("grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"):
         real = getattr(ev, name)
         monkeypatch.setattr(ev, name, lambda *a, _real=real, _name=name, **k: calls.append(_name) or _real(*a, **k))
-    python = ev.build_evidence(records, detectors="python")
+    python = ev.build_evidence(records)
     assert set(calls) == {"grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"}
     entry = [i for i in python["not_checked"] if i["check"] == "gradients"]
     assert len(entry) == 1, python["not_checked"]

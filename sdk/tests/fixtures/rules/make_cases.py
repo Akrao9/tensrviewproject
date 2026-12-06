@@ -478,7 +478,7 @@ def evidence_cases():
     assert judged(ev.detect_update_spikes(with_lr)) == judged(today) == judged(ev.detect_update_spikes(without))
     unread = [{"step": i, "grad_norm": 1.0, "grad_norms": {"a": 1.0}, "weight_norms": {"a": 2.0 + 0.01 * i},
                **({"grads_not_read": {"c": "a nested tensor", "b": "on the meta device"}} if i == 0 else {})} for i in range(40)]
-    entry = ev.build_evidence(unread, detectors="python")["kind_checks"]["stalled_weights"]
+    entry = ev.build_evidence(unread)["kind_checks"]["stalled_weights"]
     assert entry.get("parameters_not_judged") == ["b", "c"], entry  # the Python detectors do this today
     other = [{**r, "rank": 1, **({"grads_not_read": {"c": "a nested tensor"}} if r["step"] == 0 else {})}
              for r in ({k: v for k, v in r.items() if k != "grads_not_read"} for r in unread)]

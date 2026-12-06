@@ -7178,24 +7178,6 @@ def _grace_alert_key(status: Mapping[str, Any] | None, status_age: float | None,
     )
 
 
-# The one value `detectors=` takes since the Rust detectors were retired (one-engine work, Nov 30, 2026). The
-# option stays so that a call or command line that names it keeps working, and one that asks for the Rust
-# detectors is told why it cannot have them.
-DETECTORS = ("python",)
-RUST_RETIRED = ("the Rust detectors were retired in this version: the Python detectors are the only ones, "
-                "detectors=\"python\" (--detectors python), the default")
-
-
-def _detectors_option(detectors: Any) -> str:
-    """`detectors` checked: "python", the default and only value. "rust" and "auto" (which chose between the two
-    engines) raise `ValueError` with `RUST_RETIRED`, anything else with the value allowed."""
-    if detectors == "python":
-        return "python"
-    if detectors in ("rust", "auto"):
-        raise ValueError(f"detectors={detectors!r}: {RUST_RETIRED}")
-    raise ValueError(f"detectors must be 'python', not {detectors!r}")
-
-
 def _stat_key(path: Path) -> tuple[int, int] | None:
     try:
         st = path.stat()
@@ -7355,9 +7337,6 @@ def watch(
     and the detectors run here with it. `evidence["detection"]["thresholds"]` lists the five
     that were applied. For a `.jsonl` file one left out is `build_evidence`'s default.
 
-    `detectors` is "python", the default and only value; "rust" and "auto" raise `ValueError` before
-    the first look (`RUST_RETIRED`).
-
     `compact_window` writes the compact file instead of the full one (`compact.compact_evidence`,
     that many recorded steps each side of a MoE incident), as `<name>.compact.json` unless
     `output` names the file; `on_update` still gets the full evidence.
@@ -7388,7 +7367,6 @@ def watch(
             trigger=trigger, **build_options,
         )
     source = Path(source)
-    build_options["detectors"] = _detectors_option(build_options.get("detectors", "python"))
     picked_rank = rank
     tail = _Tail(source, picked_rank)
     # The costly detectors' states, kept between looks and fed only the new records (lane AD11).
@@ -9208,13 +9186,10 @@ def watch_all_ranks(
     `behind` on a first look, `stale`, `missing` or otherwise unjudged beside judged ranks gets no
     block: it is unknown by its state, so the block's absence does not mean every rank's judgment
     covers its store.
-    `detectors` is "python", the default and only value, and changes nothing here: every rank's incidents
-    come from its report, which the judge made (`python -m tensorquill serve`), and no detector runs here.
-    "rust" and "auto" raise `ValueError` (`RUST_RETIRED`). Returns the evidence path, or None if nothing
-    was written.
+    Every rank's incidents come from its report, which the judge made (`python -m tensorquill serve`), and no
+    detector runs here. Returns the evidence path, or None if nothing was written.
     """
     source = _all_ranks_source(source)
-    _detectors_option(build_options.pop("detectors", "python"))
     if not server_reports:
         raise ValueError(
             "rank='all' cannot recompute: that would read the parts and run the detectors for every rank, one after"
@@ -11807,7 +11782,6 @@ def build_evidence(
     flight_recorder: str | Path | None = None,
     flight_recorder_prefix: str | None = None,
     traincheck: str | Path | None = None,
-    detectors: str = "python",
     run_manifest: str | Path | Mapping[str, Any] | None = None,
     update_window: int = UPDATE_WINDOW,
     records_file: str | Path | None = None,
@@ -11868,9 +11842,6 @@ def build_evidence(
     A value of the options the detectors refuse (a negative or non-finite number, a window or
     `top_k` below 1 or not whole, a bool, a `below_precision` other than "shown" or "incident")
     raises `ValueError` before anything is read (`check_thresholds`).
-    `detectors` is "python", the default and only value: the detectors run in Python, here, and a
-    library call starts no process. "rust" and "auto" raise `ValueError` (`RUST_RETIRED`): the Rust
-    detectors were retired in this version.
 
     When one of the options is not the default, the evidence lists them all as `thresholds`
     (the name a server's report gives them), and `thresholds_line` names those that differ. At
@@ -11880,7 +11851,7 @@ def build_evidence(
         source, None, rank=rank, overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
         starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k, watchdog=watchdog,
         flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix, traincheck=traincheck,
-        detectors=detectors, run_manifest=run_manifest, update_window=update_window,
+        run_manifest=run_manifest, update_window=update_window,
         records_file=records_file, attempt_order=attempt_order, below_precision=below_precision,
     )
 
@@ -11903,7 +11874,6 @@ def _build_evidence(
     flight_recorder: str | Path | None = None,
     flight_recorder_prefix: str | None = None,
     traincheck: str | Path | None = None,
-    detectors: str = "python",
     run_manifest: str | Path | Mapping[str, Any] | None = None,
     update_window: int = UPDATE_WINDOW,
     records_file: str | Path | None = None,
@@ -11920,7 +11890,6 @@ def _build_evidence(
     records are the source (`RankJudge.evidence`): nothing is read, and its rules' states are used.
     `unread_from` (`watch`, `_unread_entry`) is a `not_checked` entry for a line the source holds that could not be
     read: it is listed, and every kind it names reads `unavailable` with its reason."""
-    _detectors_option(detectors)
     # Refused here before anything is read.
     check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                      starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
@@ -13849,7 +13818,6 @@ def _main_all_ranks(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             on_update=report, report_grace=args.report_grace, **args.thresholds,
             flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
             traincheck=args.traincheck, compact_window=args.compact_window, trigger=args.trigger,
-            detectors=args.detectors or "python",  # no detector runs here: every rank's report is read
         )
     except MalformedRecordError:
         raise  # said by `main`, never as a usage error (this view reads no step record today)
@@ -14060,15 +14028,6 @@ def _main() -> None:
         "neither marks the run unhealthy nor fires --on-incident or --webhook; incident makes it a stalled_weights "
         "incident, as every other stall is. Reading a server's report, it defaults to what the judge applied",
     )
-    parser.add_argument(
-        "--detectors",
-        metavar="python",
-        help="python, the default and only value: the detectors run in Python, here. The Rust detectors were retired "
-        "in this version, and rust or auto is refused. With --watch the detectors keep their state between looks and "
-        "judge only the records that are new, and judge every record again after rows that arrive late for an "
-        "attempt a later one replaced, a file that was cut short or replaced, or a change of thresholds. With "
-        "--rank all no detector runs here: every rank's incidents come from its report",
-    )
     from . import compact as _compact, trigger as _trigger
 
     _compact.add_arguments(parser)
@@ -14077,12 +14036,6 @@ def _main() -> None:
     args.compact_window = _compact.window_from_args(args)  # None: the full file
     args.trigger = _trigger.from_args(args, parser)  # None without --on-incident or --webhook
     args.thresholds = _given_thresholds(vars(args))  # only the ones typed
-    if args.detectors is not None:
-        try:
-            _detectors_option(args.detectors)
-        except ValueError as error:  # one line, exit status 2 as for a usage error
-            print(f"tensorquill: {error}", file=sys.stderr)
-            raise SystemExit(2) from None
     try:
         check_thresholds(**args.thresholds)  # a usage error, never a traceback
         if args.watch:

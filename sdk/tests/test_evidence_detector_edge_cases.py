@@ -102,7 +102,7 @@ def test_c22_the_overflow_count_is_in_the_head_trends():
     assert trends["overflow_positions"] == {"probes": 3, "positions": 11, "most": 8, "first_step": 1, "latest_step": 4}
     assert trends["read"] == 4 and trends["not_read"]["probes"] == 1
     # And so in the evidence a reader opens.
-    evidence = tensorquill.build_evidence(_probed(heads), detectors="python")
+    evidence = tensorquill.build_evidence(_probed(heads))
     assert evidence["head_trends"]["overflow_positions"]["positions"] == 11
 
 

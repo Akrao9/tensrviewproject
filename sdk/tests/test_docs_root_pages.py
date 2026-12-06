@@ -78,7 +78,9 @@ def test_the_changes_name_the_trees_protocol_kinds_and_flags():
         assert kind in evidence.INCIDENT_CLASSES and f"`{kind}`" in changes
     source = server_source()
     for flag in set(re.findall(r"`(--[a-z][a-z-]+)", changes + breaking)):
-        if flag in ("--detectors", "--below-precision"):  # the SDK's command line, not the server's
+        if flag == "--detectors":  # the SDK's command line had it until Dec 6, 2026: the pages name it as gone
+            assert flag not in (SDK / "src" / "tensorquill" / "evidence.py").read_text(encoding="utf-8"), flag
+        elif flag == "--below-precision":  # the SDK's command line, not the server's
             assert flag in (SDK / "src" / "tensorquill" / "evidence.py").read_text(encoding="utf-8"), flag
         else:
             assert f'"{flag}' in source or f"{flag}" in source, flag

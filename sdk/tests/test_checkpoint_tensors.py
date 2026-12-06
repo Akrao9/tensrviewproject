@@ -4,7 +4,7 @@ Every `coverage` case of `fixtures/checkpoint/cases.json` is run through a sessi
 `torch.nn.Module` built from the case's rows, a real checkpoint of tensors with the case's
 shapes, `session.checkpoint(state, event="load")` (or `checkpoint_files`, or a save), one step,
 and the load's manifest read back from the written record. Every `records` case is run through
-`detect_resume_state` and `build_evidence(detectors="python")`. Then the regressions the author
+`detect_resume_state` and `build_evidence()`. Then the regressions the author
 named, the Lightning adapter, and what does not change.
 """
 
@@ -228,7 +228,7 @@ def test_a_records_case_is_what_the_python_detectors_say(name, body):
     was = body["today"]["fires"] == expected["fires"] and body["today"].get("findings", []) == expected.get(
         "findings", []) and expected["checkpoint_tensors"] is None
     assert was == (body["status"] == "pin")
-    evidence = ev.build_evidence(body["records"], detectors="python")
+    evidence = ev.build_evidence(body["records"])
     assert evidence.get("checkpoint_tensors") == expected["checkpoint_tensors"]
     [hit] = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"] or [None]
     assert (hit is not None) == expected["fires"]
@@ -622,7 +622,7 @@ def _with_load(tensors_object, records=COMPLETE_RECORDS, **checkpoint):
 
 def _judged(rows):
     found = detect_resume_state([dict(r) for r in rows])[1]
-    block = ev.build_evidence(rows, detectors="python").get("checkpoint_tensors")
+    block = ev.build_evidence(rows).get("checkpoint_tensors")
     return (found["changes"][0]["findings"] if found else []), block
 
 

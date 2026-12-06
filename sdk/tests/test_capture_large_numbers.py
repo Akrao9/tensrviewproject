@@ -380,7 +380,7 @@ def test_a_float64_models_norm_above_float32s_range_is_recorded_finite_and_fires
     records, (norm,) = _clip_run(model, torch.ones(1, 2, dtype=torch.float64), 2e20)
     assert math.isfinite(float(norm)) and float(norm) > 1e20
     assert records[0]["clip_grad_norm"] == pytest.approx(float(norm), rel=1e-6, abs=0)
-    evidence = tensorquill.build_evidence(records, detectors="python")
+    evidence = tensorquill.build_evidence(records)
     assert "non_finite" not in [incident["kind"] for incident in evidence["incidents"]]
 
 

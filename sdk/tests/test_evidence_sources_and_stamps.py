@@ -84,7 +84,7 @@ def _ranks(records: list[dict], rank: int) -> list[dict]:
 def test_det12_a_shared_file_without_the_default_rank_says_so_once(tmp_path):
     path = write_jsonl(tmp_path / "r.jsonl", _ranks(moe_records(5), 1) + _ranks(moe_records(5), 2))
     with pytest.warns(RuntimeWarning, match=r"rank 0 has no records here yet, and ranks 1-2 do") as said:
-        written = ev.watch(path, tmp_path / "out.json", interval=0.0, polls=3, default_rank=0, detectors="python")
+        written = ev.watch(path, tmp_path / "out.json", interval=0.0, polls=3, default_rank=0)
     assert written is None and not (tmp_path / "out.json").exists()  # nothing is judged for a rank with no step
     assert len([w for w in said if issubclass(w.category, RuntimeWarning)]) == 1
 
@@ -95,7 +95,7 @@ def test_det12_a_store_without_the_default_ranks_folder_says_so(tmp_path):
         (run / f"rank={rank}" / "attempt=1").mkdir(parents=True)
         (run / f"rank={rank}" / "attempt=1" / "part-00000000-00000004.parquet").write_bytes(b"")
     with pytest.warns(RuntimeWarning, match=r"rank 0 has no records here yet, and ranks 1-2 do"):
-        assert ev.watch(run, tmp_path / "out.json", interval=0.0, polls=1, default_rank=0, detectors="python") is None
+        assert ev.watch(run, tmp_path / "out.json", interval=0.0, polls=1, default_rank=0) is None
 
 
 def test_det12_an_empty_source_stays_silent(tmp_path):
@@ -103,7 +103,7 @@ def test_det12_an_empty_source_stays_silent(tmp_path):
     path.write_text("")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert ev.watch(path, tmp_path / "out.json", interval=0.0, polls=2, default_rank=0, detectors="python") is None
+        assert ev.watch(path, tmp_path / "out.json", interval=0.0, polls=2, default_rank=0) is None
 
 
 @pytest.mark.parametrize("interval,polls", [(-1.0, 2), (float("nan"), 2), (float("inf"), 2), (True, 2), ("2", 2)])

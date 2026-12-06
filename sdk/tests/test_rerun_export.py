@@ -29,7 +29,7 @@ from _reader_helpers import _rerun_recorder, moe_records
 
 
 def _rerun_evidence(steps: int) -> dict:
-    return tensorquill.build_evidence(moe_records(steps), detectors="python")
+    return tensorquill.build_evidence(moe_records(steps))
 
 
 def test_det14_the_expert_load_table_is_logged_from_the_first_step(tmp_path, monkeypatch):
@@ -82,7 +82,7 @@ def test_det14_a_layer_name_with_a_path_character_is_escaped(tmp_path, monkeypat
 
 def _moe(steps: list[list[int]]) -> dict:
     return tensorquill.build_evidence([{"run_id": "t", "step": s, "moe": {"router": counts}}
-                                       for s, counts in enumerate(steps)], detectors="python")
+                                       for s, counts in enumerate(steps)])
 
 
 def test_det14_the_first_step_is_not_compared_with_itself():
@@ -144,7 +144,7 @@ def _logged(logged: list) -> dict[str, list[tuple[int, float]]]:
 def test_bug28_names_with_empty_parts_get_their_own_entities(tmp_path, monkeypatch):
     logged = _rerun_recorder(monkeypatch)
     records = [_step(1, 0, scalars={"loss": 1.0, "a/b": 3.0, "a//b": 4.0, "loss/": 5.0}), _point(1, 0, 0, **{"/loss": 9.0})]
-    evidence.export_rerun(evidence.build_evidence(records[:1], detectors="python"), tmp_path / "r.rrd", records=records)
+    evidence.export_rerun(evidence.build_evidence(records[:1]), tmp_path / "r.rrd", records=records)
     by_entity = _logged(logged)
     assert len(by_entity) == 5 and all(len(points) == 1 for points in by_entity.values())
     assert by_entity["/logged/loss"] == [(0, 1.0)]  # a scalar-only "/loss" at step 0 does not stand over "loss"
@@ -155,7 +155,7 @@ def test_bug28_names_with_empty_parts_get_their_own_entities(tmp_path, monkeypat
 def test_bug28_pin_a_name_without_empty_parts_keeps_its_path(tmp_path, monkeypatch):
     logged = _rerun_recorder(monkeypatch)
     records = [_step(1, 0, scalars={"train/loss": 1.0, "eval loss": 2.0}), _point(1, 1, 0, **{"train/loss": 0.5})]
-    evidence.export_rerun(evidence.build_evidence(records[:1], detectors="python"), tmp_path / "r.rrd", records=records)
+    evidence.export_rerun(evidence.build_evidence(records[:1]), tmp_path / "r.rrd", records=records)
     assert _logged(logged) == {"/logged/train/loss": [(0, 1.0), (1, 0.5)], "/logged/eval loss": [(0, 2.0)]}
 
 
@@ -164,6 +164,6 @@ def test_bug28_the_real_rerun_keeps_them_apart(tmp_path):
     pytest.importorskip("rerun")
     chunk = pytest.importorskip("rerun.chunk")
     records = [_step(1, 0, scalars={"loss": 1.0}), _point(1, 0, 0, **{"/loss": 9.0, "a//b": 4.0})]
-    out = evidence.export_rerun(evidence.build_evidence(records[:1], detectors="python"), tmp_path / "r.rrd", records=records)
+    out = evidence.export_rerun(evidence.build_evidence(records[:1]), tmp_path / "r.rrd", records=records)
     entities = {str(c.entity_path) for c in chunk.RrdReader(out).store().stream().filter(is_static=False).to_chunks()}
     assert {e for e in entities if e.startswith("/logged/")} == {"/logged/loss", "/logged/\\/loss", "/logged/a\\/\\/b"}

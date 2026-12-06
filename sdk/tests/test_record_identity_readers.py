@@ -73,7 +73,7 @@ def test_each_case_on_the_command_line(name, body, tmp_path):
     expected = body["expected"]["cli_python"]
     path = one_case(tmp_path, body)
     out = tmp_path / "out.json"
-    done = cli(str(path), "--detectors", "python", "-o", str(out), cwd=tmp_path)
+    done = cli(str(path), "-o", str(out), cwd=tmp_path)
     if expected.get("reads"):
         assert done.returncode == 0, done.stderr
         assert out.exists()
@@ -164,7 +164,7 @@ def test_the_watcher_replaces_the_last_evidence_with_one_not_checked_from_a_bad_
 def test_the_watch_command_exits_2_with_one_line(tmp_path):
     path = tmp_path / "r.jsonl"
     path.write_text(lines([good(0), {**good(1), "step": True}]))
-    done = cli(str(path), "--watch", "--detectors", "python", "--interval", "0", "-o", str(tmp_path / "o.json"),
+    done = cli(str(path), "--watch", "--interval", "0", "-o", str(tmp_path / "o.json"),
                cwd=tmp_path)
     assert done.returncode == 2 and "Traceback" not in done.stderr
     assert done.stderr.strip().splitlines() == [f"tensorquill: error: step is true at {path}, line 2: "

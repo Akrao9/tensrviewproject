@@ -61,8 +61,8 @@ def _judged(evidence_: dict) -> tuple:
 def test_the_python_detectors_read_an_integer_too_large_for_a_float_as_unreadable(place):
     """`evidence._finite` gives no value and `_is_non_finite` says no: a finite number that no float
     holds is neither a measurement nor a NaN or an infinity, so no `non_finite` fires."""
-    found = evidence.build_evidence(_plain_run(**{place: True}), detectors="python")
-    assert _judged(found) == _judged(evidence.build_evidence(_plain_run(), detectors="python"))
+    found = evidence.build_evidence(_plain_run(**{place: True}))
+    assert _judged(found) == _judged(evidence.build_evidence(_plain_run()))
     assert "non_finite" not in _judged(found)[1]
     assert evidence._finite(BIG) is None and evidence._finite(-BIG) is None
     assert evidence._is_non_finite(BIG) is False and evidence._is_non_finite(-BIG) is False
@@ -132,8 +132,8 @@ TIMED_PLACES = ["lr", "data_wait", "step_time", "grad_scale"]
 @pytest.mark.parametrize("sign", [1, -1])
 @pytest.mark.parametrize("place", TIMED_PLACES)
 def test_the_python_detectors_read_such_an_integer_in_lr_data_wait_step_time_and_grad_scale(place, sign):
-    found = evidence.build_evidence(_timed_run(place, sign * BIG), detectors="python")
-    assert _judged(found) == _judged(evidence.build_evidence(_timed_run(place, 1.0), detectors="python"))
+    found = evidence.build_evidence(_timed_run(place, sign * BIG))
+    assert _judged(found) == _judged(evidence.build_evidence(_timed_run(place, 1.0)))
 
 
 @pytest.mark.parametrize("sign", [1, -1])
@@ -141,7 +141,7 @@ def test_a_throttled_gpus_reading_too_large_for_a_float_is_no_value(sign):
     """`gpu_throttled` carries the NVML reading at its step: such an integer there is no value."""
     rows = _timed_run("lr", 0.001)
     rows[30]["system"]["nvml"]["temperature_c"] = sign * BIG
-    [incident] = [i for i in evidence.build_evidence(rows, detectors="python")["incidents"] if i["kind"] == "gpu_throttled"]
+    [incident] = [i for i in evidence.build_evidence(rows)["incidents"] if i["kind"] == "gpu_throttled"]
     assert incident["step"] == 30 and incident["temperature_c"] is None and incident["power_w"] == 300.0
 
 
@@ -178,8 +178,8 @@ def test_a_memory_count_rust_cannot_hold_is_read_as_no_count(place, value):
     from tensorquill import evidence_system
 
     assert evidence_system._count(value) is None and evidence_system._count(2**63 - 1) == 2**63 - 1
-    found = evidence.build_evidence(_memory_run(place, value), detectors="python")
-    assert _judged(found) == _judged(evidence.build_evidence(_memory_run(place, None), detectors="python"))
+    found = evidence.build_evidence(_memory_run(place, value))
+    assert _judged(found) == _judged(evidence.build_evidence(_memory_run(place, None)))
 
 
 def test_a_step_too_large_for_a_float_gives_no_trend_and_is_refused_by_name():
@@ -192,7 +192,7 @@ def test_a_step_too_large_for_a_float_gives_no_trend_and_is_refused_by_name():
     rows.append({"schema_version": 1, "run_id": "r", "rank": 0, "step": BIG, "grad_norm": 1.0})
     assert evidence.robust_trend([*range(29), BIG], [1.0] * 30) is None
     with pytest.raises(MalformedRecordError) as raised:
-        evidence.build_evidence(rows, detectors="python")
+        evidence.build_evidence(rows)
     assert raised.value.field == "step" and raised.value.where == "record 30 of the records passed"
 
 
@@ -234,7 +234,7 @@ def test_the_rerun_export_leaves_out_a_value_too_large_for_a_float(tmp_path, mon
         if row["step"] == 20 and sign < 0:
             row["grad_norm"] = -BIG if place == "grad_norm" else row["grad_norm"]
             row["layers"]["blk"]["abs_max"] = -BIG if place == "layer" else row["layers"]["blk"]["abs_max"]
-    built = evidence.build_evidence(rows, detectors="python")
+    built = evidence.build_evidence(rows)
     evidence.export_rerun(built, tmp_path / "r.rrd", records=evidence.load_records(rows, scalars=True))
     entity = "/training/grad_norm" if place == "grad_norm" else "/layers/blk/abs_max"
     assert logged.count(entity) == 39  # 40 steps, the one holding the integer left out

@@ -71,7 +71,7 @@ def _verdict(evidence: dict) -> dict:
 
 
 def _python(name: str) -> dict:
-    return _verdict(build_evidence(CASES[name], detectors="python"))
+    return _verdict(build_evidence(CASES[name]))
 
 
 def _of_kind(verdict: dict, kind: str) -> list[dict]:

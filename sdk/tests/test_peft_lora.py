@@ -177,7 +177,7 @@ def test_a_healthy_lora_run_raises_nothing(monkeypatch):
     transformers, peft = _libraries(monkeypatch)
     records = _healthy(_lora_model(transformers, peft))
     assert len(records) == 14
-    evidence = ev.build_evidence(records, detectors="python")
+    evidence = ev.build_evidence(records)
     assert evidence["incidents"] == []
     checks = evidence["kind_checks"]
     for kind in ("grad_spike", "non_finite", "repeated_steps", "stalled_weights", "activation_spike",
@@ -190,7 +190,7 @@ def test_a_healthy_lora_run_raises_nothing(monkeypatch):
 def test_both_engines_raise_nothing_on_a_healthy_lora_run(monkeypatch):
     transformers, peft = _libraries(monkeypatch)
     records = _healthy(_lora_model(transformers, peft))
-    python = ev.build_evidence(records, detectors="python")
+    python = ev.build_evidence(records)
     assert python["incidents"] == []
 
 
@@ -295,7 +295,7 @@ def test_an_adapter_folder_resume_that_left_nothing_out_raises_nothing(monkeypat
     assert (load["tensors"]["state"], load["tensors"]["entry"], load["tensors"]["adapter"]) == (
         "compared", "adapter_model.safetensors", "default")
     assert load["tensors"]["matched"] == load["tensors"]["trainable"] == len(_trainable(model))
-    evidence = ev.build_evidence(records, detectors="python")
+    evidence = ev.build_evidence(records)
     assert evidence["incidents"] == []
     assert evidence["checkpoint_tensors"]["resumes"] == 1
 
@@ -324,7 +324,7 @@ def _adapter_dict_resume(transformers, peft, *, drop: str | None = None):
     _train(resumed, optimizer, 2, first=4)
     session.close()
     [load] = [r["checkpoint"]["load"] for r in second.records if "load" in r.get("checkpoint", {})]
-    return load, ev.build_evidence(first.records + second.records, detectors="python")
+    return load, ev.build_evidence(first.records + second.records)
 
 
 def test_an_adapter_only_state_dict_is_compared_and_its_frozen_absence_raises_nothing(monkeypatch):
@@ -403,7 +403,7 @@ def test_a_lora_tensor_missing_from_a_peft_adapter_folder_is_named(monkeypatch, 
     assert "model" in load["components"]
     assert (load["tensors"]["state"], load["tensors"]["adapter"]) == ("compared", "default")
     assert load["tensors"]["missing"] == {"count": 1, "names": [DROPPED_IN_MODEL]}
-    evidence = ev.build_evidence(first.records + second.records, detectors="python")
+    evidence = ev.build_evidence(first.records + second.records)
     assert _model_findings(evidence) == [{"component": "model", "finding": "missing_tensors", "count": 1,
                                           "tensors": [DROPPED_IN_MODEL]}]
 
@@ -437,7 +437,7 @@ def _peft_dict_resume(transformers, peft, *, model_state: bool):
     _train(resumed, optimizer, 2, first=4)
     session.close()
     [load] = [r["checkpoint"]["load"] for r in second.records if "load" in r.get("checkpoint", {})]
-    return load, ev.build_evidence(first.records + second.records, detectors="python")
+    return load, ev.build_evidence(first.records + second.records)
 
 
 def test_a_healthy_resume_from_peft_s_own_dict_is_compared_and_names_nothing_of_the_model(monkeypatch):
@@ -535,7 +535,7 @@ def test_an_adapter_folder_of_another_configuration_is_named(monkeypatch, tmp_pa
     session.checkpoint_files(folder, event="load")
     _train(model, _adamw(model), 1, first=2)
     session.close()
-    evidence = ev.build_evidence(first.records + second.records, detectors="python")
+    evidence = ev.build_evidence(first.records + second.records)
     assert {"component": "model", "finding": "adapter_config_differs", "keys": ["lora_alpha"]} in _model_findings(evidence)
     [hit] = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
     assert "model adapter configuration differs from the adapter's in lora_alpha" in ev.incident_line(hit)

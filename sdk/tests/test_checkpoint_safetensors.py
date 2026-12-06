@@ -532,7 +532,7 @@ def test_a_folder_resume_names_the_tensors_it_lost_or_reshaped(tmp_path, change)
     for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth", "trainer_state.json"):
         (folder / name).write_bytes(b"")
     records = _resume(tmp_path, model, folder)
-    python = ev.build_evidence(records, detectors="python")
+    python = ev.build_evidence(records)
     assert _resume_finding(python)[-1] == finding
     block = python["checkpoint_tensors"]
     assert block["resumes"] == 1 and block["entries"][0]["state"] == "compared"
@@ -546,7 +546,7 @@ def test_a_refused_folder_is_read_as_a_folder(tmp_path):
     for name in ("optimizer.pt", "scheduler.pt", "rng_state.pth", "trainer_state.json"):
         (folder / name).write_bytes(b"")
     records = _resume(tmp_path, model, folder)
-    python = ev.build_evidence(records, detectors="python")
+    python = ev.build_evidence(records)
     entry = python["checkpoint_tensors"]["entries"][0]
     assert (entry["state"], entry["why"]) == ("unavailable", "folder")
     assert not any(f.get("finding") in ("missing_tensors", "shape_differs")
@@ -595,7 +595,7 @@ def test_a_trainer_resume_from_a_folder_missing_a_tensor(tmp_path):
     train(4, second, resume=str(folder))
     [load] = [r["checkpoint"]["load"] for r in second.records if "load" in r.get("checkpoint", {})]
     assert load["tensors"]["missing"] == {"count": 1, "names": [dropped]}
-    evidence = ev.build_evidence(first.records + second.records, detectors="python")
+    evidence = ev.build_evidence(first.records + second.records)
     assert _resume_finding(evidence)[-1] == {"component": "model", "finding": "missing_tensors", "count": 1,
                                              "tensors": [dropped]}
 
@@ -697,6 +697,6 @@ def test_a_trainer_resume_of_a_moe_model_names_the_experts_it_did_not_restore(tm
     assert {"model.layers.0.mlp.experts.gate_up_proj", "model.layers.0.mlp.experts.down_proj"} <= set(
         tensors["missing"]["names"])
     assert any(".experts.0." in name for name in tensors["unexpected"]["names"])
-    evidence = ev.build_evidence(first.records + second.records, detectors="python")
+    evidence = ev.build_evidence(first.records + second.records)
     finding = _resume_finding(evidence)[-1]
     assert finding["finding"] == "missing_tensors" and "model.layers.0.mlp.experts.gate_up_proj" in finding["tensors"]

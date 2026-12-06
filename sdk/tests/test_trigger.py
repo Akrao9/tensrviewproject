@@ -196,9 +196,7 @@ def test_the_command_line_wakes_the_command_with_no_human_step(tmp_path, hook):
     _write(source, _records(range(20)))
     watcher = subprocess.Popen(
         [sys.executable, "-m", "tensorquill", str(source), "--watch", "--interval", "0.1", "--compact",
-         "--on-incident", command(),
-         # The default and only value, typed as a user may type it; the test runs without the server binary.
-         "--detectors", "python"],
+         "--on-incident", command()],
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(SRC)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True,
     )

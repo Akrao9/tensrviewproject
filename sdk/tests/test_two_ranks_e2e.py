@@ -251,9 +251,8 @@ def _cli(cluster: Cluster, *args: str) -> tuple[str, dict]:
     out = cluster.work / "evidence.json"
     out.unlink(missing_ok=True)
     done = subprocess.run(
-        # `--detectors python` (the default and only value): these reads are compared with `build_evidence`
-        # on each rank's own file, which is the Python detectors'.
-        [sys.executable, "-m", "tensorquill", str(cluster.run_dir), *args, "-o", str(out), "--detectors", "python"],
+        # These reads are compared with `build_evidence` on each rank's own file.
+        [sys.executable, "-m", "tensorquill", str(cluster.run_dir), *args, "-o", str(out)],
         cwd=cluster.work, capture_output=True, text=True, timeout=120,
     )
     assert done.returncode == 0, done.stderr

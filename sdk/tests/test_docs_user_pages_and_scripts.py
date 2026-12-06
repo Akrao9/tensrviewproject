@@ -474,11 +474,11 @@ def test_a_record_that_cannot_be_placed_refuses_the_input_in_every_offline_reade
     capture = identity_file(tmp_path / "m.rank0.jsonl", **bad)
     [(field, value)] = bad.items()
     with pytest.raises(identity.MalformedRecordError) as raised:
-        ev.build_evidence(ev.load_records(capture), detectors="python")
+        ev.build_evidence(ev.load_records(capture))
     error = raised.value
     assert isinstance(error, ValueError) and (error.field, error.value) == (field, value)
     assert str(error).startswith(f"{field} is ") and f"{capture}, line 4" in str(error) and error.reason
-    done = subprocess.run([sys.executable, "-m", "tensorquill", str(capture), "--detectors", "python"], cwd=tmp_path,
+    done = subprocess.run([sys.executable, "-m", "tensorquill", str(capture)], cwd=tmp_path,
                           env=child_env(), capture_output=True, text=True, timeout=120)
     assert done.returncode == 2 and done.stdout == ""
     assert done.stderr.splitlines() == [f"tensorquill: error: {error}"]  # one line, no traceback
@@ -487,7 +487,7 @@ def test_a_record_that_cannot_be_placed_refuses_the_input_in_every_offline_reade
 
 def test_the_readme_s_example_line_is_the_one_the_command_prints(tmp_path):
     capture = identity_file(tmp_path / "run.rank0.jsonl", attempt=1.0)
-    done = subprocess.run([sys.executable, "-m", "tensorquill", capture.name, "--detectors", "python"],
+    done = subprocess.run([sys.executable, "-m", "tensorquill", capture.name],
                           cwd=tmp_path, env=child_env(), capture_output=True, text=True, timeout=120)
     said = done.stderr.strip()
     assert said == "tensorquill: error: attempt is 1.0 at run.rank0.jsonl, line 4: tensorquill reads an integer of 0 or more"
@@ -581,7 +581,7 @@ def test_two_runs_observed_differently_say_so_under_provenance_differs():
 @pytest.mark.parametrize("name", list(AG_CASES))
 def test_a_router_recorded_with_no_tokens_is_named_as_the_pages_say(name):
     given = AG_CASES[name]["given"]
-    found = ev.build_evidence(given["records"] if isinstance(given, dict) else given, detectors="python")
+    found = ev.build_evidence(given["records"] if isinstance(given, dict) else given)
     entries = [e for e in found.get("not_checked", []) if e.get("check") == "moe_routing"]
     values = {kind: found["kind_checks"][kind]["value"] for kind in ("moe_imbalance", "starved_experts")}
     if name == "every_router_recorded_with_no_tokens":
@@ -740,7 +740,7 @@ def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_at_its_st
     [load] = [r for r in sink.records if "load" in (r.get("checkpoint") or {})]
     assert load["checkpoint"]["load"]["tensors"]["missing"] == {"count": 1, "names": ["2.weight"]}
     assert len({r["attempt"] for r in sink.records}) == 1
-    found = ev.build_evidence(sink.records, detectors="python")
+    found = ev.build_evidence(sink.records)
     assert found["kind_checks"]["resume_incomplete"]["value"] == "checked"
     [hit] = [i for i in found["incidents"] if i["kind"] == "resume_incomplete"]
     assert hit["step"] == 20 and hit["changes"][0]["findings"][-1]["tensors"] == ["2.weight"]
@@ -832,14 +832,12 @@ def test_the_pages_give_the_golden_record_sets_as_the_code_has_them():
 
 
 def test_the_pages_say_the_rust_detectors_were_retired_and_serve_refuses_another_protocol():
-    """The pages say one engine: `rust` and `auto` refused with one line, and the line `serve` gives for a binary of
-    another protocol, which `test_serve_command.py` holds to the code."""
-    assert "`rust` and `auto` are refused with one line" in ONE_ENGINE
+    """The pages say one engine and give the line `serve` gives for a binary of another protocol, which
+    `test_serve_command.py` holds to the code."""
     assert ("`python -m tensorquill serve: <binary> speaks protocol 7 and this tensorquill needs protocol 8: install a "
             "tensorquill and a tensorquill-server that match") in ONE_ENGINE
     assert "detect --follow" not in WATCH_GUIDE and "Rust detectors" not in WATCH_GUIDE.replace(
         "since the Rust detectors were retired", "")
-    assert "`--detectors rust` and `--detectors auto` are refused with one line" in WATCH_GUIDE
 
 
 def one_rank_replica_run(steps: int) -> dict[str, Any]:

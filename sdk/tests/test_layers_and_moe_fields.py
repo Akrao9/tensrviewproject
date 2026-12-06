@@ -413,7 +413,7 @@ def _brief(incident: dict) -> dict:
 def test_the_python_engine_reports_what_the_case_expects(name):
     case = CASES[name]
     want = case["expect"]["python"]
-    built = evidence.build_evidence(copy.deepcopy(case["records"]), detectors="python")
+    built = evidence.build_evidence(copy.deepcopy(case["records"]))
     assert [_brief(i) for i in built["incidents"]] == want["incidents"]
     assert {k: (built["kind_checks"].get(k) or {}).get("value") for k in want["kind_checks"]} == want["kind_checks"]
     assert built["run_state"]["state"] == want["run_state"]
@@ -423,8 +423,8 @@ def test_the_python_engine_reports_what_the_case_expects(name):
 def test_a_layers_entry_or_value_that_is_not_an_object_reads_as_the_clean_records(name):
     """Section 1.5: absent, so the evidence is the clean records' (`clean_records`), whole."""
     case = CASES[name]
-    built = evidence.build_evidence(copy.deepcopy(case["records"]), detectors="python")
-    clean = evidence.build_evidence(copy.deepcopy(case["clean_records"]), detectors="python")
+    built = evidence.build_evidence(copy.deepcopy(case["records"]))
+    clean = evidence.build_evidence(copy.deepcopy(case["clean_records"]))
     assert built["incidents"] == clean["incidents"]
     assert built["kind_checks"] == clean["kind_checks"]
 
@@ -455,7 +455,7 @@ def test_a_row_whose_only_entries_are_not_objects_is_no_layer_read_for_the_cover
 def test_non_finite_reads_the_object_entries_beside_one_that_is_not():
     records = copy.deepcopy(CASES["layers_entry_not_object"]["records"])
     records[4]["layers"]["model.layers.3"]["abs_max"] = "nan"
-    built = evidence.build_evidence(records, detectors="python")
+    built = evidence.build_evidence(records)
     [hit] = [i for i in built["incidents"] if i["kind"] == "non_finite"]
     assert (hit["step"], hit["layers"]) == (4, ["model.layers.3"])
 
@@ -483,7 +483,7 @@ def _from_counts(counts: list[int]) -> float:
 @pytest.mark.parametrize("value", [True, False, "nan", "inf", "0.5", None, float("nan"), float("inf"), [0.5], {"v": 0.5}])
 def test_a_diversity_that_is_not_a_finite_number_is_taken_from_the_counts(value):
     records = _router_records({3: value, 4: 0.25})
-    samples = evidence.build_evidence(records, detectors="python")["samples"]
+    samples = evidence.build_evidence(records)["samples"]
     by_step = {s["step"]: s["diversity"] for s in samples}
     assert by_step[3] == pytest.approx(_from_counts([25, 5, 5, 5]))
     assert by_step[4] == 0.25  # a finite number recorded is taken as it is
@@ -493,7 +493,7 @@ def test_a_diversity_that_is_not_a_finite_number_is_taken_from_the_counts(value)
 def test_a_moe_stats_entry_or_value_that_is_not_an_object_is_taken_from_the_counts():
     router = "model.layers.0.block_sparse_moe.router"
     records = _router_records({}, {3: {router: 5}, 4: [1, 2], 5: "text"})
-    samples = evidence.build_evidence(records, detectors="python")["samples"]
+    samples = evidence.build_evidence(records)["samples"]
     assert [s["diversity"] for s in samples if s["step"] >= 3] == pytest.approx([_from_counts([25, 5, 5, 5])] * 3)
 
 
@@ -512,7 +512,7 @@ def test_each_case_s_samples_take_a_diversity_that_is_not_a_finite_number_from_t
     """Case `moe_stats_diversity_refused` (section 1.5), and two cases whose records hold numbers there: each
     per-step sample's `diversity` is the record's where that is a finite number, and the counts' otherwise."""
     records = CASES[name]["records"]
-    samples = evidence.build_evidence(copy.deepcopy(records), detectors="python")["samples"]
+    samples = evidence.build_evidence(copy.deepcopy(records))["samples"]
     by_step = {r["step"]: r for r in records}
     assert samples
     for sample in samples:

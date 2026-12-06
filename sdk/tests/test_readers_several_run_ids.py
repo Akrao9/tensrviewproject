@@ -138,7 +138,7 @@ def mixed(request, tmp_path: Path) -> dict[str, Any]:
             assert b'"r2"' not in file.read()
     # An evidence file of r1's rows alone, written after the records: it is not read.
     evidence_path = path.with_suffix(".evidence.json")
-    ev.write_evidence(ev.build_evidence([r for r in rows if r["run_id"] == "r1"], detectors="python"), evidence_path)
+    ev.write_evidence(ev.build_evidence([r for r in rows if r["run_id"] == "r1"]), evidence_path)
     later = path.stat().st_mtime + 5
     os.utime(evidence_path, (later, later))
     write(folder / "other.rank0.jsonl", [record("other", s) for s in range(45)])
@@ -194,7 +194,7 @@ def test_the_readers_that_refused_already_still_refuse(mixed):
     assert "more than one run" in refused(mixed["path"], "get_series", {"name": "w", "kind": "parameter"})
     assert "more than one run" in refused(mixed["path"], "list_incidents")
     with pytest.raises(ValueError, match="more than one run"):
-        ev.build_evidence(str(mixed["path"]), detectors="python")
+        ev.build_evidence(str(mixed["path"]))
 
 
 def test_a_split_rank_whose_restart_file_holds_another_run_in_the_middle(tmp_path):
@@ -271,7 +271,7 @@ def test_records_of_two_runs_are_refused_before_any_rule_runs(tmp_path, rows):
 def test_the_command_line_refuses_a_file_of_two_runs_with_a_usage_error(tmp_path, monkeypatch, capsys):
     # A usage error (parser.error), not a traceback.
     shared = _capture(tmp_path / "shared.jsonl", [{**r, "grad_norm": "nan"} if r["step"] else r for r in TWO_RUNS])
-    monkeypatch.setattr("sys.argv", ["tensorquill", str(shared), "--detectors", "python", "-o", str(tmp_path / "o.json")])
+    monkeypatch.setattr("sys.argv", ["tensorquill", str(shared), "-o", str(tmp_path / "o.json")])
     with pytest.raises(SystemExit) as stopped:
         ev.main()
     assert stopped.value.code == 2 and "more than one run" in capsys.readouterr().err

@@ -4,7 +4,7 @@ Lane 4H added this file on Nov 30, 2026, so that each rule below keeps a holder 
 records were held only by comparing the engines until then: `test_unreadable_map_entries.py` (lane AJ-2, its
 `agree` and `*_rust_awaits_aj1` tests), `test_engines_int64_router_and_probe.py` (lane AO-4, BUG-10) and
 `test_layers_and_moe_fields.py::test_row_s5_reads_as_rust_reads_it` (row S5). The values are what
-`build_evidence(detectors="python")` gave on Nov 30, 2026 at commit 9cf4507, where both engines agreed.
+`build_evidence()` gave on Nov 30, 2026 at commit 9cf4507, where both engines agreed.
 
 Also here: three Python tests first written in `test_unreadable_map_entries.py` (the A9 weight checks, an
 unreadable spread entry that covers no drift, and a router entry out of range beside a valid router). The first
@@ -55,7 +55,7 @@ DRIFT = [{"state": "unhealthy", "code": "incidents", "kinds": ["replica_drift"],
 def test_a_spread_the_column_carries_is_judged_alone(table, drift):
     """An empty list is a spread with nothing apart; None and "nan" read as not finite, which is drift; 1e-9 is
     within the tolerance (1e-6)."""
-    built = evidence.build_evidence([rec(0, replica_spread=table)], detectors="python")
+    built = evidence.build_evidence([rec(0, replica_spread=table)])
     assert kinds(built) == ([("replica_drift", 0, None, None)] if drift else [])
     assert built["run_state"] == {"state": "unhealthy" if drift else "healthy", "reasons": DRIFT if drift else []}
     assert "not_checked" not in built
@@ -66,7 +66,7 @@ def test_a_spread_the_column_carries_is_judged_alone(table, drift):
                          ids=["refused", "empty", "refused_beside_one_held"])
 def test_a_spread_map_counts_as_a_check_only_with_an_entry_the_column_holds(table, count):
     records = [rec(0, replica_spread=table)]
-    built = evidence.build_evidence(records, detectors="python")
+    built = evidence.build_evidence(records)
     assert built["kind_checks"]["replica_drift"] == _replica_check(count)
     assert evidence.input_counts(records)["replica_spread"] == count
     assert built["incidents"] == [] and built["run_state"] == {"state": "healthy", "reasons": []}
@@ -80,7 +80,7 @@ COLLAPSED = [100, 0, 0, 0]
 @pytest.mark.parametrize("bad", ["x", [2**63, 1]], ids=["text", "past_int64"])
 def test_an_unreadable_router_beside_a_collapsed_one_leaves_the_kinds_checked(bad):
     records = [rec(s, moe={"bad": bad, "good": COLLAPSED}, moe_top_k={"good": 1}) for s in range(15)]
-    built = evidence.build_evidence(records, detectors="python")
+    built = evidence.build_evidence(records)
     assert kinds(built) == [("moe_imbalance", 0, "good", 1)] and "not_checked" not in built
     assert built["run_state"]["state"] == "unhealthy"
     checks = built["kind_checks"]
@@ -94,7 +94,7 @@ def test_an_unreadable_router_beside_a_collapsed_one_leaves_the_kinds_checked(ba
 
 @pytest.mark.parametrize("counts", [[0, 0]])
 def test_a_router_whose_counts_do_not_sum_above_zero_is_unavailable(counts):
-    built = evidence.build_evidence([rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})], detectors="python")
+    built = evidence.build_evidence([rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})])
     assert built["incidents"] == [] and built["run_state"]["state"] == "degraded"
     assert built["not_checked"] == [{"check": "moe_routing", "kinds": ["moe_imbalance", "starved_experts"],
                                      "routers": ["r0"],
@@ -105,7 +105,7 @@ def test_a_router_whose_counts_do_not_sum_above_zero_is_unavailable(counts):
 @pytest.mark.parametrize("counts", [[5, -3], [5, -5], [1, -5]])
 def test_a_negative_count_refuses_its_router_and_the_moe_kinds_are_unavailable(counts):
     """Since Dec 4, 2026 (before, `[5, -3]` read healthy and checked, and `[5, -5]` as a router with no tokens)."""
-    built = evidence.build_evidence([rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})], detectors="python")
+    built = evidence.build_evidence([rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})])
     shown = ", ".join(map(str, counts))
     assert built["incidents"] == [] and built["run_state"]["state"] == "degraded"
     assert built["not_checked"] == [{"check": "router", "kinds": ["moe_imbalance", "starved_experts"], "routers": ["r0"],
@@ -164,7 +164,7 @@ def _s5(**fields) -> list[dict]:
 
 @pytest.mark.parametrize("records", [_s5(layers={"a": 5, "b": 5}), _s5(layers=[1, 2])], ids=["entries", "value"])
 def test_row_s5_layers_that_are_not_objects_are_no_layers(records):
-    built = evidence.build_evidence(copy.deepcopy(records), detectors="python")
+    built = evidence.build_evidence(copy.deepcopy(records))
     assert {k: built["kind_checks"][k]["value"] for k in S5_KINDS} == {k: "not_configured" for k in S5_KINDS}
     assert all(built["kind_checks"][k]["records"] == 0 for k in S5_KINDS)
     assert built["incidents"] == [] and "not_checked" not in built and built["run_state"]["state"] == "healthy"
@@ -172,7 +172,7 @@ def test_row_s5_layers_that_are_not_objects_are_no_layers(records):
 
 def test_row_s5_layers_not_read_beside_entries_that_are_not_objects():
     records = _s5(layers={"a": 5}, layers_not_read={"model.layers.9": "a module the capture could not read"})
-    built = evidence.build_evidence(copy.deepcopy(records), detectors="python")
+    built = evidence.build_evidence(copy.deepcopy(records))
     values = {k: built["kind_checks"][k]["value"] for k in S5_KINDS}
     assert values == {"non_finite": "not_configured", "activation_spike": "unavailable", "activation_drift": "unavailable",
                       "dead_activations": "unavailable", "grad_spike": "not_configured"}
@@ -202,7 +202,7 @@ def test_an_unreadable_router_beside_a_collapsed_one(bad):
     assert evidence._router_sizes(records) == {"good": 4}
     assert evidence.routers_not_read_not_checked(records) is None
     assert evidence.input_counts(records)["moe"] == 15
-    built = evidence.build_evidence(records, detectors="python")
+    built = evidence.build_evidence(records)
     assert kinds(built) == [("moe_imbalance", 0, "good", 1)]
     assert checks_of(built, "moe_routing") == []
     assert {s["router"] for s in evidence._moe_samples(records, {"good": 4}, {"good": 1}, evidence.OVERLOAD_THRESHOLD)} == {"good"}
@@ -258,4 +258,4 @@ A9_EXPECTED = {"checks": 2, "parameters": 1, "largest": [{"name": "w", "ratio": 
 
 def test_a_weight_map_with_no_entry_the_column_carries_is_no_check():
     assert evidence.weight_jumps(copy.deepcopy(A9_RECORDS)) == A9_EXPECTED
-    assert evidence.build_evidence(copy.deepcopy(A9_RECORDS), detectors="python")["weight_jumps"] == A9_EXPECTED
+    assert evidence.build_evidence(copy.deepcopy(A9_RECORDS))["weight_jumps"] == A9_EXPECTED

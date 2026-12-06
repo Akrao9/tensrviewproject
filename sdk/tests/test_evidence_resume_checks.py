@@ -53,11 +53,11 @@ def _e3_check(evidence: dict) -> None:
 
 
 def test_e3_a_resume_judged_from_the_loss_scale_is_checked_under_the_python_detectors():
-    _e3_check(tensorquill.build_evidence(scaler_reset(), detectors="python"))
+    _e3_check(tensorquill.build_evidence(scaler_reset()))
 
 
 def test_e3_a_kind_without_its_input_and_without_an_incident_stays_not_configured():
-    checks = tensorquill.build_evidence(moe_records(), detectors="python")["kind_checks"]
+    checks = tensorquill.build_evidence(moe_records())["kind_checks"]
     assert checks["resume_incomplete"]["value"] == "not_configured"
 
 
@@ -66,7 +66,7 @@ def test_e3_the_loss_scale_is_counted_so_nothing_needs_lifting():
     # so the entry is counted from the records that carry it and is not lifted. Until then it read
     # 0 of 1 records, lifted to checked by the incident with a note saying why.
     records = scaler_reset()
-    evidence = tensorquill.build_evidence(records, detectors="python")
+    evidence = tensorquill.build_evidence(records)
     check = evidence["kind_checks"]["resume_incomplete"]
     scaled = sum(1 for r in ev.resolve_attempts(records) if isinstance(r.get("grad_scale"), float))
     assert (check["value"], check["records"], check["records_needed"], check["enough_history"]) == (
@@ -80,7 +80,7 @@ def test_e3_a_cross_rank_kind_on_one_ranks_evidence_is_left_as_it_was():
     # keeps calling it not_configured (README, "What was checked"), with the incident listed.
     status = {"schema_version": 1, "summary": "active", "ranks": [{"rank": 0, "state": "active", "last_step": 9}],
               "missing_ranks": [], "duplicate_batches": {"step": 3, "ranks": [0, 1], "duplicated_steps": 1}}
-    evidence = tensorquill.build_evidence(moe_records(10), watchdog=status, detectors="python")
+    evidence = tensorquill.build_evidence(moe_records(10), watchdog=status)
     assert "duplicate_batches" in [i["kind"] for i in evidence["incidents"]]
     assert evidence["kind_checks"]["duplicate_batches"]["value"] == "not_configured"
 
@@ -172,7 +172,7 @@ def _without_other_kinds(records: list[dict]) -> list[dict]:
 @pytest.mark.skipif(not FIXTURE.is_file(), reason="lane V2's shared fixture is not in this tree")
 def test_c16_the_shared_fixture():
     """Lane V2's fixture, the one both readers are held to: each case's incident, and whether its
-    hashes were compared, through `build_evidence(..., detectors="python")` and the rule itself."""
+    hashes were compared, through `build_evidence(...)` and the rule itself."""
     fixture = json.loads(FIXTURE.read_text())
     assert len(fixture["cases"]) == 11
     for case in fixture["cases"]:
@@ -181,7 +181,7 @@ def test_c16_the_shared_fixture():
             found = dc.detect_duplicate_batches(ev.resolve_attempts(records))
             compared = bool(dc._ranks_compared(dc._hashed_steps(ev.resolve_attempts(records))))
         else:
-            evidence = tensorquill.build_evidence(records, detectors="python")
+            evidence = tensorquill.build_evidence(records)
             hits = [i for i in evidence["incidents"] if i["kind"] == detector]
             assert len(hits) <= 1, name
             found = hits[0] if hits else None
@@ -195,7 +195,7 @@ def test_c16_the_shared_fixture():
                     found = {**found, **found["changes"][0]}
             else:
                 # Hashes of two kinds are read as missing ones: the verdict is the one-kind reader's.
-                one_kind = [i for i in tensorquill.build_evidence(_without_other_kinds(records), detectors="python")
+                one_kind = [i for i in tensorquill.build_evidence(_without_other_kinds(records))
                             ["incidents"] if i["kind"] == detector]
                 assert hits == one_kind, name
                 compared = all(dc.hash_kind(r["data"]["batch_hash"]) == dc.hash_kind(records[0]["data"]["batch_hash"])

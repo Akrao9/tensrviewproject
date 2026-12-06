@@ -186,7 +186,7 @@ def test_closing_one_session_leaves_the_other_recording(d_steps):
 def test_a_short_healthy_two_model_run_raises_nothing_on_either(d_steps):
     _, records = _run(("g", "d"), d_steps=d_steps)
     for which in ("g", "d"):
-        assert ev.build_evidence(records[which], detectors="python")["incidents"] == [], which
+        assert ev.build_evidence(records[which])["incidents"] == [], which
 
 
 # ---- a model's forward inside the other model's update ------------------------------------------

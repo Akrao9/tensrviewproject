@@ -111,7 +111,7 @@ def test_nested_loaders_with_a_fifth_of_the_step_waiting_raise_no_starvation(clo
         with session:
             _run_steps(session, clock, lambda: next(loader), 24)
         shares[nested] = sorted({wait / took for wait, took in _waits(sink)})
-        incidents = tensorquill.build_evidence(sink.records, detectors="python")["incidents"]
+        incidents = tensorquill.build_evidence(sink.records)["incidents"]
         verdicts[nested] = [i["kind"] for i in incidents if i["kind"] == "input_starvation"]
     assert verdicts == {False: [], True: []}
     assert shares == {False: [0.2], True: [0.2]}

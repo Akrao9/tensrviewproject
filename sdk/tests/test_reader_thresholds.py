@@ -372,26 +372,19 @@ def test_each_of_the_six_flags_reaches_the_detectors_on_a_local_file(tmp_path):
     def local(**options):
         return tensorquill.build_evidence(everything(), records_file=capture, **options)
 
-    # `--detectors python` (the default and only value) is typed: it holds each flag to what `build_evidence`
-    # gives with the same option, and that is the Python detectors'.
-    python = ("--detectors", "python")
-    done = cli(str(capture), "-o", str(tmp_path / "five.json"), *python, *flags(APPLIED), cwd=tmp_path)
-    assert done.returncode == 0, done.stderr
+    # Each flag is held to what `build_evidence` gives with the same option, and nothing is warned.
+    done = cli(str(capture), "-o", str(tmp_path / "five.json"), *flags(APPLIED), cwd=tmp_path)
+    # Not `stderr == ""`: another library may warn there (PyTorch does when NumPy is not installed).
+    assert done.returncode == 0 and "tensorquill" not in done.stderr, done.stderr
     written = json.loads((tmp_path / "five.json").read_text(encoding="utf-8"))
-    assert text(written) == text(local(**APPLIED))
+    assert "detectors" not in written and text(written) == text(local(**APPLIED))
     assert text(written) != text(local())
     # One at a time, each flag gives what its option gives, and with none the defaults stand.
     for name in THRESHOLD_NAMES:
-        done = cli(str(capture), "-o", str(tmp_path / "one.json"), *python, FLAGS[name], str(APPLIED[name]), cwd=tmp_path)
+        done = cli(str(capture), "-o", str(tmp_path / "one.json"), FLAGS[name], str(APPLIED[name]), cwd=tmp_path)
         assert done.returncode == 0, done.stderr
         written = json.loads((tmp_path / "one.json").read_text(encoding="utf-8"))
         assert text(written) == text(local(**{name: APPLIED[name]})), name
-    done = cli(str(capture), "-o", str(tmp_path / "none.json"), *python, cwd=tmp_path)
+    done = cli(str(capture), "-o", str(tmp_path / "none.json"), cwd=tmp_path)
     written = json.loads((tmp_path / "none.json").read_text(encoding="utf-8"))
     assert text(written) == text(local())
-    # With no `--detectors` the read is the Python detectors' all the same, warning of nothing.
-    untyped = cli(str(capture), "-o", str(tmp_path / "untyped.json"), *flags(APPLIED), cwd=tmp_path)
-    # Not `stderr == ""`: another library may warn there (PyTorch does when NumPy is not installed).
-    assert untyped.returncode == 0 and "tensorquill" not in untyped.stderr, untyped.stderr
-    written = json.loads((tmp_path / "untyped.json").read_text(encoding="utf-8"))
-    assert "detectors" not in written and text(written) == text(local(**APPLIED))

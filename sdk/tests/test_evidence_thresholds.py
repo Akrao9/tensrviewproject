@@ -79,19 +79,19 @@ ACCEPTED = [
 @pytest.mark.parametrize("option, reason", REFUSED)
 def test_e6_the_detectors_refuse_each_value_out_of_bounds(option, reason):
     with pytest.raises(ValueError, match=reason):
-        tensorquill.build_evidence(moe_records(), detectors="python", **option)
+        tensorquill.build_evidence(moe_records(), **option)
 
 
 @pytest.mark.parametrize("option", ACCEPTED)
 def test_e6_the_smallest_values_in_bounds_are_taken(option):
-    tensorquill.build_evidence(moe_records(), detectors="python", **option)
+    tensorquill.build_evidence(moe_records(), **option)
 
 
 @pytest.mark.parametrize("flag", [["--starve-window", "0"], ["--update-window", "0"], ["--top-k", "0"],
                                   ["--starve-ratio", "-0.5"], ["--overload-threshold", "nan"]])
 def test_e6_the_command_line_refuses_them_as_a_usage_error_not_a_traceback(tmp_path, monkeypatch, capsys, flag):
     path = write_jsonl(tmp_path / "r.jsonl", moe_records())
-    status, _, err = run_main(monkeypatch, capsys, path, "--detectors", "python", "-o", tmp_path / "out.json", *flag)
+    status, _, err = run_main(monkeypatch, capsys, path, "-o", tmp_path / "out.json", *flag)
     assert status == 2 and "refuse these thresholds" in err
     assert not (tmp_path / "out.json").exists()
 
@@ -99,7 +99,7 @@ def test_e6_the_command_line_refuses_them_as_a_usage_error_not_a_traceback(tmp_p
 def test_e6_a_watcher_refuses_them_before_its_first_look(tmp_path):
     path = write_jsonl(tmp_path / "r.jsonl", moe_records())
     with pytest.raises(ValueError, match="starve_window must be at least 1"):
-        ev.watch(path, tmp_path / "out.json", interval=0.0, polls=1, starve_window=0, detectors="python")
+        ev.watch(path, tmp_path / "out.json", interval=0.0, polls=1, starve_window=0)
     assert not (tmp_path / "out.json").exists()
 
 

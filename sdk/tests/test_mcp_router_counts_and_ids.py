@@ -109,7 +109,7 @@ def test_counts_the_detectors_do_not_read_never_fail_and_never_make_the_records_
     fresh file: no failure, no "differ", and the steps are the evidence's own. The capture alone
     answers the same steps."""
     capture = _write(tmp_path / "r.jsonl", _records(bad, at))
-    document = ev.build_evidence(str(capture), detectors="python")
+    document = ev.build_evidence(str(capture))
     judged = _judged_steps(document)
     every = len(at) == STEPS
     assert judged == ([] if every else sorted(set(range(STEPS)) - set(at)))
@@ -126,7 +126,7 @@ def test_a_compact_file_beside_the_records_reads_them_by_the_same_rule(tmp_path,
     """Compact evidence that left samples out reads the routing from the step records (CLI-06):
     the same rule decides which of them hold a point."""
     capture = _write(tmp_path / "r.jsonl", _records(bad, at))
-    document = ev.build_evidence(str(capture), detectors="python")
+    document = ev.build_evidence(str(capture))
     small = _compact.compact_evidence(document, 1)
     # A router never read at any step has no sample to leave out: that file omits nothing, and is
     # then judged as a full one (`_router_steps_changed`).
@@ -142,7 +142,7 @@ def test_records_nothing_judges_here_read_by_the_same_rule(tmp_path, monkeypatch
     """A run folder of a store given as --records, beside another run's file: nothing judges the
     records here, so the series is read from them with no flags (wave AO), by the same rule."""
     capture = _write(tmp_path / "r.jsonl", _records(bad, at))
-    judged = _judged_steps(ev.build_evidence(str(capture), detectors="python"))
+    judged = _judged_steps(ev.build_evidence(str(capture)))
     held = mcp_server.Source(capture).rank_records(None)
     folder = tmp_path / "store" / "runs" / "r"
     folder.mkdir(parents=True)
@@ -193,7 +193,7 @@ def test_a_negative_count_refuses_the_router_from_there_on_in_the_evidence_and_t
     `get_series` beside that file, and on the capture alone, reads the same steps, never says the records differ, and
     carries the refusal (its step and reason) where the series ends."""
     capture = _write(tmp_path / "r.jsonl", _records(bad, at))
-    document = ev.build_evidence(str(capture), detectors="python")
+    document = ev.build_evidence(str(capture))
     assert _judged_steps(document) == list(range(min(at)))
     assert [(item["check"], item["routers"], item["step"]) for item in document["not_checked"]] == [
         ("router", [ROUTER], min(at))]
@@ -212,7 +212,7 @@ def test_each_refused_router_carries_its_own_step_from_an_evidence_file_alone(tm
                 "moe": {"r0": [5, -3] if step >= 40 else list(GOOD), "r1": [5, -3] if step >= 50 else list(GOOD)}}
                for step in range(60)]
     capture = _write(tmp_path / "r.jsonl", records)
-    document = ev.build_evidence(str(capture), detectors="python")
+    document = ev.build_evidence(str(capture))
     (entry,) = [item for item in document["not_checked"] if item["check"] == "router"]
     assert (entry["routers"], entry["step"], entry["steps"]) == (["r0", "r1"], 40, {"r0": 40, "r1": 50})
     report = tmp_path / "alone" / "r.evidence.json"  # no records beside it: read from its samples and not_checked
@@ -233,7 +233,7 @@ def test_a_negative_count_read_beside_a_compact_file_or_by_nothing_that_judges_i
                                                                                                   bad, at):
     """A compact file beside the records, and records nothing judges here, refuse the router where the judge does."""
     capture = _write(tmp_path / "r.jsonl", _records(bad, at))
-    document = ev.build_evidence(str(capture), detectors="python")
+    document = ev.build_evidence(str(capture))
     small = tmp_path / "r.evidence.compact.json"
     ev.write_evidence(_compact.compact_evidence(document, 1), small)
     _check_refused(_ask(mcp_server.Source(small, records=capture)), at)
@@ -254,7 +254,7 @@ def test_records_that_changed_after_the_file_are_still_said_to_differ(tmp_path):
     change (the file judged a point there, the records hold none now)."""
     capture = _write(tmp_path / "r.jsonl", _records(GOOD, ()))
     report = tmp_path / "r.evidence.json"
-    ev.write_evidence(ev.build_evidence(str(capture), detectors="python"), report)
+    ev.write_evidence(ev.build_evidence(str(capture)), report)
     _write(capture, _records(["bad", 1], (STEPS - 1,)))
     answer = json.loads(_ask(mcp_server.Source(report, records=capture))["content"][0]["text"])
     assert answer["steps"] == list(range(STEPS - 1))

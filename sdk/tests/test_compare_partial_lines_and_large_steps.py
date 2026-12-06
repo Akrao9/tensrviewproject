@@ -433,7 +433,7 @@ def test_a_bad_record_in_another_unicode_encoding_is_refused_whatever_ends_its_l
 
 
 def _cli_refuses(path: Path, monkeypatch) -> bool:
-    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--detectors", "python"])
+    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path)])
     try:
         evidence.main()
     except SystemExit as stop:

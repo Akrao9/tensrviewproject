@@ -155,7 +155,7 @@ def test_c16_a_resume_across_the_fix_is_not_compared_and_one_after_it_is():
     # Attempt 0 draws [1, True] at step 3, attempt 1 resumes at step 3 and draws it again (this writer).
     for at_step_3, compared in ((before, False), (after, True)):
         records = _drawn(0, range(4), [*head, at_step_3]) + _drawn(1, [3], [after])
-        evidence = tensorquill.build_evidence(records, detectors="python")
+        evidence = tensorquill.build_evidence(records)
         assert not [i for i in evidence["incidents"] if i["kind"] == "resume_data_mismatch"]
         skipped = [i for i in evidence.get("not_checked", ()) if i.get("check") == "resume_data"]
         assert bool(skipped) == (not compared), compared

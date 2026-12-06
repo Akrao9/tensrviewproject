@@ -4,8 +4,7 @@ Every case of `fixtures/rules/cases.json` that `test_detector_rules_contract.py`
 (the drift and imbalance cases are held there) is held here: the score's arithmetic and the words a
 reader shows for it, the score over records, the four measurements, the learning rate on
 `update_spike`, `parameters_not_judged` for one rank and for the run, and the readers' side of the
-wire keys. Wherever a case gives records it goes through `build_evidence(records,
-detectors="python")`. The tests after the cases hold what the page says and no case shows: the
+wire keys. Wherever a case gives records it goes through `build_evidence(records)`. The tests after the cases hold what the page says and no case shows: the
 sentences, the starting state on a longer capture, the measurements changing nothing judged.
 """
 
@@ -37,7 +36,7 @@ def plain(value):
 
 
 def build(records):
-    return ev.build_evidence(records, detectors="python")
+    return ev.build_evidence(records)
 
 
 def incident(evidence, kind):

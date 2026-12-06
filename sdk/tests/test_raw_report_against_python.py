@@ -2,7 +2,7 @@
 router, the first entry that is an object, holding only `form` and `point`.
 
 Python's reading is taken twice: `moe_source` over the records as `build_evidence` hands them to it
-(attempts resolved, then in step order), and `build_evidence(detectors="python")` itself. Also here: the
+(attempts resolved, then in step order), and `build_evidence()` itself. Also here: the
 Python detectors beside a refused gradient entry, the row round trip of an integer too large for a float,
 and a real server's store judged beside such an integer by the judge (`_judge_harness.JudgedServer`).
 Until the Rust detectors were retired this file also held the server's raw report equal to Python on the
@@ -79,7 +79,7 @@ def _key(report: dict[str, Any]) -> Any:
 def test_python_reads_the_case_as_expected(name: str) -> None:
     records, expected = CASES[name]
     assert _python(records) == expected
-    assert _key(evidence.build_evidence(records, detectors="python")) == expected
+    assert _key(evidence.build_evidence(records)) == expected
 
 
 # --- an incomplete `grad_norms` (the author, Nov 22, 2026) -----------------------------------
@@ -136,7 +136,7 @@ def _rounded(expected: list[tuple[int, float, float]]) -> list[tuple[int, float,
 @pytest.mark.parametrize("name", sorted(UPDATE_CASES))
 def test_python_compares_whole_totals_beside_a_refused_gradient(name: str) -> None:
     records, expected = UPDATE_CASES[name]
-    found = evidence.build_evidence(records, detectors="python", update_window=3)
+    found = evidence.build_evidence(records, update_window=3)
     assert _spikes(found) == _rounded(expected)
 
 
@@ -148,7 +148,7 @@ def _non_finite(found: dict[str, Any]) -> list[Any]:
 
 
 def test_python_keeps_a_valid_sibling_of_a_refused_gradient_non_finite() -> None:
-    assert _non_finite(evidence.build_evidence(SIBLING, detectors="python")) == [["good"]]
+    assert _non_finite(evidence.build_evidence(SIBLING)) == [["good"]]
 
 
 def stall_checks(at_2: Any) -> list[dict[str, Any]]:
@@ -177,7 +177,7 @@ def _stall_step(found: dict[str, Any]) -> int | None:
 @pytest.mark.parametrize("name", sorted(STALL_CASES))
 def test_python_stall_streak_beside_a_refused_gradient(name: str) -> None:
     at_2, expected = STALL_CASES[name]
-    assert _stall_step(evidence.build_evidence(stall_checks(at_2), detectors="python")) == expected
+    assert _stall_step(evidence.build_evidence(stall_checks(at_2))) == expected
 
 
 REPLICA_CASES = Path(__file__).parent / "fixtures" / "replica" / "incident_cases.json"

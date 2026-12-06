@@ -47,7 +47,7 @@ def _incident(evidence, kind):
 
 @pytest.mark.parametrize("name,body", of("activation_drift"), ids=[n for n, _ in of("activation_drift")])
 def test_a_drift_case_gives_what_the_page_expects(name, body):
-    evidence = ev.build_evidence(body["records"], detectors="python")
+    evidence = ev.build_evidence(body["records"])
     expected = body["expected"]
     assert _incident(evidence, "activation_drift") == expected["incident"], name
     check = evidence["kind_checks"]["activation_drift"]
@@ -64,7 +64,7 @@ def test_the_reader_words_for_a_score_are_the_ones_the_author_gave():
 
 @pytest.mark.parametrize("name,body", of("moe_imbalance"), ids=[n for n, _ in of("moe_imbalance")])
 def test_an_imbalance_case_gives_what_the_page_expects(name, body):
-    evidence = ev.build_evidence(body["records"], detectors="python")
+    evidence = ev.build_evidence(body["records"])
     expected = body["expected"]
     assert _incident(evidence, "moe_imbalance") == expected["incident"], name
     # The public function gives the same sample the incident is built from.

@@ -387,7 +387,7 @@ def drive(args: argparse.Namespace) -> int:
                      + (f" ({analyzer['last_line']})" if analyzer["returncode"] else ""))
         evidence_path = work / "evidence.json"
         tq = [sys.executable, "-m", "tensorquill", str(capture), "--flight-recorder", str(dumps),
-              "--flight-recorder-prefix", PREFIX, "--detectors", "python", "-o", str(evidence_path)]
+              "--flight-recorder-prefix", PREFIX, "-o", str(evidence_path)]
         done = subprocess.run(tq, capture_output=True, text=True, env=env, timeout=300)
         (work / "tensorquill.log").write_text(done.stdout + done.stderr, encoding="utf-8")
         result["tensorquill"] = {"command": tq, "returncode": done.returncode,

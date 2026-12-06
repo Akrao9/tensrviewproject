@@ -52,7 +52,7 @@ def test_the_python_evidence_reads_the_late_values_on_the_incidents_step(tmp_pat
     records = _records(path)
     assert [r["step"] for r in records] == list(range(40))
     assert records[SPIKE]["scalars"]["eval/loss"] == 0.5 + SPIKE and records[39]["scalars"]["eval/final"] == 7.0
-    evidence = tensorquill.build_evidence(path, detectors="python")
+    evidence = tensorquill.build_evidence(path)
     kinds = {i["kind"] for i in evidence["incidents"]}
     assert "repeated_steps" not in kinds
     spike = [i for i in evidence["incidents"] if i.get("step") == SPIKE and "eval/loss" in (i.get("scalars") or {})]

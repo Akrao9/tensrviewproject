@@ -130,10 +130,7 @@ def test_the_command_line_gives_the_same_evidence_and_recording(fixture, exporte
     directory, _ = exported[fixture.name]
     subprocess.run(
         [sys.executable, "-m", "tensorquill", str(directory / f"{fixture.name}.jsonl"),
-         "-o", str(tmp_path / "evidence.json"), "--rerun", str(tmp_path / "run.rrd"),
-         # The exported evidence is the Python detectors'. From Nov 17 to Nov 30, 2026 one read could use the Rust
-         # ones, so the engine is named; since then it is the only value and changes nothing.
-         "--detectors", "python"],
+         "-o", str(tmp_path / "evidence.json"), "--rerun", str(tmp_path / "run.rrd")],
         check=True, capture_output=True, cwd=tmp_path,
     )
     # Since S4 (Nov 18, 2026) the command line also says whether a session closed a `.jsonl` file

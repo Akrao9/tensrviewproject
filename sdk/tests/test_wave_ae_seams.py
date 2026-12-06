@@ -74,7 +74,7 @@ def _answer(body: dict, evidence: dict) -> dict:
 def test_the_python_detectors_give_a_case_its_expected_evidence(name):
     body = CASES[name]
     options = {"update_window": body["given"]["window"]} if "window" in body["given"] else {}
-    python = ev.build_evidence(_rows(body), detectors="python", **options)
+    python = ev.build_evidence(_rows(body), **options)
     expected = {k: v for k, v in body["expected"].items() if k != "counters_at_end"}
     assert _answer(body, python) == expected, f"{_answer(body, python)} is not {expected}"
 

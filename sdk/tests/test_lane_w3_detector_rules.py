@@ -26,7 +26,7 @@ import tensorquill
 from tensorquill.evidence import incident_summary
 
 def _evidence(records: list[dict[str, Any]], **options: Any) -> dict[str, Any]:
-    return tensorquill.build_evidence(records, detectors="python", **options)
+    return tensorquill.build_evidence(records, **options)
 
 
 def check(step: int, unchanged: list[str] | None, grads: dict[str, float], *, total: float | None = None) -> dict[str, Any]:
@@ -211,7 +211,7 @@ def test_det10_rows_out_of_order_within_an_attempt_give_the_in_order_incidents()
     ordered = _moe_run()
     shuffled = ordered[:]
     random.Random(0).shuffle(shuffled)
-    expected = kinds(tensorquill.build_evidence(ordered, detectors="python"))
+    expected = kinds(tensorquill.build_evidence(ordered))
     assert expected, "the in-order run must have incidents for this to test anything"
     assert kinds(_evidence(shuffled)) == expected
 

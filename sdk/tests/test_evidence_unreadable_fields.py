@@ -36,13 +36,13 @@ def _kinds(built: dict) -> list[tuple[str, int]]:
 
 @pytest.mark.parametrize("value", [None, True, "refused"], ids=["null", "bool", "text"])
 def test_bug09_a_clipping_norm_with_no_value_leaves_the_run_on_grad_norm(value):
-    built = evidence.build_evidence(_spiked(clip_grad_norm=value), detectors="python")
+    built = evidence.build_evidence(_spiked(clip_grad_norm=value))
     assert _kinds(built) == [("grad_spike", 22)]
     assert built["gradient_trend"]["series"] == "grad_norm"
 
 
 def test_bug09_a_grad_norm_the_column_cannot_carry_is_no_gradient_input():
-    built = evidence.build_evidence([{"run_id": "r", "rank": 0, "step": 0, "grad_norm": True}], detectors="python")
+    built = evidence.build_evidence([{"run_id": "r", "rank": 0, "step": 0, "grad_norm": True}])
     assert built["kind_checks"]["grad_spike"]["value"] == "not_configured"
     assert evidence.input_counts([{"step": 0, "grad_norm": True, "clip_grad_norm": "x"}])["grad_total"] == 0
 
@@ -51,7 +51,7 @@ def test_bug09_a_grad_norm_the_column_cannot_carry_is_no_gradient_input():
 def test_bug09_pin_a_carried_clipping_norm_still_switches_the_whole_run(value):
     """A value the column carries, finite or not, says the run clips: every record's total is then
     the pre-clipping norm, and the records without one have none (the spike at 22 is not seen)."""
-    built = evidence.build_evidence(_spiked(clip_grad_norm=value), detectors="python")
+    built = evidence.build_evidence(_spiked(clip_grad_norm=value))
     assert ("grad_spike", 22) not in _kinds(built)
     assert evidence.input_counts([{"step": 0, "clip_grad_norm": value}])["grad_total"] == 1
 
@@ -73,7 +73,7 @@ GRADIENT_VERDICTS = {
 @pytest.mark.parametrize("case", sorted(GRADIENT_VERDICTS))
 def test_bug09_each_case_gives_its_gradient_verdict(case):
     at_12, kinds, state, check, series = GRADIENT_VERDICTS[case]
-    built = evidence.build_evidence(_spiked(**at_12), detectors="python")
+    built = evidence.build_evidence(_spiked(**at_12))
     assert _kinds(built) == kinds
     assert built["run_state"]["state"] == state
     assert built["kind_checks"]["grad_spike"]["value"] == check
@@ -99,7 +99,7 @@ def _overloaded(built: dict) -> list[tuple[int, list[int], str | None]]:
 
 
 def test_bug13_each_step_is_judged_with_the_experts_per_token_then_in_force():
-    built = evidence.build_evidence(TOP_K_CHANGE, detectors="python")
+    built = evidence.build_evidence(TOP_K_CHANGE)
     assert _overloaded(built) == [(0, [1, 2], "share"), (1, [], "diversity_drop")]
     assert built["top_k"] == {"router": 4}  # the value in force at the end, as before
 
@@ -136,30 +136,30 @@ TOP_K_VERDICTS = {
 @pytest.mark.parametrize("case", sorted(TOP_K_VERDICTS))
 def test_bug13_each_option_gives_its_samples_when_the_top_k_changes(case):
     top_k, short, (before_30, from_30), reported = TOP_K_VERDICTS[case]
-    built = evidence.build_evidence(TOP_K_CHANGE, detectors="python", top_k=top_k)
+    built = evidence.build_evidence(TOP_K_CHANGE, top_k=top_k)
     assert _overloaded(built) == short
     assert [(s["step"], s["dead"]) for s in built["samples"]] == [(0, []), (1, [])]
     assert _kinds(built) == [] and built["top_k"] == reported
 
     rows = _changing_run()
-    built = evidence.build_evidence(rows, detectors="python", top_k=top_k)
+    built = evidence.build_evidence(rows, top_k=top_k)
     assert _overloaded(built) == [(step, [1, 2] if step >= 50 else [], before_30 if step < 30 else from_30)
                                   for step in range(80)]
     # The experts with no tokens are the records' own, whatever the experts per token.
-    dead = [(s["step"], s["dead"]) for s in evidence.build_evidence(rows, detectors="python")["samples"]]
+    dead = [(s["step"], s["dead"]) for s in evidence.build_evidence(rows)["samples"]]
     assert [(s["step"], s["dead"]) for s in built["samples"]] == dead
     assert all(not experts for step, experts in dead if step < 50)
     assert _kinds(built) == [("moe_imbalance", 50)] and built["top_k"] == reported
 
 
 def test_bug13_pin_an_override_stands_over_every_recorded_value():
-    built = evidence.build_evidence(TOP_K_CHANGE, detectors="python", top_k=1)
+    built = evidence.build_evidence(TOP_K_CHANGE, top_k=1)
     assert [rule for _, _, rule in _overloaded(built)] == ["share", "share"] and built["top_k"] == {"router": 1}
 
 
 def test_bug13_pin_a_router_is_judged_top_1_before_its_first_recorded_value():
     rows = [{**TOP_K_CHANGE[0], "moe_top_k": {}}, TOP_K_CHANGE[1]]
-    assert _overloaded(evidence.build_evidence(rows, detectors="python"))[0] == (0, [1, 2], "share")
+    assert _overloaded(evidence.build_evidence(rows))[0] == (0, [1, 2], "share")
 
 
 # ---- BUG-12: a malformed field outside the identity fields ---------------------------------------
@@ -190,7 +190,7 @@ BAD = ([1, 2], 0.001, True, "x", {"w": "x"}, {"w": [1]}, [{"w": 1}], None, -1)
 def test_bug12_no_malformed_field_outside_the_identity_fields_raises(field):
     for bad in BAD:
         records = [{**_base(step), field: bad} for step in range(12)]
-        built = evidence.build_evidence(records, detectors="python")
+        built = evidence.build_evidence(records)
         assert built["run_state"]["state"] in evidence.RUN_STATES, (field, bad)
 
 
@@ -199,7 +199,7 @@ def test_bug12_the_rerun_export_never_raises_on_one_either(field, tmp_path, monk
     _rerun_recorder(monkeypatch)
     for bad in BAD:
         records = [{**_base(step), field: bad} for step in range(12)]
-        evidence.export_rerun(evidence.build_evidence(records, detectors="python"), tmp_path / "r.rrd", records=records)
+        evidence.export_rerun(evidence.build_evidence(records), tmp_path / "r.rrd", records=records)
 
 
 AUDIT_CASES = {
@@ -213,7 +213,7 @@ AUDIT_CASES = {
 @pytest.mark.parametrize("name", sorted(AUDIT_CASES))
 def test_bug12_the_audits_three_inputs_give_no_incident_and_a_healthy_run(name):
     # What the Python detectors gave on Nov 30, 2026 (the replaced test asserted only that both engines gave the same).
-    built = evidence.build_evidence(AUDIT_CASES[name], detectors="python")
+    built = evidence.build_evidence(AUDIT_CASES[name])
     assert _kinds(built) == []
     assert built["run_state"]["state"] == "healthy"
 
@@ -222,7 +222,7 @@ def test_bug12_weight_trends_reads_the_last_check_that_holds_a_norm():
     records = [{"run_id": "r", "rank": 0, "step": 0, "weight_norms": {"w": 1.0}},
                {"run_id": "r", "rank": 0, "step": 50, "weight_norms": {"w": 2.0}},
                {"run_id": "r", "rank": 0, "step": 100, "weight_norms": {"w": "refused"}}]
-    built = evidence.build_evidence(records, detectors="python")
+    built = evidence.build_evidence(records)
     assert built["weight_jumps"]["checks"] == 2
     assert built["weight_trends"]["latest_step"] == 50
     assert built["weight_trends"]["kinds"]["matrix"]["median_ratio"] == 2.0
@@ -233,7 +233,7 @@ def test_bug12_pin_a_weights_unchanged_list_of_names_is_still_read():
     for step in range(8):
         records.append({"run_id": "r", "rank": 0, "step": step, "grad_norm": 1.0, "grad_norms": {"w": 1.0},
                         "weight_norms": {"w": 1.0}, "weights_unchanged": ["w"] if step else []})
-    assert ("stalled_weights", 3) in _kinds(evidence.build_evidence(records, detectors="python"))
+    assert ("stalled_weights", 3) in _kinds(evidence.build_evidence(records))
 
 
 
@@ -258,7 +258,7 @@ def test_a12_malformed_ownership_beside_a_stall_reads_unknown_and_the_judge_goes
         return {**row, "weights_unchanged_16bit": ["w"]} if sixteen else row
 
     records = [record(step) for step in range(12)]
-    built = evidence.build_evidence(records, detectors="python")
+    built = evidence.build_evidence(records)
     stalls = [i for i in built["incidents"] if i["kind"] == "stalled_weights"]
     assert [i["optimizer"]["state"] for i in stalls] == ([] if sixteen else [state])
     judge = evidence.RankJudge()

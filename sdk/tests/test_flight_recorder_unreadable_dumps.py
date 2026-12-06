@@ -57,7 +57,7 @@ def test_the_command_ends_normally_with_no_traceback(tmp_path, capsys, monkeypat
     source.write_text("".join(json.dumps({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1, "step": step,
                                           "grad_norm": 1.0}) + "\n" for step in range(4)))
     out = tmp_path / "r.evidence.json"
-    monkeypatch.setattr("sys.argv", ["tensorquill", str(source), "--flight-recorder", str(dumps), "--detectors", "python",
+    monkeypatch.setattr("sys.argv", ["tensorquill", str(source), "--flight-recorder", str(dumps),
                                      "--output", str(out)])
     main()
     printed = capsys.readouterr()

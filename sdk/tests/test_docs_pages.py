@@ -640,7 +640,7 @@ def test_a_diversity_that_is_not_a_finite_number_is_taken_from_the_counts(record
     rows = [{"schema_version": 1, "run_id": "r", "rank": 0, "step": step, "moe": {"router": [37, 1, 1, 1]},
              "moe_top_k": {"router": 1}, "moe_stats": {"router": {"diversity": recorded if step == 10 else 0.9}}}
             for step in range(30)]
-    found = [s["diversity"] for s in evidence.build_evidence(rows, detectors="python")["samples"] if s["step"] == 10]
+    found = [s["diversity"] for s in evidence.build_evidence(rows)["samples"] if s["step"] == 10]
     assert len(found) == 1 and found[0] != 0.9 and math.isfinite(found[0])
 
 
