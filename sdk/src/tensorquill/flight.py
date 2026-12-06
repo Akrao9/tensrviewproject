@@ -977,6 +977,9 @@ def offset_path(jsonl_path: str | Path) -> Path:
 # this sender asks, with nothing but the ack the server already sends.
 OFFSET_VERSION = 2
 HEAD_BYTES = 64 * 1024
+# The longest line of a plain records file the sender reads: no longer one fits the server's largest message
+# (`MAX_MESSAGE_BYTES` in server/src/server.rs, 64 MiB), so the sender waits at it as at a line with no newline yet.
+LINE_BYTES_CAP = 64 * 1024 * 1024
 TAIL_BYTES = 4 * 1024
 
 
@@ -1096,7 +1099,7 @@ def write_offset(path: Path, offset: int, binding: Mapping[str, Any] | None = No
 def read_lines(path: Path, offset: int, max_lines: int, max_bytes: int) -> tuple[list[bytes], int]:
     """Up to `max_lines` complete lines starting at byte `offset`, and the offset just after
     them. A trailing line with no newline yet is never returned: the writer may still be in
-    the middle of it. One line longer than `max_bytes` is returned alone.
+    the middle of it. One line longer than `max_bytes` is returned alone, and one longer than `LINE_BYTES_CAP` never.
 
     A `.jsonl.gz` file is read a whole member at a time (`read_batch`): the offset counts the file's
     bytes and is always a member's start, so `max_lines` and `max_bytes` are reached at the end of
@@ -1232,15 +1235,11 @@ def _read_plain_lines(path: Path, offset: int, max_lines: int, max_bytes: int) -
             if b"\n" not in data:
                 if len(data) < max_bytes:
                     return [], offset
-                while True:  # one line longer than the cap: read through its newline
-                    more = file.read(1024 * 1024)
-                    if not more:
-                        return [], offset
-                    cut = more.find(b"\n")
-                    if cut >= 0:
-                        data += more[: cut + 1]
-                        break
-                    data += more
+                more = file.read(max(0, LINE_BYTES_CAP - len(data)))  # a line past max_bytes: read through its newline
+                cut = more.find(b"\n")
+                if cut < 0:
+                    return [], offset  # no newline yet, or a line too long to send: waited at, never read whole
+                data += more[: cut + 1]
     except OSError:
         return [], offset
     lines = data.split(b"\n")[:-1][:max_lines]  # the last piece is the incomplete tail

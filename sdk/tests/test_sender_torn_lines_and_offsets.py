@@ -518,3 +518,39 @@ def test_b15_an_error_that_echoes_the_token_is_kept_and_said_without_it(tmp_path
     assert token not in f"{sender.last_error}" and token not in repr(sender.last_error)
     said = capfd.readouterr().err
     assert "streaming to grpc://127.0.0.1:9 is failing" in said and token not in said
+
+
+# --- F-04 (Gemini's audit, Dec 6, 2026): a line longer than any message the server takes ---------
+
+
+def test_f04_a_line_longer_than_the_servers_largest_message_is_not_read_whole(tmp_path, monkeypatch):
+    """A plain records file with no newline past the batch's bytes was read to its end at every look, in 1 MiB pieces
+    joined by copying the whole so far each time (time the square of the line's length, memory twice it), on the
+    sender's thread inside the training process. No line longer than the server's largest message (64 MiB,
+    `MAX_MESSAGE_BYTES` in `server/src/server.rs`) can be sent, so no more than that is read for one line."""
+    path = tmp_path / "run-a.rank0.jsonl"
+    with path.open("wb") as file:
+        file.truncate(160 * 1024 * 1024)  # sparse: 160 MiB of zeros and no newline, costing no disk
+    read = [0]
+
+    class Counting:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.inner.close()
+
+        def seek(self, *args):
+            return self.inner.seek(*args)
+
+        def read(self, size=-1):
+            data = self.inner.read(size)
+            read[0] += len(data)
+            return data
+
+    monkeypatch.setattr(flight, "open", lambda *args, **kwargs: Counting(open(*args, **kwargs)), raising=False)
+    assert flight.read_lines(path, 0, flight.BATCH_STEPS, flight.BATCH_BYTES) == ([], 0)
+    assert read[0] <= 65 * 1024 * 1024
