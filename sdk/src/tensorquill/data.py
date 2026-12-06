@@ -183,7 +183,10 @@ def _int_or_none(value: Any) -> int | None:
         value = value.item()
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
-    return int(value)
+    try:
+        return int(value)
+    except (OverflowError, ValueError):  # infinity and NaN: no counter (AUDIT A-7)
+        return None
 
 
 def data_fields(

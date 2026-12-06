@@ -122,3 +122,21 @@ def test_accelerate_save_and_load_state_are_recorded(tmp_path):
     save = sink.records[2]["checkpoint"]["save"]
     assert save["after_step"] == 2 and {"model", "optimizer", "rng"} <= set(save["components"])
     assert set(sink.records[3]["checkpoint"]["load"]["components"]) == set(save["components"])
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_a_checkpoint_with_a_non_finite_counter_is_read_and_the_lightning_load_hook_does_not_raise(value):
+    """AUDIT A-7: a counter such as `epoch` was turned into an integer with `int()`, which raises on infinity and NaN,
+    and Lightning's `on_load_checkpoint` calls `load_manifest` unguarded, so such a checkpoint raised out of the
+    load hook into the fit. A counter that is not finite is now read as no counter."""
+    from tensorquill.data import checkpoint_manifest
+
+    state = {"epoch": value, "global_step": 3, "state_dict": nn.Linear(2, 2).state_dict()}
+    manifest = checkpoint_manifest(state)
+    assert "epoch" not in manifest.get("counters", {}) and manifest["counters"]["global_step"] == 3
+    pytest.importorskip("lightning.pytorch")
+    from tensorquill.lightning import TensorQuillCallback
+
+    callback = TensorQuillCallback(sink=tensorquill.MemorySink())
+    callback.on_load_checkpoint(None, nn.Linear(2, 2), state)
+    assert callback._loaded_step == 3 and "epoch" not in callback._loaded.get("counters", {})
