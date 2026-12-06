@@ -14,7 +14,7 @@
 //!   restart.
 //!
 //! The typed columns are built from the contract's sections 1.2 and 2.4 with arrow's JSON decoder,
-//! as `experiments/protocol-v5/prototype.py` lays them out. No test here depends on a layer being
+//! as the contract lays them out. No test here depends on a layer being
 //! judged from a typed column: that is lane AL-3's reader.
 
 use crate::lane_aa3_support;

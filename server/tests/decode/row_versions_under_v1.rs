@@ -54,7 +54,7 @@ fn scalars_map() -> DataType {
     )
 }
 
-/// Protocol 4's row layout (`experiments/protocol-v5/flight_v4.py`), the columns these tests need:
+/// Protocol 4's row layout, the columns these tests need:
 /// the keys not nullable, `scalars` as a map, the statistics as JSON text, no `seq`.
 fn schema_v4() -> Arc<Schema> {
     Arc::new(Schema::new(vec![

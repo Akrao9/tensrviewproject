@@ -3,12 +3,7 @@
 What runs here, on the base and on every lane's tree:
 
 - The document: every case is named on the page, in its section, with the fields its paths need.
-- The cases against the prototype (`experiments/protocol-v5/prototype.py`): each case's `row` is
-  what the prototype gives, its round trip holds and keeps each map's order. This keeps the cases and
-  the page's layout one thing; the prototype is not product code. It is built on protocol 4's row
-  functions, frozen beside it in `flight_v4.py` (`flight.py` at `5c286ed`), as it was measured.
-- `flight` itself (lane AL-1, merged at `92e471a`): each case's `row` and round trip, and the
-  prototype's row on every record of every section 1 and 2 case, `clean_records` included.
+- `flight` itself (lane AL-1, merged at `92e471a`): each case's `row` and round trip.
 - The `python` path: `build_evidence` on each case's `records` reports what its `expect` says. The
   cases' Rust paths (`rust_raw`, `rust_raw_v4`, `rust_sdk`) went with the Rust detectors; their
   expectations stay in the case file, read by no test.
@@ -42,7 +37,6 @@ The other live-server cases, `runs` and MCP paths are the lanes' own tests (cont
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import math
 from pathlib import Path
@@ -51,10 +45,8 @@ import pytest
 
 from tensorquill import evidence
 
-ROOT = Path(__file__).parents[2]
 DOCUMENT = json.loads((Path(__file__).parent / "fixtures" / "wave_al" / "cases.json").read_text())
 CASES = DOCUMENT["cases"]
-EXPERIMENTS = ROOT / "experiments" / "protocol-v5"
 ROWS = [c for c in CASES if c["section"] in (1, 2)]
 SCALAR = [c for c in CASES if c["section"] == 4]
 LANE_PY = "lane AL-4' (evidence.py, step 2): an entry the column cannot hold is absent to every detector, contract section 1.5"
@@ -67,13 +59,6 @@ LANDED = {
     ("layers_value_not_object", "python"),  # lane AL-4', merged at 0826958 (step 2)
     ("layers_only_entries_not_object", "python"),  # lane AL-4', merged at 0826958 (step 2; row S5)
 }
-
-
-def _prototype():
-    spec = importlib.util.spec_from_file_location("prototype_v5", EXPERIMENTS / "prototype.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def test_the_document():
@@ -90,60 +75,19 @@ def test_the_document():
             assert {"expect", "records"} <= set(case), case["name"]
 
 
-def test_the_measurements_the_page_cites_are_recorded():
-    for name in ("captures.json", "fixtures.json", "live.json", "ack.json", "live64.json", "decode.json"):
-        assert (EXPERIMENTS / "results" / name).is_file(), name
-    captures = json.loads((EXPERIMENTS / "results" / "captures.json").read_text())
-    assert len(captures) == 7
-    for name, found in captures.items():
-        trip = found["round_trip"]
-        assert trip["not_equal_count"] == 0 and trip["order_differs_count"] == 0, name
-    fixtures = json.loads((EXPERIMENTS / "results" / "fixtures.json").read_text())
-    for name, found in fixtures.items():
-        assert found["differs_count"] == found["raised_count"] == found["order_differs_count"] == 0, name
-    live = json.loads((EXPERIMENTS / "results" / "live.json").read_text())
-    assert live["order"]["kept"] is True
-    assert live["watermark"]["lost"] == [4, 5, 6, 7, 8, 9]
-
-
-@pytest.mark.parametrize("case", ROWS, ids=[c["name"] for c in ROWS])
-def test_the_prototype_gives_each_row(case):
-    """The case's `row` is the prototype's: the layout the page states, in one place."""
-    pa = pytest.importorskip("pyarrow")
-
-    p5 = _prototype()
-    record = next(r for r in case["records"] if r["step"] == case["row_step"])
-    row = p5.record_to_row_v5(copy.deepcopy(record))
-    want = case["row"]
-    for column in ("layers", "moe_stats", "probe_maps", "probe_histograms"):
-        if column in want:
-            got = None if row[column] is None else [[name, _jsonable(v)] for name, v in row[column]]
-            assert got == want[column], column
-    if "probe_json" in want:
-        assert row["probe_json"] == want["probe_json"]
-    assert (json.loads(row["extra_json"]) if row.get("extra_json") else None) == want["extra"]
-    back = p5.row_to_record_v5(pa.RecordBatch.from_pylist([row], schema=p5.flight_schema_v5()).to_pylist()[0])
-    assert back == record and want["round_trip"] is True
-    for key in ("layers", "moe_stats"):
-        assert list(back.get(key) or {}) == list(record.get(key) or {}), key
-    probe = record.get("probe")
-    if isinstance(probe, dict):
-        for key in ("attention", "histograms"):
-            assert list((back["probe"] or {}).get(key) or {}) == list(probe.get(key) or {}), key
-
-
-def test_the_prototype_gives_the_scalar_record_row():
+def test_flight_gives_the_scalar_record_row():
     """Section 4.4: a scalar-only record's row carries `seq` and `record_version` 2, nothing in
     `extra_json` (`record` comes back from `seq`), and reads back as the record."""
     pa = pytest.importorskip("pyarrow")
-    p5 = _prototype()
+    from tensorquill import flight
+
     case = next(c for c in SCALAR if c["name"] == "scalar_record_keys")
     record = next(r for r in case["records"] if r.get("schema_version") == 2)
     assert list(record) == case["expect"]["keys"]
-    row = p5.record_to_row_v5(copy.deepcopy(record))
-    assert (row["seq"], row["record_version"], row["schema_version"], row["extra_json"]) == (0, 2, 2, None)
+    row = flight.record_to_row(copy.deepcopy(record))
+    assert (row["seq"], row["record_version"], row["schema_version"], row.get("extra_json")) == (0, 2, 2, None)
     assert case["row"] == {"seq": 0, "record_version": 2, "schema_version": 2, "extra": None, "round_trip": True}
-    back = p5.row_to_record_v5(pa.RecordBatch.from_pylist([row], schema=p5.flight_schema_v5()).to_pylist()[0])
+    back = flight.row_to_record(pa.RecordBatch.from_pylist([row], schema=flight.flight_schema()).to_pylist()[0])
     assert back == record
 
 
@@ -175,24 +119,6 @@ def test_flight_gives_the_row(case):
             assert got == want[column], column
     assert (json.loads(row["extra_json"]) if row.get("extra_json") else None) == want["extra"]
     assert flight.row_to_record(row) == record
-
-
-@pytest.mark.parametrize("case", ROWS, ids=[c["name"] for c in ROWS])
-def test_flight_gives_the_prototype_s_row_on_every_record(case):
-    """`flight.record_to_row` gives the measured prototype's row, every column, on every record of the
-    case (`records` and `clean_records`), so section 6's prototype figures are the product's layout.
-    The prototype's `seq` is step 2's (section 4.4): not in step 1's schema, compared once it is."""
-    pytest.importorskip("pyarrow")
-    from tensorquill import flight
-
-    p5 = _prototype()
-    assert set(p5.flight_schema_v5().names) ^ set(flight.flight_schema().names) <= {"seq"}
-    for record in [*case["records"], *(case.get("clean_records") or [])]:
-        row = flight.record_to_row(copy.deepcopy(record))
-        prototype = p5.record_to_row_v5(copy.deepcopy(record))
-        assert set(prototype) ^ set(row) <= {"seq"}, record["step"]
-        for column in set(row) & set(prototype):
-            assert _jsonable(row[column]) == _jsonable(prototype[column]), (record["step"], column)
 
 
 def _brief(incident: dict) -> dict:

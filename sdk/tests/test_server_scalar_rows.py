@@ -266,8 +266,8 @@ def test_a_batch_without_a_seq_column_is_handled_as_before(tmp_path):
 # under `unsupported_schema_version` with the stderr line every dropped row gets, acknowledge the
 # sender to the end, and judge steps 0 to 29. The owner's words: "Drop and count."
 #
-# The batches are protocol 4's row layout built here with pyarrow (the columns of
-# `experiments/protocol-v5/flight_v4.py` these tests need). Needs pyarrow and the server binary
+# The batches are protocol 4's row layout built here with pyarrow (the columns of it
+# these tests need). Needs pyarrow and the server binary
 # (`TENSORQUILL_SERVER_BIN`, or one beside the interpreter); each test is skipped without either.
 
 ATTEMPT = 1_732_460_000_000
