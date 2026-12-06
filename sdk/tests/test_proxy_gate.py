@@ -675,7 +675,10 @@ def test_under_w_error_with_grpc_trace_nothing_raises_and_no_thread_dies(tmp_pat
     """python -W error makes the trace warning an error: it is logged instead (manifest._say), and the sender's and
     the heartbeat's threads end no failure in threading.excepthook."""
     pytest.importorskip("pyarrow.flight")
-    done = subprocess.run([sys.executable, "-W", "error", "-c", HOOKED, str(tmp_path / "run-h.rank0.jsonl")],
+    # Without NumPy, importing PyTorch itself warns ("Failed to initialize NumPy"), which -W error would turn into an
+    # error before any line of the SDK runs (CI's server shards install no NumPy).
+    done = subprocess.run([sys.executable, "-W", "error", "-W", "ignore:Failed to initialize NumPy", "-c", HOOKED,
+                           str(tmp_path / "run-h.rank0.jsonl")],
                           capture_output=True, text=True, timeout=60,
                           env=environment_without_proxies(SOURCE, GRPC_TRACE="all",
                                                           https_proxy=value.format(port=refused_port())))
