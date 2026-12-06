@@ -105,6 +105,7 @@ const DECISIONS = [
   /nothing fired/i, /up to date/i, /every stored step/i, /not judged/i, /dashed outline/i, /read again/i,
   /not answering/i, /last known/i, /latest read/i, /not read yet/i, /no report/i, /judged whole/i, /"reading"/,
   /so far/i, /being read/i, /not known whole/i, /later attempt/i, /a resume\b/i, /--rerun/, /--rank/, /"Read from /,
+  /<=?\s*0\.\d/,
 ];
 
 // What the heatmap's judgement is made of: its colours, its words of shares and its rule of which step a cell shows.
@@ -396,6 +397,33 @@ export const tests = {
     } finally {
       shell.leave();
     }
+  },
+
+  async "a scalars read that fails is said as a failed read, not as no scalar logged at the step"() {
+    serveRun();
+    server.down = false;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (path, init) => (String(path).includes("columns=scalars")
+      ? { ok: false, status: 503, json: async () => ({ error: { code: "busy", message: "busy" } }) } : realFetch(path, init));
+    try {
+      const target = element("div");
+      const keys = L.incidentKeys(server.bodies["./v1/runs/r/incidents"].incidents);
+      await incidentView.render(target, { view: "incident", run: "r", key: keys[0] }, STAND_IN_CTX, false);
+      const said = () => target.querySelector(".at-step").textContent;
+      for (let at = 0; at < 200 && said().startsWith("Reading"); at += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      check(!said().includes("No scalar was logged"), "a failed read said as a fact about the run: " + said());
+      check(said().includes("could not be read") && said().includes("answered 503"), said());
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  },
+
+  "the ranks' read line is live only when a rank's state, as the status gives it, is live"() {
+    const target = element("div");
+    ranks.draw(target, { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }], token: null,
+      status: { ranks: [{ rank: 0, state: "lost", last_step: 9 }] } }, { view: "ranks", run: "r" }, null);
+    check(target.querySelector(".rank-state").textContent.startsWith("Lost"), target.querySelector(".rank-state").textContent);
+    check(target.querySelectorAll(".live-dot").length === 0, "a live dot over a lost rank");
   },
 
   async "a rebuild gives the focus back to the same incident link, or to the view"() {

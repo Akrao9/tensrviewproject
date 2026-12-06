@@ -5,7 +5,7 @@
 import { apiPath, read } from "../api.js";
 import { command, h, on } from "../dom.js";
 import {
-  CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, lastKnown, recordLabel, ribbonJudged, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
+  bandDrawn, CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, lastKnown, recordLabel, ribbonJudged, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
   locationText, plural, provenLabel, rankText, routeHash, routerFor, seriesFor, seriesQuery, stepText, rerunCommand,
 } from "../logic.js";
 import { drawChart } from "../chart.js";
@@ -215,8 +215,7 @@ async function chart(part, state) {
 
 function noteWords(series, spec, span, incident, data, zoom) {
   const words = [];
-  const bandShown = (span.last - span.first + 1) / Math.max(1, data.last - data.first + 1) <= 0.9;
-  words.push(bandShown ? "The shaded band is the incident's " + stepText(span.first, span.last) + "; " : "The incident covers most of the run, so no band is drawn; ");
+  words.push(bandDrawn(span, { first: data.first, last: data.last }) ? "The shaded band is the incident's " + stepText(span.first, span.last) + "; " : "The incident covers most of the run, so no band is drawn; ");
   words.push("the mark at the top is step " + formatStep(incident.step) + ".");
   if (spec.rule) words.push(" The dashed rule is the " + spec.rule.label + " the report gives, " + formatNumber(spec.rule.value) + ".");
   if (series.downsampled) {
@@ -247,16 +246,22 @@ async function fillScalars(target, run, rank, incident) {
   const place = target.querySelector(".at-step");
   const reported = incident.scalars && typeof incident.scalars === "object" ? incident.scalars : {};
   let logged = {};
+  let failure = null;
   try {
     const page = await read(apiPath("runs", run, "ranks", rank, "rows") + "?columns=scalars&page_size=1&from_step=" + incident.step + "&to_step=" + (incident.step + 1), { missing: true });
     const row = page && Array.isArray(page.rows) ? page.rows[0] : null;
     if (row && row.scalars && typeof row.scalars === "object") logged = row.scalars;
   } catch (error) {
-    logged = {};
+    failure = error;
   }
   const names = [...new Set([...Object.keys(logged), ...Object.keys(reported)])].sort();
   if (!place.isConnected) return;
   if (!names.length) {
+    if (failure) {
+      place.replaceChildren(h("p", { class: "soft prose" }, "The scalars at step " + formatStep(incident.step) + " on rank " + rank + " could not be read (" +
+        (failure.path || "the read") + (failure.status ? " answered " + failure.status : " had no answer") + ")."));
+      return;
+    }
     place.replaceChildren(h("p", { class: "soft prose" }, "No scalar was logged at step " + formatStep(incident.step) + " on rank " + rank + "."));
     return;
   }

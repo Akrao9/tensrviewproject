@@ -858,6 +858,16 @@ export const tests = {
     equal(L.judgeHint(ranks), null);
   },
 
+  "a row whose kept read holds no incident where the listing counts some is not read yet, never the check"() {
+    const now = 1_000_000;
+    const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [{ rank: 0, attempt: 1 }] };
+    const kept = { summary: { ranks: [{ rank: 0, last_step: 100, report: { attempt: 1, last_step: 100 } }] }, status: healthy, incidents: [], first: 0, last: 100,
+      at: now - 30000, written: 1 };
+    // The judge reported two incidents since the row was read; the status and the last step did not move.
+    const view = L.rowView({ run: { run_id: "r", last_step: 100, status_written_ms: 1, incidents: { invariant: 2 } }, kept, now });
+    equal([view.category, view.mark, view.words, view.counts], ["look", "unknown", "Not read yet", "reading"]);
+  },
+
   "a run whose summary leaves ranks out is not judged whole"() {
     const parts = { fired: [], clear: ["a"], notChecked: [] };
     const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [] };

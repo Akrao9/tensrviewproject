@@ -46,7 +46,7 @@ export function draw(target, model, route, stale) {
   const { status } = model;
   const statusRanks = new Map((status && Array.isArray(status.ranks) ? status.ranks : []).map((rank) => [rank.rank, rank]));
   const written = status && typeof status.written_at_ms === "number" ? status.written_at_ms : null;
-  const live = known.live(model.ranks.some((rank) => isLive(rank.state)));
+  const live = known.live(model.ranks.some((rank) => isLive((statusRanks.get(rank.rank) || rank).state)));
   const list = h("div", { class: "rank-list", role: "table", "aria-label": "Ranks" });
   const hostNote = h("p", { class: "soft small host-note" });
   const drawList = () => {

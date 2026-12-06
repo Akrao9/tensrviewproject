@@ -1032,12 +1032,13 @@ export function freshnessWords(options) {
 // never the check: it is not judged whole now. A row not read yet shows no judgement.
 export function rowView(options) {
   const { run, now } = options;
-  // A row kept from an earlier read that does not reach the listing's last step is drawn as not read yet.
-  const covers = !options.kept || typeof options.kept.last !== "number" || !(run && typeof run.last_step === "number") ||
-    options.kept.last >= run.last_step;
+  const listed = run && run.incidents && typeof run.incidents === "object" ? Object.values(run.incidents).reduce((a, b) => a + (Number(b) || 0), 0) : 0;
+  // A row kept from an earlier read that does not reach the listing's last step, or that holds no incident where the
+  // listing counts some (a report taken since), is drawn as not read yet.
+  const covers = !options.kept || ((typeof options.kept.last !== "number" || !(run && typeof run.last_step === "number") ||
+    options.kept.last >= run.last_step) && !(listed > 0 && options.kept.summary && !(options.kept.incidents || []).length));
   const kept = covers ? options.kept : undefined;
   const known = lastKnown(options.stale, now);
-  const listed = run && run.incidents && typeof run.incidents === "object" ? Object.values(run.incidents).reduce((a, b) => a + (Number(b) || 0), 0) : 0;
   const last = run && typeof run.last_step === "number" ? run.last_step : 0;
   const read = kept && kept.summary;
   const incidents = kept && kept.incidents ? kept.incidents : [];
