@@ -168,3 +168,15 @@ def test_a_report_whose_attempt_or_top_k_is_true_is_not_read_as_1(tmp_path):
 
     assert first_look(_report_folder(tmp_path / "e"), 1) == {"attempt=1/part-00000000-00000040.parquet"}
     assert first_look(_report_folder(tmp_path / "f", top_k=True), 1) is None
+
+
+
+@pytest.mark.parametrize("key, value", [("checked", 5), ("checked", True), ("thresholds", [1]), ("thresholds", "x")])
+def test_a_report_whose_checked_or_thresholds_has_another_type_is_unusable(tmp_path, key, value):
+    """A wrong-typed `checked` or `thresholds` raised TypeError or AttributeError out of the reader, which promises
+    `unusable` for a report it cannot read, until Dec 6, 2026 (AUDIT.md B-12)."""
+    folder = _report_folder(tmp_path)
+    report = json.loads((folder / "incidents.json").read_text(encoding="utf-8"))
+    report[key] = value
+    (folder / "incidents.json").write_text(json.dumps(report), encoding="utf-8")
+    assert ev.read_server_report(folder)["state"] == "unusable"

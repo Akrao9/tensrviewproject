@@ -546,7 +546,7 @@ def _last_of(lines: list[bytes]) -> dict[str, Any] | None:
         try:
             found = _json_loads(line)
         except ValueError:
-            return None
+            continue
         if is_scalar_record(found):
             continue
         return found if isinstance(found, dict) else None
@@ -720,7 +720,7 @@ def _store_runs(runs_folder: Path) -> list[dict[str, Any]]:
         return []
     for entry in entries:
         folder = Path(entry.path)
-        if entry.is_dir() and _is_run_folder(folder):
+        if _is_run_folder(folder):  # False for a file and for a link that cannot be followed
             found.append({"run_id": entry.name, "source": "store", "path": folder,
                           "manifest": _manifest.find_manifest(folder, entry.name)})
     return found

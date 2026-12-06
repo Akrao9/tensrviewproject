@@ -6087,6 +6087,7 @@ def read_server_report(
     if (
         not isinstance(report, dict) or report.get("schema_version") != 1 or report.get("source") != "tensorquill-server"
         or not isinstance(report.get("incidents"), list) or _whole_attempt(report.get("attempt")) is None
+        or not isinstance(report.get("checked") or [], list) or not isinstance(report.get("thresholds") or {}, dict)
     ):
         return result("unusable", "incidents.json is not a report this version can read")
     # An incident's `sentence` (a judge's report gives each one, `judge.report_from_evidence`) is the line a summary
