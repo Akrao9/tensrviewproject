@@ -38,3 +38,12 @@ Against the development builds of protocol 5 (Nov 24, 2026). [CHANGELOG.unreleas
 - **The MCP server's `get_series` gives null for a logged value that is text**, where it gave the text, and refuses a router whose sample holds counts that are not whole numbers. A record whose run ID holds a path is listed without a manifest.
 - **A fault inside capture's optimizer hooks, in the hand-over of a held step or in `record_grads()` stops capture with one warning**; it raised out of `optimizer.step()`. The probe no longer calls `model.eval()`: it sets each module's `training` flag, so a module's own `train()` is not run around a probe.
 - **The page gives up a read after 20 seconds** and says it as a failed read; a run's incidents that cannot be read fail the run's read, where the run view said "Nothing fired".
+- **The trigger's webhook timeout option is gone**; a webhook POST has a timeout of 10 s on each connection attempt and each socket read.
+- **An offset file holding a bare integer and a trigger state file written before Nov 19, 2026 are no longer read**: the file is sent again from its start (the server stores no record twice), and the incidents in such a state file may fire again.
+- **A run label or config text holding a lone surrogate is stored with `-` in its place**, in the local `run.json` and the store's; `init` with an endpoint raised `UnicodeEncodeError` on one.
+- **`first_divergence` gives null for `times_threshold` and `in_own_movement` past the largest float**, where it gave infinity, which strict JSON refuses.
+- **The activation compare reads a `replica_probe.group` that is not a list of integer ranks as no group** (it raised and ended the compare), and a result cut to its size keeps `incidents_total`.
+- **A gzip records member whose header checksum does not match is read as a cut member** by the SDK's readers; no writer of TensorQuill's makes one.
+- **The read API's layer and router series give no points for parts in protocol 4's layout** (`layers_json`, `moe_stats_json`), which no released sender wrote.
+- **A batch with a union inside a struct, list or map is refused naming its top-level column.**
+- **The catalog keeps no attempts table and no file columns that nothing read.** Its schema number stays 1, since no release made a catalog file: delete a catalog file an earlier build of this repository made (`catalog-<store_id>-v1.sqlite3` in the state folder), and the server builds it again from the store.
