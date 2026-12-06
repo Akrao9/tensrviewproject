@@ -395,7 +395,7 @@ def samples_at(rows: list[dict], drop: float) -> tuple[list[dict], list[float]]:
     with a full history (OVERLOAD_MIN_HISTORY samples), the router's diversity over its window's
     median, in sample order."""
     sizes = ev._router_sizes(rows)
-    top_k = ev._router_top_k(rows, list(sizes), None)
+    top_k = ev._router_top_k(rows, list(sizes))
     seen: list[float | None] = []
     rule = ev._jump_overloaded
 
@@ -415,7 +415,7 @@ def samples_at(rows: list[dict], drop: float) -> tuple[list[dict], list[float]]:
 
 def measure_diversity(rows: list[dict]) -> dict:
     sizes = ev._router_sizes(rows)
-    top_k = ev._router_top_k(rows, list(sizes), None)
+    top_k = ev._router_top_k(rows, list(sizes))
     wide = sorted(name for name, k in top_k.items() if k >= 3)
     out = {"routers": len(sizes), "top_k": sorted(set(top_k.values())), "wide": wide, "wrong_line": 0}
     if not wide:
@@ -449,7 +449,7 @@ def measure_starved(rows: list[dict]) -> dict:
     out = {"routers": len(sizes)}
     if not sizes:
         return out
-    top_k = ev._router_top_k(rows, list(sizes), None)
+    top_k = ev._router_top_k(rows, list(sizes))
     samples = ev._moe_samples(rows, sizes, top_k, ev.OVERLOAD_THRESHOLD)
     for window in STARVE_WINDOWS:
         every = copy.deepcopy(samples)

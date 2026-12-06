@@ -54,7 +54,7 @@ def main() -> None:
         sizes = ev._router_sizes(rows)
         if not sizes:
             continue
-        top_k = ev._router_top_k(rows, list(sizes), None)
+        top_k = ev._router_top_k(rows, list(sizes))
         samples = ev._moe_samples(rows, sizes, top_k, ev.OVERLOAD_THRESHOLD)
         by_router: dict[str, list[dict]] = {}
         for sample in samples:

@@ -32,8 +32,7 @@ needs_server = pytest.mark.skipif(BINARY is None, reason="pyarrow or tensorquill
 
 @pytest.mark.parametrize("bad", [
     {"overload_threshold": -0.1}, {"drift_tolerance": math.nan}, {"starve_ratio": math.inf},
-    {"starve_window": 0}, {"update_window": 2.5}, {"top_k": 0}, {"top_k": True}, {"starve_window": True},
-    {"top_k": {"router": 0}}, {"overload_threshold": "0.5"},
+    {"starve_window": 0}, {"update_window": 2.5}, {"starve_window": True}, {"overload_threshold": "0.5"},
 ])
 def test_l15_read_server_report_refuses_the_thresholds_the_detectors_refuse(tmp_path, bad):
     folder = tmp_path / "store" / "runs" / "r" / "rank=0"
@@ -50,7 +49,7 @@ def test_l15_read_server_report_takes_none_as_not_given(tmp_path):
     assert ev.read_server_report(folder)["state"] == "nothing_stored"
     given = dict.fromkeys(ev.THRESHOLD_NAMES)
     assert ev.read_server_report(folder, **given)["state"] == "nothing_stored"
-    assert ev.read_server_report(folder, starve_window=10, top_k={"router": 2})["state"] == "nothing_stored"
+    assert ev.read_server_report(folder, starve_window=10)["state"] == "nothing_stored"
 
 
 HEAD = {"module": "lm_head", "positions": 8, "nonfinite_positions": 0, "vocab": 32, "calls": 1,
@@ -133,7 +132,7 @@ def test_l15_a_report_with_no_probe_head_gives_no_head_trends(tmp_path):
 # --- True and false are not whole numbers in a report -------------------------------------------
 
 
-def _report_folder(tmp_path, *, attempt=1, top_k=1):
+def _report_folder(tmp_path, *, attempt=1):
     """A rank folder of a store holding one part (named, never read here) and a report current through it."""
     from tensorquill.judge import report_from_evidence
 
@@ -144,30 +143,24 @@ def _report_folder(tmp_path, *, attempt=1, top_k=1):
                for step in range(41)]
     report = report_from_evidence(ev.build_evidence(records), attempt=1, last_step=40, steps=41)
     report["attempt"] = attempt
-    report["thresholds"]["top_k"] = top_k
     (folder / "incidents.json").write_text(json.dumps(report), encoding="utf-8")
     return folder
 
 
-def test_a_report_whose_attempt_or_top_k_is_true_is_not_read_as_1(tmp_path):
-    """A report's attempt of true is not attempt 1: the report is unusable. A report that applied a top_k of true
-    did not apply a top_k of 1: the judge's first look judges such a rank again, where it leaves alone one whose
-    report applied 1."""
+def test_a_report_whose_attempt_is_true_is_not_read_as_1(tmp_path):
+    """A report's attempt of true is not attempt 1: the report is unusable. The judge's first look leaves alone a
+    rank whose report is current."""
     from tensorquill.judge import Judge
 
     assert ev.read_server_report(_report_folder(tmp_path / "a"))["state"] == "current"
     assert ev.read_server_report(_report_folder(tmp_path / "b", attempt=True))["state"] == "unusable"
-    assert ev.read_server_report(_report_folder(tmp_path / "c"), top_k=1)["state"] == "current"
-    assert ev.read_server_report(_report_folder(tmp_path / "d", top_k=True), top_k=1)["state"] == "other_thresholds"
-    assert not ev._same_threshold({"router": 1}, {"router": True})
 
-    def first_look(folder, top_k):
-        judge = Judge(folder.parents[2], "127.0.0.1:1", "token", thresholds={"top_k": top_k}, log=lambda line: None)
+    def first_look(folder):
+        judge = Judge(folder.parents[2], "127.0.0.1:1", "token", thresholds={}, log=lambda line: None)
         judge._rank("r", 0, folder)
         return judge.ranks[("r", 0)].skipped
 
-    assert first_look(_report_folder(tmp_path / "e"), 1) == {"attempt=1/part-00000000-00000040.parquet"}
-    assert first_look(_report_folder(tmp_path / "f", top_k=True), 1) is None
+    assert first_look(_report_folder(tmp_path / "e")) == {"attempt=1/part-00000000-00000040.parquet"}
 
 
 

@@ -22,7 +22,7 @@ for name, rows, entry in inputs.load(sys.argv[1] if len(sys.argv) > 1 else "vali
     now = rules.drift(rows)
     print("  activation_drift proposed:", now and (now["step"], now["affected"], [(m["module"], round(m["ratio"], 2)) for m in now["modules"][:2]]))
     sizes = ev._router_sizes(rows)
-    samples = ev._moe_samples(rows, sizes, ev._router_top_k(rows, list(sizes), None), ev.OVERLOAD_THRESHOLD)
+    samples = ev._moe_samples(rows, sizes, ev._router_top_k(rows, list(sizes)), ev.OVERLOAD_THRESHOLD)
     was = ev.first_incident({"samples": samples})
     flagged = sum(1 for s in samples if s.get("overloaded") or s.get("dead"))
     print("  moe_imbalance today:      ", was and (was["step"], was["router"], was["overloaded"], was["dead"][:4]), f"; {flagged} of {len(samples)} samples flagged")

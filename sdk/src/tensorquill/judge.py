@@ -188,10 +188,9 @@ PART_READS_ENV = "TENSORQUILL_JUDGE_READS"
 
 def report_thresholds(options: Mapping[str, Any]) -> dict[str, Any]:
     """The thresholds a report lists as applied: the detector options (`THRESHOLD_NAMES`, `below_precision` among
-    them; `top_k` as a report gives it, None for "what the run recorded") and every fixed constant the retired Rust
-    detectors' report listed, by the same names. `read_server_report` reads `spike_sustain`."""
+    them) and every fixed constant the retired Rust detectors' report listed, by the same names.
+    `read_server_report` reads `spike_sustain`."""
     six = {**_ev.THRESHOLD_DEFAULTS, **{k: v for k, v in options.items() if k in _ev.THRESHOLD_NAMES}}
-    six["top_k"] = _ev._top_k_option(six["top_k"])
     fixed = {
         "activation_dead_rise": _ev.ACT_DEAD_RISE, "activation_drift_factor": _ev.ACT_DRIFT_FACTOR,
         "activation_spike_factor": _ev.ACT_SPIKE_FACTOR, "attention_collapse_ratio": _ev.ATTN_COLLAPSE_RATIO,
@@ -1301,12 +1300,9 @@ class Judge:
         if state is None:
             state = self.ranks[(run, rank)] = _Rank()
             # Current with every threshold this judge applies: a report judged by other thresholds is judged again.
-            # `read_server_report` compares the five; `top_k` is compared here, since None asks it nothing.
-            asked = {name: value for name, value in self.options.items() if value is not None and name != "top_k"}
+            asked = {name: value for name, value in self.options.items() if value is not None}
             look = _ev.read_server_report(folder, **asked) if self.looks == 0 and parts else None
-            applied = ((look or {}).get("report") or {}).get("thresholds") or {}
-            if (look is not None and look["state"] == "current" and "top_k" in applied
-                    and _ev._same_threshold(_ev._top_k_option(self.options["top_k"]), applied["top_k"])):
+            if look is not None and look["state"] == "current":
                 state.skipped, state.skipped_at = set(names), tuple(look["stored"])
                 return False
         for name in [name for name in state.bad if name not in names]:
@@ -1808,7 +1804,7 @@ server is stopped and its exit status is this command's. Needs pyarrow (""" + FL
                             read API's address, which this command prints once the judge runs
   --thresholds JSON         the detector thresholds the judge applies, one JSON object (keys
                             overload_threshold, drift_tolerance, starve_window, starve_ratio,
-                            update_window, top_k); not passed to the server
+                            update_window, below_precision); not passed to the server
 
 The server's own flags follow (tensorquill-server --help):
 """

@@ -349,8 +349,8 @@ def test_a_threshold_that_changes_judges_every_record_again():
     memo = ev._Incremental()
     looks = [(100, {}), (120, {"overload_threshold": 0.4}), (130, {"overload_threshold": 0.4}),
              (140, {"overload_threshold": 0.4, "starve_window": 20}), (150, {"overload_threshold": 0.4, "starve_window": 20,
-                                                                            "top_k": 1}),
-             (160, {"overload_threshold": 0.4, "starve_window": 20, "top_k": 1})]
+                                                                            "update_window": 50}),
+             (160, {"overload_threshold": 0.4, "starve_window": 20, "update_window": 50})]
     paths = []
     for count, options in looks:
         given = ev._build_evidence(records[:count], memo, **options)

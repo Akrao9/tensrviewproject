@@ -14,7 +14,7 @@ watcher, the all-ranks view and the command line:
 - refuse: one given differs. The one-rank watcher then runs the detectors here with it and
   keeps the server's values for the rest; the all-ranks view lists the rank as unknown.
 
-Also here: the command line has a flag for each of the six, and `--rank all` takes `--top-k`.
+Also here: the command line has a flag for each of them, with `--rank all` too.
 
 Needs `pyarrow` (the `flight` extra); the tests that start a server need the server binary
 (`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`) too.
@@ -49,13 +49,13 @@ from test_watch_all_ranks import Run  # noqa: E402
 needs_server = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
 
 # Every one differs from its default, and together they change what `everything()` reports.
-APPLIED = {"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2,
+APPLIED = {"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5,
            "update_window": 30, "below_precision": "incident"}
 # One value of each that the server did not apply.
-OTHER = {"overload_threshold": 0.35, "drift_tolerance": 1e-6, "starve_window": 50, "starve_ratio": 0.1, "top_k": 3,
+OTHER = {"overload_threshold": 0.35, "drift_tolerance": 1e-6, "starve_window": 50, "starve_ratio": 0.1,
          "update_window": 100, "below_precision": "shown"}
 FLAGS = {"overload_threshold": "--overload-threshold", "drift_tolerance": "--drift-tolerance",
-         "starve_window": "--starve-window", "starve_ratio": "--starve-ratio", "top_k": "--top-k",
+         "starve_window": "--starve-window", "starve_ratio": "--starve-ratio",
          "update_window": "--update-window", "below_precision": "--below-precision"}
 STARTED: list[Server] = []
 
@@ -125,8 +125,8 @@ def test_a_reader_that_gives_no_threshold_takes_the_servers(tmp_path):
     look = read_server_report(folder)
     assert look["state"] == "current"
     assert applied_thresholds(look["report"]) == APPLIED
-    # `top_k=None` is "not given", as for the other four: it is not "what the run recorded".
-    assert read_server_report(folder, top_k=None, overload_threshold=None)["state"] == "current"
+    # None is "not given".
+    assert read_server_report(folder, overload_threshold=None)["state"] == "current"
 
 
 @needs_server
@@ -155,7 +155,7 @@ def test_a_server_at_the_defaults_is_refused_for_a_threshold_given_and_taken_wit
     look = read_server_report(folder)
     assert look["state"] == "current" and applied_thresholds(look["report"]) == THRESHOLD_DEFAULTS
     assert read_server_report(folder, **{k: v for k, v in THRESHOLD_DEFAULTS.items() if v is not None})["state"] == "current"
-    assert read_server_report(folder, top_k=2)["state"] == "other_thresholds"
+    assert read_server_report(folder, overload_threshold=0.5)["state"] == "other_thresholds"
 
 
 # What a report that does not list `below_precision` was made with: every stall an incident, as before the option.
@@ -164,16 +164,14 @@ UNLISTED = {**THRESHOLD_DEFAULTS, "below_precision": "incident"}
 
 def test_applied_thresholds_reads_what_a_report_lists_and_the_default_for_what_it_does_not():
     assert applied_thresholds(None) == applied_thresholds({}) == UNLISTED
-    # A server from before `--thresholds` listed no `top_k`.
     older = {"thresholds": {"overload_threshold": 0.35, "drift_tolerance": 1e-6, "starve_window": 50, "starve_ratio": 0.1,
                             "spike_sustain": 3}}
     assert applied_thresholds(older) == UNLISTED
     assert applied_thresholds({"thresholds": {**older["thresholds"], "below_precision": "shown"}}) == THRESHOLD_DEFAULTS
-    listed = {"thresholds": {**APPLIED, "top_k": {"r1": 2, "r2": 8}, "spike_factor": 5.0}}
-    assert applied_thresholds(listed) == {**APPLIED, "top_k": {"r1": 2, "r2": 8}}
+    listed = {"thresholds": {**APPLIED, "spike_factor": 5.0}}
+    assert applied_thresholds(listed) == APPLIED
     # Values no rule could have applied are not passed on to the detectors here.
-    odd = {"thresholds": {"overload_threshold": "0.5", "drift_tolerance": -1, "starve_window": 0, "starve_ratio": True,
-                          "top_k": {"r1": 0}}}
+    odd = {"thresholds": {"overload_threshold": "0.5", "drift_tolerance": -1, "starve_window": 0, "starve_ratio": True}}
     assert applied_thresholds(odd) == UNLISTED
     assert applied_thresholds({"thresholds": {"below_precision": "never"}}) == UNLISTED
 
@@ -203,7 +201,6 @@ def test_the_watcher_adopts_matches_and_recomputes_with_its_own(tmp_path):
     assert refused["detection"]["thresholds"] == {**APPLIED, "starve_window": 50}
     assert kinds_and_steps(refused["incidents"]) == here(**{**APPLIED, "starve_window": 50})
     assert (refused["overload_threshold"], refused["starve_window"], refused["starve_ratio"]) == (0.5, 50, 0.5)
-    assert set(refused["top_k"].values()) == {2}
 
 
 @needs_server
@@ -252,8 +249,6 @@ def test_the_all_ranks_view_adopts_matches_and_lists_a_refused_rank_as_unknown(t
 
     matched, _ = all_ranks(run, tmp_path / "match.json", **APPLIED)
     assert matched["judged_ranks"] == [0, 1] and matched["incident_groups"] == evidence["incident_groups"]
-    # `top_k` was refused with rank="all" before this rule: it is compared like the others.
-    assert all_ranks(run, tmp_path / "top.json", top_k=2)[0]["judged_ranks"] == [0, 1]
 
     for name in THRESHOLD_NAMES:
         refused, summary = all_ranks(run, tmp_path / f"refuse-{name}.json", **{name: OTHER[name]})
@@ -289,9 +284,9 @@ def test_ranks_judged_by_different_thresholds_are_both_taken_and_the_evidence_sa
     lines = summary.splitlines()
     at = next(i for i, line in enumerate(lines) if line.startswith("The judged ranks were not all judged by the same thresholds"))
     assert lines[at + 1] == ("  - ranks 0-1: overload_threshold 0.5, drift_tolerance 0.001, starve_window 20,"
-                             " starve_ratio 0.5, top_k 2, update_window 30, below_precision 'incident'")
+                             " starve_ratio 0.5, update_window 30, below_precision 'incident'")
     assert lines[at + 2] == ("  - rank 2: overload_threshold 0.35, drift_tolerance 1e-06, starve_window 50,"
-                             " starve_ratio 0.1, top_k None, update_window 100, below_precision 'shown'")
+                             " starve_ratio 0.1, update_window 100, below_precision 'shown'")
     # A reader that gives the first server's values is refused for the rank the second one judged.
     given, _ = all_ranks(run, tmp_path / "given.json", **APPLIED)
     assert given["ranks_by_state"] == {"current": [0, 1], "other_thresholds": [2]} and "thresholds_by_rank" not in given
@@ -317,7 +312,7 @@ def test_the_command_line_gives_only_the_thresholds_typed(tmp_path):
     assert evidence["judged_ranks"] == [0, 1] and evidence["thresholds"] == APPLIED
     assert "other_thresholds" not in adopt.stdout
 
-    # Match: all six have a flag, `--top-k` among them with `--rank all`.
+    # Match: every one has a flag, with `--rank all` too.
     match = cli(str(run.folder), "--rank", "all", *flags(APPLIED), cwd=cwd)
     assert match.returncode == 0, match.stderr
     assert json.loads(written.read_text(encoding="utf-8"))["judged_ranks"] == [0, 1]

@@ -773,26 +773,14 @@ def _top_k_entries(record: Mapping[str, Any]) -> Iterable[tuple[Any, int]]:
     return [(name, k) for name, k in given.items() if isinstance(k, int) and not isinstance(k, bool) and -(2**31) <= k < 2**31]
 
 
-def _fixed_top_k(routers: Iterable[str], override: int | Mapping[str, int] | None) -> dict[str, int]:
-    """The routers whose experts per token `override` fixes, with the value: every router for one
-    value, the named ones for a value per router. A fixed router's recorded values are not read."""
-    if override is None:
-        return {}
-    if isinstance(override, int):
-        return {name: override for name in routers}
-    return {str(name): int(k) for name, k in override.items()}
-
-
-def _router_top_k(
-    records: list[dict[str, Any]], routers: list[str], override: int | Mapping[str, int] | None
-) -> dict[str, int]:
+def _router_top_k(records: list[dict[str, Any]], routers: list[str]) -> dict[str, int]:
     """Each router's experts per token at the end of the run: the last `moe_top_k` recorded for it,
-    or `override`, else 1 (the evidence's `top_k`). Each step is judged with the value in force at
+    else 1 (the evidence's `top_k`). Each step is judged with the value in force at
     that step (`_MoeSamples`), as Rust judges it (BUG-13).
     An entry the `moe_top_k` column cannot carry (anything but an integer that is not a bool and fits
     int32, WAVE_AJ_CONTRACT.md, section 1) is absent on its record, as Rust never sees it (wave AJ:
     before, `int(k)` raised on text and read 2.0 as 2)."""
-    return _top_k_at_end(_LastTopK().feed(records).found, routers, override)
+    return _top_k_at_end(_LastTopK().feed(records).found, routers)
 
 
 class _LastTopK:
@@ -811,14 +799,8 @@ class _LastTopK:
         return self
 
 
-def _top_k_at_end(found: Mapping[str, int], routers: list[str],
-                  override: int | Mapping[str, int] | None) -> dict[str, int]:
+def _top_k_at_end(found: Mapping[str, int], routers: list[str]) -> dict[str, int]:
     """`_router_top_k` from its state's `found`."""
-    found = dict(found)
-    if isinstance(override, int):
-        found = {name: override for name in routers}
-    elif override is not None:
-        found.update({name: int(k) for name, k in override.items()})
     return {name: found.get(name, 1) for name in routers}
 
 
@@ -5702,22 +5684,15 @@ def _newest_part(folder: Path) -> tuple[tuple[int, int] | None, Path | None, int
     return newest, Path(newest_path) if newest_path is not None else None, unknown
 
 
-def _top_k_option(top_k: int | Mapping[str, int] | None) -> int | dict[str, int] | None:
-    """`top_k` as a report's thresholds list it."""
-    if top_k is None or isinstance(top_k, int):
-        return top_k
-    return {str(name): int(k) for name, k in top_k.items()}
-
-
-# The detector options: `build_evidence`'s, and the keys of the judge's `--thresholds`. The six numbers, and
+# The detector options: `build_evidence`'s, and the keys of the judge's `--thresholds`. The five numbers, and
 # `below_precision` (whether a stall of a weight held as a 16-bit float is an incident, "incident", or shown
 # beside the kind's check, "shown"), which is read and compared with them so a report made with one value is not
 # read as the other.
-THRESHOLD_NAMES = ("overload_threshold", "drift_tolerance", "starve_window", "starve_ratio", "top_k", "update_window",
+THRESHOLD_NAMES = ("overload_threshold", "drift_tolerance", "starve_window", "starve_ratio", "update_window",
                    "below_precision")
 THRESHOLD_DEFAULTS: dict[str, Any] = {
     "overload_threshold": OVERLOAD_THRESHOLD, "drift_tolerance": DRIFT_TOLERANCE,
-    "starve_window": STARVE_WINDOW, "starve_ratio": STARVE_RATIO, "top_k": None,
+    "starve_window": STARVE_WINDOW, "starve_ratio": STARVE_RATIO,
     "update_window": UPDATE_WINDOW, "below_precision": BELOW_PRECISION_SHOWN,
 }
 # What a report that does not list `below_precision` was made with: before the option every stall was an incident.
@@ -5728,8 +5703,7 @@ def _threshold_problem(name: str, value: Any) -> str | None:
     """Why the detectors refuse `value` for the option `name`, or None. The rule and its words
     were the Rust detectors' (`Thresholds::parse`) until they were retired: the three shares and
     tolerances finite and at least 0 (a whole number is one), the two windows whole and at
-    least 1, `top_k` None, a whole number of at least 1, or one per router name. A bool is
-    none of these (JSON's `true` is not a number)."""
+    least 1. A bool is none of these (JSON's `true` is not a number)."""
     if name in ("overload_threshold", "drift_tolerance", "starve_ratio"):
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if not number or not math.isfinite(value) or value < 0:
@@ -5737,13 +5711,6 @@ def _threshold_problem(name: str, value: Any) -> str | None:
     elif name in ("starve_window", "update_window"):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             return f"{name} must be at least 1 and a whole number, got {value!r}"
-    elif name == "top_k" and value is not None:
-        each = list(value.values()) if isinstance(value, Mapping) else [value]
-        for k in each:
-            if isinstance(k, bool) or not isinstance(k, int):
-                return f"top_k must be a whole number or one per router name, got {k!r}"
-            if k < 1:
-                return f"top_k must be at least 1, got {k}"
     elif name == "below_precision" and (not isinstance(value, str) or value not in BELOW_PRECISION_VALUES):
         return f"below_precision must be one of {', '.join(BELOW_PRECISION_VALUES)}, got {value!r}"
     return None
@@ -5752,12 +5719,12 @@ def _threshold_problem(name: str, value: Any) -> str | None:
 def check_thresholds(*, none_given: bool = False, **given: Any) -> None:
     """Raise `ValueError` for a detector option the detectors refuse (`_threshold_problem`)
     (E6 / DET-15, Nov 19, 2026: the Python detectors took a negative
-    tolerance, `top_k=0` or `starve_window=0` and judged with it). `given` is any of the six
-    `THRESHOLD_NAMES`; one left out is not checked, nor one that is None (`top_k` aside), which
+    tolerance or `starve_window=0` and judged with it). `given` is any of the
+    `THRESHOLD_NAMES`; one left out is not checked, nor one that is None, which
     `watch` and the command line read as "not given". `none_given=True` checks None too, for
     `build_evidence`, whose options have no "not given"."""
     for name in THRESHOLD_NAMES:
-        if name not in given or (given[name] is None and name != "top_k" and not none_given):
+        if name not in given or (given[name] is None and not none_given):
             continue
         problem = _threshold_problem(name, given[name])
         if problem is not None:
@@ -5765,12 +5732,8 @@ def check_thresholds(*, none_given: bool = False, **given: Any) -> None:
 
 
 def _given_thresholds(options: Mapping[str, Any]) -> dict[str, Any]:
-    """The thresholds a caller gave: those of the six that are in `options` and not None.
-    None is "not given" for every one of them, `top_k` included."""
-    return {
-        name: _top_k_option(options[name]) if name == "top_k" else options[name]
-        for name in THRESHOLD_NAMES if options.get(name) is not None
-    }
+    """The thresholds a caller gave: those that are in `options` and not None. None is "not given"."""
+    return {name: options[name] for name in THRESHOLD_NAMES if options.get(name) is not None}
 
 
 def _count(value: Any) -> bool:
@@ -5793,13 +5756,6 @@ def _read_thresholds(report: Mapping[str, Any] | None) -> tuple[dict[str, Any], 
         if _count(listed.get(name)):
             out[name] = listed[name]
             read.add(name)
-    top_k = listed.get("top_k")
-    if _count(top_k):
-        out["top_k"] = top_k
-    elif isinstance(top_k, Mapping) and top_k and all(_count(k) for k in top_k.values()):
-        out["top_k"] = {str(name): k for name, k in top_k.items()}
-    if "top_k" in listed and (top_k is None or out["top_k"] is not None):
-        read.add("top_k")  # null is listed: "what the run recorded"
     if listed.get("below_precision") in BELOW_PRECISION_VALUES:
         out["below_precision"] = listed["below_precision"]
         read.add("below_precision")
@@ -5812,8 +5768,7 @@ def _read_thresholds(report: Mapping[str, Any] | None) -> tuple[dict[str, Any], 
 
 def applied_thresholds(report: Mapping[str, Any] | None) -> dict[str, Any]:
     """The six thresholds a server's report says it applied (its `thresholds`), in the shape
-    `build_evidence` takes them. One the report does not list reads as the default: a server
-    from before `--thresholds` applied the defaults and listed no `top_k`. Which ones were read
+    `build_evidence` takes them. One the report does not list reads as the default. Which ones were read
     so is `thresholds_assumed`."""
     return _read_thresholds(report)[0]
 
@@ -5860,19 +5815,14 @@ def _same_threshold(asked: Any, applied: Any) -> bool:
 
 
 def _same_value(one: Any, other: Any) -> bool:
-    """Equality where true and false are not the numbers 1 and 0 (a report's `top_k` of true is not a top-k of 1),
-    in a map's values too."""
+    """Equality where true and false are not the numbers 1 and 0."""
     if isinstance(one, bool) or isinstance(other, bool):
         return type(one) is type(other) and one == other
-    if isinstance(one, Mapping) and isinstance(other, Mapping):
-        return one.keys() == other.keys() and all(_same_value(one[key], other[key]) for key in one)
     return bool(one == other)
 
 
 def _threshold_text(value: Any) -> str:
-    if value is None:
-        return "what the run recorded"  # `top_k` left to the records
-    return json.dumps(dict(value), sort_keys=True) if isinstance(value, Mapping) else repr(value)
+    return repr(value)
 
 
 def _off_default(values: Any) -> list[str]:
@@ -6020,7 +5970,6 @@ def read_server_report(
     drift_tolerance: float | None = None,
     starve_window: int | None = None,
     starve_ratio: float | None = None,
-    top_k: int | Mapping[str, int] | None = None,
     update_window: int | None = None,
     below_precision: str | None = None,
     status: Any = _STATUS_UNREAD,
@@ -6030,8 +5979,7 @@ def read_server_report(
     The thresholds are the server's (`tensorquill-server --thresholds`), and the report lists
     the ones it applied (`applied_thresholds`). A reader takes those: a threshold left at None
     here is not compared. Only one given here that differs from what the server applied makes
-    the report `other_thresholds`. `top_k=None` is "not given" too, so a reader cannot ask for
-    "what the run recorded" against a server that was started with a `top_k`.
+    the report `other_thresholds`.
 
     `folder` is `runs/<run_id>/rank=<rank>`. The report has no clock in it; what makes it
     current is that it covers exactly what is stored: its `attempt` and `last_step` are
@@ -6057,12 +6005,12 @@ def read_server_report(
     - `other_thresholds`: a threshold given here differs from the one the server applied.
 
     A threshold the detectors refuse (`check_thresholds`: a negative or non-finite number, a
-    window or `top_k` below 1 or not whole, a bool) raises `ValueError` before anything is read,
+    window below 1 or not whole, a bool) raises `ValueError` before anything is read,
     as `build_evidence` does (L15, Nov 20, 2026: it read as `other_thresholds`, or as `current`
     for a bool equal to the server's value).
     """
     check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
-                     starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
+                     starve_window=starve_window, starve_ratio=starve_ratio,
                      update_window=update_window, below_precision=below_precision)
     folder = Path(folder)
     stored, _, unknown = _newest_part(folder)
@@ -6114,11 +6062,9 @@ def read_server_report(
                       " rules (an older server wrote it)", report)
     asked = _given_thresholds({
         "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
-        "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+        "starve_window": starve_window, "starve_ratio": starve_ratio,
         "update_window": update_window, "below_precision": below_precision,
     })
-    # A server started with `--thresholds` lists what it applied, `top_k` among them (null: what
-    # the run recorded). A server from before that option has no `top_k` there, which reads the same.
     # Only what the reader gave is compared: the rest is taken as the server applied it.
     # `below_precision` is compared as `_read_thresholds` reads it: a report that does not list it was made with
     # "incident" (`BELOW_PRECISION_UNLISTED`).
@@ -7329,8 +7275,8 @@ def watch(
     same modification time is not detected, and the watcher goes on from its offset. A file cut to empty still
     writes nothing: the last evidence file is left as it was until the file holds a record again.
 
-    The five thresholds (`overload_threshold`, `drift_tolerance`, `starve_window`,
-    `starve_ratio`, `top_k`) are the caller's only when given. For a server's store, one left
+    The thresholds (`overload_threshold`, `drift_tolerance`, `starve_window`,
+    `starve_ratio`, `update_window`, `below_precision`) are the caller's only when given. For a server's store, one left
     out is the server's: its report is taken with what it applied, and when the detectors have
     to run here they run with those values too, so the incidents do not move with who judged
     them. One given here that differs from the server's makes its report `other_thresholds`,
@@ -9099,7 +9045,6 @@ def all_ranks_evidence(
     drift_tolerance: float | None = None,
     starve_window: int | None = None,
     starve_ratio: float | None = None,
-    top_k: int | Mapping[str, int] | None = None,
     update_window: int | None = None,
     below_precision: str | None = None,
 ) -> dict[str, Any]:
@@ -9119,13 +9064,13 @@ def all_ranks_evidence(
     report is taken with what its server applied, which the evidence lists under `thresholds`.
     A first look has no memory of earlier ones, so a rank whose report is behind its store is
     `behind` here where a running watcher would wait `report_grace` for it.
-    A threshold given here that no server can apply (`check_thresholds`: not finite, negative, a window or `top_k` below 1, not a number, a bool) raises
+    A threshold given here that no server can apply (`check_thresholds`: not finite, negative, a window below 1, not a number, a bool) raises
     `ValueError` before anything is read; None is "not given".
     The evidence is `{"view": "all_ranks", ...}`: see `_all_ranks_evidence` and the README.
     """
     given = {
         "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
-        "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+        "starve_window": starve_window, "starve_ratio": starve_ratio,
         "update_window": update_window, "below_precision": below_precision,
     }
     check_thresholds(**given)
@@ -9174,8 +9119,8 @@ def watch_all_ranks(
     (`--recompute`) is refused, because it asks for the detectors to run here, a rank at a
     time and for the whole run each time; use `rank=<n>` for that. Each rank's report is taken
     with the thresholds its server applied, which the evidence lists (`thresholds`); any of the
-    five given here (`overload_threshold`, `drift_tolerance`, `starve_window`, `starve_ratio`,
-    `top_k`) must be the one a rank's server applied, or that rank is `other_thresholds`.
+    thresholds given here (`overload_threshold`, `drift_tolerance`, `starve_window`, `starve_ratio`,
+    `update_window`, `below_precision`) must be the one a rank's server applied, or that rank is `other_thresholds`.
     `flight_recorder` and `traincheck` are read once for the run and their incidents are run-level.
     A rank inside its wait reads as its last current report, with the steps stored since on its
     entry (`freshness`, `records_newer`), and the view has a `freshness` block of its own in three
@@ -10734,12 +10679,11 @@ def _moe_samples(
     router_sizes: Mapping[str, int],
     router_top_k: Mapping[str, int],
     overload_threshold: float,
-    fixed_top_k: Mapping[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """The per-step MoE samples as the Python rules judge them: one for every record and
     router, with the experts found overloaded or dead there. `_mark_starved` adds the starved
     `router_top_k` is each router's experts per token until a record gives one (`_MoeSamples`)."""
-    return _MoeSamples(router_sizes, router_top_k, overload_threshold, fixed_top_k).feed(records)
+    return _MoeSamples(router_sizes, router_top_k, overload_threshold).feed(records)
 
 
 class _MoeSamples:
@@ -10750,14 +10694,11 @@ class _MoeSamples:
 
     Experts per token are judged step by step, as Rust's `Moe::row` judges them (BUG-13): a record's
     `moe_top_k` applies to that record and the later ones, until another changes it. Before any,
-    a router's value is `router_top_k`'s (1 when it names none). A router `fixed_top_k` names keeps
-    that value whatever the records say (`top_k=`, an override)."""
+    a router's value is `router_top_k`'s (1 when it names none)."""
 
-    def __init__(self, router_sizes: Mapping[str, int], router_top_k: Mapping[str, int], overload_threshold: float,
-                 fixed_top_k: Mapping[str, int] | None = None) -> None:
+    def __init__(self, router_sizes: Mapping[str, int], router_top_k: Mapping[str, int], overload_threshold: float) -> None:
         self.router_sizes, self.overload_threshold = router_sizes, overload_threshold
-        self.fixed_top_k = dict(fixed_top_k or {})
-        self.router_top_k = {**router_top_k, **self.fixed_top_k}  # in force: changed by the records fed
+        self.router_top_k = dict(router_top_k)  # in force: changed by the records fed
         self.history: dict[str, list[tuple[list[int], int, float]]] = {name: [] for name in router_sizes}
         self.samples: list[dict[str, Any]] = []
         self.keep = True  # False: the samples are made, judged and handed back, and not kept
@@ -10775,8 +10716,7 @@ class _MoeSamples:
         for record in sorted(records, key=lambda r: r["step"]):
             step = int(record["step"])
             for name, k in _top_k_entries(record):
-                if name not in self.fixed_top_k:
-                    router_top_k[name] = k
+                router_top_k[name] = k
             moe = record.get("moe")
             if not isinstance(moe, Mapping):
                 moe = {}
@@ -10978,7 +10918,7 @@ class RankJudge:
     """One rank's detectors, fed that rank's records a batch at a time.
 
         judge = RankJudge(rank=None, overload_threshold=..., drift_tolerance=..., starve_window=...,
-                          starve_ratio=..., top_k=..., update_window=...)
+                          starve_ratio=..., update_window=...)
         judge.feed(records)   # "ok", or "start_over"
         judge.evidence()      # build_evidence(every record fed, the same options)
 
@@ -11090,19 +11030,18 @@ class RankJudge:
         drift_tolerance: float = DRIFT_TOLERANCE,
         starve_window: int = STARVE_WINDOW,
         starve_ratio: float = STARVE_RATIO,
-        top_k: int | Mapping[str, int] | None = None,
         update_window: int = UPDATE_WINDOW,
         samples: bool = True,
         below_precision: str = BELOW_PRECISION_SHOWN,
     ) -> None:
         check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
-                         starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
+                         starve_window=starve_window, starve_ratio=starve_ratio,
                          update_window=update_window, below_precision=below_precision, none_given=True)
         self.rank = rank
         self.keep_samples = samples
         self.options: dict[str, Any] = {
             "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
-            "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+            "starve_window": starve_window, "starve_ratio": starve_ratio,
             "update_window": update_window, "below_precision": below_precision,
         }
         self.state = "ok"
@@ -11310,8 +11249,7 @@ class RankJudge:
 
     def _rule_states(self) -> None:
         options = self.options
-        self.moe = _MoeSamples(dict(self._router_sizes), {}, options["overload_threshold"],
-                               _fixed_top_k(self._router_sizes, options["top_k"]))
+        self.moe = _MoeSamples(dict(self._router_sizes), {}, options["overload_threshold"])
         self.moe.keep = self.keep_samples
         self.starved = _StarvedMarks(options["starve_window"], options["starve_ratio"])
         self.starved_firsts = _StarvedFirsts()
@@ -11639,7 +11577,7 @@ class RankJudge:
         options = self.options
         router_sizes = self._router_sizes
         routers = list(router_sizes)
-        router_top_k = _top_k_at_end(self.top_k.found, routers, options["top_k"])
+        router_top_k = _top_k_at_end(self.top_k.found, routers)
         self.handed = list(self.moe.samples)
         samples = self.handed
         incidents: list[dict[str, Any]] = []
@@ -11777,7 +11715,6 @@ def build_evidence(
     drift_tolerance: float = DRIFT_TOLERANCE,
     starve_window: int = STARVE_WINDOW,
     starve_ratio: float = STARVE_RATIO,
-    top_k: int | Mapping[str, int] | None = None,
     watchdog: str | Path | Mapping[str, Any] | None = None,
     flight_recorder: str | Path | None = None,
     flight_recorder_prefix: str | None = None,
@@ -11827,8 +11764,7 @@ def build_evidence(
     `traincheck` is TrainCheck's `violations_summary.json` (or its results directory):
     the violated invariants become one `traincheck_violation` incident.
 
-    `top_k` overrides the experts-per-token recorded as `moe_top_k`, for captures made
-    before it was recorded: one value for every router, or a value per router name.
+    Each router's experts per token are the `moe_top_k` its records carry (1 where none does).
     `overload_threshold` is the base assignment-share threshold for top-1 and top-2.
     Top-3 and higher use a per-router baseline once ten unflagged samples are available.
     `update_window` is how many of the last step-to-step changes of the update size make the
@@ -11839,8 +11775,8 @@ def build_evidence(
     and raises no incident for it, so it neither marks the run unhealthy nor fires a trigger; "incident"
     judges it as every other stall, as before the option.
 
-    A value of the options the detectors refuse (a negative or non-finite number, a window or
-    `top_k` below 1 or not whole, a bool, a `below_precision` other than "shown" or "incident")
+    A value of the options the detectors refuse (a negative or non-finite number, a window
+    below 1 or not whole, a bool, a `below_precision` other than "shown" or "incident")
     raises `ValueError` before anything is read (`check_thresholds`).
 
     When one of the options is not the default, the evidence lists them all as `thresholds`
@@ -11849,7 +11785,7 @@ def build_evidence(
     """
     return _build_evidence(
         source, None, rank=rank, overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
-        starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k, watchdog=watchdog,
+        starve_window=starve_window, starve_ratio=starve_ratio, watchdog=watchdog,
         flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix, traincheck=traincheck,
         run_manifest=run_manifest, update_window=update_window,
         records_file=records_file, attempt_order=attempt_order, below_precision=below_precision,
@@ -11869,7 +11805,6 @@ def _build_evidence(
     drift_tolerance: float = DRIFT_TOLERANCE,
     starve_window: int = STARVE_WINDOW,
     starve_ratio: float = STARVE_RATIO,
-    top_k: int | Mapping[str, int] | None = None,
     watchdog: str | Path | Mapping[str, Any] | None = None,
     flight_recorder: str | Path | None = None,
     flight_recorder_prefix: str | None = None,
@@ -11892,7 +11827,7 @@ def _build_evidence(
     read: it is listed, and every kind it names reads `unavailable` with its reason."""
     # Refused here before anything is read.
     check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
-                     starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
+                     starve_window=starve_window, starve_ratio=starve_ratio,
                      update_window=update_window, below_precision=below_precision, none_given=True)
     held_ranks: list[int] | None = None
     if judge is not None:
@@ -11935,7 +11870,7 @@ def _build_evidence(
     # feeds a new one every record (since Nov 30, 2026).
     if judge is None:
         options = {"overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
-                   "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+                   "starve_window": starve_window, "starve_ratio": starve_ratio,
                    "update_window": update_window, "below_precision": below_precision}
         if memo is not None:
             judge = memo.judge(every_attempt, options)
@@ -12019,7 +11954,7 @@ def _build_evidence(
         # only when one is not the default: evidence at the defaults is what it was before.
         **({"thresholds": ran_with} if _off_default(ran_with := {
             "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
-            "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": _top_k_option(top_k),
+            "starve_window": starve_window, "starve_ratio": starve_ratio,
             "update_window": update_window, "below_precision": below_precision,
         }) else {}),
         "incidents": incidents,
@@ -14009,11 +13944,6 @@ def _main() -> None:
         type=float,
         help="an expert is starved when its share over that window is below this fraction of an even share "
         "(default: 0.1)",
-    )
-    parser.add_argument(
-        "--top-k",
-        type=int,
-        help="experts chosen per token, for captures made before moe_top_k was recorded",
     )
     parser.add_argument(
         "--update-window",

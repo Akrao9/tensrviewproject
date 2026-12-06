@@ -56,11 +56,6 @@ REFUSED = [
     ({"update_window": None}, "update_window must be"),
     ({"starve_window": None}, "starve_window must be"),
     ({"drift_tolerance": None}, "drift_tolerance must be"),
-    ({"top_k": 0}, "top_k must be at least 1"),
-    ({"top_k": -1}, "top_k must be at least 1"),
-    ({"top_k": {"router": 0}}, "top_k must be at least 1"),
-    ({"top_k": True}, "top_k must be"),
-    ({"top_k": 2.5}, "top_k must be"),
     ({"overload_threshold": -1.0}, "overload_threshold must be a finite number of at least 0"),
     ({"overload_threshold": float("inf")}, "overload_threshold must be a finite number"),
     ({"overload_threshold": True}, "overload_threshold must be"),
@@ -72,7 +67,7 @@ REFUSED = [
 # The smallest values the detectors take, and whole numbers where a fraction is asked for.
 ACCEPTED = [
     {"overload_threshold": 0.0}, {"overload_threshold": 1}, {"drift_tolerance": 0.0}, {"starve_ratio": 0},
-    {"starve_window": 1}, {"update_window": 1}, {"top_k": 1}, {"top_k": {"router": 1}}, {"top_k": None},
+    {"starve_window": 1}, {"update_window": 1},
 ]
 
 
@@ -87,7 +82,7 @@ def test_e6_the_smallest_values_in_bounds_are_taken(option):
     tensorquill.build_evidence(moe_records(), **option)
 
 
-@pytest.mark.parametrize("flag", [["--starve-window", "0"], ["--update-window", "0"], ["--top-k", "0"],
+@pytest.mark.parametrize("flag", [["--starve-window", "0"], ["--update-window", "0"],
                                   ["--starve-ratio", "-0.5"], ["--overload-threshold", "nan"]])
 def test_e6_the_command_line_refuses_them_as_a_usage_error_not_a_traceback(tmp_path, monkeypatch, capsys, flag):
     path = write_jsonl(tmp_path / "r.jsonl", moe_records())
@@ -164,11 +159,6 @@ REFUSED_BY_ALL_RANKS = [
     ({"starve_window": 2.0}, "starve_window must be at least 1 and a whole number"),
     ({"starve_window": True}, "starve_window must be"),
     ({"update_window": -3}, "update_window must be at least 1"),
-    ({"top_k": 0}, "top_k must be at least 1"),
-    ({"top_k": 2.5}, "top_k must be a whole number"),
-    ({"top_k": "2"}, "top_k must be a whole number"),
-    ({"top_k": {"router": 0}}, "top_k must be at least 1"),
-    ({"top_k": {"router": 1.5}}, "top_k must be a whole number"),
 ]
 
 
@@ -197,8 +187,7 @@ def test_thresholds_watch_all_ranks_called_directly_refuses_them_before_its_firs
 
 @pytest.mark.parametrize("option", [
     {}, {"overload_threshold": 0.0}, {"overload_threshold": 2}, {"drift_tolerance": 0}, {"starve_ratio": 0.0},
-    {"starve_window": 1}, {"update_window": 1}, {"top_k": 1}, {"top_k": {"router": 2}},
-    {"overload_threshold": None, "top_k": None},
+    {"starve_window": 1}, {"update_window": 1}, {"overload_threshold": None},
 ])
 def test_thresholds_the_values_a_server_applies_are_taken(tmp_path, option):
     run = _store(tmp_path, [{"rank": 0, "attempt": 1, "last_step": 9}])

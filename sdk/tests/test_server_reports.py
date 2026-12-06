@@ -441,7 +441,7 @@ def test_reports_that_cannot_be_used_and_why(tmp_path):
     assert read_server_report(folder)["state"] == "current"
 
     # Other thresholds than the server's.
-    for options in ({"overload_threshold": 0.5}, {"top_k": 2}, {"drift_tolerance": 1e-3}):
+    for options in ({"overload_threshold": 0.5}, {"starve_window": 20}, {"drift_tolerance": 1e-3}):
         assert read_server_report(folder, **options)["state"] == "other_thresholds"
     evidence, summary = look(stream, tmp_path, overload_threshold=0.5)
     assert (evidence["detection"]["source"], evidence["detection"]["state"]) == ("python", "other_thresholds")

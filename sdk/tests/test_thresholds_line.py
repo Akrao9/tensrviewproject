@@ -29,14 +29,13 @@ from tensorquill.evidence import THRESHOLD_DEFAULTS, THRESHOLD_NAMES, incident_s
 from test_mcp_server import child_env
 
 # Every one differs from its default (the values of `test_reader_thresholds.APPLIED`).
-APPLIED = {"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2,
+APPLIED = {"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5,
            "update_window": 30, "below_precision": "incident"}
 NAMED = {
     "overload_threshold": "overload_threshold 0.5 (default: 0.35)",
     "drift_tolerance": "drift_tolerance 0.001 (default: 1e-06)",
     "starve_window": "starve_window 20 (default: 50)",
     "starve_ratio": "starve_ratio 0.5 (default: 0.1)",
-    "top_k": "top_k 2 (default: what the run recorded)",
     "update_window": "update_window 30 (default: 100)",
     "below_precision": "below_precision 'incident' (default: 'shown')",
 }
@@ -90,10 +89,9 @@ def test_the_summary_at_the_defaults_is_unchanged_and_the_line_is_added_last():
     assert incident_summary(loud).splitlines() == [
         *incident_summary(quiet).splitlines(), PREFIX + "the server applied starve_window 20 (default: 50).",
     ]
-    quiet, loud = all_ranks(dict(THRESHOLD_DEFAULTS)), all_ranks({**THRESHOLD_DEFAULTS, "top_k": {"router.b": 3, "router.a": 2}})
+    quiet, loud = all_ranks(dict(THRESHOLD_DEFAULTS)), all_ranks({**THRESHOLD_DEFAULTS, "starve_window": 20})
     assert incident_summary(loud).splitlines() == [
-        *incident_summary(quiet).splitlines(),
-        PREFIX + 'the server applied top_k {"router.a": 2, "router.b": 3} (default: what the run recorded).',
+        *incident_summary(quiet).splitlines(), PREFIX + "the server applied starve_window 20 (default: 50).",
     ]
 
 
@@ -120,13 +118,13 @@ def test_ranks_judged_by_different_thresholds_are_each_named_with_their_ranks():
     by_rank = [
         {"ranks": [0, 1], "rank_ranges": "0-1", "thresholds": {**THRESHOLD_DEFAULTS, "starve_window": 20}},
         {"ranks": [2], "rank_ranges": "2", "thresholds": dict(THRESHOLD_DEFAULTS)},
-        {"ranks": [3], "rank_ranges": "3", "thresholds": {**THRESHOLD_DEFAULTS, "overload_threshold": 0.5, "top_k": 2}},
+        {"ranks": [3], "rank_ranges": "3", "thresholds": {**THRESHOLD_DEFAULTS, "overload_threshold": 0.5}},
     ]
     evidence = all_ranks(by_rank[0]["thresholds"], by_rank)
     # The ranks judged by the defaults are not named: nothing differs for them.
     assert thresholds_line(evidence) == (
         PREFIX + "the server applied on ranks 0-1: starve_window 20 (default: 50); on rank 3: overload_threshold 0.5"
-        " (default: 0.35), top_k 2 (default: what the run recorded)."
+        " (default: 0.35)."
     )
     # The first set at the defaults and another not: still said, though `thresholds` alone is the defaults.
     swapped = all_ranks(dict(THRESHOLD_DEFAULTS), [by_rank[1], by_rank[0]])
@@ -262,10 +260,10 @@ def test_the_command_line_prints_the_line_for_every_look_it_reports(tmp_path, st
 # printed are what they were.
 
 FLAGS = {"overload_threshold": "--overload-threshold", "drift_tolerance": "--drift-tolerance",
-         "starve_window": "--starve-window", "starve_ratio": "--starve-ratio", "top_k": "--top-k",
+         "starve_window": "--starve-window", "starve_ratio": "--starve-ratio",
          "update_window": "--update-window", "below_precision": "--below-precision"}
-# Each typed at its default value (`top_k`'s default, what the run recorded, has no value to type).
-TYPED_DEFAULTS = {name: value for name, value in THRESHOLD_DEFAULTS.items() if value is not None}
+# Each typed at its default value.
+TYPED_DEFAULTS = dict(THRESHOLD_DEFAULTS)
 ONE_READ_MODES = {"plain": [], "rank": ["--rank", "0"], "compact": ["--compact"]}
 
 
@@ -316,10 +314,6 @@ def test_a_local_files_evidence_lists_what_the_detectors_ran_with_when_one_is_no
     evidence = tensorquill.build_evidence(RECORDS, **APPLIED)
     assert list(evidence["thresholds"]) == list(THRESHOLD_NAMES) and evidence["thresholds"] == APPLIED
     assert thresholds_line(evidence) == HERE_LINE == thresholds_line(json.loads(json.dumps(evidence)))
-    named = tensorquill.build_evidence(RECORDS, top_k={"router.b": 3, "router.a": 2})
-    assert named["thresholds"]["top_k"] == {"router.b": 3, "router.a": 2}
-    assert thresholds_line(named) == (
-        PREFIX + 'the detectors ran here with top_k {"router.a": 2, "router.b": 3} (default: what the run recorded).')
     # The key is all that is added: nothing else moves.
     plain, loud = tensorquill.build_evidence(RECORDS), tensorquill.build_evidence(RECORDS, drift_tolerance=1e-3)
     assert loud.pop("thresholds") and loud == plain

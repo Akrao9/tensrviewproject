@@ -252,7 +252,7 @@ def test_item2_the_store_path_of_compare_through_the_combined_view(tmp_path):
 # --- Item 3: which thresholds a reader used ---------------------------------------------------------
 
 LISTED = {"overload_threshold": 0.5, "drift_tolerance": 0.001, "starve_window": 20, "starve_ratio": 0.5,
-          "top_k": None, "update_window": 30, "below_precision": "shown"}
+          "update_window": 30, "below_precision": "shown"}
 
 
 def _report_look(tmp_path: Path, thresholds: dict) -> tuple[Path, dict]:
@@ -267,17 +267,16 @@ def _report_look(tmp_path: Path, thresholds: dict) -> tuple[Path, dict]:
 
 
 def test_item3_a_report_reader_gives_one_value_for_each_threshold_and_says_which_it_assumed(tmp_path):
-    # A report whose starve_window is not a window the detectors take, and that lists no top_k
-    # (a server older than the key): the reader cannot know what was applied for either.
-    odd = {k: v for k, v in LISTED.items() if k != "top_k"} | {"starve_window": "20"}
+    # A report whose starve_window is not a window the detectors take: the reader cannot know what was applied.
+    odd = LISTED | {"starve_window": "20"}
     run, look = _report_look(tmp_path / "odd", odd)
     evidence = ev._report_evidence(run / "rank=0", look, None)
     # fail-before: the top said "20", `detection.thresholds` 50
     assert evidence["starve_window"] == evidence["detection"]["thresholds"]["starve_window"] == ev.STARVE_WINDOW
     assert evidence["overload_threshold"] == evidence["detection"]["thresholds"]["overload_threshold"] == 0.5
-    assert evidence["detection"]["thresholds_assumed"] == ["starve_window", "top_k"]
-    assert ev.thresholds_assumed(look["report"]) == ["starve_window", "top_k"]
-    # A report of this version's server lists all six, `top_k` null included: nothing is assumed.
+    assert evidence["detection"]["thresholds_assumed"] == ["starve_window"]
+    assert ev.thresholds_assumed(look["report"]) == ["starve_window"]
+    # A report of this version's server lists all six: nothing is assumed.
     run, look = _report_look(tmp_path / "whole", LISTED)
     whole = ev._report_evidence(run / "rank=0", look, None)
     assert "thresholds_assumed" not in whole["detection"] and whole["detection"]["thresholds"] == LISTED
@@ -294,7 +293,7 @@ def test_item3_the_all_ranks_view_says_which_thresholds_a_rank_s_report_did_not_
     assert "thresholds_assumed" not in entries[0]
     # fail-before: KeyError
     # `below_precision` too, which a report from before the option does not list (read as "incident").
-    assert entries[1]["thresholds_assumed"] == ["drift_tolerance", "starve_window", "starve_ratio", "top_k",
+    assert entries[1]["thresholds_assumed"] == ["drift_tolerance", "starve_window", "starve_ratio",
                                                 "update_window", "below_precision"]
 
 

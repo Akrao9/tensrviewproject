@@ -77,17 +77,9 @@ EFFECTS = [
     ({"starve_window": 20}, "everything", "starved_experts", (52, None), (20, None)),
     # No share is below 0 (until Dec 4, 2026 router a's expert 2 held -16 tokens from step 60, flagged at 106).
     ({"starve_ratio": 0.0}, "everything", "starved_experts", (52, None), None),
-    ({"top_k": 1}, "everything", "moe_imbalance", (60, list(range(9, 16))), (250, [1])),
-    ({"top_k": 2}, "everything", "moe_imbalance", (60, list(range(9, 16))), (250, [1])),
-    ({"top_k": 1}, "moe edges", "moe_imbalance", (3, [1, 2, 3, 4]), (3, [])),
-    ({"top_k": 2}, "moe edges", "moe_imbalance", (3, [1, 2, 3, 4]), (3, [])),
-    ({"top_k": 3}, "a share of 0.45 from step 0", "moe_imbalance", (0, [1]), None),
-    ({"top_k": 8}, "a share of 0.45 from step 0", "moe_imbalance", (0, [1]), None),
-    ({"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2},
-     "everything", "moe_imbalance", (60, list(range(9, 16))), (250, [1])),
-    ({"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2},
+    ({"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5},
      "everything", "starved_experts", (52, None), (20, None)),
-    ({"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2},
+    ({"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5},
      "edge apart", "replica_drift", (3, None), None),
 ]
 _evidence: dict = {}
@@ -122,9 +114,9 @@ def test_an_option_changes_the_incident_it_judges(effect):
 
 
 def test_the_options_combine():
-    combined = {"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2}
+    combined = {"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5}
     assert [(i["kind"], i["step"]) for i in _incidents("everything", **combined)] == [
-        ("moe_imbalance", 250), ("starved_experts", 20), ("grad_spike", 150), ("stalled_weights", 245),
+        ("moe_imbalance", 60), ("starved_experts", 20), ("grad_spike", 150), ("stalled_weights", 245),
         ("loss_scale_trouble", 271), ("activation_spike", 130), ("activation_drift", 185), ("dead_activations", 215),
         ("non_finite", 40), ("replica_drift", 175)]
     assert [(i["kind"], i["step"]) for i in _incidents("everything")] == [
@@ -136,7 +128,7 @@ def test_the_options_combine():
 def test_every_option_value_has_an_effect_held():
     values = {(k, v) for option, *_ in EFFECTS for k, v in option.items()}
     for key, given in (("overload_threshold", (0.0, 0.2, 0.5, 0.9)), ("drift_tolerance", (0.0, 1e-3, 0.5)),
-                       ("starve_window", (1, 10, 20)), ("starve_ratio", (0.0, 0.5, 0.9)), ("top_k", (1, 2, 3, 8))):
+                       ("starve_window", (1, 10, 20)), ("starve_ratio", (0.0, 0.5, 0.9))):
         assert {(key, v) for v in given} - values <= {("starve_ratio", 0.5), ("starve_ratio", 0.9)}, key
 
 

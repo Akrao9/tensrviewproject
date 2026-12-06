@@ -167,7 +167,7 @@ def imbalance(records):
     """The `moe_imbalance` incident, or None: today's flagged samples, with the state a router
     started in excused for up to START_GRACE samples."""
     sizes = ev._router_sizes(records)
-    samples = ev._moe_samples(records, sizes, ev._router_top_k(records, list(sizes), None), ev.OVERLOAD_THRESHOLD)
+    samples = ev._moe_samples(records, sizes, ev._router_top_k(records, list(sizes)), ev.OVERLOAD_THRESHOLD)
     by_router: dict[str, list[dict]] = {}
     for sample in samples:
         if not sample.get("missing") and sample.get("routed_tokens", 0) > 0:
@@ -199,7 +199,7 @@ def starting(records):
     """The routers still in the state they started in when the records end: flagged from step 0 on
     every sample so far, and fewer than START_GRACE of them. `kind_checks` names them."""
     sizes = ev._router_sizes(records)
-    samples = ev._moe_samples(records, sizes, ev._router_top_k(records, list(sizes), None), ev.OVERLOAD_THRESHOLD)
+    samples = ev._moe_samples(records, sizes, ev._router_top_k(records, list(sizes)), ev.OVERLOAD_THRESHOLD)
     by_router: dict[str, list[dict]] = {}
     for sample in samples:
         if not sample.get("missing") and sample.get("routed_tokens", 0) > 0:

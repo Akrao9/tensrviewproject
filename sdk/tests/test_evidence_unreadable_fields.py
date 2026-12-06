@@ -120,41 +120,26 @@ def _changing_run() -> list[dict]:
     return rows
 
 
-# What the Python detectors gave on Nov 30, 2026 for each option (the replaced test asserted only that both engines
-# gave the same): TOP_K_CHANGE's two samples (step, overloaded experts, overload rule), the overload rule of
-# `_changing_run`'s steps 0-29 and 30-79, and the top_k reported. The rule follows the experts per token: `share`
-# at top-1 and 2, `diversity_drop` above.
-TOP_K_VERDICTS = {
-    "recorded": (None, [(0, [1, 2], "share"), (1, [], "diversity_drop")], ("share", "diversity_drop"),
-                 {"router": 4}),
-    "one_for_all": (2, [(0, [1, 2], "share"), (1, [], "share")], ("share", "share"), {"router": 2}),
-    "per_router": ({"router": 3}, [(0, [], "diversity_drop"), (1, [], "diversity_drop")],
-                   ("diversity_drop", "diversity_drop"), {"router": 3}),
-}
+# What the Python detectors gave on Nov 30, 2026 (the replaced test asserted only that both engines gave the same):
+# TOP_K_CHANGE's two samples (step, overloaded experts, overload rule), the overload rule of `_changing_run`'s steps
+# 0-29 and 30-79, and the top_k reported. The rule follows the experts per token: `share` at top-1 and 2,
+# `diversity_drop` above.
+SHORT = [(0, [1, 2], "share"), (1, [], "diversity_drop")]
+BEFORE_30, FROM_30 = "share", "diversity_drop"
+REPORTED = {"router": 4}
 
 
-@pytest.mark.parametrize("case", sorted(TOP_K_VERDICTS))
-def test_bug13_each_option_gives_its_samples_when_the_top_k_changes(case):
-    top_k, short, (before_30, from_30), reported = TOP_K_VERDICTS[case]
-    built = evidence.build_evidence(TOP_K_CHANGE, top_k=top_k)
-    assert _overloaded(built) == short
+def test_bug13_the_samples_follow_the_top_k_when_it_changes():
+    built = evidence.build_evidence(TOP_K_CHANGE)
+    assert _overloaded(built) == SHORT
     assert [(s["step"], s["dead"]) for s in built["samples"]] == [(0, []), (1, [])]
-    assert _kinds(built) == [] and built["top_k"] == reported
+    assert _kinds(built) == [] and built["top_k"] == REPORTED
 
-    rows = _changing_run()
-    built = evidence.build_evidence(rows, top_k=top_k)
-    assert _overloaded(built) == [(step, [1, 2] if step >= 50 else [], before_30 if step < 30 else from_30)
+    built = evidence.build_evidence(_changing_run())
+    assert _overloaded(built) == [(step, [1, 2] if step >= 50 else [], BEFORE_30 if step < 30 else FROM_30)
                                   for step in range(80)]
-    # The experts with no tokens are the records' own, whatever the experts per token.
-    dead = [(s["step"], s["dead"]) for s in evidence.build_evidence(rows)["samples"]]
-    assert [(s["step"], s["dead"]) for s in built["samples"]] == dead
-    assert all(not experts for step, experts in dead if step < 50)
-    assert _kinds(built) == [("moe_imbalance", 50)] and built["top_k"] == reported
-
-
-def test_bug13_pin_an_override_stands_over_every_recorded_value():
-    built = evidence.build_evidence(TOP_K_CHANGE, top_k=1)
-    assert [rule for _, _, rule in _overloaded(built)] == ["share", "share"] and built["top_k"] == {"router": 1}
+    assert all(not s["dead"] for s in built["samples"] if s["step"] < 50)
+    assert _kinds(built) == [("moe_imbalance", 50)] and built["top_k"] == REPORTED
 
 
 def test_bug13_pin_a_router_is_judged_top_1_before_its_first_recorded_value():

@@ -399,8 +399,9 @@ def test_top_k_jump_flags_concentration_without_dead_experts():
     # The always-on expert 1 and the one-step jumps of expert 20 are never flagged.
     assert all(not {1, 20} & set(s["overloaded"]) for s in evidence["samples"])
 
-    # Without k the old share threshold (unreachable at 12.5%) misses it.
-    assert tensorquill.first_incident(tensorquill.build_evidence(_topk_records(), top_k=1)) is None
+    # Recorded as top-1, the share threshold (unreachable at 12.5%) misses it.
+    top_1 = [{**r, "moe_top_k": {"r": 1}} for r in _topk_records()]
+    assert tensorquill.first_incident(tensorquill.build_evidence(top_1)) is None
 
 
 def test_top_k_collapse_keeps_its_baseline_until_recovery():

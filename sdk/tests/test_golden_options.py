@@ -3,9 +3,9 @@
 The golden files of `test_golden.py` hold the detectors at the defaults. Until Nov 30, 2026 each option value was
 held only as "the Rust detectors give Python's result" (the deleted
 `test_an_option_reaches_the_rust_rules_and_gives_pythons_result`), with "some record set moves" as its one Python claim, so a rule that read an option wrongly in
-both engines alike, or in Python alone once Rust was gone, passed. Here the same 18 option values (four each of
-`overload_threshold` and `top_k`, three each of `drift_tolerance`, `starve_window` and `starve_ratio`, and one
-set of all five) are frozen on the same record sets: every set of `CASES` with MoE counts or a replica spread,
+both engines alike, or in Python alone once Rust was gone, passed. Here 13 of the same option values (four of
+`overload_threshold`, three each of `drift_tolerance`, `starve_window` and `starve_ratio`) are frozen on the same
+record sets (the four `top_k` values and the set of all five went with `top_k` on Dec 6, 2026): every set of `CASES` with MoE counts or a replica spread,
 and Gate 1's seeded fixture. Gate 1's held-out cases (unseen-1 to unseen-6), which the deleted test also read,
 are left out: nothing built from them is frozen here. Since Dec 1, 2026 one more value, `below_precision="incident"`
 (every stall an incident, a 16-bit weight's too), is frozen on the sets with a weight check, written by this tree; on
@@ -45,8 +45,6 @@ OPTIONS: list[dict] = (
     + [{"drift_tolerance": v} for v in (0.0, 1e-3, 0.5)]
     + [{"starve_window": v} for v in (1, 10, 20)]
     + [{"starve_ratio": v} for v in (0.0, 0.5, 0.9)]
-    + [{"top_k": v} for v in (1, 2, 3, 8)]
-    + [{"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2}]
     # Every stall an incident, a 16-bit weight's too (Dec 1, 2026), on the sets with a weight check: written by this
     # tree, and held equal, set by set, to the golden files those sets had before the option (`test_stalled_precision`).
     + [{"below_precision": "incident"}]
@@ -166,8 +164,8 @@ def test_the_detectors_under_an_option_still_give_the_frozen_file(option):
 
 @pytest.mark.parametrize("option", OPTIONS, ids=option_id)
 def test_each_option_value_moves_an_incident_or_a_sample_on_some_set(option):
-    """Without this a file could freeze an option that the detectors ignore. On these sets four values (overload
-    0.0 and 0.2, top_k 3 and 8) move no incident, only which experts a step's sample flags."""
+    """Without this a file could freeze an option that the detectors ignore. On these sets two values (overload
+    0.0 and 0.2) move no incident, only which experts a step's sample flags."""
     def judged(evidence: dict) -> tuple:
         return evidence["incidents"], evidence["samples"]
 

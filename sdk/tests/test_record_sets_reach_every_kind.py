@@ -8,8 +8,6 @@ The record sets are `CASES` (`_cases.py`, the sets the golden files are made fro
 - the sets with MoE counts or a replica spread hold the data the threshold options judge;
 - every kind of a rank's report says what was checked, with the records it needed (`BY_HAND` of
   `test_kind_checks.py`), and every value a kind can take is reached;
-- a `top_k` given for one router stands against the value recorded on every row, and a router no row names is
-  dropped;
 - thresholds asked for and thresholds applied are compared to one part in 1e12.
 
 Until Nov 30, 2026 these sat in a file that also compared the Python detectors with the Rust ones; the
@@ -78,53 +76,9 @@ OPTION_SETS = option_sets()
 def test_the_option_sets_hold_the_data_the_options_judge():
     assert len(OPTION_SETS) >= 8, sorted(OPTION_SETS)
     recorded = {k for records in OPTION_SETS.values() for r in records for k in (r.get("moe_top_k") or {}).values()}
-    # Top-1 routers for the share rule, top-k of three or more for the baseline rule, and a
-    # recorded value on every row for an override to stand against.
+    # Top-1 routers for the share rule and top-k of three or more for the baseline rule.
     assert 1 in recorded and any(k >= 3 for k in recorded), recorded
     assert any(r.get("replica_spread") for records in OPTION_SETS.values() for r in records)
-
-
-# One router of a record set, and a value for it other than the one recorded on every row, chosen
-# (before Nov 30, 2026) because the override moves an incident there.
-ONE_ROUTER = {
-    "everything": ("a", 2),
-    "moe edges": ("early", 1),
-    "fixture unseen-3": ("layers.11.router", 2),
-    "fixture unseen-4": ("layers.08.router", 3),
-    "fixture unseen-6": ("layers.03.router", 8),
-}
-# For the two hand-written sets, the moe_imbalance incident (step, overloaded) without and with the override, as
-# build_evidence gave them on Nov 30, 2026.
-ONE_ROUTER_IMBALANCE = {
-    "everything": ((60, list(range(9, 16))), (250, [1])),
-    "moe edges": ((3, [1, 2, 3, 4]), (3, [])),
-}
-
-
-@pytest.mark.parametrize("name", ONE_ROUTER)
-def test_a_top_k_for_one_router_stands_against_the_value_recorded_on_every_row(name):
-    if name not in OPTION_SETS:
-        pytest.skip("experiments/moe-bakeoff is not in this checkout")
-    records = OPTION_SETS[name]
-    target, override = ONE_ROUTER[name]
-    recorded = {
-        router: {r["moe_top_k"][router] for r in records if router in (r.get("moe_top_k") or {})}
-        for router in {router for r in records for router in (r.get("moe") or {})}
-    }
-    assert recorded[target] and override not in recorded[target], "the override must differ from what the rows carry"
-    usual = tensorquill.build_evidence(records)
-    evidence = tensorquill.build_evidence(records, top_k={target: override, "not-a-router": 5})
-    assert evidence["incidents"] != usual["incidents"], "this override changes no incident"
-    assert evidence["top_k"][target] == override and "not-a-router" not in evidence["top_k"]
-    # Every other router keeps what its rows recorded.
-    others = [router for router in recorded if router != target]
-    assert others and all(evidence["top_k"][router] == max(recorded[router], default=1) for router in others)
-    if name in ONE_ROUTER_IMBALANCE:
-        def imbalance(found):
-            return [(i["step"], i["overloaded"]) for i in found["incidents"] if i["kind"] == "moe_imbalance"]
-
-        before, after = ONE_ROUTER_IMBALANCE[name]
-        assert imbalance(usual) == [before] and imbalance(evidence) == [after]
 
 
 def test_thresholds_are_compared_to_one_part_in_1e12_in_case_json_text_moves_a_last_place():

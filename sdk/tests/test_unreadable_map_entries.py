@@ -162,7 +162,7 @@ def test_capture_word_that_a_router_is_unreadable_is_kept():
 @pytest.mark.parametrize("bad", ["two", 2.0, True, None, 2**40], ids=_short)
 def test_an_unreadable_top_k_is_absent_and_the_recorded_one_stands(bad):
     records = [rec(s, moe={"good": COLLAPSED}, moe_top_k={"good": 1} if s == 0 else {"good": bad}) for s in range(15)]
-    assert evidence._router_top_k(records, ["good"], None) == {"good": 1}
+    assert evidence._router_top_k(records, ["good"]) == {"good": 1}
     assert kinds(evidence.build_evidence(records)) == [("moe_imbalance", 0, "good", 1)]
 
 
