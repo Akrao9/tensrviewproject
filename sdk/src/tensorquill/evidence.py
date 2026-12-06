@@ -3361,20 +3361,15 @@ class _LossScale:
         return first, {"recorded_steps": self.total, "skipped_steps": self.skipped, "streak": self.streak,
                        **partial_count}
 
-def detect_repeated_steps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Return step numbers recorded more than once, as after a resume without `start_step`.
-
-    Pass every attempt (`load_records(..., all_attempts=True)`). A later attempt that
-    starts after the run's first step resumed from a checkpoint, and the steps it writes
-    again are expected. One that starts at the run's first step again restarted the
-    numbering, and the steps it shares with earlier attempts are reported. So is a step
-    written twice within one attempt.
-    """
-    return _RepeatedSteps().feed(records).result()
-
-
 class _RepeatedSteps:
-    """`detect_repeated_steps`'s state, fed every attempt's records in the order they were written.
+    """`repeated_steps`: step numbers recorded more than once, as after a resume without `start_step`.
+
+    Every attempt is read. A later attempt that starts after the run's first step resumed from a
+    checkpoint, and the steps it writes again are expected. One that starts at the run's first step
+    again restarted the numbering, and the steps it shares with earlier attempts are reported. So is
+    a step written twice within one attempt.
+
+    The state, fed every attempt's records in the order they were written.
 
     Kept per step: how often each (rank, attempt, step) was written, and each attempt's steps. The
     steps a restarted numbering repeats are kept up to date as rows come; when an attempt appears or

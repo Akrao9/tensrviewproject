@@ -620,14 +620,14 @@ def test_repeated_steps_after_resume_and_start_step(toy_moe):
     # one sink are refused (lane U7, Nov 19, 2026), as the Rust detectors refuse them.
     run(sink, run_id="resumed")
     run(sink, run_id="resumed")  # resumed without start_step
-    hit = tensorquill.detect_repeated_steps(sink.records)
+    hit = _repeated(sink.records)
     assert hit["steps"] == [0, 1, 2]
     assert "pass start_step=" in tensorquill.incident_summary(tensorquill.build_evidence(sink.records))
 
     sink = tensorquill.MemorySink()
-    run(sink)
-    run(sink, start_step=3)
-    assert tensorquill.detect_repeated_steps(sink.records) is None
+    run(sink, run_id="resumed")
+    run(sink, run_id="resumed", start_step=3)
+    assert _repeated(sink.records) is None
 
 
 def _act_records(steps=120, spike=None, drift_from=None, dead_from=None):
@@ -835,8 +835,7 @@ def test_a_resumed_attempt_replaces_the_steps_it_rolled_back():
     assert len(tensorquill.load_records(records, all_attempts=True)) == 180
     assert tensorquill.load_records(records, rank=1) == _steps(1, range(10), rank=1)
     # A resume from a checkpoint is not an incident.
-    assert tensorquill.detect_repeated_steps(records) is None
-    assert not [i for i in tensorquill.build_evidence(records, rank=0)["incidents"] if i["kind"] == "repeated_steps"]
+    assert _repeated(records, rank=0) is None and _repeated(records, rank=1) is None
     # A third attempt from step 50 rolls back both earlier ones.
     kept = tensorquill.load_records(records + _steps(3, range(50, 60)), rank=0)
     assert [(r["attempt"], r["step"]) for r in kept] == [(1, s) for s in range(50)] + [(3, s) for s in range(50, 60)]
@@ -844,15 +843,21 @@ def test_a_resumed_attempt_replaces_the_steps_it_rolled_back():
 
 def test_an_attempt_that_restarts_the_numbering_is_still_reported():
     records = _steps(1, range(30)) + _steps(2, range(5))  # resumed without start_step
-    hit = tensorquill.detect_repeated_steps(records)
+    hit = _repeated(records)
     assert hit["steps"] == [0, 1, 2, 3, 4]
     evidence = tensorquill.build_evidence(records)
     assert "pass start_step=" in tensorquill.incident_summary(evidence)
     # Records written before attempts existed all count as one attempt, as before.
     old = [{"run_id": "r", "step": s} for s in (0, 1, 1, 2)]
     assert tensorquill.load_records(old) == old
-    assert tensorquill.detect_repeated_steps(old)["steps"] == [1]
-    assert tensorquill.detect_repeated_steps([{"run_id": "r", "step": 4}, {"run_id": "r", "rank": 0, "step": 4}])["steps"] == [4]
+    assert _repeated(old)["steps"] == [1]
+    assert _repeated([{"run_id": "r", "step": 4}, {"run_id": "r", "rank": 0, "step": 4}])["steps"] == [4]
+
+
+def _repeated(records, **options):
+    """The `repeated_steps` incident `build_evidence` gives for `records`, or None."""
+    return next((i for i in tensorquill.build_evidence(records, **options)["incidents"] if i["kind"] == "repeated_steps"),
+                None)
 
 
 def _write_parts(root, records, rows_per_part=40):
