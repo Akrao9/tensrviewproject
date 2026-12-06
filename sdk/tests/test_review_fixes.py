@@ -84,13 +84,14 @@ def test_checkpointed_hooks_under_compile_record_what_eager_records(backend, use
                 assert got["layers"][name] == pytest.approx(stats, rel=1e-5, abs=1e-7)
 
 
-def _step_before_backward_records(backend, use_reentrant):
+def _step_before_backward_records(backend, use_reentrant, probe=False):
     torch.manual_seed(0)
     model = _Routed(use_reentrant)
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     sink = tensorquill.MemorySink()
     session = tensorquill.init(
-        model, sink=sink, capture="full", layers=["router"], routers={"router": tensorquill.Router(4, top_k=2)}
+        model, sink=sink, capture="full", layers=["router"], routers={"router": tensorquill.Router(4, top_k=2)},
+        **({"probe": torch.randn(4, 8), "probe_every": 1} if probe else {}),
     )
     runner = model if backend is None else torch.compile(model, backend=backend)
     for _ in range(2):
@@ -113,6 +114,17 @@ def test_a_step_between_a_checkpointed_forward_and_its_backward_under_compile(ba
         assert (got["layers"] is None) == (want["layers"] is None)
         for name, stats in (want["layers"] or {}).items():
             assert got["layers"][name] == pytest.approx(stats, rel=1e-5, abs=1e-7)
+
+
+@pytest.mark.parametrize("use_reentrant", [True, False])
+def test_a_step_between_a_checkpointed_forward_and_its_backward_with_the_probe_under_compile(use_reentrant):
+    # AUDIT A-15: with the probe on and backend="eager", the probe run at the step's end zeroed the hooked buffers
+    # again after the step had put their versions back, so the user's loss.backward() raised "modified by an
+    # inplace operation". Compared with aot_eager, which did not raise: with the probe, both differ from the uncompiled
+    # run at the steps after the first, before and after this change (not part of A-15).
+    compiled = _step_before_backward_records("eager", use_reentrant, probe=True)
+    traced = _step_before_backward_records("aot_eager", use_reentrant, probe=True)
+    assert [r["moe"] for r in compiled] == [r["moe"] for r in traced]
 
 
 def _two_part():

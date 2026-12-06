@@ -5978,6 +5978,8 @@ class Session:
         # Runs after this step's statistics are in the ring; the capture hooks fire during
         # the probe's forward pass too, so their buffers are cleared again afterwards.
         devices = sorted({p.device for p in self._params}, key=str) or [self.device]
+        hooked = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
+        versions = [b._version for b in hooked]  # put back after the zeroing below, as `_commit` does (AUDIT A-15)
         try:
             given = input_signature(self._probe_input) if self._compare else None  # read on the host before the probe
             result = run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices)
@@ -6003,9 +6005,9 @@ class Session:
                 failed["replica_probe"] = {"group": list(self._obs_group or []), "error": failed["error"]}
             return failed
         finally:
-            buffers = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
-            if buffers:
-                torch._foreach_zero_(buffers)
+            if hooked:
+                torch._foreach_zero_(hooked)
+                _restore_versions(hooked, versions)
 
     def flush(self) -> None:
         """Move the ring to the CPU and queue it for the sink, with the scalar-only records logged
