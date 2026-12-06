@@ -349,6 +349,14 @@ def test_the_agent_instructions_say_what_entry_is_for_a_checkpoint_folder():
     assert "(a checkpoint folder, an ambiguous source" not in bullet
 
 
+def test_the_agent_instructions_say_the_judge_compares_duplicate_batches():
+    """Since Nov 30, 2026 the judge (judge.py) compares the ranks' batch hashes and reports `ranks_compared`; the server
+    only stores what it reports (audit_gemini.md F-28, AUDIT.md 5b)."""
+    bullet = line_with(INSTRUCTIONS, "- The invariant `duplicate_batches`")
+    assert "`duplicate_batches` is compared by the judge" in bullet
+    assert "compared by the server" not in bullet and "the server did not compare" not in bullet
+
+
 def test_the_guide_gives_reruns_opt_out_where_it_introduces_the_extra():
     extra = line_with(GUIDE, "- `rerun`:")
     assert "`rerun analytics disable`" in extra
