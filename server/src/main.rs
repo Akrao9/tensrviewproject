@@ -476,7 +476,7 @@ fn flag(name: &str, seconds: f64) -> Result<Duration, String> {
 ///
 /// With `--exit-with-parent` the parent this process had when the signals were asked for is noted (or, with
 /// `--exit-with-parent=PID`, the parent it is to have), and a change (the parent ended and this process was given to
-/// another, init or a subreaper) is a stop as well. The parent is read by `getppid` at once and again every 250 ms;
+/// another, init or a subreaper) is a stop as well. The parent is read by `getppid` (`std::os::unix::process::parent_id`) at once and again every 250 ms;
 /// no process is looked for by its number, which another process can be given. Without a PID, a parent that ended
 /// before this process asked (a few milliseconds after its start) is not seen; with one, it is.
 struct StopSignals {
@@ -485,7 +485,7 @@ struct StopSignals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
-    parent: Option<libc::pid_t>,
+    parent: Option<u32>,
 }
 
 impl StopSignals {
@@ -497,9 +497,8 @@ impl StopSignals {
                 terminate: signal(SignalKind::terminate())?,
                 interrupt: signal(SignalKind::interrupt())?,
                 parent: exit_with_parent.map(|given| match libc::pid_t::try_from(given) {
-                    Ok(pid) if pid > 0 => pid,
-                    // SAFETY: `getppid` takes no argument, cannot fail and touches no memory of this process.
-                    _ => unsafe { libc::getppid() },
+                    Ok(pid) if pid > 0 => given,
+                    _ => std::os::unix::process::parent_id(),
                 }),
             })
         }
@@ -532,13 +531,12 @@ impl StopSignals {
 /// Returns once this process's parent is no longer `parent` (`--exit-with-parent`), looked at at once and then every
 /// 250 ms; never with no parent to watch. Says so on standard error the first time.
 #[cfg(unix)]
-async fn parent_gone(parent: Option<libc::pid_t>) {
+async fn parent_gone(parent: Option<u32>) {
     let Some(parent) = parent else {
         return std::future::pending().await;
     };
     loop {
-        // SAFETY: `getppid` takes no argument, cannot fail and touches no memory of this process.
-        if unsafe { libc::getppid() } != parent {
+        if std::os::unix::process::parent_id() != parent {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 say_err!("tensorquill-server: the process that started it has ended (--exit-with-parent): stopping");
