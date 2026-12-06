@@ -575,7 +575,7 @@ class ProofSink:
             document = json.loads(text)
         except ValueError:
             return None
-        offset = document.get("offset") if isinstance(document, dict) else document
+        offset = document.get("offset") if isinstance(document, dict) else None
         return offset if isinstance(offset, int) and not isinstance(offset, bool) else None
 
     def _note_offset(self) -> None:
