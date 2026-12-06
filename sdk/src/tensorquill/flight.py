@@ -12,6 +12,7 @@ sender keeps no backlog in memory and re-reads the file from the saved offset.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -2565,72 +2566,79 @@ class FlightSender:
             return False  # the server refused the run ID for good, said once when it did; the local file has it all
         left = self.unacked_bytes()
         if left is None:
-            print(
-                f"tensorquill: {self.path} cannot be read, so whether {self.endpoint} has all of it is not "
-                f"known ({self.last_error or 'the file is missing'}).",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {self.path} cannot be read, so whether {self.endpoint} has all of it is not "
+                    f"known ({self.last_error or 'the file is missing'}).",
+                    file=sys.stderr,
+                )
             return False
         if left:
             reason = f" ({self.last_error})" if self.last_error is not None else ""
             through = self._through_proxy() if self.last_error is not None else ""
-            print(
-                f"tensorquill: {left} bytes of {self.path} were not confirmed by "
-                f"{self.endpoint}{reason}. The local file is complete; streaming resumes from "
-                f"{self.offset_path.name} the next time this run ID streams.{through}",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {left} bytes of {self.path} were not confirmed by "
+                    f"{self.endpoint}{reason}. The local file is complete; streaming resumes from "
+                    f"{self.offset_path.name} the next time this run ID streams.{through}",
+                    file=sys.stderr,
+                )
         left_out = self._left_out_acked
         if left_out:
             lines = "1 line" if left_out == 1 else f"{left_out} lines"
-            print(
-                f"tensorquill: {lines} of run {self.run_id} in {self.path} {'was' if left_out == 1 else 'were'} "
-                f"not sent to {self.endpoint}, which does not have {'it' if left_out == 1 else 'them'}: "
-                f"{'its' if left_out == 1 else 'their'} identity fields cannot be sent (said when the sender skipped "
-                f"{'it' if left_out == 1 else 'the first'}). The local file keeps "
-                f"{'it' if left_out == 1 else 'them'} as written; sender.left_out_lines counts them.",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {lines} of run {self.run_id} in {self.path} {'was' if left_out == 1 else 'were'} "
+                    f"not sent to {self.endpoint}, which does not have {'it' if left_out == 1 else 'them'}: "
+                    f"{'its' if left_out == 1 else 'their'} identity fields cannot be sent (said when the sender skipped "
+                    f"{'it' if left_out == 1 else 'the first'}). The local file keeps "
+                    f"{'it' if left_out == 1 else 'them'} as written; sender.left_out_lines counts them.",
+                    file=sys.stderr,
+                )
         # A batch refused for good is not stored: the server does not hold the whole file, so this is no success
         # even though the saved offset moved past those bytes. Said once when the refusal came (`_refusal`).
         refused = self._refused_acked
         if refused and not self.refused_batches:
             # Refused by an earlier sender of this file, which said so then: said here too, since nothing else would.
-            print(
-                f"tensorquill: {refused} batch(es) of {self.path} {'was' if refused == 1 else 'were'} refused for good by "
-                f"{self.endpoint} when an earlier send of this file reached it, and the server does not hold those "
-                "steps; the local file has them. sender.refused_in_file counts them.",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {refused} batch(es) of {self.path} {'was' if refused == 1 else 'were'} refused for good by "
+                    f"{self.endpoint} when an earlier send of this file reached it, and the server does not hold those "
+                    "steps; the local file has them. sender.refused_in_file counts them.",
+                    file=sys.stderr,
+                )
         # Records the store does not hold as this file has them, or cannot show it does (the upload proof's verdicts):
         # said once per kind when this sender met them (`_count`); counted by an earlier sender, said here.
         unproven = {kind: n for kind, n in self._verdicts_acked.items() if n}
         if unproven and not self._said_verdicts:
             counts = ", ".join(f"{n} {kind}" for kind, n in unproven.items())
-            print(
-                f"tensorquill: when an earlier send of {self.path} reached {self.endpoint}, it answered {counts} for "
-                "records of the file: the store does not hold them as this file has them, or cannot show it does. The "
-                "local file has them; sender.verdicts_in_file counts them.",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: when an earlier send of {self.path} reached {self.endpoint}, it answered {counts} for "
+                    "records of the file: the store does not hold them as this file has them, or cannot show it does. The "
+                    "local file has them; sender.verdicts_in_file counts them.",
+                    file=sys.stderr,
+                )
         # Every row of the batches the server acknowledged accounted for by its counts (compared here, after the last
         # answer: counts for replays of rows in the server's buffer come with a later one).
         unaccounted = self._rows_acked - self._accounted
         if unaccounted > 0:
             records = "1 record" if unaccounted == 1 else f"{unaccounted} records"
-            print(
-                f"tensorquill: {self.endpoint} acknowledged {records} without saying what it did with them (of "
-                f"{self._rows_acked} acknowledged records of {self.path}; its answers carried no verdicts, or counts "
-                "that cannot be read), so the file is not known to be whole there. The local file has them.",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {self.endpoint} acknowledged {records} without saying what it did with them (of "
+                    f"{self._rows_acked} acknowledged records of {self.path}; its answers carried no verdicts, or counts "
+                    "that cannot be read), so the file is not known to be whole there. The local file has them.",
+                    file=sys.stderr,
+                )
         elif unaccounted < 0:
-            print(
-                f"tensorquill: {self.endpoint}'s verdicts count {self._accounted} records where {self._rows_acked} "
-                f"were acknowledged of {self.path}, so the file is not known to be whole there. The local file has "
-                "them.",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {self.endpoint}'s verdicts count {self._accounted} records where {self._rows_acked} "
+                    f"were acknowledged of {self.path}, so the file is not known to be whole there. The local file has "
+                    "them.",
+                    file=sys.stderr,
+                )
         return left == 0 and left_out == 0 and refused == 0 and not unproven and unaccounted == 0
 
     # Everything below runs on the sender thread.
@@ -2729,7 +2737,8 @@ class FlightSender:
                     message = (f"tensorquill: streaming to {self.endpoint} is failing ({self.last_error}). Training "
                                f"continues and {self.path} stays complete; the sender keeps retrying.")
                     message += self._through_proxy()
-                print(message, file=sys.stderr)
+                with contextlib.suppress(Exception):  # a closed stderr is not the stream's failure
+                    print(message, file=sys.stderr)
             if self._closing.is_set():
                 if time.monotonic() >= self._deadline or isinstance(self.last_error, LocalFileUnreadable):
                     return  # close() says the file cannot be read; waiting would not change that

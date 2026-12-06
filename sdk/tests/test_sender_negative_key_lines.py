@@ -112,3 +112,33 @@ def test_saying_never_raises_with_stderr_closed(tmp_path, monkeypatch):
     sender = FlightSender.__new__(FlightSender)
     sender.path, sender.endpoint, sender._said_skipped = tmp_path / "f.jsonl", "grpc://x", False
     sender._say_skipped(0, [b"{}"], [0], [(0, "step", flight.MalformedRecordError.ABSENT)], [None])
+
+
+def test_an_outage_with_stderr_closed_leaves_the_sender_retrying_and_close_returns(tmp_path, monkeypatch):
+    """A-11 (audit of Dec 6, 2026): the line that says streaming is failing was printed outside the guard its sibling
+    lines have, so with a standard error that raises, the sender's thread ended at the first outage and nothing
+    streamed again once the server was back; `close()` raised the same from its own lines."""
+    import socket
+    import sys
+    import time
+
+    class Closed:
+        def write(self, *_):
+            raise ValueError("I/O operation on closed file")
+
+        def flush(self):
+            raise ValueError("closed")
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        port = taken.getsockname()[1]  # closed again on leaving: nothing listens there
+    path = tmp_path / "rank0.jsonl"
+    path.write_text(line(0, "closed-stderr"))
+    monkeypatch.setattr(sys, "stderr", Closed())
+    sender = FlightSender(path, f"grpc://127.0.0.1:{port}", "closed-stderr", 0, backoff_base=0.05, backoff_cap=0.1)
+    deadline = time.monotonic() + 10.0
+    while sender.last_error is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.5)  # several retries
+    assert sender.last_error is not None and sender._thread.is_alive()
+    assert sender.close(1.0) is False  # the bytes not confirmed, said to a stderr that cannot take it
