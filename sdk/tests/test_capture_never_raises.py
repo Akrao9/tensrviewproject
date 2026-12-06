@@ -865,3 +865,28 @@ def test_an_error_inside_an_optimizer_hook_stops_capture_and_the_step_runs(hook,
     told = [str(w.message) for w in said if "TensorQuill" in str(w.message)] if not errors else [
         r.getMessage() for r in caplog.records]
     assert len(told) == 1 and "callee failed" in told[0]
+
+
+
+@pytest.mark.parametrize("errors", [False, True], ids=["plain", "warnings-as-errors"])
+def test_record_grads_by_hand_does_not_raise_when_the_read_fails(errors, monkeypatch, caplog):
+    """Gemini F-05: `record_grads()` says nothing in it raises into training, and nothing guarded its read outside
+    the norm (`_read_grads`). The optimizer hooks' calls are under the hooks' own guard (AUDIT A-14); a call by hand
+    now stops capture with one warning, as they do. The failure is injected: the strided `index_copy_` the finding
+    names worked here on the CPU and on MPS with PyTorch 2.6 and 2.15."""
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("read failed")
+
+    monkeypatch.setattr(capture.Session, "_read_grads", boom)
+    model = nn.Linear(4, 4)
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), auto_step=False)
+    model(torch.ones(2, 4)).sum().backward()
+    with warnings.catch_warnings(record=not errors) as said, caplog.at_level(logging.WARNING, logger="tensorquill"):
+        warnings.simplefilter("error" if errors else "always")
+        session.record_grads()
+    assert session._stopped and "read failed" in str(session.writer_error)
+    told = [str(w.message) for w in said if "TensorQuill" in str(w.message)] if not errors else [
+        r.getMessage() for r in caplog.records]
+    assert len(told) == 1 and "read failed" in told[0]
+    session.close()

@@ -3597,7 +3597,13 @@ class Session:
             self._take_unfrozen()  # called by hand (`auto_step=False`), or by a scaler's update
         if self._grads_recorded:
             self._grad.zero_()
-        self._read_grads(None, self._grad)
+        try:
+            self._read_grads(None, self._grad)
+        except Exception as error:  # noqa: BLE001  never into training (Gemini F-05), as the hooks (AUDIT A-14)
+            if _from_signal_handler(error):
+                raise
+            self._stop(error, f"reading the gradients raised {_short(error)}")
+            return
         self._grads_recorded = self._read_all = True
         # A read made here, before clipping say, is the step's: a later optimizer's own read only fills what it
         # did not find (`_read_own_grads`).
