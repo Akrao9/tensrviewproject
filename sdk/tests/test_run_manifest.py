@@ -464,6 +464,38 @@ def test_a_manifest_too_large_for_a_stream_goes_without_its_config_or_not_at_all
         assert mf.MANIFEST_SEND_BYTES < int(found.group(1)) * int(found.group(2))
 
 
+def test_a_lone_surrogate_in_a_label_or_the_config_becomes_a_dash_in_the_manifest():
+    """AUDIT.md B-7: `os.environ` gives a lone surrogate for each byte of a variable that is not UTF-8 (a
+    TENSORQUILL_RUN_NAME of x\\xff), which UTF-8 cannot encode, so measuring the copy a stream carries raised
+    UnicodeEncodeError out of `init` with an endpoint set. It becomes `-`, as in a run ID (`conform_run_id`)."""
+    odd = "x" + chr(0xDCFF)
+    built = mf.build_manifest(run_id="r", run_id_source="explicit", project=odd, name=odd, group=odd, tags=[odd],
+                              config={odd: [odd]})
+    assert (built["project"], built["name"], built["group"], built["tags"], built["config"]) == (
+        "x-", "x-", "x-", ["x-"], {"x-": ["x-"]})
+    assert mf.manifest_to_send(built) == (built, None)
+    plain = mf.build_manifest(run_id="r", run_id_source="explicit", project="p", name="n", config={"lr": 0.1})
+    assert (plain["name"], plain["config"]) == ("n", {"lr": 0.1})
+    # A manifest that JSON cannot write (an integer past Python's digit limit) is kept as given: init does not raise.
+    assert mf.build_manifest(run_id="r", run_id_source="explicit", project="p", name="n",
+                             config={"n": 10 ** 5000})["config"]["n"] == 10 ** 5000
+
+
+def test_a_run_named_with_a_lone_surrogate_streams_and_the_store_keeps_the_name_as_written_locally(toy_moe, tmp_path, monkeypatch):
+    """AUDIT.md B-7 with a real server: `init` does not raise, every record arrives, and the store's manifest is
+    the local one (the server refuses a batch whose metadata holds a lone surrogate)."""
+    store = tmp_path / "store"
+    server = real_server(store)
+    try:
+        streamed(toy_moe, tmp_path, monkeypatch, server.endpoint, "odd", project="granite", name="x" + chr(0xDCFF))
+    finally:
+        assert server.terminate() == 0
+    folder = store / "runs" / "odd"
+    assert len(ev.load_records(folder)) == 10, "every record arrived"
+    local = json.loads((tmp_path / "local" / "odd.run.json").read_text())
+    assert json.loads((folder / "run.json").read_text()) == local and local["name"] == "x-"
+
+
 def test_a_run_with_a_five_megabyte_config_still_streams_and_its_store_keeps_the_project_and_the_name(toy_moe, tmp_path, monkeypatch):
     store = tmp_path / "store"
     server = real_server(store)

@@ -757,7 +757,16 @@ def build_manifest(
     }
     if pinned_flush is not None:
         document[PINNED_FLUSH_KEY] = bool(pinned_flush)
-    return document
+    # A lone surrogate, which `os.environ` gives for each byte of a variable that is not UTF-8 (TENSORQUILL_RUN_NAME,
+    # TENSORQUILL_PROJECT), becomes `-` wherever it is in the manifest, as in a run ID (`conform_run_id`): UTF-8
+    # cannot encode one, so measuring the copy a stream carries raised out of `init` (AUDIT.md B-7), and the server
+    # refuses a batch whose metadata holds one.
+    try:
+        text = json.dumps(document, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001  nothing here may stop a run (a config integer past Python's digit limit)
+        return document
+    kept = re.sub("[\ud800-\udfff]", "-", text)
+    return document if kept == text else json.loads(kept)
 
 
 def pinned_flush_of(manifest: Mapping[str, Any] | None) -> bool | None:
