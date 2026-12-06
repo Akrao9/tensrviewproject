@@ -6,6 +6,7 @@
 mod lane_aa3_support;
 
 mod busy_beside_wide_pages;
+mod byte_oracle;
 mod catalog;
 mod catalog_and_store;
 mod catalog_type_list;

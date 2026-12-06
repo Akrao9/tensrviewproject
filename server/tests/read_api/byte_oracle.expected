@@ -1,0 +1,405 @@
+=== store GET /v1/status
+200
+{"version":"0.0.1","protocol":8,"read_api":1,"store_id":"0123abcd","catalog":{"state":"off","stale":0,"built_at_ms":null},"judge_intake":false}
+=== store GET /v1/runs
+200
+{"runs":[{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"ranks":2,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1}},{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"ranks":1,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{}}]}
+=== store GET /v1/runs?limit=1
+200
+{"runs":[{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"ranks":2,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1}}],"next_page_token":"7b2276223a312c2271223a224e6f6e657c4e6f6e65222c2277223a323030302c2272223a226f7261636c65227d"}
+=== store GET /v1/runs?limit=1&page_token=7b2276223a312c2271223a224e6f6e657c4e6f6e65222c2277223a323030302c2272223a226f7261636c65227d
+200
+{"runs":[{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"ranks":1,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{}}]}
+=== store GET /v1/runs?project=p
+200
+{"runs":[{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"ranks":2,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1}}]}
+=== store GET /v1/runs?state=done
+200
+{"runs":[{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"ranks":1,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{}}]}
+=== store GET /v1/runs/oracle
+200
+{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1},"run_id_source":"given","world_size":2,"manifest":{"run_id":"oracle","project":"p","name":"second \"twice\"","run_id_source":"given","world_size":2,"zz":{},"aa":[],"big":9007199254740993,"u":18446744073709551615,"neg":-9223372036854775808,"f":1e21,"g":5e-5,"h":0.1,"e":100.0,"z":-0.0,"esc":"/ é 😀 \u0008\u000c\u0001  ","nested":{"b":1,"a":[1.5,null,true]}},"ranks":[{"rank":0,"state":"active","severity":null,"attempt":2,"last_step":13,"end_state":null,"host":"néode-1","report":{"attempt":2,"last_step":13,"steps":14,"rebuilds":1,"incidents":3}},{"rank":1,"state":"silent","severity":"warning","attempt":1,"last_step":3,"end_state":"{\"code\":\"x\\ty\"}","host":null,"report":{"attempt":1,"last_step":3,"steps":4,"rebuilds":0,"incidents":0}}]}
+=== store GET /v1/runs/oracle-b
+200
+{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{},"run_id_source":null,"world_size":1,"manifest":{"run_id":"oracle-b","project":"q","name":"é b"},"ranks":[{"rank":0,"state":"done","severity":null,"attempt":1,"last_step":2,"end_state":null,"host":null,"report":null}]}
+=== store GET /v1/runs/oracle/ranks
+200
+{"run_id":"oracle","ranks":[{"rank":0,"state":"active","severity":null,"attempt":2,"last_step":13,"end_state":null,"host":"néode-1","report":{"attempt":2,"last_step":13,"steps":14,"rebuilds":1,"incidents":3}},{"rank":1,"state":"silent","severity":"warning","attempt":1,"last_step":3,"end_state":"{\"code\":\"x\\ty\"}","host":null,"report":{"attempt":1,"last_step":3,"steps":4,"rebuilds":0,"incidents":0}}]}
+=== store GET /v1/runs/oracle/ranks?limit=1
+200
+{"run_id":"oracle","ranks":[{"rank":0,"state":"active","severity":null,"attempt":2,"last_step":13,"end_state":null,"host":"néode-1","report":{"attempt":2,"last_step":13,"steps":14,"rebuilds":1,"incidents":3}}],"next_page_token":"7b2276223a312c2271223a2272616e6b737c6f7261636c65222c2272223a307d"}
+=== store GET /v1/runs/oracle/ranks?limit=1&page_token=7b2276223a312c2271223a2272616e6b737c6f7261636c65222c2272223a307d
+200
+{"run_id":"oracle","ranks":[{"rank":1,"state":"silent","severity":"warning","attempt":1,"last_step":3,"end_state":"{\"code\":\"x\\ty\"}","host":null,"report":{"attempt":1,"last_step":3,"steps":4,"rebuilds":0,"incidents":0}}]}
+=== store GET /v1/runs/oracle/status
+200
+{"schema_version":1,"run_id":"oracle","written_at_ms":2000,"summary":"active","world_size":2,"zeta":{"b":2,"a":1},"summary":"stalled","ranks":[{"rank":1,"state":"silent","severity":"warning","attempt":1,"last_step":3,"end_state":{"code":"x\ty"}},{"rank":0,"state":"active","severity":null,"attempt":2,"last_step":13,"host":"n\u00e9ode-1","big":18446744073709551615,"f":1e21,"g":5e-5}],"replica":{"z":[],"a":{}},"note":"\/\b\f\u2028"}
+=== store GET /v1/runs/oracle/incidents
+200
+{"run_id":"oracle","incidents":[{"rank":0,"kind":"grad_spike","class":"spike","step":2,"zero":-0.0,"empty":{},"none":[]},{"rank":0,"step":4,"kind":"non_finite","class":"invariant","sentence":"a \"nan\"\n at step 4 é","value":1e21},{"rank":0,"kind":"loss_spike","step":null,"ratio":5e-5,"big":9007199254740993}]}
+=== store GET /v1/runs/oracle-b/incidents
+200
+{"run_id":"oracle-b","incidents":[]}
+=== store GET /v1/runs/oracle/ranks/0/report
+200
+{"schema_version":1,"run_id":"oracle","rank":0,"attempt":2,"last_step":13,"steps":14,"rebuilds":0,"rebuilds":1,"incidents":[{"step":4,"kind":"non_finite","class":"invariant","sentence":"a \"nan\"\n at step 4 \u00e9","value":1e21},{"kind":"non_finite","class":"invariant","step":9},{"kind":"loss_spike","step":null,"ratio":5e-5,"big":9007199254740993},{"kind":"grad_spike","class":"spike","step":2,"zero":-0.0,"empty":{},"none":[]}],"kind_checks":{"non_finite":{"value":"checked","records":14},"update_spike":{"value":"unavailable","why":"\u0001\/"}},"zz":1.0,"aa":100}
+=== store GET /v1/runs/oracle/ranks/1/report
+200
+{"schema_version":1,"run_id":"oracle","rank":1,"attempt":1,"last_step":3,"steps":4,"rebuilds":0,"incidents":[],"kind_checks":{}}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=grad_norm
+200
+{"points":[[0,0.1],[1,"nan"],[2,"inf"],[3,"-inf"],[4,1e21],[5,5e-5],[6,1e16],[7,-0.0],[8,1e-7],[9,123456.789],[10,1.7976931348623157e308],[11,5e-324],[12,1000000000000000.0],[13,0.0001]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=grad_norm&points=5
+200
+{"points":[[0,0.1],[1,"nan"],[7,-0.0],[10,1.7976931348623157e308],[13,0.0001]],"downsampled":true,"of":14,"buckets":1,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=grad_norm&attempts=all
+200
+{"points":[[1,0,0.1],[1,1,"nan"],[1,2,"inf"],[1,3,"-inf"],[1,4,1e21],[1,5,5e-5],[1,6,1e16],[1,7,-0.0],[1,8,1e-7],[1,9,123456.789],[1,10,1.7976931348623157e308],[1,11,5e-324],[2,8,1e-7],[2,9,123456.789],[2,10,1.7976931348623157e308],[2,11,5e-324],[2,12,1000000000000000.0],[2,13,0.0001]],"downsampled":false,"of":18,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=grad_norm&from_step=2&to_step=9
+200
+{"points":[[2,"inf"],[3,"-inf"],[4,1e21],[5,5e-5],[6,1e16],[7,-0.0],[8,1e-7]],"downsampled":false,"of":7,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=weight_norm
+200
+{"points":[[0,0.10000000149011612],[1,9.999999747378752e-6],[2,4.999999873689376e-5],[3,1.0000000272564224e16],[4,3.4028234663852886e38],[5,"nan"],[6,"inf"],[7,1.0],[8,0.30000001192092896],[9,1.401298464324817e-45],[10,-0.0],[11,2.5],[12,"-inf"],[13,1.0000000200408773e21]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=lr
+200
+{"points":[[0,0.001],[1,0.002],[2,0.003],[3,0.004],[4,0.005],[5,0.006],[6,0.007],[7,0.008],[8,0.009000000000000001],[9,0.01],[10,0.011],[11,0.012],[12,0.013000000000000001],[13,0.014]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=param_grad&name=w.z
+200
+{"points":[[0,0.25],[1,1.25],[2,2.25],[3,3.25],[4,4.25],[5,5.25],[6,6.25],[7,7.25],[8,8.25],[9,9.25],[10,10.25],[11,11.25],[12,12.25],[13,13.25]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=layer&name=z.block.mean
+200
+{"points":[[0,0.5],[1,1.5],[2,2.5],[3,3.5],[4,4.5],[5,5.5],[6,6.5],[7,7.5],[8,8.5],[9,9.5],[10,10.5],[11,11.5],[12,12.5],[13,13.5]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=layer&name=a.block.std
+200
+{"points":[],"downsampled":false,"of":0,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=moe&name=router.0.routed_tokens
+200
+{"points":[[0,10.0],[1,11.0],[2,12.0],[3,13.0],[4,14.0],[5,15.0],[6,16.0],[7,17.0],[8,18.0],[9,19.0],[10,20.0],[11,21.0],[12,22.0],[13,23.0]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=scalar&name=zeta/loss
+200
+{"points":[[0,0.1],[1,0.0],[2,"inf"],[3,"nan"],[4,1e21],[5,0.2857142857142857],[6,1e16],[7,-0.0],[8,1e-7],[9,123456.789],[10,1.7976931348623157e308],[11,5e-324],[12,1000000000000000.0],[13,0.0001]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=scalar&name=zeta/loss&attempts=all
+200
+{"points":[[1,0,0.1],[1,1,0.0],[1,2,"inf"],[1,3,"nan"],[1,4,1e21],[1,5,0.2857142857142857],[1,6,1e16],[1,7,-0.0],[1,8,1e-7],[1,9,123456.789],[1,10,1.7976931348623157e308],[1,11,5e-324],[2,8,1e-7],[2,9,123456.789],[2,10,1.7976931348623157e308],[2,11,5e-324],[2,12,1000000000000000.0],[2,13,0.0001]],"downsampled":false,"of":18,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=scalar&name=alpha&points=5
+200
+{"points":[[0,0.0],[13,6.5]],"downsampled":true,"of":14,"buckets":1,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=attention&name=blk.0.attn.entropy_share
+200
+{"points":[[0,0.25],[2,0.35],[4,0.45],[6,0.55],[8,0.65],[10,0.75],[12,0.8500000000000001]],"downsampled":false,"of":7,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=attention&name=blk.0.attn.max_logit
+200
+{"points":[[0,1.5],[2,2.0],[4,4.0],[6,6.0],[8,8.0],[10,10.0],[12,12.0]],"downsampled":false,"of":7,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=memory&name=allocated
+200
+{"points":[[0,0.0],[1,1000.0],[2,2000.0],[3,3000.0],[4,4000.0],[5,5000.0],[6,6000.0],[7,7000.0],[8,8000.0],[9,9000.0],[10,10000.0],[11,11000.0],[12,12000.0],[13,13000.0]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=gpu&name=sm_clock_mhz
+200
+{"points":[[0,1410.0],[1,1410.0],[2,1410.0],[3,1410.0],[4,1410.0],[5,1410.0],[6,1410.0],[7,1410.0],[8,1410.0],[9,1410.0],[10,1410.0],[11,1410.0],[12,1410.0],[13,1410.0]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=token_entropy&name=blk.0.router
+200
+{"points":[],"downsampled":false,"of":0,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/1/series?kind=grad_norm
+200
+{"points":[[0,0.1],[1,"nan"],[2,"inf"],[3,"-inf"]],"downsampled":false,"of":4,"buckets":null,"stored_through":{"attempt":1,"step":3},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0},{"run_id":"oracle","rank":0,"attempt":1,"step":1},{"run_id":"oracle","rank":0,"attempt":1,"step":2},{"run_id":"oracle","rank":0,"attempt":1,"step":3},{"run_id":"oracle","rank":0,"attempt":1,"step":4},{"run_id":"oracle","rank":0,"attempt":1,"step":5},{"run_id":"oracle","rank":0,"attempt":1,"step":6},{"run_id":"oracle","rank":0,"attempt":1,"step":7},{"run_id":"oracle","rank":0,"attempt":2,"step":8},{"run_id":"oracle","rank":0,"attempt":2,"step":9},{"run_id":"oracle","rank":0,"attempt":2,"step":10},{"run_id":"oracle","rank":0,"attempt":2,"step":11},{"run_id":"oracle","rank":0,"attempt":2,"step":12},{"run_id":"oracle","rank":0,"attempt":2,"step":13}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?page_size=5
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0},{"run_id":"oracle","rank":0,"attempt":1,"step":1},{"run_id":"oracle","rank":0,"attempt":1,"step":2},{"run_id":"oracle","rank":0,"attempt":1,"step":3},{"run_id":"oracle","rank":0,"attempt":1,"step":4}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a342c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?page_size=5&page_token=7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a342c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":5},{"run_id":"oracle","rank":0,"attempt":1,"step":6},{"run_id":"oracle","rank":0,"attempt":1,"step":7},{"run_id":"oracle","rank":0,"attempt":2,"step":8},{"run_id":"oracle","rank":0,"attempt":2,"step":9}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a322c2273223a392c2276696577223a5b5b312c305d2c5b322c385d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?page_size=5&page_token=7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a322c2273223a392c2276696577223a5b5b312c305d2c5b322c385d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":2,"step":10},{"run_id":"oracle","rank":0,"attempt":2,"step":11},{"run_id":"oracle","rank":0,"attempt":2,"step":12},{"run_id":"oracle","rank":0,"attempt":2,"step":13}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?attempts=all&page_size=7
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0},{"run_id":"oracle","rank":0,"attempt":1,"step":1},{"run_id":"oracle","rank":0,"attempt":1,"step":2},{"run_id":"oracle","rank":0,"attempt":1,"step":3},{"run_id":"oracle","rank":0,"attempt":1,"step":4},{"run_id":"oracle","rank":0,"attempt":1,"step":5},{"run_id":"oracle","rank":0,"attempt":1,"step":6}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c616c6c222c2261223a312c2273223a362c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?attempts=all&page_size=7&page_token=7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c616c6c222c2261223a312c2273223a362c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":7},{"run_id":"oracle","rank":0,"attempt":1,"step":8},{"run_id":"oracle","rank":0,"attempt":1,"step":9},{"run_id":"oracle","rank":0,"attempt":1,"step":10},{"run_id":"oracle","rank":0,"attempt":1,"step":11},{"run_id":"oracle","rank":0,"attempt":2,"step":8},{"run_id":"oracle","rank":0,"attempt":2,"step":9}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c616c6c222c2261223a322c2273223a392c2276696577223a5b5b312c305d2c5b322c385d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?attempts=all&page_size=7&page_token=7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c616c6c222c2261223a322c2273223a392c2276696577223a5b5b312c305d2c5b322c385d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":2,"step":10},{"run_id":"oracle","rank":0,"attempt":2,"step":11},{"run_id":"oracle","rank":0,"attempt":2,"step":12},{"run_id":"oracle","rank":0,"attempt":2,"step":13}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=grad_norm,weight_norm,tokens,big_u,phase,flag,scalars&from_step=1&to_step=12
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":1,"grad_norm":"nan","weight_norm":1e-5,"tokens":-9223372036854775808,"big_u":9223372036854775808,"phase":"","flag":false,"scalars":{"zeta/loss":"nan","alpha":0.5}},{"run_id":"oracle","rank":0,"attempt":1,"step":2,"grad_norm":"inf","weight_norm":5e-5,"tokens":9223372036854775807,"big_u":0,"phase":null,"flag":true,"scalars":{"zeta/loss":"inf","alpha":1.0}},{"run_id":"oracle","rank":0,"attempt":1,"step":3,"grad_norm":"-inf","weight_norm":1e16,"tokens":0,"big_u":1,"phase":"q\"b\\s\u0001\u0008\u000c\n\r\t\u001f/é 😀","flag":false,"scalars":{"zeta/loss":"-inf","alpha":1.5}},{"run_id":"oracle","rank":0,"attempt":1,"step":4,"grad_norm":1e21,"weight_norm":3.4028235e38,"tokens":-1,"big_u":2,"phase":"","flag":true,"scalars":{"zeta/loss":1e21,"alpha":2.0}},{"run_id":"oracle","rank":0,"attempt":1,"step":5,"grad_norm":5e-5,"weight_norm":"nan","tokens":9007199254740992,"big_u":3,"phase":null,"flag":false,"scalars":{"zeta/loss":5e-5,"alpha":2.5}},{"run_id":"oracle","rank":0,"attempt":1,"step":6,"grad_norm":1e16,"weight_norm":"inf","tokens":7,"big_u":4,"phase":"q\"b\\s\u0001\u0008\u000c\n\r\t\u001f/é 😀","flag":true,"scalars":{"zeta/loss":1e16,"alpha":3.0}},{"run_id":"oracle","rank":0,"attempt":1,"step":7,"grad_norm":-0.0,"weight_norm":1.0,"tokens":8,"big_u":5,"phase":"","flag":false,"scalars":{"zeta/loss":-0.0,"alpha":3.5}},{"run_id":"oracle","rank":0,"attempt":2,"step":8,"grad_norm":1e-7,"weight_norm":0.3,"tokens":9,"big_u":6,"phase":null,"flag":true,"scalars":{"zeta/loss":1e-7,"alpha":4.0}},{"run_id":"oracle","rank":0,"attempt":2,"step":9,"grad_norm":123456.789,"weight_norm":1e-45,"tokens":10,"big_u":7,"phase":"q\"b\\s\u0001\u0008\u000c\n\r\t\u001f/é 😀","flag":false,"scalars":{"zeta/loss":123456.789,"alpha":4.5}},{"run_id":"oracle","rank":0,"attempt":2,"step":10,"grad_norm":1.7976931348623157e308,"weight_norm":-0.0,"tokens":11,"big_u":8,"phase":"","flag":true,"scalars":{"zeta/loss":1.7976931348623157e308,"alpha":5.0}},{"run_id":"oracle","rank":0,"attempt":2,"step":11,"grad_norm":5e-324,"weight_norm":2.5,"tokens":12,"big_u":9,"phase":null,"flag":false,"scalars":{"zeta/loss":5e-324,"alpha":5.5}}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=weight_norm,big_u&page_size=1
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0,"weight_norm":0.1,"big_u":18446744073709551615}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a302c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=weight_norm,big_u&page_size=1&page_token=7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a302c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":1,"weight_norm":1e-5,"big_u":9223372036854775808}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a312c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=weight_norm,big_u&page_size=1&page_token=7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a312c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":2,"weight_norm":5e-5,"big_u":0}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a322c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=weight_norm,big_u&page_size=1&page_token=7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a322c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":3,"weight_norm":1e16,"big_u":1}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a332c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=layers,moe_stats,lr,grad_norms,moe_counts&page_size=2
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0,"layers":{"z.block":{"mean":0.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":10,"entropy":0.25}},"lr":[0.001,1e-5,1e21],"grad_norms":{"w.z":0.25,"w.a":7.0},"moe_counts":{"blk.0.router":[0,1,2,3],"blk.1.router":[4,0,0,0]}},{"run_id":"oracle","rank":0,"attempt":1,"step":1,"layers":{"z.block":{"mean":1.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":11,"entropy":0.25}},"lr":[0.002,1e-5,1e21],"grad_norms":{"w.z":1.25,"w.a":7.0},"moe_counts":{"blk.0.router":[1,1,2,3],"blk.1.router":[4,0,0,1]}}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a312c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=layers,moe_stats,lr,grad_norms,moe_counts&page_size=2&page_token=7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a312c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":2,"layers":{"z.block":{"mean":2.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":12,"entropy":0.25}},"lr":[0.003,1e-5,1e21],"grad_norms":{"w.z":2.25,"w.a":7.0},"moe_counts":{"blk.0.router":[2,1,2,3],"blk.1.router":[4,0,0,2]}},{"run_id":"oracle","rank":0,"attempt":1,"step":3,"layers":{"z.block":{"mean":3.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":13,"entropy":0.25}},"lr":[0.004,1e-5,1e21],"grad_norms":{"w.z":3.25,"w.a":7.0},"moe_counts":{"blk.0.router":[3,1,2,3],"blk.1.router":[4,0,0,3]}}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a332c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=layers,moe_stats,lr,grad_norms,moe_counts&page_size=2&page_token=7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a332c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":4,"layers":{"z.block":{"mean":4.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":14,"entropy":0.25}},"lr":[0.005,1e-5,1e21],"grad_norms":{"w.z":4.25,"w.a":7.0},"moe_counts":{"blk.0.router":[4,1,2,3],"blk.1.router":[4,0,0,4]}},{"run_id":"oracle","rank":0,"attempt":1,"step":5,"layers":{"z.block":{"mean":5.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":15,"entropy":0.25}},"lr":[0.006,1e-5,1e21],"grad_norms":{"w.z":5.25,"w.a":7.0},"moe_counts":{"blk.0.router":[5,1,2,3],"blk.1.router":[4,0,0,5]}}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a352c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=layers,moe_stats,lr,grad_norms,moe_counts&page_size=2&page_token=7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a352c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":6,"layers":{"z.block":{"mean":6.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":16,"entropy":0.25}},"lr":[0.007,1e-5,1e21],"grad_norms":{"w.z":6.25,"w.a":7.0},"moe_counts":{"blk.0.router":[6,1,2,3],"blk.1.router":[4,0,0,6]}},{"run_id":"oracle","rank":0,"attempt":1,"step":7,"layers":{"z.block":{"mean":7.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":17,"entropy":0.25}},"lr":[0.008,1e-5,1e21],"grad_norms":{"w.z":7.25,"w.a":7.0},"moe_counts":{"blk.0.router":[7,1,2,3],"blk.1.router":[4,0,0,7]}}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a372c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=probe_json,system_json,extra_json&to_step=3
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0,"probe_json":"{\"attention\":{\"blk.0.attn\":{\"entropy_share\":[0.5,0,\"nan\",\"inf\"],\"max_logit\":[1.5,0.0,\"-inf\",\"inf\"]}}}","system_json":"{\"cuda\":{\"allocated\":0,\"reserved\":9},\"nvml\":{\"sm_clock_mhz\":1410,\"throttle\":[\"hw\"]}}","extra_json":"{\"token_entropy\":{\"blk.0.router\":{\"mean\":1,\"tokens\":64}},\"note\":\"\\é\\n\"}"},{"run_id":"oracle","rank":0,"attempt":1,"step":1,"probe_json":null,"system_json":"{\"cuda\":{\"allocated\":1000,\"reserved\":9},\"nvml\":{\"sm_clock_mhz\":1410,\"throttle\":[\"hw\"]}}","extra_json":"{\"token_entropy\":{\"blk.0.router\":{\"mean\":1.3333333333333333,\"tokens\":64}},\"note\":\"\\é\\n\"}"},{"run_id":"oracle","rank":0,"attempt":1,"step":2,"probe_json":"{\"attention\":{\"blk.0.attn\":{\"entropy_share\":[0.5,0.2,\"nan\",\"inf\"],\"max_logit\":[1.5,2.0,\"-inf\",\"inf\"]}}}","system_json":"{\"cuda\":{\"allocated\":2000,\"reserved\":9},\"nvml\":{\"sm_clock_mhz\":1410,\"throttle\":[\"hw\"]}}","extra_json":"{\"token_entropy\":{\"blk.0.router\":{\"mean\":1.6666666666666665,\"tokens\":64}},\"note\":\"\\é\\n\"}"}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/router?name=blk.0.router
+200
+{"router":"blk.0.router","experts":4,"from_step":0,"to_step":14,"width":1,"downsampled":false,"columns":[{"first":0,"last":0,"steps":1,"no_tokens":0,"tokens":[0,1,2,3],"low":[0.0,0.166667,0.333333,0.5],"high":[0.0,0.166667,0.333333,0.5]},{"first":1,"last":1,"steps":1,"no_tokens":0,"tokens":[1,1,2,3],"low":[0.142857,0.142857,0.285714,0.428571],"high":[0.142857,0.142857,0.285714,0.428571]},{"first":2,"last":2,"steps":1,"no_tokens":0,"tokens":[2,1,2,3],"low":[0.25,0.125,0.25,0.375],"high":[0.25,0.125,0.25,0.375]},{"first":3,"last":3,"steps":1,"no_tokens":0,"tokens":[3,1,2,3],"low":[0.333333,0.111111,0.222222,0.333333],"high":[0.333333,0.111111,0.222222,0.333333]},{"first":4,"last":4,"steps":1,"no_tokens":0,"tokens":[4,1,2,3],"low":[0.4,0.1,0.2,0.3],"high":[0.4,0.1,0.2,0.3]},{"first":5,"last":5,"steps":1,"no_tokens":0,"tokens":[5,1,2,3],"low":[0.454545,0.0909091,0.181818,0.272727],"high":[0.454545,0.0909091,0.181818,0.272727]},{"first":6,"last":6,"steps":1,"no_tokens":0,"tokens":[6,1,2,3],"low":[0.5,0.0833333,0.166667,0.25],"high":[0.5,0.0833333,0.166667,0.25]},{"first":7,"last":7,"steps":1,"no_tokens":0,"tokens":[7,1,2,3],"low":[0.538462,0.0769231,0.153846,0.230769],"high":[0.538462,0.0769231,0.153846,0.230769]},{"first":8,"last":8,"steps":1,"no_tokens":0,"tokens":[8,1,2,3],"low":[0.571429,0.0714286,0.142857,0.214286],"high":[0.571429,0.0714286,0.142857,0.214286]},{"first":9,"last":9,"steps":1,"no_tokens":0,"tokens":[9,1,2,3],"low":[0.6,0.0666667,0.133333,0.2],"high":[0.6,0.0666667,0.133333,0.2]},{"first":10,"last":10,"steps":1,"no_tokens":0,"tokens":[10,1,2,3],"low":[0.625,0.0625,0.125,0.1875],"high":[0.625,0.0625,0.125,0.1875]},{"first":11,"last":11,"steps":1,"no_tokens":0,"tokens":[11,1,2,3],"low":[0.647059,0.0588235,0.117647,0.176471],"high":[0.647059,0.0588235,0.117647,0.176471]},{"first":12,"last":12,"steps":1,"no_tokens":0,"tokens":[12,1,2,3],"low":[0.666667,0.0555556,0.111111,0.166667],"high":[0.666667,0.0555556,0.111111,0.166667]},{"first":13,"last":13,"steps":1,"no_tokens":0,"tokens":[13,1,2,3],"low":[0.684211,0.0526316,0.105263,0.157895],"high":[0.684211,0.0526316,0.105263,0.157895]}],"of":14,"left_out":0,"first_left_out":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/router?name=blk.1.router&points=5
+200
+{"router":"blk.1.router","experts":4,"from_step":0,"to_step":14,"width":3,"downsampled":true,"columns":[{"first":0,"last":2,"steps":3,"no_tokens":0,"tokens":[12,0,0,3],"low":[0.666667,0.0,0.0,0.0],"high":[1.0,0.0,0.0,0.333333]},{"first":3,"last":5,"steps":3,"no_tokens":0,"tokens":[12,0,0,12],"low":[0.444444,0.0,0.0,0.428571],"high":[0.571429,0.0,0.0,0.555556]},{"first":6,"last":8,"steps":3,"no_tokens":0,"tokens":[12,0,0,21],"low":[0.333333,0.0,0.0,0.6],"high":[0.4,0.0,0.0,0.666667]},{"first":9,"last":11,"steps":3,"no_tokens":0,"tokens":[12,0,0,30],"low":[0.266667,0.0,0.0,0.692308],"high":[0.307692,0.0,0.0,0.733333]},{"first":12,"last":13,"steps":2,"no_tokens":0,"tokens":[8,0,0,25],"low":[0.235294,0.0,0.0,0.75],"high":[0.25,0.0,0.0,0.764706]}],"of":14,"left_out":0,"first_left_out":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/router?name=blk.0.router&from_step=2&to_step=13&points=5
+200
+{"router":"blk.0.router","experts":4,"from_step":2,"to_step":13,"width":3,"downsampled":true,"columns":[{"first":2,"last":4,"steps":3,"no_tokens":0,"tokens":[9,3,6,9],"low":[0.25,0.1,0.2,0.3],"high":[0.4,0.125,0.25,0.375]},{"first":5,"last":7,"steps":3,"no_tokens":0,"tokens":[18,3,6,9],"low":[0.454545,0.0769231,0.153846,0.230769],"high":[0.538462,0.0909091,0.181818,0.272727]},{"first":8,"last":10,"steps":3,"no_tokens":0,"tokens":[27,3,6,9],"low":[0.571429,0.0625,0.125,0.1875],"high":[0.625,0.0714286,0.142857,0.214286]},{"first":11,"last":12,"steps":2,"no_tokens":0,"tokens":[23,2,4,6],"low":[0.647059,0.0555556,0.111111,0.166667],"high":[0.666667,0.0588235,0.117647,0.176471]}],"of":11,"left_out":0,"first_left_out":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/router?name=blk.0.router&points=1
+400
+{"error":{"code":"bad_parameter","message":"points: 1 is out of range: give 5 to 2000"}}
+=== store GET /v1/runs/oracle/ranks/0/router?name=nope
+200
+{"router":"nope","experts":null,"from_step":null,"to_step":null,"width":null,"downsampled":false,"columns":[],"of":0,"left_out":0,"first_left_out":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=nope
+400
+{"error":{"code":"bad_parameter","message":"kind: \"nope\" is not one of scalar, grad_norm, weight_norm, clip_grad_norm, grad_scale, lr, layer, param_grad, param_weight, param_update, moe, data_wait, step_time, attention, memory, gpu, token_entropy"}}
+=== store GET /v1/runs/oracle/ranks/0/series?kind=layer&name=nodot
+400
+{"error":{"code":"bad_parameter","message":"name: \"nodot\" is not <module>.<field>"}}
+=== store GET /v1/runs/oracle/ranks/0/rows?columns=nope
+400
+{"error":{"code":"unknown_column","message":"no part of this rank has a column \"nope\""}}
+=== store GET /v1/runs/oracle/ranks/0/rows?page_token=00
+400
+{"error":{"code":"bad_parameter","message":"page_token: not a token this server gave"}}
+=== store GET /v1/runs/oracle/ranks/0/rows?page_token=7b2276223a317d
+400
+{"error":{"code":"bad_parameter","message":"page_token: was given for another query: send it with the path and parameters it came with"}}
+=== store GET /v1/runs?page_token=zz
+400
+{"error":{"code":"bad_parameter","message":"page_token: not a token this server gave"}}
+=== store GET /v1/runs?limit=0
+400
+{"error":{"code":"bad_parameter","message":"limit: 0 is out of range: give 1 to 1000"}}
+=== store GET /v1/runs/no-such-run
+404
+{"error":{"code":"run_not_found","message":"the store holds no run \"no-such-run\""}}
+=== store GET /v1/runs/oracle/ranks/9/report
+404
+{"error":{"code":"rank_not_found","message":"run \"oracle\" has no rank 9"}}
+=== store GET /v1/runs/oracle/ranks/x/report
+400
+{"error":{"code":"bad_parameter","message":"rank: \"x\" is not a rank: give 0 to 99999 in decimal digits, with no sign or leading zero"}}
+=== store GET /v1/nothing
+404
+{"error":{"code":"not_found","message":"the read API has no such path"}}
+=== catalog GET /v1/runs
+200
+{"runs":[{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"ranks":2,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1}},{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"ranks":1,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{}}]}
+=== catalog GET /v1/runs?limit=1
+200
+{"runs":[{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"ranks":2,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1}}],"next_page_token":"7b2276223a312c2271223a224e6f6e657c4e6f6e65222c2277223a323030302c2272223a226f7261636c65227d"}
+=== catalog GET /v1/runs?limit=1&page_token=7b2276223a312c2271223a224e6f6e657c4e6f6e65222c2277223a323030302c2272223a226f7261636c65227d
+200
+{"runs":[{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"ranks":1,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{}}]}
+=== catalog GET /v1/runs?project=p
+200
+{"runs":[{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"ranks":2,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1}}]}
+=== catalog GET /v1/runs?state=done
+200
+{"runs":[{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"ranks":1,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{}}]}
+=== catalog GET /v1/runs/oracle
+200
+{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1},"run_id_source":"given","world_size":2,"manifest":{"run_id":"oracle","project":"p","name":"second \"twice\"","run_id_source":"given","world_size":2,"zz":{},"aa":[],"big":9007199254740993,"u":18446744073709551615,"neg":-9223372036854775808,"f":1e21,"g":5e-5,"h":0.1,"e":100.0,"z":-0.0,"esc":"/ é 😀 \u0008\u000c\u0001  ","nested":{"b":1,"a":[1.5,null,true]}},"ranks":[{"rank":0,"state":"active","severity":null,"attempt":2,"last_step":13,"end_state":null,"host":"néode-1","report":{"attempt":2,"last_step":13,"steps":14,"rebuilds":1,"incidents":3}},{"rank":1,"state":"silent","severity":"warning","attempt":1,"last_step":3,"end_state":"{\"code\":\"x\\ty\"}","host":null,"report":{"attempt":1,"last_step":3,"steps":4,"rebuilds":0,"incidents":0}}]}
+=== catalog GET /v1/runs/oracle-b
+200
+{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{},"run_id_source":null,"world_size":1,"manifest":{"run_id":"oracle-b","project":"q","name":"é b"},"ranks":[{"rank":0,"state":"done","severity":null,"attempt":1,"last_step":2,"end_state":null,"host":null,"report":null}]}
+=== catalog GET /v1/runs/oracle/ranks
+200
+{"run_id":"oracle","ranks":[{"rank":0,"state":"active","severity":null,"attempt":2,"last_step":13,"end_state":null,"host":"néode-1","report":{"attempt":2,"last_step":13,"steps":14,"rebuilds":1,"incidents":3}},{"rank":1,"state":"silent","severity":"warning","attempt":1,"last_step":3,"end_state":"{\"code\":\"x\\ty\"}","host":null,"report":{"attempt":1,"last_step":3,"steps":4,"rebuilds":0,"incidents":0}}]}
+=== catalog GET /v1/runs/oracle/ranks?limit=1
+200
+{"run_id":"oracle","ranks":[{"rank":0,"state":"active","severity":null,"attempt":2,"last_step":13,"end_state":null,"host":"néode-1","report":{"attempt":2,"last_step":13,"steps":14,"rebuilds":1,"incidents":3}}],"next_page_token":"7b2276223a312c2271223a2272616e6b737c6f7261636c65222c2272223a307d"}
+=== catalog GET /v1/runs/oracle/ranks?limit=1&page_token=7b2276223a312c2271223a2272616e6b737c6f7261636c65222c2272223a307d
+200
+{"run_id":"oracle","ranks":[{"rank":1,"state":"silent","severity":"warning","attempt":1,"last_step":3,"end_state":"{\"code\":\"x\\ty\"}","host":null,"report":{"attempt":1,"last_step":3,"steps":4,"rebuilds":0,"incidents":0}}]}
+=== catalog GET /v1/runs/oracle/status
+200
+{"schema_version":1,"run_id":"oracle","written_at_ms":2000,"summary":"active","world_size":2,"zeta":{"b":2,"a":1},"summary":"stalled","ranks":[{"rank":1,"state":"silent","severity":"warning","attempt":1,"last_step":3,"end_state":{"code":"x\ty"}},{"rank":0,"state":"active","severity":null,"attempt":2,"last_step":13,"host":"n\u00e9ode-1","big":18446744073709551615,"f":1e21,"g":5e-5}],"replica":{"z":[],"a":{}},"note":"\/\b\f\u2028"}
+=== catalog GET /v1/runs/oracle/incidents
+200
+{"run_id":"oracle","incidents":[{"rank":0,"kind":"grad_spike","class":"spike","step":2,"zero":-0.0,"empty":{},"none":[]},{"rank":0,"step":4,"kind":"non_finite","class":"invariant","sentence":"a \"nan\"\n at step 4 é","value":1e21},{"rank":0,"kind":"loss_spike","step":null,"ratio":5e-5,"big":9007199254740993}]}
+=== catalog GET /v1/runs/oracle-b/incidents
+200
+{"run_id":"oracle-b","incidents":[]}
+=== catalog GET /v1/runs/oracle/ranks/0/report
+200
+{"schema_version":1,"run_id":"oracle","rank":0,"attempt":2,"last_step":13,"steps":14,"rebuilds":0,"rebuilds":1,"incidents":[{"step":4,"kind":"non_finite","class":"invariant","sentence":"a \"nan\"\n at step 4 \u00e9","value":1e21},{"kind":"non_finite","class":"invariant","step":9},{"kind":"loss_spike","step":null,"ratio":5e-5,"big":9007199254740993},{"kind":"grad_spike","class":"spike","step":2,"zero":-0.0,"empty":{},"none":[]}],"kind_checks":{"non_finite":{"value":"checked","records":14},"update_spike":{"value":"unavailable","why":"\u0001\/"}},"zz":1.0,"aa":100}
+=== catalog GET /v1/runs/oracle/ranks/1/report
+200
+{"schema_version":1,"run_id":"oracle","rank":1,"attempt":1,"last_step":3,"steps":4,"rebuilds":0,"incidents":[],"kind_checks":{}}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=grad_norm
+200
+{"points":[[0,0.1],[1,"nan"],[2,"inf"],[3,"-inf"],[4,1e21],[5,5e-5],[6,1e16],[7,-0.0],[8,1e-7],[9,123456.789],[10,1.7976931348623157e308],[11,5e-324],[12,1000000000000000.0],[13,0.0001]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=grad_norm&points=5
+200
+{"points":[[0,0.1],[1,"nan"],[7,-0.0],[10,1.7976931348623157e308],[13,0.0001]],"downsampled":true,"of":14,"buckets":1,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=grad_norm&attempts=all
+200
+{"points":[[1,0,0.1],[1,1,"nan"],[1,2,"inf"],[1,3,"-inf"],[1,4,1e21],[1,5,5e-5],[1,6,1e16],[1,7,-0.0],[1,8,1e-7],[1,9,123456.789],[1,10,1.7976931348623157e308],[1,11,5e-324],[2,8,1e-7],[2,9,123456.789],[2,10,1.7976931348623157e308],[2,11,5e-324],[2,12,1000000000000000.0],[2,13,0.0001]],"downsampled":false,"of":18,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=grad_norm&from_step=2&to_step=9
+200
+{"points":[[2,"inf"],[3,"-inf"],[4,1e21],[5,5e-5],[6,1e16],[7,-0.0],[8,1e-7]],"downsampled":false,"of":7,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=weight_norm
+200
+{"points":[[0,0.10000000149011612],[1,9.999999747378752e-6],[2,4.999999873689376e-5],[3,1.0000000272564224e16],[4,3.4028234663852886e38],[5,"nan"],[6,"inf"],[7,1.0],[8,0.30000001192092896],[9,1.401298464324817e-45],[10,-0.0],[11,2.5],[12,"-inf"],[13,1.0000000200408773e21]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=lr
+200
+{"points":[[0,0.001],[1,0.002],[2,0.003],[3,0.004],[4,0.005],[5,0.006],[6,0.007],[7,0.008],[8,0.009000000000000001],[9,0.01],[10,0.011],[11,0.012],[12,0.013000000000000001],[13,0.014]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=param_grad&name=w.z
+200
+{"points":[[0,0.25],[1,1.25],[2,2.25],[3,3.25],[4,4.25],[5,5.25],[6,6.25],[7,7.25],[8,8.25],[9,9.25],[10,10.25],[11,11.25],[12,12.25],[13,13.25]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=layer&name=z.block.mean
+200
+{"points":[[0,0.5],[1,1.5],[2,2.5],[3,3.5],[4,4.5],[5,5.5],[6,6.5],[7,7.5],[8,8.5],[9,9.5],[10,10.5],[11,11.5],[12,12.5],[13,13.5]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=layer&name=a.block.std
+200
+{"points":[],"downsampled":false,"of":0,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=moe&name=router.0.routed_tokens
+200
+{"points":[[0,10.0],[1,11.0],[2,12.0],[3,13.0],[4,14.0],[5,15.0],[6,16.0],[7,17.0],[8,18.0],[9,19.0],[10,20.0],[11,21.0],[12,22.0],[13,23.0]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=scalar&name=zeta/loss
+200
+{"points":[[0,0.1],[1,0.0],[2,"inf"],[3,"nan"],[4,1e21],[5,0.2857142857142857],[6,1e16],[7,-0.0],[8,1e-7],[9,123456.789],[10,1.7976931348623157e308],[11,5e-324],[12,1000000000000000.0],[13,0.0001]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=scalar&name=zeta/loss&attempts=all
+200
+{"points":[[1,0,0.1],[1,1,0.0],[1,2,"inf"],[1,3,"nan"],[1,4,1e21],[1,5,0.2857142857142857],[1,6,1e16],[1,7,-0.0],[1,8,1e-7],[1,9,123456.789],[1,10,1.7976931348623157e308],[1,11,5e-324],[2,8,1e-7],[2,9,123456.789],[2,10,1.7976931348623157e308],[2,11,5e-324],[2,12,1000000000000000.0],[2,13,0.0001]],"downsampled":false,"of":18,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=scalar&name=alpha&points=5
+200
+{"points":[[0,0.0],[13,6.5]],"downsampled":true,"of":14,"buckets":1,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=attention&name=blk.0.attn.entropy_share
+200
+{"points":[[0,0.25],[2,0.35],[4,0.45],[6,0.55],[8,0.65],[10,0.75],[12,0.8500000000000001]],"downsampled":false,"of":7,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=attention&name=blk.0.attn.max_logit
+200
+{"points":[[0,1.5],[2,2.0],[4,4.0],[6,6.0],[8,8.0],[10,10.0],[12,12.0]],"downsampled":false,"of":7,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=memory&name=allocated
+200
+{"points":[[0,0.0],[1,1000.0],[2,2000.0],[3,3000.0],[4,4000.0],[5,5000.0],[6,6000.0],[7,7000.0],[8,8000.0],[9,9000.0],[10,10000.0],[11,11000.0],[12,12000.0],[13,13000.0]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=gpu&name=sm_clock_mhz
+200
+{"points":[[0,1410.0],[1,1410.0],[2,1410.0],[3,1410.0],[4,1410.0],[5,1410.0],[6,1410.0],[7,1410.0],[8,1410.0],[9,1410.0],[10,1410.0],[11,1410.0],[12,1410.0],[13,1410.0]],"downsampled":false,"of":14,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=token_entropy&name=blk.0.router
+200
+{"points":[],"downsampled":false,"of":0,"buckets":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/1/series?kind=grad_norm
+200
+{"points":[[0,0.1],[1,"nan"],[2,"inf"],[3,"-inf"]],"downsampled":false,"of":4,"buckets":null,"stored_through":{"attempt":1,"step":3},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0},{"run_id":"oracle","rank":0,"attempt":1,"step":1},{"run_id":"oracle","rank":0,"attempt":1,"step":2},{"run_id":"oracle","rank":0,"attempt":1,"step":3},{"run_id":"oracle","rank":0,"attempt":1,"step":4},{"run_id":"oracle","rank":0,"attempt":1,"step":5},{"run_id":"oracle","rank":0,"attempt":1,"step":6},{"run_id":"oracle","rank":0,"attempt":1,"step":7},{"run_id":"oracle","rank":0,"attempt":2,"step":8},{"run_id":"oracle","rank":0,"attempt":2,"step":9},{"run_id":"oracle","rank":0,"attempt":2,"step":10},{"run_id":"oracle","rank":0,"attempt":2,"step":11},{"run_id":"oracle","rank":0,"attempt":2,"step":12},{"run_id":"oracle","rank":0,"attempt":2,"step":13}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?page_size=5
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0},{"run_id":"oracle","rank":0,"attempt":1,"step":1},{"run_id":"oracle","rank":0,"attempt":1,"step":2},{"run_id":"oracle","rank":0,"attempt":1,"step":3},{"run_id":"oracle","rank":0,"attempt":1,"step":4}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a342c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?page_size=5&page_token=7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a342c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":5},{"run_id":"oracle","rank":0,"attempt":1,"step":6},{"run_id":"oracle","rank":0,"attempt":1,"step":7},{"run_id":"oracle","rank":0,"attempt":2,"step":8},{"run_id":"oracle","rank":0,"attempt":2,"step":9}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a322c2273223a392c2276696577223a5b5b312c305d2c5b322c385d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?page_size=5&page_token=7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a322c2273223a392c2276696577223a5b5b312c305d2c5b322c385d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":2,"step":10},{"run_id":"oracle","rank":0,"attempt":2,"step":11},{"run_id":"oracle","rank":0,"attempt":2,"step":12},{"run_id":"oracle","rank":0,"attempt":2,"step":13}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?attempts=all&page_size=7
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0},{"run_id":"oracle","rank":0,"attempt":1,"step":1},{"run_id":"oracle","rank":0,"attempt":1,"step":2},{"run_id":"oracle","rank":0,"attempt":1,"step":3},{"run_id":"oracle","rank":0,"attempt":1,"step":4},{"run_id":"oracle","rank":0,"attempt":1,"step":5},{"run_id":"oracle","rank":0,"attempt":1,"step":6}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c616c6c222c2261223a312c2273223a362c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?attempts=all&page_size=7&page_token=7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c616c6c222c2261223a312c2273223a362c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":7},{"run_id":"oracle","rank":0,"attempt":1,"step":8},{"run_id":"oracle","rank":0,"attempt":1,"step":9},{"run_id":"oracle","rank":0,"attempt":1,"step":10},{"run_id":"oracle","rank":0,"attempt":1,"step":11},{"run_id":"oracle","rank":0,"attempt":2,"step":8},{"run_id":"oracle","rank":0,"attempt":2,"step":9}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c616c6c222c2261223a322c2273223a392c2276696577223a5b5b312c305d2c5b322c385d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?attempts=all&page_size=7&page_token=7b2276223a312c2271223a226f7261636c657c307c7c4e6f6e657c4e6f6e657c616c6c222c2261223a322c2273223a392c2276696577223a5b5b312c305d2c5b322c385d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":2,"step":10},{"run_id":"oracle","rank":0,"attempt":2,"step":11},{"run_id":"oracle","rank":0,"attempt":2,"step":12},{"run_id":"oracle","rank":0,"attempt":2,"step":13}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=grad_norm,weight_norm,tokens,big_u,phase,flag,scalars&from_step=1&to_step=12
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":1,"grad_norm":"nan","weight_norm":1e-5,"tokens":-9223372036854775808,"big_u":9223372036854775808,"phase":"","flag":false,"scalars":{"zeta/loss":"nan","alpha":0.5}},{"run_id":"oracle","rank":0,"attempt":1,"step":2,"grad_norm":"inf","weight_norm":5e-5,"tokens":9223372036854775807,"big_u":0,"phase":null,"flag":true,"scalars":{"zeta/loss":"inf","alpha":1.0}},{"run_id":"oracle","rank":0,"attempt":1,"step":3,"grad_norm":"-inf","weight_norm":1e16,"tokens":0,"big_u":1,"phase":"q\"b\\s\u0001\u0008\u000c\n\r\t\u001f/é 😀","flag":false,"scalars":{"zeta/loss":"-inf","alpha":1.5}},{"run_id":"oracle","rank":0,"attempt":1,"step":4,"grad_norm":1e21,"weight_norm":3.4028235e38,"tokens":-1,"big_u":2,"phase":"","flag":true,"scalars":{"zeta/loss":1e21,"alpha":2.0}},{"run_id":"oracle","rank":0,"attempt":1,"step":5,"grad_norm":5e-5,"weight_norm":"nan","tokens":9007199254740992,"big_u":3,"phase":null,"flag":false,"scalars":{"zeta/loss":5e-5,"alpha":2.5}},{"run_id":"oracle","rank":0,"attempt":1,"step":6,"grad_norm":1e16,"weight_norm":"inf","tokens":7,"big_u":4,"phase":"q\"b\\s\u0001\u0008\u000c\n\r\t\u001f/é 😀","flag":true,"scalars":{"zeta/loss":1e16,"alpha":3.0}},{"run_id":"oracle","rank":0,"attempt":1,"step":7,"grad_norm":-0.0,"weight_norm":1.0,"tokens":8,"big_u":5,"phase":"","flag":false,"scalars":{"zeta/loss":-0.0,"alpha":3.5}},{"run_id":"oracle","rank":0,"attempt":2,"step":8,"grad_norm":1e-7,"weight_norm":0.3,"tokens":9,"big_u":6,"phase":null,"flag":true,"scalars":{"zeta/loss":1e-7,"alpha":4.0}},{"run_id":"oracle","rank":0,"attempt":2,"step":9,"grad_norm":123456.789,"weight_norm":1e-45,"tokens":10,"big_u":7,"phase":"q\"b\\s\u0001\u0008\u000c\n\r\t\u001f/é 😀","flag":false,"scalars":{"zeta/loss":123456.789,"alpha":4.5}},{"run_id":"oracle","rank":0,"attempt":2,"step":10,"grad_norm":1.7976931348623157e308,"weight_norm":-0.0,"tokens":11,"big_u":8,"phase":"","flag":true,"scalars":{"zeta/loss":1.7976931348623157e308,"alpha":5.0}},{"run_id":"oracle","rank":0,"attempt":2,"step":11,"grad_norm":5e-324,"weight_norm":2.5,"tokens":12,"big_u":9,"phase":null,"flag":false,"scalars":{"zeta/loss":5e-324,"alpha":5.5}}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=weight_norm,big_u&page_size=1
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0,"weight_norm":0.1,"big_u":18446744073709551615}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a302c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=weight_norm,big_u&page_size=1&page_token=7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a302c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":1,"weight_norm":1e-5,"big_u":9223372036854775808}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a312c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=weight_norm,big_u&page_size=1&page_token=7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a312c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":2,"weight_norm":5e-5,"big_u":0}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a322c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=weight_norm,big_u&page_size=1&page_token=7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a322c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":3,"weight_norm":1e16,"big_u":1}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c7765696768745f6e6f726d2c6269675f757c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a332c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=layers,moe_stats,lr,grad_norms,moe_counts&page_size=2
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0,"layers":{"z.block":{"mean":0.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":10,"entropy":0.25}},"lr":[0.001,1e-5,1e21],"grad_norms":{"w.z":0.25,"w.a":7.0},"moe_counts":{"blk.0.router":[0,1,2,3],"blk.1.router":[4,0,0,0]}},{"run_id":"oracle","rank":0,"attempt":1,"step":1,"layers":{"z.block":{"mean":1.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":11,"entropy":0.25}},"lr":[0.002,1e-5,1e21],"grad_norms":{"w.z":1.25,"w.a":7.0},"moe_counts":{"blk.0.router":[1,1,2,3],"blk.1.router":[4,0,0,1]}}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a312c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=layers,moe_stats,lr,grad_norms,moe_counts&page_size=2&page_token=7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a312c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":2,"layers":{"z.block":{"mean":2.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":12,"entropy":0.25}},"lr":[0.003,1e-5,1e21],"grad_norms":{"w.z":2.25,"w.a":7.0},"moe_counts":{"blk.0.router":[2,1,2,3],"blk.1.router":[4,0,0,2]}},{"run_id":"oracle","rank":0,"attempt":1,"step":3,"layers":{"z.block":{"mean":3.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":13,"entropy":0.25}},"lr":[0.004,1e-5,1e21],"grad_norms":{"w.z":3.25,"w.a":7.0},"moe_counts":{"blk.0.router":[3,1,2,3],"blk.1.router":[4,0,0,3]}}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a332c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=layers,moe_stats,lr,grad_norms,moe_counts&page_size=2&page_token=7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a332c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":4,"layers":{"z.block":{"mean":4.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":14,"entropy":0.25}},"lr":[0.005,1e-5,1e21],"grad_norms":{"w.z":4.25,"w.a":7.0},"moe_counts":{"blk.0.router":[4,1,2,3],"blk.1.router":[4,0,0,4]}},{"run_id":"oracle","rank":0,"attempt":1,"step":5,"layers":{"z.block":{"mean":5.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":15,"entropy":0.25}},"lr":[0.006,1e-5,1e21],"grad_norms":{"w.z":5.25,"w.a":7.0},"moe_counts":{"blk.0.router":[5,1,2,3],"blk.1.router":[4,0,0,5]}}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a352c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=layers,moe_stats,lr,grad_norms,moe_counts&page_size=2&page_token=7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a352c2276696577223a5b5b312c305d5d7d
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":6,"layers":{"z.block":{"mean":6.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":16,"entropy":0.25}},"lr":[0.007,1e-5,1e21],"grad_norms":{"w.z":6.25,"w.a":7.0},"moe_counts":{"blk.0.router":[6,1,2,3],"blk.1.router":[4,0,0,6]}},{"run_id":"oracle","rank":0,"attempt":1,"step":7,"layers":{"z.block":{"mean":7.5,"std":0.1},"a.block":{"mean":-1.0,"std":null}},"moe_stats":{"router.0":{"routed_tokens":17,"entropy":0.25}},"lr":[0.008,1e-5,1e21],"grad_norms":{"w.z":7.25,"w.a":7.0},"moe_counts":{"blk.0.router":[7,1,2,3],"blk.1.router":[4,0,0,7]}}],"next_page_token":"7b2276223a312c2271223a226f7261636c657c307c6c61796572732c6d6f655f73746174732c6c722c677261645f6e6f726d732c6d6f655f636f756e74737c4e6f6e657c4e6f6e657c7265736f6c766564222c2261223a312c2273223a372c2276696577223a5b5b312c305d5d7d","stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=probe_json,system_json,extra_json&to_step=3
+200
+{"rows":[{"run_id":"oracle","rank":0,"attempt":1,"step":0,"probe_json":"{\"attention\":{\"blk.0.attn\":{\"entropy_share\":[0.5,0,\"nan\",\"inf\"],\"max_logit\":[1.5,0.0,\"-inf\",\"inf\"]}}}","system_json":"{\"cuda\":{\"allocated\":0,\"reserved\":9},\"nvml\":{\"sm_clock_mhz\":1410,\"throttle\":[\"hw\"]}}","extra_json":"{\"token_entropy\":{\"blk.0.router\":{\"mean\":1,\"tokens\":64}},\"note\":\"\\é\\n\"}"},{"run_id":"oracle","rank":0,"attempt":1,"step":1,"probe_json":null,"system_json":"{\"cuda\":{\"allocated\":1000,\"reserved\":9},\"nvml\":{\"sm_clock_mhz\":1410,\"throttle\":[\"hw\"]}}","extra_json":"{\"token_entropy\":{\"blk.0.router\":{\"mean\":1.3333333333333333,\"tokens\":64}},\"note\":\"\\é\\n\"}"},{"run_id":"oracle","rank":0,"attempt":1,"step":2,"probe_json":"{\"attention\":{\"blk.0.attn\":{\"entropy_share\":[0.5,0.2,\"nan\",\"inf\"],\"max_logit\":[1.5,2.0,\"-inf\",\"inf\"]}}}","system_json":"{\"cuda\":{\"allocated\":2000,\"reserved\":9},\"nvml\":{\"sm_clock_mhz\":1410,\"throttle\":[\"hw\"]}}","extra_json":"{\"token_entropy\":{\"blk.0.router\":{\"mean\":1.6666666666666665,\"tokens\":64}},\"note\":\"\\é\\n\"}"}],"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/router?name=blk.0.router
+200
+{"router":"blk.0.router","experts":4,"from_step":0,"to_step":14,"width":1,"downsampled":false,"columns":[{"first":0,"last":0,"steps":1,"no_tokens":0,"tokens":[0,1,2,3],"low":[0.0,0.166667,0.333333,0.5],"high":[0.0,0.166667,0.333333,0.5]},{"first":1,"last":1,"steps":1,"no_tokens":0,"tokens":[1,1,2,3],"low":[0.142857,0.142857,0.285714,0.428571],"high":[0.142857,0.142857,0.285714,0.428571]},{"first":2,"last":2,"steps":1,"no_tokens":0,"tokens":[2,1,2,3],"low":[0.25,0.125,0.25,0.375],"high":[0.25,0.125,0.25,0.375]},{"first":3,"last":3,"steps":1,"no_tokens":0,"tokens":[3,1,2,3],"low":[0.333333,0.111111,0.222222,0.333333],"high":[0.333333,0.111111,0.222222,0.333333]},{"first":4,"last":4,"steps":1,"no_tokens":0,"tokens":[4,1,2,3],"low":[0.4,0.1,0.2,0.3],"high":[0.4,0.1,0.2,0.3]},{"first":5,"last":5,"steps":1,"no_tokens":0,"tokens":[5,1,2,3],"low":[0.454545,0.0909091,0.181818,0.272727],"high":[0.454545,0.0909091,0.181818,0.272727]},{"first":6,"last":6,"steps":1,"no_tokens":0,"tokens":[6,1,2,3],"low":[0.5,0.0833333,0.166667,0.25],"high":[0.5,0.0833333,0.166667,0.25]},{"first":7,"last":7,"steps":1,"no_tokens":0,"tokens":[7,1,2,3],"low":[0.538462,0.0769231,0.153846,0.230769],"high":[0.538462,0.0769231,0.153846,0.230769]},{"first":8,"last":8,"steps":1,"no_tokens":0,"tokens":[8,1,2,3],"low":[0.571429,0.0714286,0.142857,0.214286],"high":[0.571429,0.0714286,0.142857,0.214286]},{"first":9,"last":9,"steps":1,"no_tokens":0,"tokens":[9,1,2,3],"low":[0.6,0.0666667,0.133333,0.2],"high":[0.6,0.0666667,0.133333,0.2]},{"first":10,"last":10,"steps":1,"no_tokens":0,"tokens":[10,1,2,3],"low":[0.625,0.0625,0.125,0.1875],"high":[0.625,0.0625,0.125,0.1875]},{"first":11,"last":11,"steps":1,"no_tokens":0,"tokens":[11,1,2,3],"low":[0.647059,0.0588235,0.117647,0.176471],"high":[0.647059,0.0588235,0.117647,0.176471]},{"first":12,"last":12,"steps":1,"no_tokens":0,"tokens":[12,1,2,3],"low":[0.666667,0.0555556,0.111111,0.166667],"high":[0.666667,0.0555556,0.111111,0.166667]},{"first":13,"last":13,"steps":1,"no_tokens":0,"tokens":[13,1,2,3],"low":[0.684211,0.0526316,0.105263,0.157895],"high":[0.684211,0.0526316,0.105263,0.157895]}],"of":14,"left_out":0,"first_left_out":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/router?name=blk.1.router&points=5
+200
+{"router":"blk.1.router","experts":4,"from_step":0,"to_step":14,"width":3,"downsampled":true,"columns":[{"first":0,"last":2,"steps":3,"no_tokens":0,"tokens":[12,0,0,3],"low":[0.666667,0.0,0.0,0.0],"high":[1.0,0.0,0.0,0.333333]},{"first":3,"last":5,"steps":3,"no_tokens":0,"tokens":[12,0,0,12],"low":[0.444444,0.0,0.0,0.428571],"high":[0.571429,0.0,0.0,0.555556]},{"first":6,"last":8,"steps":3,"no_tokens":0,"tokens":[12,0,0,21],"low":[0.333333,0.0,0.0,0.6],"high":[0.4,0.0,0.0,0.666667]},{"first":9,"last":11,"steps":3,"no_tokens":0,"tokens":[12,0,0,30],"low":[0.266667,0.0,0.0,0.692308],"high":[0.307692,0.0,0.0,0.733333]},{"first":12,"last":13,"steps":2,"no_tokens":0,"tokens":[8,0,0,25],"low":[0.235294,0.0,0.0,0.75],"high":[0.25,0.0,0.0,0.764706]}],"of":14,"left_out":0,"first_left_out":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/router?name=blk.0.router&from_step=2&to_step=13&points=5
+200
+{"router":"blk.0.router","experts":4,"from_step":2,"to_step":13,"width":3,"downsampled":true,"columns":[{"first":2,"last":4,"steps":3,"no_tokens":0,"tokens":[9,3,6,9],"low":[0.25,0.1,0.2,0.3],"high":[0.4,0.125,0.25,0.375]},{"first":5,"last":7,"steps":3,"no_tokens":0,"tokens":[18,3,6,9],"low":[0.454545,0.0769231,0.153846,0.230769],"high":[0.538462,0.0909091,0.181818,0.272727]},{"first":8,"last":10,"steps":3,"no_tokens":0,"tokens":[27,3,6,9],"low":[0.571429,0.0625,0.125,0.1875],"high":[0.625,0.0714286,0.142857,0.214286]},{"first":11,"last":12,"steps":2,"no_tokens":0,"tokens":[23,2,4,6],"low":[0.647059,0.0555556,0.111111,0.166667],"high":[0.666667,0.0588235,0.117647,0.176471]}],"of":11,"left_out":0,"first_left_out":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/router?name=blk.0.router&points=1
+400
+{"error":{"code":"bad_parameter","message":"points: 1 is out of range: give 5 to 2000"}}
+=== catalog GET /v1/runs/oracle/ranks/0/router?name=nope
+200
+{"router":"nope","experts":null,"from_step":null,"to_step":null,"width":null,"downsampled":false,"columns":[],"of":0,"left_out":0,"first_left_out":null,"stored_through":{"attempt":2,"step":13},"held":null}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=nope
+400
+{"error":{"code":"bad_parameter","message":"kind: \"nope\" is not one of scalar, grad_norm, weight_norm, clip_grad_norm, grad_scale, lr, layer, param_grad, param_weight, param_update, moe, data_wait, step_time, attention, memory, gpu, token_entropy"}}
+=== catalog GET /v1/runs/oracle/ranks/0/series?kind=layer&name=nodot
+400
+{"error":{"code":"bad_parameter","message":"name: \"nodot\" is not <module>.<field>"}}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?columns=nope
+400
+{"error":{"code":"unknown_column","message":"no part of this rank has a column \"nope\""}}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?page_token=00
+400
+{"error":{"code":"bad_parameter","message":"page_token: not a token this server gave"}}
+=== catalog GET /v1/runs/oracle/ranks/0/rows?page_token=7b2276223a317d
+400
+{"error":{"code":"bad_parameter","message":"page_token: was given for another query: send it with the path and parameters it came with"}}
+=== catalog GET /v1/runs?page_token=zz
+400
+{"error":{"code":"bad_parameter","message":"page_token: not a token this server gave"}}
+=== catalog GET /v1/runs?limit=0
+400
+{"error":{"code":"bad_parameter","message":"limit: 0 is out of range: give 1 to 1000"}}
+=== catalog GET /v1/runs/no-such-run
+404
+{"error":{"code":"run_not_found","message":"the store holds no run \"no-such-run\""}}
+=== catalog GET /v1/runs/oracle/ranks/9/report
+404
+{"error":{"code":"rank_not_found","message":"run \"oracle\" has no rank 9"}}
+=== catalog GET /v1/runs/oracle/ranks/x/report
+400
+{"error":{"code":"bad_parameter","message":"rank: \"x\" is not a rank: give 0 to 99999 in decimal digits, with no sign or leading zero"}}
+=== catalog GET /v1/nothing
+404
+{"error":{"code":"not_found","message":"the read API has no such path"}}
