@@ -719,7 +719,7 @@ def _parse_lookup(wanted: str) -> dict[str, Any] | None:
             first, dash, end = span.partition("-")
             if not first.isdecimal() or (dash and not end.isdecimal()) or (dash and int(end) < int(first)):
                 return None
-            if int(end or first) - int(first) > 1_000_000:
+            if len(ranks) + int(end or first) - int(first) > 1_000_000:  # the whole id's ranks, not each span's
                 return None
             ranks.extend(range(int(first), int(end or first) + 1))
     last, tilde, episode = last.partition("~")
@@ -1298,7 +1298,8 @@ def _sample_context(evidence: Mapping[str, Any], incident: Mapping[str, Any]) ->
     `previous_kept_sample`, with a note: the steps between were left out, and it may be another
     incident's window (CLI-22, lane V5, Nov 19, 2026)."""
     step, layer = incident.get("step"), incident.get("layer")
-    own = [s for s in evidence.get("samples") or () if isinstance(s, dict) and s.get("layer") == layer]
+    own = [s for s in evidence.get("samples") or ()
+           if isinstance(s, dict) and s.get("layer") == layer and _router_total(s.get("counts") or []) is not None]
     sample = next((s for s in own if s.get("step") == step), None)
     if sample is None or not sample.get("routed_tokens"):
         return None
@@ -1717,6 +1718,9 @@ def _sample_rows(name: str, evidence: Mapping[str, Any], expert: int | None) -> 
     for sample in evidence.get("samples") or ():
         if not isinstance(sample, dict) or sample.get("router") != name or sample.get("missing"):
             continue
+        if sample.get("counts") is not None and _router_total(sample["counts"]) is None:
+            raise ToolError(f"the evidence file's sample of the router {name!r} at step {sample.get('step')} holds counts"
+                            " that are not whole numbers, so the file gives no series of it.")
         point = _router_point(sample.get("counts"), sample.get("diversity"), expert)
         if point is not None:
             point["overloaded"] = len(sample.get("overloaded") or ())
@@ -1989,7 +1993,7 @@ def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[s
     answer["run_state"] = state if isinstance(state, dict) else None
     answer["ranks"] = _rank_counts(evidence)
     by_state = evidence.get("ranks_by_state") if isinstance(evidence.get("ranks_by_state"), dict) else {}
-    rows = {e.get("rank"): e for e in evidence.get("ranks") or () if isinstance(e, dict)}
+    rows = {e.get("rank"): e for e in evidence.get("ranks") or () if isinstance(e, dict) and _is_number(e.get("rank"))}
     answer["reports"] = [
         {"state": name, "count": len(ranks), "ranks": _ranges(ranks),
          "reason": ((rows.get(ranks[0]) or {}).get("detection") or {}).get("reason") if ranks else None}

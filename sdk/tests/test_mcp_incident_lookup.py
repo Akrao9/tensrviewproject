@@ -398,3 +398,11 @@ def test_the_webhook_body_and_an_old_state_file_carry_on(tmp_path, hook):
     again.close(wait=10)
     assert [c["payload"]["mcp_id"] for c in calls(log)] == ["r/rank0/non_finite@30", "r/rank0/non_finite@40"]
     assert os.environ.get("TENSORQUILL_INCIDENT_MCP_ID") is None
+
+
+def test_a_lookup_id_with_many_rank_spans_is_refused_once_its_ranks_pass_the_bound():
+    """B-3 (audit of Dec 6, 2026): each span of ranks in a lookup id was bounded alone, so an id that repeated a
+    span of a million ranks four times was read as four million ranks (210 MB and 3.8 s). The bound is on the
+    ranks of the whole id now; an id of several short spans reads as before."""
+    assert mcp_server._parse_lookup("r/ranks" + ",".join(["0-1000000"] * 4) + "/grad_spike@3") is None
+    assert mcp_server._parse_lookup("r/ranks0-3,8,10-11/grad_spike@3")["ranks"] == [0, 1, 2, 3, 8, 10, 11]

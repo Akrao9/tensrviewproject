@@ -1063,6 +1063,25 @@ def test_a_run_id_read_from_a_record_never_names_a_manifest_outside_the_folder(t
         assert "hidden" not in json.dumps(compared), run_id
 
 
+def test_an_evidence_file_with_malformed_counts_or_ranks_gets_answers_not_an_internal_error(tmp_path):
+    """B-3 (audit of Dec 6, 2026): a sample whose counts are not whole numbers, or a rank entry whose rank is a
+    list, raised TypeError inside get_incident, get_series and get_all_ranks_status. A sample is read by the rule
+    the detectors read a record's counts by (`_router_total`), and an entry of no whole-number rank is passed over."""
+    def answer(path: Path, tool: str, **arguments) -> str:
+        reply = mcp_server.call_tool(mcp_server.Source(path), 1, {"name": tool, "arguments": arguments})
+        return reply["result"]["content"][0]["text"]
+
+    bad = tmp_path / "bad.evidence.json"
+    bad.write_text(json.dumps({"run_id": "r", "rank": 0, "incidents": [{"kind": "moe_imbalance", "step": 3, "layer": "L", "router": "R"}],
+                               "samples": [{"step": 3, "layer": "L", "router": "R", "routed_tokens": 5, "counts": ["a", "b"]}]}))
+    assert "failed inside the server" not in answer(bad, "get_incident", id="moe_imbalance@3")
+    assert "holds counts that are not whole numbers" in answer(bad, "get_series", name="R")
+    view = tmp_path / "view.evidence.json"
+    view.write_text(json.dumps({"view": ev.ALL_RANKS_VIEW, "run_id": "r", "ranks": [{"rank": [1], "detection": "x"}],
+                                "incident_groups": [], "run_incidents": []}))
+    assert "failed inside the server" not in answer(view, "get_all_ranks_status")
+
+
 def test_a_run_folder_lists_and_compares_the_runs_of_its_store(start, store):
     """`store` is `runs/two-ranks` with two ranks; a second run is put beside it."""
     other = store.parent / "one-rank"
