@@ -40,8 +40,6 @@ KINDS = {
     "extra_json": ["moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
                    "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
                    "non_finite", "routing_entropy_collapse", "replica_activation_mismatch"],
-    "layers_json": ["activation_spike", "activation_drift", "dead_activations", "non_finite"],
-    "moe_stats_json": ["moe_imbalance"],
     "probe_json": ["attention_collapse", "attention_uniform", "attention_logit_growth"],
     "data_json": ["resume_data_mismatch", "data_stalled", "epoch_order_repeated"],
     "checkpoint_json": ["resume_incomplete", "resume_lr_change"],  # the second since a load inside an attempt places the rate's comparison (Dec 5, 2026)
@@ -216,17 +214,6 @@ def _with_every_column(count: int = 12) -> list[dict]:
 
 def _stored_with(records: list[dict], column: str, text: str) -> list[dict]:
     """`records` read back from stored rows, the fifth row's `column` holding `text`."""
-    if column in ("layers_json", "moe_stats_json"):
-        # Protocol 4's columns: a row of that layout holds the statistics as JSON text, not as a typed map.
-        stored = []
-        for at, record in enumerate(records):
-            row = flight.record_to_row(record)
-            key = column[:-len("_json")]
-            row[column], row[key] = json.dumps(record[key]), None
-            if at == 4:
-                row[column] = text
-            stored.append(flight.row_to_record(row))
-        return stored
     return unreadable(records, {4}, column, text)
 
 
@@ -252,8 +239,7 @@ def test_each_column_that_cannot_be_read_is_read_the_same_way(column, wrong):
             assert got["kind_checks"][kind]["value"] == check["value"], (column, kind)
 
 
-_KEY_OF = {"layers_json": "layers", "moe_stats_json": "moe_stats", "probe_json": "probe", "data_json": "data",
-           "checkpoint_json": "checkpoint", "system_json": "system"}
+_KEY_OF = {"probe_json": "probe", "data_json": "data", "checkpoint_json": "checkpoint", "system_json": "system"}
 
 
 @pytest.mark.parametrize("column", list(_KEY_OF))
@@ -264,8 +250,7 @@ def test_a_json_value_that_is_not_an_object_is_the_record_s_value(column, value)
     records = _with_every_column()
     stored = _stored_with(records, column, OTHER_VALUES[value])
     key = _KEY_OF[column]
-    as_stored = json.dumps(records[4][key]) if column in ("layers_json", "moe_stats_json") else \
-        flight.record_to_row(records[4])[column]
+    as_stored = flight.record_to_row(records[4])[column]
     held = _stored_with(records, column, as_stored)  # the same rows with the record's own text
     assert flight.COLUMNS_NOT_READ not in held[4] and held[4][key] == records[4][key]
     held[4][key] = json.loads(OTHER_VALUES[value])

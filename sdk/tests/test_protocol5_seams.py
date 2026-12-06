@@ -138,37 +138,6 @@ def test_the_sender_of_this_package_says_an_older_server_reads_its_versions():
 # The owner, Nov 24, 2026, on lane AL-3's decisions 3 and 4, pinned the known differences between the
 # engines on such a name; the Rust detectors, which read no layer of such a row, were retired since.
 
-CASES = json.loads((Path(__file__).parent / "fixtures" / "wave_al" / "cases.json").read_text(encoding="utf-8"))
-SURROGATE_CASE = next(case for case in CASES["cases"] if case["name"] == "layers_name_arrow_cannot_encode")
-ACTIVATION_KINDS = ("activation_spike", "activation_drift", "dead_activations")
-
-
-def _protocol_4_row(record: dict) -> dict:
-    """`record` as a protocol 4 sender's row: the layers as JSON text in `layers_json`, row version 1."""
-    row = {key: record[key] for key in ("run_id", "rank", "attempt", "step", "schema_version", "ts", "grad_norm")}
-    row.update(layers_json=json.dumps(record["layers"]), moe_stats_json=None, extra_json=None)
-    return row
-
-
-def _activation_checks(records) -> dict:
-    from tensorquill import evidence
-
-    checks = evidence.build_evidence(records)["kind_checks"]
-    return {kind: checks[kind]["value"] for kind in ACTIVATION_KINDS}
-
-
-def test_python_reads_every_layer_of_a_protocol_4_row_with_a_name_arrow_cannot_encode():
-    """Python reads the row back to the record, every layer and the name included (the Rust detectors, since
-    retired, read no layer of such a row)."""
-    records = SURROGATE_CASE["records"]
-    assert any("bad\ud800" in record["layers"] for record in records)
-    rows = [_protocol_4_row(record) for record in records]
-    assert "bad\\ud800" in rows[1]["layers_json"]  # the escape serde_json refuses
-    back = [flight.row_to_record(row) for row in rows]
-    assert back == records
-    assert _activation_checks(back) == dict.fromkeys(ACTIVATION_KINDS, "checked")
-    today = SURROGATE_CASE["today"]
-    assert {kind: today["python"]["kind_checks"][kind] for kind in ACTIVATION_KINDS} == _activation_checks(back)
 
 
 def test_python_names_a_non_finite_field_of_a_name_arrow_cannot_encode():
@@ -476,8 +445,7 @@ def test_the_readme_says_a_downgrade_is_not_supported_and_how_it_shows():
 def test_the_columns_bullet_gives_protocol_5_s_columns_and_the_probe_split():
     [columns] = [line for line in STREAMING.splitlines() if line.startswith("- **Columns.**")]
     for words in ("`layers` and `moe_stats` are typed columns", "in the model's order", "`probe_maps`",
-                  "`probe_histograms`", "`probe_json`", "The `.jsonl` file holds the whole probe",
-                  "`layers_json` and `moe_stats_json`", "still read", "`extra_json`"):
+                  "`probe_histograms`", "`probe_json`", "The `.jsonl` file holds the whole probe", "`extra_json`"):
         assert words in columns, words
     assert "`layers`, `moe_stats` and `probe` are JSON strings" not in columns
 

@@ -4,8 +4,7 @@
   or entry in `extra_json`, `moved` naming the map once per row for an overflow or Arrow's refusal.
 - Section 2: the probe's maps in `probe_maps`, its histograms in `probe_histograms`, the rest in `probe_json`.
 - Section 3: row `schema_version` 2 with the record's own version in `record_version`; batch metadata 2.
-- `row_to_record` reads a row of either layout, so `load_records` reads a store of protocol 4 parts,
-  protocol 5 parts, or both.
+- `row_to_record` reads a row of protocol 5's layout back to its record, which `load_records` does for a store.
 
 The row tests run on CI's plain jobs (no pyarrow): `record_to_row` and `row_to_record` need none. Those
 that build an Arrow batch or a Parquet part skip there.
@@ -271,87 +270,6 @@ def test_the_sender_sends_every_case_record_with_moved_named_once():
             assert {key for _, key in moved} <= {"layers"}, case["name"]  # the lone surrogate's name only
 
 
-def _v4_schema():
-    """The protocol 4 layout, written out here (this test needs no git history)."""
-    import pyarrow as pa
-
-    f64 = pa.float64()
-    return pa.schema([
-        pa.field("schema_version", pa.int32(), nullable=False), pa.field("run_id", pa.string(), nullable=False),
-        pa.field("rank", pa.int32(), nullable=False), pa.field("attempt", pa.int64(), nullable=False),
-        pa.field("step", pa.int64(), nullable=False), pa.field("ts", f64), pa.field("lr", pa.list_(f64)),
-        pa.field("grad_norm", f64), pa.field("clip_grad_norm", f64), pa.field("weight_norm", f64),
-        pa.field("weights_unchanged", pa.list_(pa.string())), pa.field("step_skipped", pa.bool_()),
-        pa.field("grad_scale", f64), pa.field("scalars", pa.map_(pa.string(), f64)),
-        pa.field("grad_norms", pa.map_(pa.string(), f64)), pa.field("weight_norms", pa.map_(pa.string(), f64)),
-        pa.field("update_rms", pa.map_(pa.string(), f64)), pa.field("moe_top_k", pa.map_(pa.string(), pa.int32())),
-        pa.field("moe_counts", pa.map_(pa.string(), pa.list_(pa.int64()))),
-        pa.field("replica_spread", pa.map_(pa.string(), pa.list_(f64))), pa.field("layers_json", pa.string()),
-        pa.field("moe_stats_json", pa.string()), pa.field("probe_json", pa.string()), pa.field("data_json", pa.string()),
-        pa.field("checkpoint_json", pa.string()), pa.field("data_wait", f64), pa.field("step_time", f64),
-        pa.field("system_json", pa.string()), pa.field("extra_json", pa.string()),
-    ])
-
-
-def _v4_row(record: dict) -> dict:
-    """A protocol 4 row as today's sender makes it, for the records this test writes (every value held)."""
-    row = {"schema_version": record.get("schema_version", 0), "run_id": record["run_id"], "rank": record["rank"],
-           "attempt": record.get("attempt", 0), "step": record["step"], "ts": record.get("ts"),
-           "grad_norm": record.get("grad_norm"), "lr": record.get("lr")}
-    if "layers" in record:
-        row["layers_json"] = json.dumps(record["layers"], separators=(",", ":"))
-    if "moe_stats" in record:
-        row["moe_stats_json"] = json.dumps(record["moe_stats"], separators=(",", ":"), sort_keys=True)
-    if "probe" in record:
-        row["probe_json"] = json.dumps(record["probe"], separators=(",", ":"))
-    return row
-
-
-def _records(steps, attempt: int = 1) -> list[dict]:
-    layers = {"model.layers.2": {"mean": 0.0, "std": 1.0, "abs_max": 3.0, "zero_frac": 0.0},
-              "model.layers.10": {"mean": 0.0, "std": 1.5, "abs_max": 4.0, "zero_frac": 0.0}}
-    moe = {"r": {"routed_tokens": 8, "entropy": 1.0, "diversity": 0.5, "dead_experts": 0, "dead_frac": 0.0}}
-    probe = {"histograms": {"a": {"lo": -1.0, "hi": 1.0, "counts": [1, 2], "nonfinite": 0}},
-             "attention": {"a": {"max_logit": [1.0], "rows": 2, "map": [[0.5, 0.25]]}}}
-    return [{"schema_version": 1, "run_id": "mixed", "rank": 0, "attempt": attempt, "step": s, "ts": float(s),
-             "grad_norm": 1.0, "lr": [0.01], "layers": copy.deepcopy(layers), "moe_stats": copy.deepcopy(moe),
-             **({"probe": copy.deepcopy(probe)} if s % 2 else {})} for s in steps]
-
-
-def _write_part(folder: Path, rows: list[dict], schema) -> Path:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    folder.mkdir(parents=True, exist_ok=True)
-    steps = [r["step"] for r in rows]
-    path = folder / f"part-{min(steps):08d}-{max(steps):08d}.parquet"
-    pq.write_table(pa.Table.from_batches([pa.RecordBatch.from_pylist(rows, schema=schema)]), path)
-    return path
-
-
-def test_load_records_reads_a_store_of_either_layout_and_of_both():
-    """Section 3: a layout is told by its columns. A rank whose protocol 4 backlog and protocol 5 rows
-    meet has parts of both layouts, never a part of two; `load_records` reads every one through
-    `row_to_record`."""
-    pytest.importorskip("pyarrow")
-    from tensorquill.evidence import load_records
-
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmp:
-        run = Path(tmp) / "runs" / "mixed"
-        folder = run / "rank=0" / "attempt=1"
-        old, new = _records(range(0, 4)), _records(range(4, 8))
-        _write_part(folder, [_v4_row(r) for r in old], _v4_schema())
-        _write_part(folder, [record_to_row(r) for r in new], flight.flight_schema())
-        loaded = load_records(run)
-        assert loaded == old + new
-        for back, record in zip(loaded, old + new):
-            _orders_kept(back, record)
-        alone = load_records(sorted(folder.glob("part-*.parquet"))[1])
-        assert alone == new
-
-
 def test_a_parquet_part_keeps_every_case_record_and_its_order(tmp_path):
     pytest.importorskip("pyarrow")
     from tensorquill.evidence import load_records
@@ -381,22 +299,11 @@ def test_a_parquet_part_keeps_every_case_record_and_its_order(tmp_path):
 _FORGED = {"step": 99, "rank": 7, "attempt": 3, "run_id": "other", "schema_version": 9}
 
 
-def _protocol_4(row: dict) -> dict:
-    """The same row in protocol 4's layout as far as identity goes: the record's version in the
-    schema_version column, and no record_version column."""
-    row = dict(row)
-    row["schema_version"] = row.pop("record_version")
-    return row
-
-
-@pytest.mark.parametrize("layout", ["protocol-5", "protocol-4"])
-def test_extra_json_does_not_replace_the_typed_identity_columns(layout):
+def test_extra_json_does_not_replace_the_typed_identity_columns():
     record = {"schema_version": 1, "run_id": "r", "rank": 2, "attempt": 1, "step": 5, "loss_like": "text"}
     row = record_to_row(record)
     assert json.loads(row["extra_json"]) == {"loss_like": "text"}
     row["extra_json"] = json.dumps({**_FORGED, "loss_like": "text"})
-    if layout == "protocol-4":
-        row = _protocol_4(row)
     back = row_to_record(row)
     assert (back["run_id"], back["rank"], back["attempt"], back["step"]) == ("r", 2, 1, 5)
     assert back.get("schema_version") == 1 and back["loss_like"] == "text"

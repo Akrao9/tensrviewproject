@@ -4939,18 +4939,16 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
 # The kinds whose input a stored row's JSON-text column holds (`flight.JSON_OBJECT_COLUMNS`): when that column
 # could not be read on a record (`flight.ColumnsNotRead`), these kinds are not judged on that
 # record, and the `columns_not_read` entry of `not_checked` makes each `unavailable` (`_ColumnsUnread`). From
-# `KIND_INPUTS`: `checkpoint` is in checkpoint_json, `data` in data_json, `cuda` and `nvml` in system_json, the
-# attention in probe_json, and protocol 4's `layers` (and so `non_finite`'s layer statistics) in layers_json; a
-# router's statistics in moe_stats_json are read by `moe_imbalance`'s diversity rule. `extra_json` holds, in both
-# row layouts, every field with no column of its own: the replica observation and its launch (`replica_drift`),
-# who skipped a step and whether the scaler applied it (`loss_scale_trouble`, and the steps `update_spike` and
-# `stalled_weights` leave out), the clip calls (`update_spike`), the optimizer's ownership and the weights' dtypes
+# `KIND_INPUTS`: `checkpoint` is in checkpoint_json, `data` in data_json, `cuda` and `nvml` in system_json, and the
+# attention in probe_json. `extra_json` holds every field with no column of its own: the replica observation and
+# its launch (`replica_drift`), who skipped a step and whether the scaler applied it (`loss_scale_trouble`, and the
+# steps `update_spike` and `stalled_weights` leave out), the clip calls (`update_spike`), the optimizer's ownership and the weights' dtypes
 # (`stalled_weights`), and the capture's own words that a router, a gradient, a layer or an update could not be
 # read (`moe_refused`, `grads_not_read`, `layers_not_read`, `update_not_read`), whose kinds then cannot say so:
 # `moe_imbalance`, `starved_experts` and `grad_spike` are listed because those capture marks travel there. A
 # router's token entropy (`token_entropy`, read by `routing_entropy_collapse`) and a probe's block signatures
-# (`replica_probe`, compared across ranks by `replica_activation_mismatch`) have no column either. In
-# protocol 5's layout it also holds what a typed column could not hold (`flight._row`): a layer's or a router's
+# (`replica_probe`, compared across ranks by `replica_activation_mismatch`) have no column either. It
+# also holds what a typed column could not hold (`flight._row`): a layer's or a router's
 # field the struct has no place for, or one of a type it cannot hold, and an entry that is not an object
 # (`_structs`: `non_finite` reads every number of a layer, the activation kinds and `moe_imbalance` their own
 # fields); a map entry `_SPLIT` refuses, by its value's type or, on the sender's Arrow check, by its name (a lone
@@ -4964,8 +4962,6 @@ COLUMN_KINDS: dict[str, tuple[str, ...]] = {
     "extra_json": ("moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
                    "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
                    "non_finite", "routing_entropy_collapse", "replica_activation_mismatch"),
-    "layers_json": ("activation_spike", "activation_drift", "dead_activations", "non_finite"),
-    "moe_stats_json": ("moe_imbalance",),
     "probe_json": ATTN_KINDS,
     "data_json": ("resume_data_mismatch", "data_stalled", "epoch_order_repeated"),
     # resume_lr_change too (Dec 5, 2026): a load recorded inside an attempt decides where the rate is compared.

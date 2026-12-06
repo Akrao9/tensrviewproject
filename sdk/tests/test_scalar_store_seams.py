@@ -154,7 +154,7 @@ def test_the_malformed_layers_passage():
     passage = text[start:start + 700]
     for words in ("The detectors do not raise on these", "are absent to every detector",
                   "a record whose only `layers` entries are not objects holds no layer",
-                  "A protocol 4 row's `layers_json` is read entry by entry", "is taken from the expert counts"):
+                  "is taken from the expert counts"):
         assert words in passage, words
 
 

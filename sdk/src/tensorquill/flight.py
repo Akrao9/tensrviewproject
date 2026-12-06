@@ -244,8 +244,6 @@ _STRUCT_MAPS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
     "layers": (LAYER_FIELDS, frozenset()),
     "moe_stats": (MOE_FIELDS, frozenset({"routed_tokens", "dead_experts"})),
 }
-# Protocol 4's JSON columns for the same keys: never written now, still read (section 3).
-_JSON_COLUMNS = {"layers": "layers_json", "moe_stats": "moe_stats_json"}
 _HIST_KEYS = ("lo", "hi", "counts", "nonfinite")
 _INT64 = (-(2**63), 2**63 - 1)
 
@@ -779,26 +777,21 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
     """The inverse of `record_to_row`: a row read back from the server's Parquet parts
     (`table.to_pylist()`) as the dict that `evidence.py` reads from a `.jsonl` file.
 
-    A row of either layout (`WAVE_AL_CONTRACT.md` section 3), told by its columns, not its number:
-    protocol 5's (`record_version`, `layers` and `moe_stats` as maps, `probe_maps`, `probe_histograms`)
-    or protocol 4's (`layers_json`, `moe_stats_json`, the whole probe in `probe_json`). So `load_records`
-    reads a store of either layout, or a rank with parts of both. A struct's null field reads back
-    absent, and the fields it could not hold come back from `extra_json` (section 1.4).
+    A row of protocol 5's layout (`WAVE_AL_CONTRACT.md` section 3): `record_version`, `layers` and
+    `moe_stats` as maps, `probe_maps` and `probe_histograms`. A struct's null field reads back absent, and
+    the fields it could not hold come back from `extra_json` (section 1.4).
 
     A row with a non-null `seq` is a scalar-only record's (section 4.4): `record: "scalars"` comes back
     from it, with the keys in the capture's order, and a null column reads back absent. A row with no
-    `seq` column (step 1's schema, protocol 4's) or a null one is a step row, read as before.
+    `seq` column (step 1's schema) or a null one is a step row, read as before.
 
-    The typed identity columns (`schema_version` or `record_version`, `run_id`, `rank`, `attempt`,
+    The typed identity columns (`record_version`, `run_id`, `rank`, `attempt`,
     `step`, and a non-null `seq` with its `record`) are the row's identity: the same key in
     `extra_json` is not read (Dec 2, 2026; before, `extra_json` replaced them)."""
     record: dict[str, Any] = {}
     seq = row.get("seq")
-    if "record_version" in row:  # protocol 5's layout: the record's own version, null for none
-        if row["record_version"] is not None:
-            record["schema_version"] = row["record_version"]
-    elif row["schema_version"]:
-        record["schema_version"] = row["schema_version"]
+    if row.get("record_version") is not None:  # the record's own version, null for none
+        record["schema_version"] = row["record_version"]
     if seq is not None:
         record["record"] = "scalars"
     record.update(run_id=row["run_id"], rank=row["rank"])
@@ -821,10 +814,6 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
             if pairs is not None:
                 refused = extra.pop(key) if isinstance(extra.get(key), dict) else None
                 record[key] = _structs_back(pairs, refused)
-            elif row.get(_JSON_COLUMNS[key]) is not None:
-                value = _text_back(row, _JSON_COLUMNS[key], unread)
-                if _JSON_COLUMNS[key] not in unread:
-                    record[key] = value
             continue
         if key == "probe":
             if row.get(column) is not None:
@@ -875,10 +864,8 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
 # the `columns_not_read` entry of `not_checked`). Before Nov 30, 2026 the reader raised there, and a store
 # holding such a row could not be read at all.
 COLUMNS_NOT_READ = "columns_not_read"
-# The columns that hold JSON text, in both row layouts (protocol 4's `layers_json` and
-# `moe_stats_json` among them).
-JSON_OBJECT_COLUMNS = ("extra_json", "layers_json", "moe_stats_json", "probe_json", "data_json", "checkpoint_json",
-                       "system_json")
+# The columns that hold JSON text.
+JSON_OBJECT_COLUMNS = ("extra_json", "probe_json", "data_json", "checkpoint_json", "system_json")
 
 
 class ColumnsNotRead(dict):
@@ -918,8 +905,7 @@ def _structs_back(pairs: Iterable[tuple[str, Any]], refused: Mapping[str, Any] |
 
 def _probe_back(row: Mapping[str, Any]) -> Any:
     """The probe from `probe_json`, with `histograms` put back first, as the capture writes it, and each
-    module's `map` back on its entry (section 2.4). A row of protocol 4's layout has the whole probe in
-    `probe_json`."""
+    module's `map` back on its entry (section 2.4)."""
     probe = _json_loads(row["probe_json"])
     if not isinstance(probe, dict):
         return probe

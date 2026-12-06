@@ -3,16 +3,15 @@ judgment of no kind outside that column's list.
 
 For every golden record set (`test_golden.py`'s, as `test_rank_judge._golden_sets` makes them without pyarrow), every
 list of records in the shared fixture cases that the detectors take (`test_rank_judge._fixture_sets`), and a set
-made here for each way a value reaches `extra_json` (`OVERFLOWS`), in both row layouts (protocol 5's typed columns
-and protocol 4's JSON text, `_protocol_4_row`): each JSON-text column that holds something is stored as text that
+made here for each way a value reaches `extra_json` (`OVERFLOWS`), in protocol 5's row layout: each JSON-text column that holds something is stored as text that
 does not parse on one row (chosen by a fixed seed) and on every row that holds it. Against the same rows read back
 uncorrupted, every kind whose incidents or `kind_checks` entry differs must be in that column's list and read
 `unavailable`, and the `columns_not_read` entry must name the column with its list. Before Nov 30, 2026 the list
 of `extra_json` left out `non_finite`, which reads a layer's field the struct has no place for (wave AL's case
-6, `{"p99": "nan"}`). The whole sweep (850 corruptions of 236 record sets since the two keys of protocol 7 joined `OVERFLOWS`; 818 of 232 before) takes about 11 s on an Apple M1 Pro
-(Nov 30, 2026), so it runs whole in every job, the plain ones too; nothing is sampled but the one row. Dropping any
-one kind from any list makes it fail, except `moe_imbalance` from `moe_stats_json` (its diversity rule on a
-protocol 4 row), which no set here reaches and which stays listed, and `replica_activation_mismatch` from `extra_json`,
+6, `{"p99": "nan"}`). The whole sweep (384 corruptions of 236 record sets in protocol 5's layout alone since Dec 6, 2026; 850 with
+protocol 4's beside it before, 818 of 232 before the two keys of protocol 7 joined `OVERFLOWS`) took about 11 s on an
+Apple M1 Pro with both layouts (Nov 30, 2026), so it runs whole in every job, the plain ones too; nothing is sampled but the one row. Dropping any
+one kind from any list makes it fail, except `replica_activation_mismatch` from `extra_json`,
 which no rule of one rank reads: it reads `unavailable` where a `not_checked` entry names it, and its place in the
 list is held by `test_kind_checks.py`.
 """
@@ -32,21 +31,7 @@ from test_rank_judge import _fixture_sets, _golden_sets
 BAD = "{bad json"
 
 
-def _protocol_4_row(record: dict) -> dict:
-    """`record` as a protocol 4 sender stored it: `layers` and `moe_stats` as JSON text in `layers_json` and
-    `moe_stats_json`, the whole probe in `probe_json`, no `record_version`, the record's version in `schema_version`;
-    the rest as today's sender makes it."""
-    rest = {k: v for k, v in record.items() if k not in ("layers", "moe_stats", "probe")}
-    row = flight.record_to_row(rest)
-    for gone in ("layers", "moe_stats", "probe_maps", "probe_histograms", "record_version"):
-        del row[gone]
-    row["schema_version"] = record.get("schema_version", 0)
-    for key, column in (("layers", "layers_json"), ("moe_stats", "moe_stats_json"), ("probe", "probe_json")):
-        row[column] = json.dumps(record[key]) if key in record else None
-    return row
-
-
-LAYOUTS = {"protocol 5": flight.record_to_row, "protocol 4": _protocol_4_row}
+LAYOUTS = {"protocol 5": flight.record_to_row}
 
 
 def _base(steps: int = 40) -> list[dict]:
@@ -186,7 +171,7 @@ def test_a_column_not_read_changes_no_kind_outside_its_list():
     assert sum(name.startswith("fixture: ") for name, _ in sets) > 100
     count, wrong, seen = _sweep(sets)
     assert wrong == [], "\n".join(wrong[:40])
-    assert count > 800, count
+    assert count > 350, count  # 384 on Dec 6, 2026, in protocol 5's layout alone
     # Each column's list is reached: every listed kind of each column differs somewhere (a listed kind turns
     # `unavailable` once its column is not read), so the sweep judged it.
     for column in flight.JSON_OBJECT_COLUMNS:
