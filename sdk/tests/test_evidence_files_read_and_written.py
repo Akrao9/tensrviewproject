@@ -232,3 +232,14 @@ def test_o_naming_a_records_file_is_refused_and_the_records_are_left_alone(tmp_p
             ev.main()
         assert stopped.value.code == 2 and "records file" in capsys.readouterr().err
     assert capture.read_bytes() == before and not other.exists()
+
+
+
+def test_a_run_id_that_names_another_folder_is_not_the_default_output_path(tmp_path):
+    """A run ID read from a part became the default output path whole until Dec 6, 2026: "../../escaped" gave
+    ../../escaped.evidence.json (AUDIT.md B-17). Such an ID gives the folder's own name."""
+    folder = tmp_path / "store" / "runs" / "r" / "rank=0"
+    folder.mkdir(parents=True)
+    for run_id in ("../../escaped", "a/b", "..", "/abs"):
+        assert ev.default_evidence_path(folder, [{"run_id": run_id}]) == Path("rank=0.evidence.json"), run_id
+    assert ev.default_evidence_path(folder, [{"run_id": "run-1"}]) == Path("run-1.evidence.json")

@@ -6171,7 +6171,7 @@ def _report_evidence(
     probe (L15, Nov 20, 2026); a report from an older server has none, and neither does this.
     """
     report = look["report"]
-    record_incidents = [dict(incident) for incident in report["incidents"]]
+    record_incidents = [dict(incident) for incident in report["incidents"] if isinstance(incident, Mapping)]
     incidents = [i for i in record_incidents if i.get("kind") != "replica_drift"]
     if status is not None and isinstance(status.get("incidents"), list):
         stream_incidents = [dict(incident) for incident in status["incidents"]]
@@ -9298,6 +9298,8 @@ def default_evidence_path(source: Path, records: list[dict[str, Any]]) -> Path:
     directory of Parquet parts."""
     if source.is_dir():
         run_id = str(records[0]["run_id"]) if records and records[0].get("run_id") else source.name
+        if Path(run_id).name != run_id or run_id == "..":  # an ID that names another folder: this folder's name
+            run_id = source.name
         return Path(f"{run_id}.evidence.json")
     if is_records_path(source):
         return beside_records(source, ".evidence.json")
@@ -12432,7 +12434,7 @@ def _percent(share: float) -> str:
 
 
 def _starved_line(evidence: Mapping[str, Any]) -> str | None:
-    hit = next((i for i in evidence.get("incidents", ()) if i["kind"] == "starved_experts"), None)
+    hit = next((i for i in evidence.get("incidents", ()) if i.get("kind") == "starved_experts"), None)
     if hit is None:
         return None
     listed = hit["experts"][:8]
@@ -13080,7 +13082,7 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
         return _all_ranks_summary(evidence)
     lines: list[str] = []
     incidents = evidence.get("incidents", ())
-    moe_incident = next((i for i in incidents if i["kind"] == "moe_imbalance"), None)
+    moe_incident = next((i for i in incidents if i.get("kind") == "moe_imbalance"), None)
     # The incident listed, with its sample's counts where the samples hold it; evidence built from
     # the server's report has the incident but no per-step samples. A compacted file keeps only
     # windows of samples, so the incident is read first, not worked out again from what was kept.
@@ -13103,11 +13105,10 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
         lines.append(starved)
         lines += _proven_lines("starved_experts", "  ")
     for incident in incidents:
-        if incident["kind"] not in ("moe_imbalance", "starved_experts"):
-            text = _describe(incident)
-            lines.append(text or f"Incident at step {incident['step']}: {incident['kind']}")
+        if incident.get("kind") not in ("moe_imbalance", "starved_experts"):
+            lines.append(incident_line(incident))
             lines += _scalar_lines(incident)
-            lines += _proven_lines(incident["kind"], "  ")
+            lines += _proven_lines(incident.get("kind"), "  ")
     below = below_precision_line(evidence)
     if below:
         lines.append(below)
@@ -13163,7 +13164,7 @@ def incident_line(incident: Mapping[str, Any]) -> str:
     no sentence for, as in every summary; for `moe_imbalance` and `starved_experts`, which one rank's summary tells
     with the routers' samples over several lines, the one line the all-ranks summary gives them. Made from the
     incident alone. Each incident of a judge's report carries it as `sentence` (`judge.report_from_evidence`)."""
-    kind = incident["kind"]
+    kind = incident.get("kind")
     if kind == "moe_imbalance":
         overloaded = ", ".join(str(e) for e in incident.get("overloaded", ())[:6]) or "none"
         dead = ", ".join(str(e) for e in incident.get("dead", ())[:6]) or "none"
@@ -13177,7 +13178,11 @@ def incident_line(incident: Mapping[str, Any]) -> str:
         text = (f"Starved experts from step {incident.get('step')}: {len(experts)} in all, first "
                 + ", ".join(f"layer {e['layer']:02} expert {e['expert']}" for e in experts[:3]))
     else:
-        text = _describe(incident) or f"Incident at step {incident.get('step')}: {kind}"
+        try:
+            text = _describe(incident)
+        except Exception:  # an incident lacking a key its sentence reads (a report made elsewhere): the plain line
+            text = None
+        text = text or f"Incident at step {incident.get('step')}: {kind}"
     return text
 
 
@@ -13309,9 +13314,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
                                 if found is differing[0] or not _same_threshold(value, usual.get(name)))
             lines.append(f"  - rank{'s' if len(found['ranks']) != 1 else ''} {_rank_ranges(found['ranks'], 8)}: {changed}")
     for incident in evidence.get("run_incidents", ()):
-        text = _describe(incident)
-        lines.append(text or f"Incident at step {incident.get('step')}: {incident['kind']}")
-        lines += _proven_lines(incident["kind"], "  ")
+        lines.append(incident_line(incident))
+        lines += _proven_lines(incident.get("kind"), "  ")
     stacks = stopped_stacks_line(evidence.get("stopped_stacks"))
     if stacks:
         lines.append(stacks)

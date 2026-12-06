@@ -180,3 +180,38 @@ def test_a_report_whose_checked_or_thresholds_has_another_type_is_unusable(tmp_p
     report[key] = value
     (folder / "incidents.json").write_text(json.dumps(report), encoding="utf-8")
     assert ev.read_server_report(folder)["state"] == "unusable"
+
+
+
+# --- Reports with incidents this version cannot read whole (AUDIT.md B-17, Dec 6, 2026) ----------
+
+
+@pytest.mark.parametrize("incidents", [[{"kind": "grad_spike", "step": 3}], [{"step": 3}]], ids=["no-parameters", "no-kind"])
+def test_an_incident_lacking_a_key_is_listed_and_ends_no_reader(tmp_path, incidents):
+    """A stored incident lacking a key its sentence reads ended the watcher and the summaries with KeyError until
+    Dec 6, 2026; it is listed with the plain line, as `judge.incident_sentence` already gave it."""
+    folder = _report_folder(tmp_path)
+    report = json.loads((folder / "incidents.json").read_text(encoding="utf-8"))
+    report["incidents"] = incidents
+    (folder / "incidents.json").write_text(json.dumps(report), encoding="utf-8")
+    (folder.parent / "watchdog.json").write_text(json.dumps({  # a run incident lacking its ranks
+        "schema_version": 1, "run_id": "r", "summary": "stalled", "missing_ranks": [],
+        "ranks": [{"rank": 0, "attempt": 1, "state": "stalled", "last_step": 40}], "incidents": [{"kind": "job_stalled"}]}))
+    one = ev.watch(folder, tmp_path / "one.json", polls=1, interval=0.0)
+    assert ev.incident_summary(json.loads(one.read_text()))
+    every = ev.watch(folder.parent, tmp_path / "all.json", polls=1, interval=0.0, rank=ev.ALL_RANKS)
+    assert ev.incident_summary(json.loads(every.read_text()))
+    if "kind" in incidents[0]:
+        assert "Incident at step 3: grad_spike" in ev.incident_summary(json.loads(one.read_text()))
+
+
+@pytest.mark.parametrize("odd", ["x", 5, None], ids=["text", "number", "null"])
+def test_an_element_of_a_reports_incidents_that_is_not_an_object_is_passed_over(tmp_path, odd):
+    """The single-rank watcher raised on it (ValueError, TypeError) until Dec 6, 2026, where the all-ranks view
+    passed it over; now both do."""
+    folder = _report_folder(tmp_path)
+    report = json.loads((folder / "incidents.json").read_text(encoding="utf-8"))
+    report["incidents"] = [*report["incidents"], odd]
+    (folder / "incidents.json").write_text(json.dumps(report), encoding="utf-8")
+    written = json.loads(ev.watch(folder, tmp_path / "one.json", polls=1, interval=0.0).read_text())
+    assert all(isinstance(incident, dict) for incident in written["incidents"])

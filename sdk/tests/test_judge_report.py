@@ -568,8 +568,10 @@ def test_a_sentence_is_cut_at_its_cap_with_an_ellipsis_and_is_safe_for_the_wire(
 
 def test_an_incident_the_describing_function_cannot_read_is_reported_without_a_sentence():
     """A sentence that cannot be made (here an incident without the keys its line reads) leaves the key out of that
-    incident only; the rank's report is still made."""
-    broken = {"kind": "grad_spike", "step": 3}
+    incident only; the rank's report is still made. (Since Dec 6, 2026 an incident `_describe` cannot read gets the
+    plain "Incident at step N: kind" line, AUDIT.md B-17; the starved-experts line has no such fallback, so it is used
+    here.)"""
+    broken = {"kind": "starved_experts", "step": 3, "experts": [{}]}
     good = {"kind": "non_finite", "step": 4, "layers": ["a"], "gradients": []}
     report = jd.report_from_evidence({"run_id": "r", "rank": 0, "incidents": [broken, good]}, attempt=1, last_step=4,
                                      steps=5)
