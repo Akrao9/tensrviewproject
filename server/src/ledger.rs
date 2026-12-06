@@ -741,7 +741,8 @@ impl Ledger {
     }
 
     /// Every finding the ledger holds, once each, in the order recorded: the older checkpoints' by walking `prev`,
-    /// then the state's. Reads each older checkpoint once.
+    /// then the state's. Reads each older checkpoint once. Only tests read it.
+    #[cfg(test)]
     pub async fn all_findings(&self) -> Result<Vec<Finding>, Error> {
         let mut chain = self.older_checkpoints().await?;
         chain.reverse();

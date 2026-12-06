@@ -722,13 +722,10 @@ impl Storage {
     }
 
     /// The rank's `incidents.json` as it was last written, or none if it was never written or is not
-    /// JSON. Read by the catalog's build.
+    /// JSON. Only tests read it.
+    #[cfg(test)]
     pub async fn read_incidents(&self, run_id: &str, rank: i32) -> Result<Option<serde_json::Value>, Error> {
-        self.read_json(&self.rank_dir(run_id, rank).join(INCIDENTS_FILE)).await
-    }
-
-    async fn read_json(&self, path: &Path) -> Result<Option<serde_json::Value>, Error> {
-        match self.store.get(path).await {
+        match self.store.get(&self.rank_dir(run_id, rank).join(INCIDENTS_FILE)).await {
             Ok(response) => Ok(serde_json::from_slice(&response.bytes().await?).ok()),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(error.into()),
