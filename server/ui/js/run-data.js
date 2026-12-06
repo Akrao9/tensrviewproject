@@ -23,7 +23,8 @@ export async function loadRun(runId, options) {
   const [summary, status, listed] = await Promise.all([
     read(apiPath("runs", runId)),
     read(apiPath("runs", runId, "status"), { missing: true }),
-    read(apiPath("runs", runId, "incidents"), { missing: true }),
+    // Not found only for a run not found, which the summary read just now found: a failed read, never "no incident".
+    read(apiPath("runs", runId, "incidents")),
   ]);
   // Each rank with its status entry, which says which attempt a current report must be of (logic.hasCurrentReport).
   const ranks = joinRanks(Array.isArray(summary.ranks) ? summary.ranks : [], status);

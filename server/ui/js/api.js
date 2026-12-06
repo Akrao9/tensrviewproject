@@ -15,7 +15,8 @@ export function apiPath(...parts) {
   return "./v1/" + parts.map((part) => encodeURIComponent(String(part))).join("/");
 }
 
-// The JSON at `path`; null for a 404 when `missing` allows it. A failure names the path and the status.
+// The JSON at `path`; null for a 404 when `missing` allows it. A failure names the path and the status; an answer of
+// 200 whose body does not parse is one.
 export async function read(path, options) {
   const missing = Boolean(options && options.missing);
   let answer;
@@ -28,6 +29,8 @@ export async function read(path, options) {
   try {
     body = await answer.json();
   } catch (error) {
+    // A body cut short or not JSON (a proxy's page) is a failed read: read as nothing, it would say "no incident".
+    if (answer.ok) throw new ReadFailure(path, answer.status, "unreadable", "the answer could not be read");
     body = null;
   }
   if (answer.ok) return body;

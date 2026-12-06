@@ -7,6 +7,7 @@ import * as L from "../../ui/js/logic.js";
 
 installFakeDom();
 const data = await import("../../ui/js/run-data.js");
+const { ReadFailure } = await import("../../ui/js/api.js");
 const runView = await import("../../ui/js/views/run.js");
 const { element } = await import("./fake-dom.mjs");
 
@@ -82,7 +83,7 @@ async function attemptsOf(attempts, hints) {
 }
 
 // A stand-in of the read API for loadRun: `ranks` summary entries; `reports` gives a rank's report or a status to
-// answer; each read waits `delay` ms; reads of reports and rows are counted, at once and in all.
+// answer; `incidents`, when given, answers the run's incidents (given the answer maker); each read waits `delay` ms; reads of reports and rows are counted, at once and in all.
 function fakeServer(options) {
   const server = { reads: [], inFlight: 0, most: 0, perRank: new Map(), mostPerRank: 0 };
   globalThis.fetch = async (path) => {
@@ -109,7 +110,7 @@ function fakeServer(options) {
       return answer(200, { run_state: { state: "healthy", reasons: [] },
         ranks: options.ranks().map((rank) => ({ rank: rank.rank, attempt: rank.attempt, state: rank.state, last_step: rank.last_step })) });
     }
-    if (parts[3] === "incidents") return answer(200, { incidents: [] });
+    if (parts[3] === "incidents") return options.incidents ? options.incidents(answer) : answer(200, { incidents: [] });
     if (parts[5] === "rows") return answer(200, rowsRoute(options.model ? options.model(rank) : rankModel([{ attempt: 1, steps: range(0, 9) }]))(url.searchParams));
     if (parts[5] === "report") {
       const given = options.reports(rank);
@@ -295,6 +296,38 @@ export const tests = {
     }
     equal(server.reads.filter((path) => path.endsWith("/ranks/0/report")).length, 4, "the first read and three again");
     equal(data.withReads(loaded).reading.failed, [0], "still said");
+    data.forgetReaders();
+  },
+
+async "an incidents answer whose body cannot be read fails the run's read instead of reading as no incident"() {
+    data.forgetReaders();
+    const ranks = summaryRanks(1).map((rank) => Object.assign({}, rank, { report: { attempt: 1, last_step: 9, incidents: 1 } }));
+    fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank), delay: 1,
+      incidents: () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token <"); } }) });
+    let failure = null;
+    try {
+      await data.loadRun("r", { wait: 0 });
+    } catch (error) {
+      failure = error;
+    }
+    check(failure instanceof ReadFailure && failure.path === "./v1/runs/r/incidents" && failure.status === 200,
+      "a 200 whose body does not parse is a failed read, got " + (failure ? failure.path + " " + failure.status : "no failure"));
+    data.forgetReaders();
+  },
+
+  async "a run whose incidents are not found while its summary answers fails the run's read"() {
+    data.forgetReaders();
+    const ranks = summaryRanks(1).map((rank) => Object.assign({}, rank, { report: { attempt: 1, last_step: 9, incidents: 1 } }));
+    fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank), delay: 1,
+      incidents: (answer) => answer(404, { error: { code: "run_not_found", message: "no run r" } }) });
+    let failure = null;
+    try {
+      await data.loadRun("r", { wait: 0 });
+    } catch (error) {
+      failure = error;
+    }
+    check(failure instanceof ReadFailure && failure.path === "./v1/runs/r/incidents" && failure.status === 404,
+      "the incidents not found is a failed read, got " + (failure ? failure.path + " " + failure.status : "no failure"));
     data.forgetReaders();
   },
 
