@@ -274,6 +274,28 @@ def test_a_handler_that_logs_inside_a_locked_section_leaves_the_section_its_lock
     assert record["from_handler"] == 1.0 and record["mine"] == 2.0
 
 
+def test_every_take_of_the_scalars_lock_is_kept_in_a_local_named_locked_in_capture():
+    """`Session._section_holds` tells a section holding the lock by its frame: a function of capture.py with a local
+    `locked` that is True. So every call of `_take` or `_take_for_newest` on a session must be `locked = ...` (or
+    the return of `_take_for_newest` itself), and no other module may take the lock."""
+    import ast
+    import pathlib
+
+    takers = {"_take", "_take_for_newest"}
+    source = pathlib.Path(capture.__file__)
+    for path in sorted(source.parent.glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        assert "_scalars_lock" not in text or path == source, path.name
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    session = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Session")
+    kept = {id(n.value) for n in ast.walk(session) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+            and [getattr(t, "id", None) for t in n.targets] == ["locked"]}
+    calls = [n for n in ast.walk(session) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr in takers and getattr(n.func.value, "id", None) == "self"]
+    assert len(calls) >= 8, len(calls)
+    assert [n.lineno for n in calls if id(n) not in kept] == []
+
+
 def test_a_left_out_warning_cut_short_is_said_by_the_next_value_left_out(monkeypatch):
     """The warning for a value left out is marked said under the lock and given after it. An exception raised into the
     thread while it is given (a signal handler's) marks it unsaid again, so the next value left out says it; kept

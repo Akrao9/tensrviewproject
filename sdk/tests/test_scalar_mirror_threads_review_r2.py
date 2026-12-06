@@ -94,7 +94,10 @@ def test_a_keyboard_interrupt_at_the_entry_of_give_leaves_no_lock_taken_past_the
     `try` and `self._lock_depth.n -= 1` as the first of its `finally` (no call in between, so no check for signals;
     `_lock_depth` a threading.local subclass with `n = 0`); `_take` heals when that count is at most 1 and counts
     nothing; `_give` only releases (with the previous test's fix). Checked in a copy: both tests pass, the lane's four
-    thread files pass, and 120 s of real KeyboardInterrupts raised in capture.py's frames left no lock taken."""
+    thread files pass, and 120 s of real KeyboardInterrupts raised in capture.py's frames left no lock taken.
+
+    Since Dec 5, 2026 nothing is counted: on Python 3.10 an interrupt could cut the count's own update. `_take` looks
+    at its thread's frames instead (`Session._section_holds`); this test holds the same behaviour."""
     session, model, opt = _open()
     _step(model, opt)
     real = capture.Session._give

@@ -4682,10 +4682,15 @@ class Session:
         """Whether a frame of this thread is inside one of this session's locked sections with the lock taken: each
         section keeps its take in a local named `locked`, True from its take to its return. A section an exception
         was raised out of has no frame left, so a lock it left taken is not held by any. Read only when the lock is
-        found this thread's own at a take (a signal handler's take inside a section, or a lock left taken)."""
+        found this thread's own at a take (a signal handler's take inside a section, or a lock left taken): never in
+        200 plain steps with a log each and an "eval" log every tenth (counted on an Apple M1 Pro, Dec 5, 2026). It
+        rests on every taker of the lock being a function of this module that keeps its take in `locked`
+        (`test_scalar_mirror_threads_r3.py` holds that). Not closed: a handler that logs between a section's take and
+        the storing of `locked`, a few bytecodes, sees no section holding the lock and gives it back, so that
+        section writes its values without the lock."""
         frame = sys._getframe(2)
         while frame is not None:
-            if frame.f_code.co_filename == __file__:
+            if frame.f_globals is globals():  # this module's functions only: no other frame's locals are read
                 names = frame.f_locals
                 if names.get("locked") is True and names.get("self") is self:
                     return True
