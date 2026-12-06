@@ -1182,6 +1182,31 @@ def test_a_trigger_needs_a_target_and_the_command_line_refuses_what_it_would_ign
     assert not list(tmp_path.glob("*.evidence*"))  # refused before anything was written or sent
 
 
+def test_a_webhook_url_with_a_user_or_password_is_refused_without_repeating_it():
+    """A-10 (audit of Dec 6, 2026): urllib takes a URL's user and password as part of its host, so such a webhook was
+    never posted, and http.client's error then quoted them ("nonnumeric port: 's3cretPW@localhost'") into the line
+    printed and the state file. Refused at start now, without the URL."""
+    for url in ("http://alice:s3cretPW@127.0.0.1:9/hook", "https://s3cretPW@example.com/hook", "http://alice:@host/x"):
+        with pytest.raises(ValueError, match="no user or password") as error:
+            Trigger(webhook=url)
+        assert "s3cretPW" not in str(error.value) and "alice" not in str(error.value)
+
+
+def test_a_webhook_url_urllib_will_not_send_is_named_by_its_error_s_type_alone(tmp_path):
+    """A-10 (audit of Dec 6, 2026): http.client's InvalidURL quotes the URL's path ("URL can't contain control
+    characters. '/hooks/T0/SECRET token'"), and a webhook's URL is often its secret: neither the line printed nor the
+    kept error nor the state file holds it."""
+    evidence = {"run_id": "r", "incidents": [{"kind": "non_finite", "step": 3, "layers": ["a"], "gradients": []}]}
+    path = tmp_path / "e.evidence.json"
+    said: list = []
+    trigger = Trigger(webhook="http://127.0.0.1:9/hooks/T0/SECRET token", retry_seconds=0.0, log=said.append)
+    trigger.look(evidence, path, rank=0)
+    entry = trigger.deliveries[0]["webhook"]
+    assert entry["status"] == "failed" and entry["error"].endswith("its URL cannot be used (InvalidURL)")
+    assert said and all("SECRET" not in line for line in said)
+    assert "SECRET" not in state_path_for(path).read_text()
+
+
 # --- A server's store: one rank's watcher and the all-ranks view, through the real server -------
 
 

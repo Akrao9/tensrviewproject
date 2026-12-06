@@ -164,6 +164,7 @@ touches the training job.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import signal
@@ -499,6 +500,9 @@ class Trigger:
             if parts is None or parts.scheme not in ("http", "https") or not host:
                 # The URL is not repeated: a webhook's URL is often its secret.
                 raise ValueError("--webhook takes an http:// or https:// URL that names a host")
+            if "@" in parts.netloc:
+                # urllib reads a user and password as part of the host, so it never posts there, and its error quotes them.
+                raise ValueError("--webhook takes a URL with no user or password, which urllib does not send")
             self._host = host + (f":{port}" if port else "")
         if attempts < 1 or webhook_timeout <= 0:
             raise ValueError("attempts is at least 1 and the webhook timeout more than 0 seconds")
@@ -891,6 +895,8 @@ class Trigger:
         except Exception as error:  # refused, timed out, unresolvable, a broken answer
             reason = getattr(error, "reason", None) or error
             answer = _proxy_answer_words(reason) if self._proxied else None
+            if answer is None and isinstance(reason, http.client.InvalidURL):  # it quotes the URL, often the secret
+                answer = f"its URL cannot be used ({type(reason).__name__})"
             problem = f"the webhook at {self._host} could not be reached: {answer or reason}"
         if problem is not None:
             self._failed(delivery, "webhook", problem)
