@@ -611,8 +611,9 @@ def planned(job_name: str, total: int, tmp_path: Path) -> list[set[str]]:
         output.write_text("")
         env = {**os.environ, "SHARD_TOTAL": str(total), "SHARD_INDEX": str(index), "GITHUB_OUTPUT": str(output),
                "SHARD_SECONDS_PER_BYTE": settings["SHARD_SECONDS_PER_BYTE"]}
-        if "SHARD_HEAD_START" in settings:
-            env["SHARD_HEAD_START"] = settings["SHARD_HEAD_START"]
+        for key in ("SHARD_HEAD_START", "SHARD_MEASURED_SECONDS"):
+            if key in settings:
+                env[key] = settings[key]
         done = subprocess.run([sys.executable, "-c", shard_plan()], cwd=SDK, env=env, capture_output=True, text=True,
                               timeout=120)
         assert done.returncode == 0, done.stderr
@@ -636,6 +637,21 @@ def test_the_plan_puts_every_test_file_in_exactly_one_shard(tmp_path, job_name, 
     assert all(owned), [len(files) for files in owned]
     assert set().union(*owned) == every
     assert sum(len(files) for files in owned) == len(every)  # no file in two shards
+
+
+@pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
+def test_the_server_plan_weighs_the_slow_proxy_files_by_their_measured_seconds(tmp_path):
+    """The server job names its slow files' measured seconds (SHARD_MEASURED_SECONDS): every entry names a test file
+    of this checkout and a positive number of seconds, and the plan places them by those seconds, not their bytes (the
+    slowest, alone at the head of the order, goes to the first shard; with every file weighed by bytes it does not)."""
+    settings = step_env(job("server"), "Choose this shard's test files")
+    entries = dict(entry.rsplit("=", 1) for entry in settings["SHARD_MEASURED_SECONDS"].split())
+    assert len(entries) >= 8
+    for name, seconds in entries.items():
+        assert (SDK / name).is_file(), name
+        assert float(seconds) > 0, (name, seconds)
+    slowest = max(entries, key=lambda name: float(entries[name]))
+    assert slowest in planned("server", 4, tmp_path)[0]
 
 
 def shards_check_script() -> str:

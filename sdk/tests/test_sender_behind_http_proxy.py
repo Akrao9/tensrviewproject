@@ -11,8 +11,9 @@ no_grpc_proxy, else no_proxy (the first set wins, whole), each entry matched as 
 written, or as a CIDR block against an address written as one; the channel argument grpc.enable_http_proxy=0 turns all
 of it off for one channel. The names are read in lower case only (getenv). Every channel goes through the proxy with an
 HTTP CONNECT, cleartext or TLS alike; gRPC makes no exception for loopback, so since Dec 5, 2026 the sender and the
-heartbeat turn the proxy off (grpc.enable_http_proxy=0) for an endpoint whose host is loopback as written, and only
-for such an endpoint. The installed pyarrow 26.0.1 carries gRPC 1.81.1 (its
+heartbeat turn the proxy off (grpc.enable_http_proxy=0) for an endpoint whose host is loopback as written, and, for
+any endpoint, for a proxy value gRPC's URI parser refuses (gRPC goes direct for one anyway;
+test_proxy_values_grpc_refuses.py). The installed pyarrow 26.0.1 carries gRPC 1.81.1 (its
 libarrow_flight names the folder v1.81.1 of its build).
 
 What each test here measured is in its docstring; all of it was run with that pyarrow on an Apple M1 Pro (macOS),
@@ -262,17 +263,22 @@ def test_what_keeps_the_stream_off_the_proxy(tmp_path, server, host, env, way):
         assert (seen, found["ok"], server.steps(run_id)) == (0, False, [])
 
 
-@pytest.mark.parametrize("value", ["{address}", "https://{address}", "socks5://{address}"])
-def test_a_proxy_url_that_is_not_http_is_passed_over_with_a_line_from_grpc(tmp_path, server, value):
+@pytest.mark.parametrize("value, grpc_says", [("{address}", False), ("https://{address}", True),
+                                              ("socks5://{address}", True)], ids=["no-scheme", "https", "socks5"])
+def test_a_proxy_url_that_is_not_http_is_passed_over(tmp_path, server, value, grpc_says):
     """Measured: gRPC takes only an http:// proxy URL. One without a scheme, or with https:// or socks5://, is passed
-    over and the stream goes direct; gRPC writes one error line of its own to stderr ("cannot parse value of
-    'http_proxy' env var", "'https' scheme not supported in proxy URI"), and the SDK says nothing about it."""
+    over and the stream goes direct, and the SDK says nothing about it. For https:// and socks5:// gRPC writes one
+    error line of its own to stderr ("'https' scheme not supported in proxy URI"), which names the scheme alone. A
+    value with no scheme gRPC's URI parser refuses ("127.0.0.1:port" reads as a scheme that starts with a digit), and
+    gRPC would write the whole value in its line ("cannot parse value of 'http_proxy' env var ... from uri '...'"):
+    since Dec 5, 2026 the sender turns the proxy off for such a value (flight._proxy_channel_options), which changes
+    no route, and gRPC writes no line."""
     with ConnectProxy(route_to="127.0.0.1") as proxy:
         found, stderr, run_id = run_child(tmp_path, f"grpc://{NAME}:{server.port}",
                                           {"https_proxy": value.format(address=proxy.address)}, timeout=2.0)
         assert proxy.lines == []
     assert (found["ok"], server.steps(run_id)) == (False, [])
-    assert "http_proxy_mapper" in stderr
+    assert ("http_proxy_mapper" in stderr) is grpc_says
     assert not any("proxy" in line for line in told(stderr, tmp_path))
 
 
@@ -298,7 +304,7 @@ def test_a_loopback_endpoint_never_goes_through_a_proxy(tmp_path, server, mode, 
     """Measured: a server on loopback is this host's, and no proxy on another host can reach it, so a stream or
     heartbeat to an endpoint whose host is loopback as written (127.0.0.1, localhost) goes direct whatever the proxy
     variables say: the sender and the heartbeat give gRPC grpc.enable_http_proxy=0 for such a host (since Dec 5, 2026;
-    flight._no_proxy_for_loopback). The proxy sees nothing, every row arrives and the beats are taken. Before, gRPC sent
+    flight._proxy_channel_options). The proxy sees nothing, every row arrives and the beats are taken. Before, gRPC sent
     a loopback stream to the proxy as a CONNECT, its token readable in it on a cleartext endpoint."""
     with ConnectProxy(route_to="127.0.0.1") as proxy:
         found, _, run_id = run_child(tmp_path, f"grpc://{host}:{server.port}",
@@ -402,8 +408,10 @@ def test_no_part_of_the_proxys_url_reaches_standard_error(tmp_path, server, url)
     """Dummy credentials in the proxy variable, in each place a URL can hold them, behind a proxy that is down: no
     line the sender prints holds the user, the password or a part of either. The sentence names the variable only
     (it named the host and port at b583cce2, and with a "/" in the password that was the user and the start of the
-    password, shown on Dec 5, 2026 before the commit reached main), and gRPC's own error, which says "errors
-    resolving alice:s3" for such a URL, has them cut out (`flight._without_proxy_credentials`)."""
+    password, shown on Dec 5, 2026 before the commit reached main). gRPC's own error says "errors resolving alice:s3"
+    for a URL with a raw "/", "?" or "#" in the password: since Dec 5, 2026 nothing is cut, and the sender opens no
+    connection for such a value and says its own sentence, which names the variable only
+    (`flight._grpc_proxy_unusable`, test_proxy_gate.py)."""
     _, stderr, _ = run_child(tmp_path, f"grpc://{NAME}:{server.port}", {"https_proxy": url.format(port=refused_port())},
                              timeout=2.0)
     assert "tensorquill:" in stderr

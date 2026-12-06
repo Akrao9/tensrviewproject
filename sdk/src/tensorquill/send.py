@@ -396,7 +396,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     end is told only when its marker is of that attempt. `stop`, once set, ends this send where it is (another file's
     verdict, above, or Ctrl-C); what the server confirmed until then is kept. `flights` gets this send's `_Flight`
     while it runs, for Ctrl-C to keep."""
-    from .flight import NOT_PROVEN, FlightSender, OverTheLimit, RunIdRefused, read_binding, read_lines
+    from .flight import NOT_PROVEN, FlightSender, OverTheLimit, ProxyUnusable, RunIdRefused, read_binding, read_lines
     from .sink import is_gzip_records
 
     path = file.path
@@ -498,7 +498,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     error = sender.last_error
     kind = _not_let_through(error)
     reasons: list[str] = []
-    if isinstance(error, (OverTheLimit, RunIdRefused)):
+    if isinstance(error, (OverTheLimit, RunIdRefused, ProxyUnusable)):
         reasons.append(_words(error))
     if sender.left_out_lines:
         reasons.append(f"{_plural(sender.left_out_lines, 'line')} of the run left out (fields the server cannot "
@@ -525,7 +525,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         kind = "silent"  # nothing went wrong and nothing came back: the server answered nothing in the time given
     if left is None or unreadable is not None:
         reasons.append(f"the file cannot be read ({unreadable or (_words(error) if error else 'it is gone')})")
-    elif left and not isinstance(error, (OverTheLimit, RunIdRefused)):
+    elif left and not isinstance(error, (OverTheLimit, RunIdRefused, ProxyUnusable)):
         if kind == "token":
             reasons.append(f"{_token_words()} ({_words(error)})")
         elif kind == "silent":

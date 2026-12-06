@@ -177,6 +177,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from .jsontext import loads as _json_loads
+from .flight import _urllib_proxy_unusable, proxy_unusable_words
 from .evidence import (
     ALL_RANKS_VIEW, INCIDENT_CLASSES, _group_line, _rank_ranges, incident_class, json_safe, rank_is_stopped,
     replace_atomically,
@@ -195,6 +196,62 @@ WEBHOOK_TIMEOUT = 10.0
 # How long the next incident's command waits for the one that is running.
 COMMAND_WAIT_SECONDS = 600.0
 _OPEN = ("pending", "failed")  # a target that still has a try to make
+
+
+def _proxy_of(webhook: str, host: str) -> tuple[bool, str | None]:
+    """Whether urllib would post `webhook` through a proxy, and the sentence for that proxy when the trigger refuses
+    it (`flight._urllib_proxy_unusable`), naming the variable it came from and nothing of its value, else None. The
+    proxy is the one urllib takes for the webhook's scheme from `urllib.request.getproxies()` (any `<scheme>_proxy`
+    variable in either case, the lower-case one first; on macOS and Windows the system's settings when no variable
+    is set), unless `no_proxy` keeps the webhook's host off it; a value urllib cannot read is refused whatever
+    `no_proxy` says. Never raises."""
+    try:
+        scheme = urllib.parse.urlsplit(webhook).scheme.lower()
+        value = urllib.request.getproxies().get(scheme)
+        if not value:
+            return False, None
+        try:
+            # As urllib's ProxyHandler does: it reads the URL before it asks proxy_bypass, so a value it cannot read
+            # raises with the whole value in its text even for a webhook no_proxy keeps off the proxy.
+            urllib.request._parse_proxy(value)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
+        else:
+            if urllib.request.proxy_bypass(host):
+                return False, None
+            if not _urllib_proxy_unusable(value):
+                return True, None
+        named = [name for name in os.environ if name.lower() == f"{scheme}_proxy" and os.environ[name] == value]
+        variable = min(named, key=lambda name: (name != name.lower(), name)) if named else \
+            f"the system's {scheme} proxy setting"
+        return True, proxy_unusable_words(variable)
+    except Exception:  # noqa: BLE001  a trigger never stops the watcher
+        return False, None
+
+
+def _proxy_answer_words(reason: Any) -> str | None:
+    """Words for a failure that holds what a proxy answered, for a webhook posted through a proxy, else None: only its
+    status code and that code's standard reason phrase, or the error's type. urllib puts the proxy's own reason
+    phrase in a tunnel's failure ("Tunnel connection failed: 407 <reason>") and the status line it could not read in
+    http.client's BadStatusLine, and a proxy may echo there the Proxy-Authorization header it was sent (seen with a
+    test proxy that echoes, Dec 5, 2026)."""
+    import http
+    import http.client
+    import re
+
+    found = re.match(r"Tunnel connection failed: (\d{3})\b", f"{reason}")
+    if found is not None:
+        code = int(found.group(1))
+        try:
+            phrase = " " + http.HTTPStatus(code).phrase
+        except ValueError:
+            phrase = ""
+        return f"the proxy answered the tunnel with HTTP {code}{phrase}"
+    if isinstance(reason, http.client.InvalidURL):
+        return f"the proxy's address cannot be used ({type(reason).__name__})"
+    if isinstance(reason, http.client.HTTPException):
+        return f"the proxy's answer could not be read ({type(reason).__name__})"
+    return None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -452,6 +509,10 @@ class Trigger:
         self.webhook_timeout, self.command_wait = webhook_timeout, command_wait
         self._log = log or (lambda text: print(text, flush=True))
         self._opener = urllib.request.build_opener(_NoRedirect)
+        # The proxy urllib's opener took for the webhook (its ProxyHandler reads the variables now), refused when its
+        # host is not a plain host:port after a user part (`flight._urllib_proxy_unusable`): nothing is posted then,
+        # and the line names the variable only.
+        self._proxied, self._proxy_refused = _proxy_of(webhook, self._host) if webhook is not None else (False, None)
         self._state_path = Path(state_path) if state_path is not None else None
         self._loaded = False
         self._deliveries: list[dict[str, Any]] = []
@@ -806,6 +867,13 @@ class Trigger:
     def _post(self, delivery: dict[str, Any], unit: Mapping[str, Any]) -> bool:
         entry = delivery["webhook"]
         entry["attempts"] += 1
+        if self._proxy_refused is not None:
+            # Nothing is posted through a proxy the trigger refuses, and no try is made again: the delivery keeps the
+            # sentence alone, and the line says how to post it, as a delivery given up says.
+            entry.update(status="gave_up", error=self._proxy_refused)
+            self._log(f"{self._label(delivery)}: {self._proxy_refused}; not posted. To post it, correct the variable, "
+                      f"stop the watcher and remove this incident from {self._state_path}")
+            return False
         body = json.dumps(self._payload(delivery, unit, "webhook"), allow_nan=False, default=str).encode("utf-8")
         request = urllib.request.Request(self.webhook, data=body, method="POST", headers={
             "Content-Type": "application/json",
@@ -822,7 +890,8 @@ class Trigger:
             problem = f"the webhook at {self._host} answered HTTP {error.code}{redirect}"
         except Exception as error:  # refused, timed out, unresolvable, a broken answer
             reason = getattr(error, "reason", None) or error
-            problem = f"the webhook at {self._host} could not be reached: {reason}"
+            answer = _proxy_answer_words(reason) if self._proxied else None
+            problem = f"the webhook at {self._host} could not be reached: {answer or reason}"
         if problem is not None:
             self._failed(delivery, "webhook", problem)
             return False

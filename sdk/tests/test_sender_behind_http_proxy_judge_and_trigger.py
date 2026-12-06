@@ -235,14 +235,17 @@ def test_a_proxy_that_refuses_or_is_down_reads_as_the_webhook_s_own_failure_toda
     """Measured: a proxy's 403 to an http:// webhook is said as "the webhook at <host> answered HTTP 403", the words a
     403 from the webhook itself gets; a proxy that is down as "the webhook at <host> could not be reached:
     ... Connection refused", the words a webhook that is down gets. Only an https:// webhook's refusal names the
-    tunnel ("Tunnel connection failed: 403 ...")."""
+    tunnel, with the proxy's status code and that code's standard phrase alone, since Dec 5, 2026 (urllib's own
+    "Tunnel connection failed: 403 <reason>" carries the proxy's reason phrase, which a proxy may fill with the
+    credentials it was sent: test_proxy_gate.py)."""
     url = f"http://{NAME}:{receiver.port}/hook"
     with ConnectProxy(route_to="127.0.0.1", refuse=403) as proxy:
         refused, _ = fire(tmp_path, url, {"http_proxy": proxy.url()})
         tunnelled, _ = fire(tmp_path, f"https://{NAME}:{receiver.port}/hook", {"https_proxy": proxy.url()})
     down, _ = fire(tmp_path, url, {"http_proxy": f"http://127.0.0.1:{refused_port()}"})
     assert refused["error"] == f"the webhook at {NAME}:{receiver.port} answered HTTP 403"
-    assert "Tunnel connection failed: 403" in tunnelled["error"]
+    assert tunnelled["error"] == (f"the webhook at {NAME}:{receiver.port} could not be reached: the proxy answered the "
+                                  "tunnel with HTTP 403 Forbidden")
     assert down["error"].startswith(f"the webhook at {NAME}:{receiver.port} could not be reached: ")
     assert "Connection refused" in down["error"] and "proxy" not in down["error"]
 

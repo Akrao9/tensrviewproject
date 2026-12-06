@@ -64,8 +64,10 @@ env:
   # How the sharded jobs below (cpu, extras and server) split the SDK suite, run by each shard before its tests. Every
   # test file pytest would collect under tests/ (test_*.py or *_test.py, in any folder) is given to one shard, a
   # whole file at a time, the largest first, each to the shard with the least planned time; a file's weight is its
-  # size in bytes times the job's seconds a byte. No file is named anywhere, so files renamed, moved or merged are
-  # placed by the same rule. The plan is the same in every shard of a job, and each shard runs pytest over the whole
+  # size in bytes times the job's seconds a byte, or, for a file a job names in SHARD_MEASURED_SECONDS (a line of
+  # "tests/<file>=<seconds>" entries, its measured time where its bytes say far less), those seconds. A renamed or
+  # moved file is weighed by its bytes again until its entry is renamed too (test_ci_workflow.py fails on an entry
+  # that names no file). The plan is the same in every shard of a job, and each shard runs pytest over the whole
   # of `testpaths` with every other shard's files ignored: a file the plan did not know would run in every shard,
   # never in none, and the shards-check job fails on it. The weights only balance the shards; which tests run is
   # checked by the shards-check job.
@@ -77,11 +79,14 @@ env:
     tests = Path("tests").resolve()
     files = sorted({path for pattern in ("test_*.py", "*_test.py") for path in tests.rglob(pattern)})
     per_byte = float(os.environ["SHARD_SECONDS_PER_BYTE"])
+    measured = dict(entry.rsplit("=", 1) for entry in os.environ.get("SHARD_MEASURED_SECONDS", "").split())
 
     def name(path):
         return path.relative_to(tests.parent).as_posix()
 
     def weight(path):
+        if name(path) in measured:
+            return float(measured[name(path)])
         return path.stat().st_size * per_byte
 
     load = [0.0] * total
@@ -533,6 +538,9 @@ jobs:
           # The job's whole suite in seconds over the test files' bytes, on 8f1d9b4 (run 46263403248, Nov 29, 2026);
           # it only puts a head start, if any, on the same scale as the files.
           SHARD_SECONDS_PER_BYTE: "0.00065"
+          # The proxy files run behind a test proxy against the server, far longer than their bytes say: each alone,
+          # the longest of its runs on a loaded Apple M1 Pro, Dec 5, 2026.
+          SHARD_MEASURED_SECONDS: "tests/test_sender_behind_http_proxy.py=209 tests/test_proxy_gate.py=115 tests/test_proxy_credentials_sweep.py=75 tests/test_proxy_values_grpc_refuses.py=66 tests/test_sender_behind_http_proxy_judge_and_trigger.py=55 tests/test_review_proxy_credentials_reach.py=48 tests/test_review_proxy_pieces_grpc_decodes_twice.py=27 tests/test_review_proxy_gate_route_changes.py=26"
         run: python -c "$SHARD_PLAN"
       - name: List every test and this shard's tests
         env:
