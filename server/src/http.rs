@@ -459,6 +459,11 @@ impl Api {
     pub fn new(config: HttpConfig, store: Arc<dyn ObjectStore>, root: Path) -> Self {
         let mut names: Vec<String> = ALLOWED_HOSTS.iter().map(|name| name.to_string()).collect();
         names.extend(config.allow_hosts.iter().map(|name| name.to_ascii_lowercase()));
+        // The address listened on, which `check_loopback` takes anywhere in 127.0.0.0/8 (AUDIT.md B-5, Dec 6, 2026).
+        names.push(match config.listen {
+            SocketAddr::V4(address) => address.ip().to_string(),
+            SocketAddr::V6(address) => format!("[{}]", address.ip()),
+        });
         Self {
             reads: Arc::new(Semaphore::new(config.max_reads.max(1))),
             budget: Arc::new(Budget::new(config.body_budget.max(1))),
@@ -2663,6 +2668,34 @@ mod tests {
             0,
             "a charge after the request is dropped is not taken"
         );
+    }
+
+    /// The address `--http-listen` binds is a host the read API answers: 127.0.0.2 is taken by `check_loopback`, and
+    /// until Dec 6, 2026 every request to the URL printed for it but `/healthz` was `403 host_not_allowed` (AUDIT.md
+    /// B-5).
+    #[test]
+    fn the_address_listened_on_is_an_allowed_host() {
+        for (listen, host) in [("127.0.0.2:50052", "127.0.0.2:50052"), ("127.0.0.9:1", "127.0.0.9")] {
+            let config = HttpConfig {
+                listen: listen.parse().unwrap(),
+                ..HttpConfig::default()
+            };
+            let api = Api::new(config, Arc::new(object_store::memory::InMemory::new()), Path::from(""));
+            let (parts, ()) = axum::http::Request::builder()
+                .uri("/v1/runs")
+                .header("host", host)
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert!(check_host(&parts, &api.names).is_ok(), "{listen}");
+            let (other, ()) = axum::http::Request::builder()
+                .uri("/v1/runs")
+                .header("host", "127.0.0.3")
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert!(check_host(&other, &api.names).is_err(), "{listen}");
+        }
     }
 
     #[test]
