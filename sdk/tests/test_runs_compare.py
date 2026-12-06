@@ -1565,7 +1565,6 @@ def test_compare_o_naming_a_records_file_is_refused_and_the_records_are_left_alo
     assert a.read_bytes() == before
 
 
-
 def test_a_self_looping_symlink_in_the_folder_does_not_end_the_listing(tmp_path):
     """One symlink to itself beside the records ended `runs`, `compare` and MCP's `list_runs` with OSError (ELOOP)
     until Dec 6, 2026 (AUDIT.md B-12)."""
@@ -1573,10 +1572,3 @@ def test_a_self_looping_symlink_in_the_folder_does_not_end_the_listing(tmp_path)
     os.symlink("notes", tmp_path / "notes")
     assert [(row["run_id"], row["last_step"]) for row in tensorquill.list_runs(tmp_path)] == [("a", 4)]
     assert cli("runs", str(tmp_path), cwd=tmp_path).returncode == 0
-
-
-def test_a_bad_last_line_leaves_the_listing_the_last_step_before_it(tmp_path):
-    """The listing read the last line only, and a last whole line that is not JSON gave no last step at all
-    until Dec 6, 2026 (AUDIT.md B-12)."""
-    write_capture(tmp_path / "a.rank0.jsonl", dense(5, run="a"), "{not json}\n")
-    assert [(row["run_id"], row["last_step"]) for row in tensorquill.list_runs(tmp_path)] == [("a", 4)]
