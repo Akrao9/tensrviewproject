@@ -471,8 +471,9 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
         at={"step": onset, "a": _json_number(a[onset]), "b": _json_number(b[onset])},
         difference=_finite_or_none(_gap(a[onset], b[onset])),
         size=None if non_finite else size,
-        times_threshold=None if non_finite or line == 0 else size / line,
-        in_own_movement=None if non_finite or movement == 0 else size / movement,
+        # None also where the quotient is past the largest float (a size of 1e308 over a small line): strict JSON.
+        times_threshold=None if non_finite or line == 0 else _finite_or_none(size / line),
+        in_own_movement=None if non_finite or movement == 0 else _finite_or_none(size / movement),
         non_finite=non_finite or not (math.isfinite(a[onset]) and math.isfinite(b[onset])),
         sustained=length,
         out_share=out_after[run_start] / (len(later) - run_start),
@@ -730,8 +731,10 @@ def first_divergence(
     at, before = entry["at"], entry["before"]
     if entry["non_finite"]:
         by = "a value that is not finite in one run only"
-    elif entry["times_threshold"] is None:
+    elif entry["threshold"] == 0:
         by = "the first difference after early steps in which the runs were identical and the series did not move"
+    elif entry["times_threshold"] is None:
+        by = "more times its line than a float holds"
     else:
         by = f"{entry['times_threshold']:.3g} times its line"
         if entry["in_own_movement"] is not None:

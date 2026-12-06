@@ -567,6 +567,19 @@ def test_infinity_and_the_text_form_of_a_non_finite_value_are_read_the_same():
     assert first_divergence(opposite, as_float)["divergence"]["step"] == 70  # inf against -inf is a difference
 
 
+def test_a_finite_departure_too_large_to_divide_by_its_line_stays_strict_json():
+    """Audit B-12 (Dec 6, 2026): a value of 1e308 against a line of about 6e-4 made `times_threshold` and
+    `in_own_movement` infinity, which `json.dumps(..., allow_nan=False)` refuses, and the reason said "inf times its
+    line". Both are None now, and the reason says the size is past what a float holds, never that the series did not move."""
+    b = with_grad(lambda s, v: 1e308 if s >= 70 else v)
+    result = strict(first_divergence(make(), b))
+    found = result["divergence"]
+    assert (found["step"], found["series"], found["size"]) == (70, "grad_norms/w1", 1e308)
+    assert found["times_threshold"] is None and found["in_own_movement"] is None and found["threshold"] > 0
+    assert "inf" not in result["reason"] and "did not move" not in result["reason"]
+    assert "more times its line than a float holds" in result["reason"]
+
+
 def test_the_same_non_finite_value_in_both_runs_is_agreement():
     broken = lambda s: wave(s) if s < 70 else math.nan  # noqa: E731
     result = strict(first_divergence(make(loss=broken), make(run_id="b", loss=broken)))
