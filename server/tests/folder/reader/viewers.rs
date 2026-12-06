@@ -209,7 +209,6 @@ fn r8_a_viewer_refuses_the_flags_of_an_ingest_server() {
         (vec!["--silent-seconds", "5"], "--silent-seconds"),
         (vec!["--quota-mib", "8"], "--quota-mib"),
         (vec!["--flush-seconds", "1"], "--flush-seconds"),
-        (vec!["--token", "t"], "--token"),
         (vec!["--allow-unauthenticated"], "--allow-unauthenticated"),
         (vec!["--tls-cert", c, "--tls-key", c], "--tls-cert, --tls-key"),
         (

@@ -289,7 +289,7 @@ batches sent again in turn after a restart are each counted again.
 A server given `--http-listen` without `--listen` or `--records` is a viewer: it serves the read API
 from the store, binds no Flight port, takes no ingest lock and never writes to the store, not even
 its folder, and an ingest server started beside it, before or after, takes the store. A viewer
-refuses at start the flags only an ingest server reads (`--catalog PATH`, `--token`,
+refuses at start the flags only an ingest server reads (`--catalog PATH`,
 `--allow-unauthenticated`, the TLS flags, the quota, flush, watchdog and abandon flags and
 `--no-fsync`), and its catalog is off.
 

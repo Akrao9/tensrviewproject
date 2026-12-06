@@ -35,8 +35,10 @@ pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is no
 
 
 class Server:
-    def __init__(self, store: Path, port: int = 0, *extra: str) -> None:
+    def __init__(self, store: Path, port: int = 0, *extra: str, token: str | None = None) -> None:
         env = {k: v for k, v in os.environ.items() if k != "TENSORQUILL_TOKEN"}
+        if token is not None:
+            env["TENSORQUILL_TOKEN"] = token
         self.process = subprocess.Popen(
             [str(BINARY), "--listen", f"127.0.0.1:{port}", "--store", str(store), *extra],
             stdout=subprocess.PIPE, text=True, env=env,
@@ -167,7 +169,7 @@ def test_the_python_sender_presents_its_token_and_a_non_zero_rank(tmp_path, monk
     from tensorquill.flight import FlightSender
 
     store = tmp_path / "store"
-    server = Server(store, 0, "--token", "s3cret")
+    server = Server(store, 0, token="s3cret")
     try:
         path = tmp_path / "tok.rank1.jsonl"
         _steps(path, "tok", 1, range(120))

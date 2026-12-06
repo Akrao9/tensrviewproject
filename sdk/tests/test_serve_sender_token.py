@@ -197,9 +197,6 @@ def test_the_token_file_is_private_from_its_first_byte_and_never_written_through
     (["--listen", "0.0.0.0:0"], {}, False),
     (["--listen", "10.0.0.5:50051"], {}, False),
     (["--listen", "127.0.0.1:0", "--allow-unauthenticated"], {}, False),
-    (["--listen", "127.0.0.1:0", "--token", "mine"], {}, False),
-    (["--listen", "127.0.0.1:0", "--token", ""], {}, True),
-    (["--listen", "127.0.0.1:0", "--token="], {}, True),
     (["--listen", "127.0.0.1:0"], {"TENSORQUILL_TOKEN": "mine"}, False),
     (["--listen", "127.0.0.1:0"], {"TENSORQUILL_TOKEN": ""}, True),
     (["--records", "out"], {}, False),
@@ -225,11 +222,8 @@ def test_a_listener_beyond_loopback_with_no_token_of_the_users_is_refused_by_the
 
 
 @needs_server
-@pytest.mark.parametrize("how", ["flag", "environment"])
-def test_an_empty_token_is_no_token_and_serve_makes_one(tmp_path, how):
-    extra = ("--token", "") if how == "flag" else ()
-    env = {"TENSORQUILL_TOKEN": ""} if how == "environment" else None
-    server = JudgedServer(tmp_path / "store", 0, "--flush-seconds", "0.2", *extra, env=env)
+def test_an_empty_token_is_no_token_and_serve_makes_one(tmp_path):
+    server = JudgedServer(tmp_path / "store", 0, "--flush-seconds", "0.2", env={"TENSORQUILL_TOKEN": ""})
     try:
         _said(server)
         bare = _lines(tmp_path / "e.rank0.jsonl", "e", range(4))
@@ -321,7 +315,7 @@ def test_a_stale_token_file_from_a_killed_serve_stops_neither_the_next_serve_nor
 
     # A server on that port with another token: the sender presents the stale one, is refused, says so once and
     # does not hang at its close.
-    other = Server(tmp_path / "b", port, "--token", "another-secret")
+    other = Server(tmp_path / "b", port, token="another-secret")
     try:
         refused = FlightSender(_lines(tmp_path / "r.rank0.jsonl", "r", range(5)), other.endpoint, "r", 0,
                                backoff_base=0.05, backoff_cap=0.1)

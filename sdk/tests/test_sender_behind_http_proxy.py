@@ -106,9 +106,9 @@ print(json.dumps(found))
 
 class Server:
     def __init__(self, store: Path, *extra: str) -> None:
-        env = environment_without_proxies()
-        self.process = subprocess.Popen([str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store), "--token", TOKEN,
-                                         *extra], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+        env = {**environment_without_proxies(), "TENSORQUILL_TOKEN": TOKEN}
+        self.process = subprocess.Popen([str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store), *extra],
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
         line = self.process.stdout.readline()  # "tensorquill-server listening on 127.0.0.1:PORT"
         self.port = int(line.rsplit(":", 1)[1])
         self.store = store

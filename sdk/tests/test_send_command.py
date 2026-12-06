@@ -46,8 +46,10 @@ SENDER_ENV = ("TENSORQUILL_ENDPOINT", "TENSORQUILL_TOKEN", "TENSORQUILL_TLS_CA")
 
 
 class Server:
-    def __init__(self, store: Path, *extra: str) -> None:
+    def __init__(self, store: Path, *extra: str, token: str | None = None) -> None:
         env = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
+        if token is not None:
+            env["TENSORQUILL_TOKEN"] = token
         self.process = subprocess.Popen(
             [str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store), "--flush-seconds", "0.2",
              "--watchdog-seconds", "0.2", *extra],
@@ -299,7 +301,7 @@ def test_a_last_line_cut_short_is_named_and_the_whole_lines_are_stored(tmp_path)
 def test_a_wrong_token_is_said_as_the_token_and_never_printed(tmp_path):
     for rank in range(2):
         by_hand(tmp_path / "out" / f"tok.rank{rank}.jsonl", "tok", rank, range(5))
-    server = Server(tmp_path / "store", "--token", "right-token-1234")
+    server = Server(tmp_path / "store", token="right-token-1234")
     try:
         done = send(tmp_path, "out", "--endpoint", server.endpoint, "--timeout", "5", token="wrong-token-5678")
     finally:

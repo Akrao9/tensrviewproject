@@ -1794,7 +1794,7 @@ USAGE = """usage: python -m tensorquill serve [--judge-interval SECONDS] <tensor
 
 Starts tensorquill-server as a child with an HTTP listener (--http-listen 127.0.0.1:50052 unless you
 give --http-listen), a fresh token for its judge intake and, for a Flight listener on loopback with
-no TENSORQUILL_TOKEN, --token or --allow-unauthenticated given, a fresh token for its senders, which
+no TENSORQUILL_TOKEN or --allow-unauthenticated given, a fresh token for its senders, which
 senders of this user on this host read from a file of mode 0600 named on a line at start (a sender
 on another host needs TENSORQUILL_TOKEN set to it; not on Windows),
 passes its lines through as they are,
@@ -2066,15 +2066,14 @@ def _remove_sender_token(path: Path, token: str) -> None:
 def sender_token_wanted(args: list[str], env: Mapping[str, str]) -> str | None:
     """Why `serve` makes no senders' token for the server flags `args` and the environment `env`, or None when it
     makes one. It makes one for a Flight listener on loopback (`--listen` as written, 127.0.0.1:50051 when not
-    given) when no non-empty token is given (`TENSORQUILL_TOKEN` or `--token`; an empty one is no token, as the
-    server reads it), `--allow-unauthenticated` is not given and the platform can keep the file private
+    given) when no non-empty `TENSORQUILL_TOKEN` is given (an empty one is no token, as the server reads it), `--allow-unauthenticated` is not given and the platform can keep the file private
     (`flight.HANDS_OVER_TOKENS`). A listener beyond loopback with no token of the user's is left to the server's own
     rule, which refuses it unless `--allow-unauthenticated` is given."""
     import ipaddress
 
     if _flag_value(args, "--records")[0]:
         return "no Flight listener"
-    if env.get(SENDER_TOKEN_ENV) or _flag_value(args, "--token")[1]:
+    if env.get(SENDER_TOKEN_ENV):
         return "a token is given"
     if "--allow-unauthenticated" in args:
         return "--allow-unauthenticated is given"
@@ -2164,7 +2163,7 @@ def serve_main(argv: list[str]) -> int:
     env[TOKEN_ENV] = token
     # The senders' token (TENSORQUILL_TOKEN), a secret apart from the judge's: without one the server takes a stream
     # from any process that reaches its port, on loopback too, and a row with a huge attempt hides a rank's steps.
-    # One given (in the environment or as --token) is the user's and is used as it is; otherwise, for a listener on
+    # One given in the environment is the user's and is used as it is; otherwise, for a listener on
     # loopback, a fresh one is made (`sender_token_wanted` says when), handed to this user's senders on this host in a
     # file of mode 0600 once the Flight listener is up, and removed when this command ends. A listener beyond loopback
     # with no token of the user's is left to the server, which refuses it unless --allow-unauthenticated is given.
@@ -2173,9 +2172,7 @@ def serve_main(argv: list[str]) -> int:
     if sender_token_wanted(args, env) is None:
         sender_token = secrets.token_urlsafe(32)
         env[SENDER_TOKEN_ENV] = sender_token
-        # An empty --token on the command line would win over the environment, and the server reads it as none.
-        command = _without_flag(command, "--token")
-    elif not HANDS_OVER_TOKENS and not env.get(SENDER_TOKEN_ENV) and not _flag_value(args, "--token")[1]:
+    elif not HANDS_OVER_TOKENS and not env.get(SENDER_TOKEN_ENV):
         _say(f"no senders' token is made on this platform: any process on this host can send to the server; set "
              f"{SENDER_TOKEN_ENV} for this command and its senders")
 

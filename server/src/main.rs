@@ -88,9 +88,6 @@ struct Args {
     /// Listen beyond loopback with no token check.
     #[arg(long)]
     allow_unauthenticated: bool,
-    /// Senders must present this as `Authorization: Bearer <token>`.
-    #[arg(long, env = "TENSORQUILL_TOKEN", hide_env_values = true)]
-    token: Option<String>,
     /// Cap on buffered Arrow bytes across all streams, in MiB.
     #[arg(long, default_value_t = DEFAULT_QUOTA_BYTES / (1024 * 1024))]
     quota_mib: usize,
@@ -651,7 +648,13 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             }
         }
     }
-    let token = args.token.filter(|token| !token.is_empty());
+    // The senders' token: TENSORQUILL_TOKEN in the environment, which senders present as `Authorization: Bearer
+    // <token>`; an empty one is none. There is no `--token` flag, so the token never shows in a process listing.
+    let token = match std::env::var("TENSORQUILL_TOKEN") {
+        Ok(token) => Some(token).filter(|token| !token.is_empty()),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => return Err("TENSORQUILL_TOKEN is not valid UTF-8".into()),
+    };
     if records.is_none() {
         check_bind(&args.listen, token.as_deref(), args.allow_unauthenticated)?;
     }
@@ -1411,17 +1414,16 @@ fn main() -> ExitCode {
 }
 
 /// The flags an ingest server reads and a viewer never does (its own are --store, --http-listen, --ui, --allow-host,
-/// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token,
+/// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated,
 /// --keepalive-seconds, --keepalive-timeout-seconds, --max-connections, --receive-mib,
 /// --handshake-seconds), the
 /// ingest's (--quota-mib, --flush-steps, --flush-seconds, --abandon-hours), the watchdog's (--silent-seconds,
 /// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds), --no-fsync (a viewer
 /// writes nothing). --listen and --records make a server no viewer at all.
-const INGEST_ONLY: [&str; 20] = [
+const INGEST_ONLY: [&str; 19] = [
     "tls_cert",
     "tls_key",
     "allow_unauthenticated",
-    "token",
     "quota_mib",
     "flush_steps",
     "flush_seconds",
