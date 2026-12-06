@@ -424,7 +424,7 @@ jobs:
           workspaces: server -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the server binary
-        run: cargo build --manifest-path ../server/Cargo.toml --bin tensorquill-server
+        run: cargo build --locked --manifest-path ../server/Cargo.toml --bin tensorquill-server
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tensorquill-server-debug
@@ -462,10 +462,10 @@ jobs:
         # `cargo test` ran one program at a time with its tests as threads; server/.config/nextest.toml says what that
         # changes. Every test runs even after one fails, so one run names every failing test; ignored tests stay
         # ignored, as with `cargo test`.
-        run: cargo nextest run --manifest-path ../server/Cargo.toml --profile ci --no-fail-fast
+        run: cargo nextest run --locked --manifest-path ../server/Cargo.toml --profile ci --no-fail-fast
       - name: Server doctests (nextest does not run them)
         if: ${{ !cancelled() }}
-        run: cargo test --manifest-path ../server/Cargo.toml --doc
+        run: cargo test --locked --manifest-path ../server/Cargo.toml --doc
       - name: The test groups and the tests in them
         if: ${{ !cancelled() }}
         run: cargo nextest show-config test-groups --manifest-path ../server/Cargo.toml --profile ci
@@ -478,12 +478,12 @@ jobs:
           overwrite: true
       - name: Lint the default build, with the S3 and GCS stores
         if: ${{ !cancelled() }}
-        run: cargo clippy --manifest-path ../server/Cargo.toml --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --manifest-path ../server/Cargo.toml --all-targets --all-features -- -D warnings
       - name: Local-only build (no S3 or GCS) still lints and passes
         if: ${{ !cancelled() }}
         run: |
-          cargo clippy --manifest-path ../server/Cargo.toml --all-targets --no-default-features -- -D warnings
-          cargo test --manifest-path ../server/Cargo.toml --no-default-features --lib
+          cargo clippy --locked --manifest-path ../server/Cargo.toml --all-targets --no-default-features -- -D warnings
+          cargo test --locked --manifest-path ../server/Cargo.toml --no-default-features --lib
       - name: Formatting, as server/rustfmt.toml sets it
         # rustfmt comes with the toolchain rust-toolchain.toml pins (its components list names it). Run from sdk/,
         # cargo finds that file in the parent folder and rustfmt finds server/rustfmt.toml beside the code.

@@ -327,6 +327,17 @@ def test_cli17_clippy_runs_with_the_default_features_too():
     assert any("--no-default-features" not in line and "-D warnings" in line for line in lines), lines
 
 
+def test_c3_every_cargo_command_that_resolves_dependencies_keeps_to_the_lock_file():
+    """CI built, tested and linted the server without `--locked` while the wheel build uses it, so a Cargo.lock that
+    drifted from Cargo.toml passed CI and failed only when the wheels were built (AUDIT.md C-3). Every cargo build,
+    test, nextest run and clippy line of ci.yml, comments aside, names it before any `--`."""
+    lines = [line.strip() for line in ci().splitlines() if not line.strip().startswith("#")]
+    commands = [line for line in lines if re.search(r"\bcargo (build|test|clippy|nextest run)\b", line)]
+    assert len(commands) == 6, commands
+    for command in commands:
+        assert "--locked" in command.split(" -- ", 1)[0].split(), command
+
+
 def server_rust_job() -> str:
     return ci().split("\n  server-rust:\n", 1)[1].split("\n  server:\n", 1)[0]
 
