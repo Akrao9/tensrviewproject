@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .distributed import SIGNATURE_NAME, _dtype_word, _mix, _signed, dtype_name, fold64_finish, fold64_sum
+from .sink import _finite
 
 HIST_BINS = 64
 MAP_SIZE = 64
@@ -202,12 +203,6 @@ def _short_error(error: BaseException) -> str:
     return text if len(text) <= 200 else text[:199] + "…"
 
 
-def _number_or_text(value: float) -> float | str:
-    if math.isfinite(value):
-        return float(value)
-    return "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
-
-
 def _replica_probe_result(state: ProbeState, devices: list[torch.device]) -> dict[str, Any]:
     """What one probe gives the cross-rank compare, read on the host once per device the blocks ran on: each
     block's shape, dtype, signature, `std`, `abs_max` and `nonfinite`; the blocks not read; the device type the
@@ -232,7 +227,7 @@ def _replica_probe_result(state: ProbeState, devices: list[torch.device]) -> dic
         for name, (std, abs_max), (total, nonfinite) in zip(group, numbers, counts):
             _, _, shape, dtype, _ = state.compare_blocks[name]
             blocks[name] = {"shape": shape, "dtype": dtype, "sig": str(fold64_finish(total, dtype, shape)),
-                            "std": _number_or_text(std), "abs_max": _number_or_text(abs_max), "nonfinite": int(nonfinite)}
+                            "std": _finite(std), "abs_max": _finite(abs_max), "nonfinite": int(nonfinite)}
         for index, (total, _) in zip(kept, counts[len(group):]):
             name, _, shape, dtype = state.compare_buffers[index]
             buffer_sums.append((name, total, shape, dtype))
