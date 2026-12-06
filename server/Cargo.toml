@@ -86,6 +86,9 @@ tempfile = "3"
 # A bare HTTP/2 client, for Flight messages sent in part (`tests/ingest/server/limits.rs`). Already in the lock
 # through tonic.
 h2 = "0.4"
+# The test stores' `impl ObjectStore`: object_store declares the trait with `#[async_trait]` (object_store 0.14.2,
+# src/lib.rs). Already in the lock through object_store.
+async-trait = "0.1"
 
 # The debug build and the test programs carry line tables only for this crate (a panic's backtrace keeps
 # file and line; a debugger shows no variables) and no debug information for the dependencies: the debug

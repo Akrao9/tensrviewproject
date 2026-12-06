@@ -2369,6 +2369,7 @@ version = "0.0.1"
 dependencies = [
  "arrow",
  "arrow-flight",
+ "async-trait",
  "aws-lc-rs",
  "axum",
  "bytes",

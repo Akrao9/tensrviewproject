@@ -2416,59 +2416,39 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl ObjectStore for SpyStore {
-        fn put_opts<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            location: &'life1 Path,
+        async fn put_opts(
+            &self,
+            location: &Path,
             payload: PutPayload,
             opts: PutOptions,
-        ) -> BoxFuture<'async_trait, object_store::Result<PutResult>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
+        ) -> object_store::Result<PutResult> {
             if self.no_conditional_create && matches!(opts.mode, PutMode::Create) {
-                return futures::future::err(object_store::Error::NotImplemented {
+                return Err(object_store::Error::NotImplemented {
                     operation: "`put_opts` with mode `PutMode::Create` when conditional put is disabled".into(),
                     implementer: self.to_string(),
-                })
-                .boxed();
+                });
             }
-            self.inner.put_opts(location, payload, opts)
+            self.inner.put_opts(location, payload, opts).await
         }
 
-        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            location: &'life1 Path,
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
             opts: PutMultipartOptions,
-        ) -> BoxFuture<'async_trait, object_store::Result<Box<dyn MultipartUpload>>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            self.inner.put_multipart_opts(location, opts)
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
         }
 
-        fn get_opts<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            location: &'life1 Path,
-            options: GetOptions,
-        ) -> BoxFuture<'async_trait, object_store::Result<GetResult>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
             self.gets.lock().unwrap().push(options.range.clone());
             if self.reject_suffix && matches!(options.range, Some(GetRange::Suffix(_))) {
-                return futures::future::err(object_store::Error::NotSupported {
+                return Err(object_store::Error::NotSupported {
                     source: "suffix range unsupported".into(),
-                })
-                .boxed();
+                });
             }
-            self.inner.get_opts(location, options)
+            self.inner.get_opts(location, options).await
         }
 
         fn delete_stream(
@@ -2482,31 +2462,12 @@ mod tests {
             self.inner.list(prefix)
         }
 
-        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            prefix: Option<&'life1 Path>,
-        ) -> BoxFuture<'async_trait, object_store::Result<ListResult>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            self.inner.list_with_delimiter(prefix)
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
         }
 
-        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
-            &'life0 self,
-            from: &'life1 Path,
-            to: &'life2 Path,
-            options: CopyOptions,
-        ) -> BoxFuture<'async_trait, object_store::Result<()>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            'life2: 'async_trait,
-            Self: 'async_trait,
-        {
-            self.inner.copy_opts(from, to, options)
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
         }
     }
 
