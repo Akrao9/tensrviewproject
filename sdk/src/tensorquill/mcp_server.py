@@ -825,8 +825,7 @@ def _stall_of_episode(source: "Source", opened: Mapping[str, Any], wanted: str, 
     nothing in the incident says which episode it is of: only the trigger's state file does, beside
     the evidence file the watcher writes. Established means all of: this server reads that evidence
     file; its state file lists, as this run's open episode, the firing the id names (its delivery
-    id), kept with its baseline (not a file from before episodes were kept, nor an episode adopted
-    without its firing); the run lists exactly one stall; and that stall does not end the episode
+    id), kept with its baseline; the run lists exactly one stall; and that stall does not end the episode
     by the trigger's own rule (`trigger.episode_ended_by`: no step beyond where it stopped, no new
     attempt). The last holds even in the moment between the watcher writing a new stall and the
     trigger looking at it, when the state file still names the earlier episode."""
@@ -864,9 +863,9 @@ def _stall_of_episode(source: "Source", opened: Mapping[str, Any], wanted: str, 
     if episode.get("delivery") != delivery:
         raise no("the stall episode this id fired for is over: the trigger's state shows another episode open for this run"
                  f" ({episode.get('delivery')})")
-    if episode.get("legacy") or episode.get("adopted") or not isinstance(episode.get("ranks"), dict):
-        raise no("the trigger's state does not hold what this episode was stopped at when it fired (it was taken up from an"
-                 " earlier state file), so the stall listed now cannot be shown to be the same one")
+    if not isinstance(episode.get("ranks"), dict):
+        raise no("the trigger's state does not hold what this episode was stopped at when it fired, so the stall listed"
+                 " now cannot be shown to be the same one")
     ended = episode_ended_by(episode, current["incident"])
     if ended is not None:
         raise no("the stall listed now is not the one this id fired for: it shows "

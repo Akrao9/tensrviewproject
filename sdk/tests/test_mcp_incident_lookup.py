@@ -345,10 +345,10 @@ def test_without_the_triggers_state_a_stall_is_not_identified(tmp_path, hook):
         answer = get(elsewhere, id="r/run/rank_silent@49")
         assert not_identifiable(answer, "rank_silent@49") and "TENSORQUILL_EVIDENCE" in answer["reason"]
         assert get(elsewhere, id="rank_silent@49")["kind"] == "rank_silent"  # the list's id is the current stall's
-        # A state file from before episodes were kept, or one whose episode was adopted, proves nothing.
+        # A state file whose episode does not hold what it was stopped at proves nothing.
         state = tmp_path / "bare.evidence.fired.json"
         document = json.loads(state.read_text())
-        document["episode"] = {**document["episode"], "adopted": True}
+        document["episode"] = {k: v for k, v in document["episode"].items() if k != "ranks"}
         document["episodes"] = {"r": document["episode"]}
         state.write_text(json.dumps(document))
         assert not_identifiable(get(run.path, id="r/run/rank_silent@49"), "rank_silent@49")
