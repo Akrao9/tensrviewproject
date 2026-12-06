@@ -2925,7 +2925,10 @@ class Session:
         # Any of the model's parameters at `init` counts, frozen ones included (TrainCheck B1).
         groups = optimizer.param_groups
         sizes = _group_sizes(optimizer)
-        found = self._owned.get(optimizer)
+        try:
+            found = self._owned.get(optimizer)
+        except TypeError:  # unhashable (an `__eq__` without `__hash__`, AUDIT A-14): judged at each step, not kept
+            return any(id(p) in self._model_param_ids for group in groups for p in group["params"])
         if found is not None and found[1] == sizes:
             return found[0]
         owned = any(id(p) in self._model_param_ids for group in groups for p in group["params"])
@@ -3091,98 +3094,103 @@ class Session:
             return False
 
     def _before_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
-        if self._closed:
-            return
-        if not self._owns(optimizer):
-            self._foreign_stepped = True
-            self._note_shards(optimizer)
-            if not self._stopped:
-                self._note_foreign_step(optimizer)
-            return
-        # PyTorch wraps each optimizer class's own `step` with the global hooks, so an
-        # optimizer that subclasses another and calls `super().step()` fires them again,
-        # nested inside the outer call. A call is nested only while the outer call's
-        # wrapper frame is still running; after an outer step raised, it is not, and the
-        # next call starts afresh instead of being ignored forever.
-        wrapper = _caller_frame(1)
-        if self._step_depth and _on_stack(self._outer_frame, wrapper.f_back):
-            self._step_depth += 1
-            return
-        self._step_depth, self._outer_frame = 1, wrapper
-        # One TensorQuill step per training iteration. With several optimizers on one
-        # model, the first one that ever stepped leads: its steps end TensorQuill steps,
-        # and the others' steps add none and record nothing twice; what they change is
-        # written on the step the lead ended (`_after_optimizer_step`), which assumes they
-        # step after it in each iteration. Gradients are read before the lead steps, after
-        # backward, so they include every optimizer's parameters.
-        # The lead is replaced (L9) by an optimizer that holds some of the parameters it holds and
-        # steps in a later iteration than the lead last did: an LR finder's optimizer followed by
-        # the real one, or an optimizer rebuilt while the old one is still referenced. Before, the
-        # first lead kept leading while it lived, and the new one's steps were never counted.
-        lead = self._lead() if self._lead is not None else None
-        if self._ends_step is not None:
-            # `init(ends_step=...)`: that optimizer leads, from its first step, and no other ever does;
-            # nothing follows it (`_after_optimizer_step`). Another optimizer's step belongs to the step
-            # the named one ends next, so its update waits in the pending buffer until then.
-            ender = self._ends_step()
-            if ender is not None and optimizer is ender:
-                if lead is not ender:
-                    self._lead, lead = weakref.ref(ender), ender
-            elif lead is None and self._ends_step_waiting >= 0 and not self._stopped:
-                self._ends_step_waiting += 1
-                if self._ends_step_waiting == FOREIGN_STEPS_WARNING:
-                    self._ends_step_waiting = -1  # warn once
-                    _warn(
-                        f"TensorQuill has recorded no steps: {FOREIGN_STEPS_WARNING} steps of optimizers that hold "
-                        "this model's parameters ran, and the optimizer passed as ends_step= has not stepped. A "
-                        "step ends only when that optimizer's step returns; nothing is recorded until it does.",
-                        stacklevel=2,
-                    )
-            self._leading = ender is not None and optimizer is ender
-        elif lead is None:
-            self._lead, lead = weakref.ref(optimizer), optimizer
-        elif optimizer is not lead and self._takes_lead(optimizer, lead):
-            self._lead, lead = weakref.ref(optimizer), optimizer
-            self._followers = False  # the old lead's followers; a follower of the new one is found again
-        if self._ends_step is None:
-            self._leading = optimizer is lead
-        if self._leading:
-            # The optimizers that stepped since the lead's last step, before they are forgotten: the lead's read
-            # leaves out what only they hold, which each reads at its own step (`_lead_reads`).
-            try:
-                self._others_at_lead = tuple(self._since_lead)
-            except Exception:  # noqa: BLE001
-                self._others_at_lead = ()
-            self._since_lead.clear()
-        else:
-            try:
-                self._since_lead.add(optimizer)
-            except TypeError:  # not weakly referenceable: only the backward signal can tell
-                pass
-        if self._stopped:
-            return  # only the step count goes on, for the drift check's schedule (`_count_stopped`)
-        if self._leading and self._frozen and (self.updates or self._grads_wanted()):
-            self._take_unfrozen()  # before this step's gradients are read; on steps that read none, nothing to record
-        if self._leading and self._probe_owed:
-            # Every optimizer of the previous iteration has stepped: its probe runs now.
-            self._run_owed_probe()
-        if self._leading and self._snapshot_due:
-            self._snapshot_before = optimizer_entries(optimizer)
-        if self._each_snapshot is not None:
+        try:
+            if self._closed:
+                return
+            if not self._owns(optimizer):
+                self._foreign_stepped = True
+                self._note_shards(optimizer)
+                if not self._stopped:
+                    self._note_foreign_step(optimizer)
+                return
+            # PyTorch wraps each optimizer class's own `step` with the global hooks, so an
+            # optimizer that subclasses another and calls `super().step()` fires them again,
+            # nested inside the outer call. A call is nested only while the outer call's
+            # wrapper frame is still running; after an outer step raised, it is not, and the
+            # next call starts afresh instead of being ignored forever.
+            wrapper = _caller_frame(1)
+            if self._step_depth and _on_stack(self._outer_frame, wrapper.f_back):
+                self._step_depth += 1
+                return
+            self._step_depth, self._outer_frame = 1, wrapper
+            # One TensorQuill step per training iteration. With several optimizers on one
+            # model, the first one that ever stepped leads: its steps end TensorQuill steps,
+            # and the others' steps add none and record nothing twice; what they change is
+            # written on the step the lead ended (`_after_optimizer_step`), which assumes they
+            # step after it in each iteration. Gradients are read before the lead steps, after
+            # backward, so they include every optimizer's parameters.
+            # The lead is replaced (L9) by an optimizer that holds some of the parameters it holds and
+            # steps in a later iteration than the lead last did: an LR finder's optimizer followed by
+            # the real one, or an optimizer rebuilt while the old one is still referenced. Before, the
+            # first lead kept leading while it lived, and the new one's steps were never counted.
+            lead = self._lead() if self._lead is not None else None
+            if self._ends_step is not None:
+                # `init(ends_step=...)`: that optimizer leads, from its first step, and no other ever does;
+                # nothing follows it (`_after_optimizer_step`). Another optimizer's step belongs to the step
+                # the named one ends next, so its update waits in the pending buffer until then.
+                ender = self._ends_step()
+                if ender is not None and optimizer is ender:
+                    if lead is not ender:
+                        self._lead, lead = weakref.ref(ender), ender
+                elif lead is None and self._ends_step_waiting >= 0 and not self._stopped:
+                    self._ends_step_waiting += 1
+                    if self._ends_step_waiting == FOREIGN_STEPS_WARNING:
+                        self._ends_step_waiting = -1  # warn once
+                        _warn(
+                            f"TensorQuill has recorded no steps: {FOREIGN_STEPS_WARNING} steps of optimizers that hold "
+                            "this model's parameters ran, and the optimizer passed as ends_step= has not stepped. A "
+                            "step ends only when that optimizer's step returns; nothing is recorded until it does.",
+                            stacklevel=2,
+                        )
+                self._leading = ender is not None and optimizer is ender
+            elif lead is None:
+                self._lead, lead = weakref.ref(optimizer), optimizer
+            elif optimizer is not lead and self._takes_lead(optimizer, lead):
+                self._lead, lead = weakref.ref(optimizer), optimizer
+                self._followers = False  # the old lead's followers; a follower of the new one is found again
+            if self._ends_step is None:
+                self._leading = optimizer is lead
             if self._leading:
-                self._each_lead_steps += 1
-                if self._each_lead_steps > 1:
-                    self._each_snapshot = None
-            if self._each_snapshot is not None and id(optimizer) not in self._each_snapshot:
-                self._each_snapshot[id(optimizer)] = optimizer_entries(optimizer)
-        # With `step(closure)`, the closure runs forward and backward inside the step, so
-        # gradients are read after it instead (Lightning steps this way).
-        closure = kwargs.get("closure", args[1] if len(args) > 1 else None)
-        self._grads_after_step = callable(closure)
-        if self._leading and not self._grads_after_step and not self._grads_recorded and self._grads_wanted():
-            self._read_lead_grads(optimizer)
-        elif not self._leading and not self._grads_after_step:
-            self._read_own_grads(optimizer)  # what this optimizer holds, at its own step (Dec 5, 2026)
+                # The optimizers that stepped since the lead's last step, before they are forgotten: the lead's read
+                # leaves out what only they hold, which each reads at its own step (`_lead_reads`).
+                try:
+                    self._others_at_lead = tuple(self._since_lead)
+                except Exception:  # noqa: BLE001
+                    self._others_at_lead = ()
+                self._since_lead.clear()
+            else:
+                try:
+                    self._since_lead.add(optimizer)
+                except TypeError:  # not weakly referenceable: only the backward signal can tell
+                    pass
+            if self._stopped:
+                return  # only the step count goes on, for the drift check's schedule (`_count_stopped`)
+            if self._leading and self._frozen and (self.updates or self._grads_wanted()):
+                self._take_unfrozen()  # before this step's gradients are read; on steps that read none, nothing to record
+            if self._leading and self._probe_owed:
+                # Every optimizer of the previous iteration has stepped: its probe runs now.
+                self._run_owed_probe()
+            if self._leading and self._snapshot_due:
+                self._snapshot_before = optimizer_entries(optimizer)
+            if self._each_snapshot is not None:
+                if self._leading:
+                    self._each_lead_steps += 1
+                    if self._each_lead_steps > 1:
+                        self._each_snapshot = None
+                if self._each_snapshot is not None and id(optimizer) not in self._each_snapshot:
+                    self._each_snapshot[id(optimizer)] = optimizer_entries(optimizer)
+            # With `step(closure)`, the closure runs forward and backward inside the step, so
+            # gradients are read after it instead (Lightning steps this way).
+            closure = kwargs.get("closure", args[1] if len(args) > 1 else None)
+            self._grads_after_step = callable(closure)
+            if self._leading and not self._grads_after_step and not self._grads_recorded and self._grads_wanted():
+                self._read_lead_grads(optimizer)
+            elif not self._leading and not self._grads_after_step:
+                self._read_own_grads(optimizer)  # what this optimizer holds, at its own step (Dec 5, 2026)
+        except Exception as error:  # noqa: BLE001  never into the user's optimizer.step() (AUDIT A-14)
+            if _from_signal_handler(error):
+                raise  # the job's own, not capture's (`_flush`)
+            self._stop(error, f"its hook before an optimizer's step raised {_short(error)}")
 
     def _after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         try:
@@ -3250,11 +3258,13 @@ class Session:
             self._pending_lr = _learning_rates(optimizer)
             if not self._commit_on_update:
                 self._commit(None)
-        except BaseException:
+        except BaseException as error:
             # A cut here takes the step in progress back (`_take_back_step`). One in a follower's read of an update
             # for the step already committed (`follows`) leaves that record as far as it had got (a limit).
             self._take_back_step()
-            raise
+            if not isinstance(error, Exception) or _from_signal_handler(error):
+                raise
+            self._stop(error, f"its hook after an optimizer's step raised {_short(error)}")  # AUDIT A-14
 
     def _takes_lead(self, optimizer: Any, lead: Any) -> bool:
         """Whether `optimizer`, which is not the lead, replaces it from this step on (L9): it holds a

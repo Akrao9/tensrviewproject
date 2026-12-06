@@ -779,3 +779,65 @@ def test_with_updates_on_a_step_whose_norm_was_not_read_still_has_its_gradient_n
         session.close()
     assert [r.get("clip_grad_norm") for r in sink.records] == [3.0, None, 3.0]
     assert [r["grad_norm"] is not None for r in sink.records] == [False, True, False]
+
+
+# --- AUDIT A-14: the optimizer hooks' own guard ---------------------------------------------------
+
+
+def test_an_optimizer_with_eq_and_no_hash_steps_and_is_recorded():
+    """An optimizer class that defines `__eq__` and no `__hash__` is unhashable: `_owns` looked it up in a
+    `WeakKeyDictionary` and raised `TypeError` out of the user's `optimizer.step()`."""
+
+    class Eq(torch.optim.SGD):
+        def __eq__(self, other):
+            return self is other
+
+    model = nn.Linear(2, 2)
+    opt = Eq(model.parameters(), lr=0.1)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, every=1)
+    for _ in range(3):
+        opt.zero_grad()
+        model(torch.ones(1, 2)).sum().backward()
+        opt.step()
+    session.close()
+    assert not session._stopped and [r["step"] for r in sink.records if "seq" not in r] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("errors", [False, True], ids=["plain", "warnings-as-errors"])
+@pytest.mark.parametrize("hook", ["before", "after"])
+def test_an_error_inside_an_optimizer_hook_stops_capture_and_the_step_runs(hook, errors, monkeypatch, caplog):
+    """Nothing guarded the optimizer hooks themselves: an exception in any callee that does not guard itself raised
+    out of `optimizer.step()` (the pre-step hook had no guard, the post-step hook re-raised every exception). Each
+    hook now stops capture with one warning and the step runs as without TensorQuill."""
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("callee failed")
+
+    if hook == "before":
+        monkeypatch.setattr(capture.Session, "_read_lead_grads", boom)
+    else:
+        monkeypatch.setattr(capture, "_learning_rates", boom)
+
+    def train(observe):
+        torch.manual_seed(0)
+        model = nn.Linear(4, 4)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1) if observe else None
+        for _ in range(4):
+            opt.zero_grad()
+            model(torch.ones(2, 4)).sum().backward()
+            opt.step()
+        if session is not None:
+            session.close()
+        return model.weight.detach().clone(), session
+
+    without, _ = train(False)
+    with warnings.catch_warnings(record=not errors) as said, caplog.at_level(logging.WARNING, logger="tensorquill"):
+        warnings.simplefilter("error" if errors else "always")
+        with_tq, session = train(True)
+    assert torch.equal(without, with_tq)
+    assert session._stopped and "callee failed" in str(session.writer_error)
+    told = [str(w.message) for w in said if "TensorQuill" in str(w.message)] if not errors else [
+        r.getMessage() for r in caplog.records]
+    assert len(told) == 1 and "callee failed" in told[0]
