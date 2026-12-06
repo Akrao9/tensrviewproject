@@ -3951,18 +3951,21 @@ type DroppedRows = Vec<(usize, &'static str)>;
 fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordBatch, Dropped, DroppedRows), Refused> {
     // Parquet cannot write a union (`parquet` 60.1.0 panics, `arrow/schema/mod.rs:980`): refused before any row is
     // kept, or the first flush of it panics the timed flusher's task for good (AUDIT.md A-8, Dec 6, 2026). A union as a
-    // dictionary's values never comes here: a dictionary batch ends its stream (`Decoder::decode`).
+    // dictionary's values never comes here: a dictionary batch ends its stream (`Decoder::decode`). A union inside a
+    // struct, list or map is refused under its top-level column's name: a schema of that column alone gives the column
+    // and every field nested in it (`Schema::flattened_fields`).
     let schema = batch.schema();
-    if let Some(field) = schema
-        .flattened_fields()
-        .into_iter()
-        .find(|field| matches!(field.data_type(), DataType::Union(..)))
-    {
+    if let Some(column) = schema.fields().iter().find(|column| {
+        arrow::datatypes::Schema::new(vec![Arc::clone(column)])
+            .flattened_fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Union(..)))
+    }) {
         return Err(Refused {
             column: None,
             status: Status::invalid_argument(format!(
-                "column `{}` is a union, which Parquet cannot store; the batch is refused",
-                field.name()
+                "column `{}` is or holds a union, which Parquet cannot store; the batch is refused",
+                column.name()
             )),
         });
     }

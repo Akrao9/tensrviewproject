@@ -494,11 +494,12 @@ fn the_cut_short_stream_panics_arrow_s_own_reader() {
 /// task, and from then on no rank was stored by the timer: a held-open stream's rows waited for its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_union_column_is_refused_and_timed_flushes_go_on() {
-    use arrow::array::{Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, StringArray, UnionArray};
+    use arrow::array::{Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, ListArray, StringArray, UnionArray};
+    use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Schema, UnionFields};
     use arrow::record_batch::RecordBatch;
     use arrow_flight::encode::DictionaryHandling;
-    for (shape, in_a_dictionary) in [("plain", false), ("dictionary", true)] {
+    for shape in ["plain", "dictionary", "list"] {
         let dir = tempfile::tempdir().unwrap();
         let config = IngestConfig {
             flush_steps: 100_000,
@@ -527,10 +528,16 @@ async fn a_union_column_is_refused_and_timed_flushes_go_on() {
             ],
         )
         .unwrap();
-        let column: ArrayRef = if in_a_dictionary {
-            Arc::new(DictionaryArray::new(Int32Array::from(vec![0; count]), Arc::new(union)))
-        } else {
-            Arc::new(union)
+        let column: ArrayRef = match shape {
+            "dictionary" => Arc::new(DictionaryArray::new(Int32Array::from(vec![0; count]), Arc::new(union))),
+            // A union inside a list: refused naming the column, not the list's item.
+            "list" => Arc::new(ListArray::new(
+                Arc::new(Field::new("item", union.data_type().clone(), false)),
+                OffsetBuffer::from_lengths(vec![1; count]),
+                Arc::new(union),
+                None,
+            )),
+            _ => Arc::new(union),
         };
         let mut fields = rows.schema().fields().to_vec();
         fields.push(Arc::new(Field::new("u", column.data_type().clone(), false)));
@@ -582,7 +589,11 @@ async fn a_union_column_is_refused_and_timed_flushes_go_on() {
         };
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{shape}: {status:?}");
         // A dictionary batch is refused as one (B-6), before the union in it is read.
-        let said = if in_a_dictionary { "dictionary batch" } else { "union" };
+        let said = if shape == "dictionary" {
+            "dictionary batch"
+        } else {
+            "column `u`"
+        };
         assert!(status.message().contains(said), "{shape}: {status:?}");
         assert!(parts(dir.path(), run).is_empty(), "{shape}");
         put.finish().await;
