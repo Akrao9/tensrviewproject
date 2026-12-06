@@ -52,7 +52,7 @@ class Watch:
             return
         if self.session._closed:
             return
-        loss = loss.detach()
+        loss = loss.detach().reshape(())  # 0-dim: added across the CPU and a device, no sync (AUDIT B-10)
         if accumulation_steps != 1:
             loss = loss / accumulation_steps  # as `Accelerator.backward` scales it
         # Logged on every backward as the sum so far, and the last value logged in a step

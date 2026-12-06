@@ -187,3 +187,18 @@ def test_callback_with_capture_off_fits_and_records_nothing(tmp_path, monkeypatc
     assert callback.session is None and callback._loss is None
     assert all(not m._forward_hooks and not m._forward_pre_hooks for m in module.modules())
     assert not (tmp_path / "tensorquill-out").exists()
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs a second device: MPS (CUDA was not tried)")
+def test_losses_on_two_devices_before_one_optimizer_step_are_summed_without_raising():
+    """AUDIT B-10: `on_before_backward` added the losses back-propagated for one optimizer step as given, so a
+    one-element (not 0-dim) loss on the CPU and one on another device raised out of the fit's backward. Driven at the
+    hook, not through a `Trainer`."""
+    model = nn.Linear(4, 1)
+    callback = TensorQuillCallback(sink=tensorquill.MemorySink())
+    callback.session = tensorquill.init(model, sink=tensorquill.MemorySink())
+    trainer = type("Trainer", (), {"precision_plugin": object()})()
+    callback.on_before_backward(trainer, None, torch.ones(1))
+    callback.on_before_backward(trainer, None, torch.full((1,), 2.0, device="mps"))
+    assert float(callback._loss) == 3.0
+    callback.session.close()

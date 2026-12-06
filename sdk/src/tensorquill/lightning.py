@@ -83,6 +83,7 @@ class TensorQuillCallback(L.Callback):
     def on_before_backward(self, trainer: L.Trainer, pl_module: L.LightningModule, loss: Any) -> None:
         if self.session is not None and self.loss_name is not None and not isinstance(self.session, DisabledSession):
             loss = _unscaled(trainer, loss.detach())
+            loss = loss.reshape(()) if loss.numel() == 1 else loss  # 0-dim: added across the CPU and a device (B-10)
             self._loss = loss if self._loss is None else self._loss + loss
 
     def on_before_optimizer_step(self, trainer: L.Trainer, pl_module: L.LightningModule, optimizer: Any) -> None:

@@ -123,3 +123,26 @@ def test_a_disabled_session_is_watched_without_touching_accelerate():
     watch.close()
     session.close()
     assert _patched() == originals
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs a second device: MPS (CUDA was not tried)")
+def test_losses_on_two_devices_in_one_step_are_summed_without_raising():
+    """AUDIT B-10: `Watch._add_loss` added a step's microbatch losses as given, so a one-element (not 0-dim) loss on
+    the CPU and one on another device raised out of `Accelerator.backward`. The losses are made 0-dim first, which
+    PyTorch adds across the CPU and a device, with no sync."""
+    accelerator, model, optimizer = _setup(accumulate=2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink)
+    watch_accelerator(session)
+    losses = []
+    for device in ("cpu", "mps", "mps", "cpu"):
+        with accelerator.accumulate(model):
+            loss = model(torch.ones(2, 4)).sum()
+            losses.append(loss.item())
+            accelerator.backward(loss.to(device).reshape(1))
+            optimizer.step()
+            optimizer.zero_grad()
+    session.close()
+    assert [r["step"] for r in sink.records] == [0, 1]
+    expected = [(a + b) / 2 for a, b in zip(losses[::2], losses[1::2])]
+    assert [r["scalars"]["train/loss"] for r in sink.records] == pytest.approx(expected, rel=1e-5)
