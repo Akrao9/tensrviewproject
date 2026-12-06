@@ -93,12 +93,9 @@ pub fn etag(file: &File) -> &'static str {
         FILES
             .iter()
             .map(|file| {
-                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-                for byte in file.bytes {
-                    hash ^= u64::from(*byte);
-                    hash = hash.wrapping_mul(0x0100_0000_01b3);
-                }
-                format!("\"{hash:016x}\"")
+                let mut hash = fnv::FnvHasher::default();
+                std::hash::Hasher::write(&mut hash, file.bytes);
+                format!("\"{:016x}\"", std::hash::Hasher::finish(&hash))
             })
             .collect()
     });

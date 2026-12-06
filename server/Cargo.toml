@@ -70,6 +70,8 @@ flate2 = "1.1.10"
 # catalog off a network filesystem), signal masks, the parent process, socket options and a socket's
 # send queue. Already in the lock.
 libc = "0.2"
+# The page's entity tags: FNV-1a over each file's bytes (`page.rs`). Already in the lock.
+fnv = "1"
 
 [features]
 # Cloud stores are on by default: the server's job is to write to S3, GCS or local disk. A build

@@ -2375,6 +2375,7 @@ dependencies = [
  "bytes",
  "clap",
  "flate2",
+ "fnv",
  "futures",
  "getrandom 0.4.3",
  "h2",
