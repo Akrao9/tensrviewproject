@@ -17,10 +17,10 @@
 //! `[start_byte_offset, end_byte_offset)` exactly ([`check_tiling`]), or the batch is refused whole.
 //!
 //! **The verdict** on a record at or below the watermark ([`Verdict`]), on its key `(attempt, step)` or
-//! `(attempt, seq)`: stored with the same hash and place, replayed; with another, a conflict; not stored with its
-//! place inside a receipt, a gap; not stored and outside every receipt, late; stored but neither side's hash at hand
-//! and the rows of two layouts that cannot be compared, unproven. Where one side has no hash the rows themselves are
-//! compared ([`compare_rows`]).
+//! `(attempt, seq)`: stored with another hash or place, a conflict, read no further; otherwise the rows themselves are
+//! compared ([`compare_rows`], [`compare_pairs`]): the same values, replayed, other values, a conflict, rows of two
+//! layouts that cannot be compared, unproven; not stored with its place inside a receipt, a gap; not stored and outside
+//! every receipt, late. Until lane S3 (Dec 5, 2026) the rows were compared only where a side had no hash.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -72,24 +72,26 @@ impl From<crate::storage::ProofPlace> for Place {
 
 /// What one record at or below the watermark, or above it, was found to be (contract point 4).
 ///
-/// **The limit of `Replayed` (decided Dec 5, 2026).** On the Flight route the server has no line to hash: `Replayed`
-/// there means that the sender presented, for a stored key, the same hash and place as stored, which proves that the
-/// sender claims the same line, not that the row it sent equals the row stored (a row sent again with the stored hash
-/// and place and another value reads replayed). On the folder route the server reads the line and hashes it itself,
-/// so there the hash is the line's. Where a side has no hash the rows themselves are compared, which proves the row.
+/// **What `Replayed` proves** (lane S3, Dec 5, 2026): the stored row of the key has the hash and place sent, and the
+/// row sent equals it, value by value ([`compare_rows`]). Until then a row whose hash and place equalled the stored
+/// ones was replayed on them alone. On the Flight route the server has no line to hash, so both are the sender's word:
+/// that proved only that the sender claimed the same line, and a row sent again with the stored hash and place and
+/// another value read replayed (the limit decided on Dec 5, 2026, lifted the same day). The hash and place are still
+/// the first check; on the folder route the server hashes the line itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Above the watermark: taken to be stored.
     Stored,
-    /// Stored with the same hash and place, or the same row where a side has no hash.
+    /// Stored with the same hash and place and the same values.
     Replayed,
-    /// Stored with another hash or place, or another row.
+    /// Stored with another hash, place or value.
     Conflict,
     /// Not stored, its place inside a receipt: the store lost what a receipt says it took.
     Gap,
     /// Not stored, its place outside every receipt.
     Late,
-    /// Stored, but neither the hashes nor the rows can be compared.
+    /// Stored, but the rows cannot be compared (two layouts, or a column of two types) or the stored object cannot be
+    /// read.
     Unproven,
     /// Not stored: a row of the batch that could not be stored (a key null or unreadable, a version not read).
     Dropped,
@@ -435,53 +437,134 @@ pub enum Compared {
 /// Compares row `stored_row` of `stored` with row `sent_row` of `sent` (contract point 5), both taken through
 /// one Parquet round trip first ([`round_trip`]) so that a row read from a part and one received are of one
 /// type: of two layouts (protocol 4's JSON-text columns against protocol 5's typed ones, told by the columns
-/// present, `catalog::events::layout_of`) they cannot be compared; otherwise every column but the five of the
-/// proof, by name: a column only one side has is the same where that side's value is null; values by Arrow's
-/// equality, floats by their bits, so a NaN equals itself.
+/// present, `catalog::events::layout_of`), or with a column of one name and two types, they cannot be compared;
+/// otherwise every column but the five of the proof, by name: a column only one side has is the same where that
+/// side's value is null, and where it holds a value the rows are two mappings of a line (a sender that gained a typed
+/// column for a key the other keeps in `extra_json`) and cannot be compared (since lane S3, Dec 5, 2026; until then
+/// they differed); values by Arrow's equality, floats by their bits, so a NaN equals itself and -0.0 is not 0.0, and
+/// JSON text as text. The types are all looked at before any value (since lane S3, Dec 5, 2026: until then a
+/// value that differed in a column before the one of two types made the rows differ), so rows that cannot be compared
+/// are never told to differ. [`compare_pairs`] gives the same answers for many rows at once.
 pub fn compare_rows(stored: &RecordBatch, stored_row: usize, sent: &RecordBatch, sent_row: usize) -> Compared {
-    use crate::catalog::events::layout_of;
-    if layout_of(&stored.schema()) != layout_of(&sent.schema()) {
+    let Some(columns) = Columns::of(stored, sent) else {
+        return Compared::Incomparable;
+    };
+    if columns.one_sided(stored_row, sent_row) {
         return Compared::Incomparable;
     }
-    let names = |batch: &RecordBatch| -> Vec<String> {
-        batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .filter(|name| !PROOF_COLUMNS.contains(&name.as_str()))
-            .collect()
-    };
-    let mut all = names(stored);
-    for name in names(sent) {
-        if !all.contains(&name) {
-            all.push(name);
-        }
-    }
-    for name in &all {
-        match (stored.column_by_name(name), sent.column_by_name(name)) {
-            (Some(held), Some(these)) => {
-                if held.data_type() != these.data_type() {
-                    return Compared::Incomparable;
-                }
-                if held.slice(stored_row, 1).to_data() != these.slice(sent_row, 1).to_data() {
-                    return Compared::Differs;
-                }
-            }
-            (Some(only), None) => {
-                if only.is_valid(stored_row) {
-                    return Compared::Differs;
-                }
-            }
-            (None, Some(only)) => {
-                if only.is_valid(sent_row) {
-                    return Compared::Differs;
-                }
-            }
-            (None, None) => {}
+    for (held, these) in &columns.shared {
+        if held.slice(stored_row, 1).to_data() != these.slice(sent_row, 1).to_data() {
+            return Compared::Differs;
         }
     }
     Compared::Same
+}
+
+/// Each pair `(stored row, sent row)` of `pairs` compared as [`compare_rows`] compares it, the work shared: the
+/// columns are matched once, and the rows of the pairs are taken out and put in Arrow's row format
+/// (`arrow::row::RowConverter`, whose bytes of two rows are equal exactly when the rows are by Arrow's equality, floats
+/// by their bits) once, then compared as bytes. About 5 times less work a row than [`compare_rows`] on rows of
+/// protocol 5's layout with twelve layers (measured in release on an Apple M1 Pro, Dec 5, 2026: 18.3 µs a row for
+/// `compare_rows`, against 185 µs for 50 rows, 3.7 µs a row). Where the row format cannot hold a column's type, each pair is
+/// compared by [`compare_rows`].
+pub fn compare_pairs(stored: &RecordBatch, sent: &RecordBatch, pairs: &[(usize, usize)]) -> Vec<Compared> {
+    use arrow::row::{RowConverter, SortField};
+    let Some(columns) = Columns::of(stored, sent) else {
+        return vec![Compared::Incomparable; pairs.len()];
+    };
+    let one_by_one = || {
+        pairs
+            .iter()
+            .map(|(held, these)| compare_rows(stored, *held, sent, *these))
+            .collect()
+    };
+    let fields: Vec<SortField> = columns
+        .shared
+        .iter()
+        .map(|(held, _)| SortField::new(held.data_type().clone()))
+        .collect();
+    let Ok(converter) = RowConverter::new(fields) else {
+        return one_by_one();
+    };
+    let take = |side: &[ArrayRef], rows: Vec<u32>| -> Option<Vec<ArrayRef>> {
+        let indices = arrow::array::UInt32Array::from(rows);
+        side.iter()
+            .map(|column| arrow::compute::take(column.as_ref(), &indices, None).ok())
+            .collect()
+    };
+    let held: Vec<ArrayRef> = columns.shared.iter().map(|(held, _)| held.clone()).collect();
+    let these: Vec<ArrayRef> = columns.shared.iter().map(|(_, these)| these.clone()).collect();
+    let taken = take(&held, pairs.iter().map(|(row, _)| *row as u32).collect())
+        .zip(take(&these, pairs.iter().map(|(_, row)| *row as u32).collect()));
+    let Some((held, these)) = taken else {
+        return one_by_one();
+    };
+    let converted = converter
+        .convert_columns(&held)
+        .ok()
+        .zip(converter.convert_columns(&these).ok());
+    let Some((held, these)) = converted else {
+        return one_by_one();
+    };
+    pairs
+        .iter()
+        .enumerate()
+        .map(|(at, (stored_row, sent_row))| {
+            if columns.one_sided(*stored_row, *sent_row) {
+                Compared::Incomparable
+            } else if held.row(at) != these.row(at) {
+                Compared::Differs
+            } else {
+                Compared::Same
+            }
+        })
+        .collect()
+}
+
+/// The columns of two batches matched by name for a comparison, the five of the proof left out: those both have
+/// (of one type each), and those only one side has.
+struct Columns {
+    shared: Vec<(ArrayRef, ArrayRef)>,
+    only_stored: Vec<ArrayRef>,
+    only_sent: Vec<ArrayRef>,
+}
+
+impl Columns {
+    /// None when the rows cannot be compared: of two layouts, or a column of one name with two types.
+    fn of(stored: &RecordBatch, sent: &RecordBatch) -> Option<Columns> {
+        use crate::catalog::events::layout_of;
+        if layout_of(&stored.schema()) != layout_of(&sent.schema()) {
+            return None;
+        }
+        let mut columns = Columns {
+            shared: Vec::new(),
+            only_stored: Vec::new(),
+            only_sent: Vec::new(),
+        };
+        let kept = |name: &str| !PROOF_COLUMNS.contains(&name);
+        for (at, field) in stored.schema().fields().iter().enumerate() {
+            if !kept(field.name()) {
+                continue;
+            }
+            match sent.column_by_name(field.name()) {
+                Some(these) if these.data_type() != field.data_type() => return None,
+                Some(these) => columns.shared.push((stored.column(at).clone(), these.clone())),
+                None => columns.only_stored.push(stored.column(at).clone()),
+            }
+        }
+        for (at, field) in sent.schema().fields().iter().enumerate() {
+            if kept(field.name()) && stored.column_by_name(field.name()).is_none() {
+                columns.only_sent.push(sent.column(at).clone());
+            }
+        }
+        Some(columns)
+    }
+
+    /// Whether a column only one side has holds a value (not null) in the row of that side.
+    fn one_sided(&self, stored_row: usize, sent_row: usize) -> bool {
+        self.only_stored.iter().any(|column| column.is_valid(stored_row))
+            || self.only_sent.iter().any(|column| column.is_valid(sent_row))
+    }
 }
 
 /// `batch` written as Parquet and read back, as a part's rows are: the types a stored row reads as.

@@ -302,12 +302,15 @@ async fn a_skipped_line_of_a_gzip_member_sent_later_is_late_not_a_gap() {
     assert_eq!(verdicts(&put.reply().await.unwrap()), [0, 2, 0, 0, 0, 0]);
 }
 
-/// The limit of a replay on the Flight route, decided on Dec 5, 2026 (`proof::Verdict`): the server has no line to
-/// hash there, so a row sent again with the stored hash and place and another value reads replayed. It proves that
-/// the sender claims the same line, not that the row sent equals the row stored. Held here so that the limit is
-/// seen, from the review of lane S2; the folder route hashes the line itself (`folder_replay.rs`).
+/// The limit of a replay on the Flight route, decided on Dec 5, 2026 (`proof::Verdict`) and lifted by lane S3 the same
+/// day. The server has no line to hash there, and until lane S3 a row sent again with the stored hash and place was
+/// judged on them alone: one with another value read replayed, which proved only that the sender claimed the same
+/// line. This test held that limit so that it was seen (from the review of lane S2), asserting five replayed. Since
+/// lane S3 the values of every replay are compared with the row stored, the hash and place first: the row with its
+/// value changed is a conflict (`replay_values.rs` holds it at each place a replay is judged). The folder route
+/// hashes the line itself (`folder_replay.rs`).
 #[tokio::test]
-async fn a_row_sent_again_with_the_stored_hash_and_another_value_reads_replayed_on_the_flight_route() {
+async fn a_row_sent_again_with_the_stored_hash_and_another_value_is_a_conflict_on_the_flight_route() {
     let dir = tempfile::tempdir().unwrap();
     let server = lane_aa3_support::start(dir.path()).await;
     let source = source(5);
@@ -317,5 +320,8 @@ async fn a_row_sent_again_with_the_stored_hash_and_another_value_reads_replayed_
     rows[2].rec.loss = 0.9; // the value changed, the hash and place as stored
     put.send_meta(batch(&rows), &source.metadata(0, 5, &[])).await;
     let reply = put.reply().await.unwrap();
-    assert_eq!(verdicts(&reply), [0, 5, 0, 0, 0, 0], "{reply}");
+    assert_eq!(verdicts(&reply), [0, 4, 1, 0, 0, 0], "{reply}");
+    let found = findings(dir.path(), ATTEMPT);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["sent_sha256"], found[0]["stored_sha256"], "{found:?}");
 }

@@ -126,6 +126,20 @@ impl Source {
         Source { recs, lines, starts }
     }
 
+    /// A source of `lines` (each with its newline) as written, with `recs` standing for them in the tests' short rows
+    /// (`batch`): what the lines hold is sent by `converted` (lane S3, Dec 5, 2026).
+    pub fn from_lines(recs: Vec<Rec>, lines: Vec<Vec<u8>>) -> Source {
+        assert_eq!(recs.len(), lines.len());
+        let mut starts = Vec::with_capacity(lines.len() + 1);
+        let mut at = 0i64;
+        for line in &lines {
+            starts.push(at);
+            at += line.len() as i64;
+        }
+        starts.push(at);
+        Source { recs, lines, starts }
+    }
+
     /// The bytes of the file.
     pub fn bytes(&self) -> Vec<u8> {
         self.lines.concat()
@@ -402,6 +416,36 @@ pub(crate) fn protocol_4_rows(recs: &[Rec], rows: Option<&[Row]>) -> RecordBatch
             fields.push(proved.schema().field(at).clone());
             columns.push(proved.column(at).clone());
         }
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+/// Lines `from..to` of `source` as the sender sends them: the rows the folder route's converter makes of them
+/// (`convert::convert_lines`, protocol 5's whole layout, what `flight.rows_to_send` makes), with each line's hash
+/// and place in the five proof columns (lane S3, Dec 5, 2026: a replay's values are compared, so a test that sends
+/// the lines a reader of the file stored must send their rows).
+pub(crate) fn converted(source: &Source, from: usize, to: usize) -> RecordBatch {
+    let lines = source.lines[from..to].iter().map(|line| &line[..line.len() - 1]);
+    let made = tensorquill_server::convert::convert_lines(lines, RUN).unwrap().batch;
+    assert_eq!(made.num_rows(), to - from);
+    let proved = batch(&source.rows(from..to));
+    let mut fields: Vec<Field> = made
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    let mut columns = made.columns().to_vec();
+    for name in [
+        "record_sha256",
+        "source_start",
+        "source_end",
+        "source_line",
+        "source_lines",
+    ] {
+        let at = proved.schema().index_of(name).unwrap();
+        fields.push(proved.schema().field(at).clone());
+        columns.push(proved.column(at).clone());
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }

@@ -39,9 +39,9 @@ async fn send_form(server: &lane_aa3_support::TestServer, source: &Source, form:
 }
 
 /// One row, one verdict (decided Dec 5, 2026): for each cell of (sent hashed?, stored hashed?, same layout?), the
-/// same rows sent again are judged the same against a part and against the buffer. Both hashed: replayed (the hashes
-/// and places agree, whatever the layouts). A side without a hash: the rows compared, replayed in one layout,
-/// unproven across two.
+/// same rows sent again are judged the same against a part and against the buffer. Since lane S3 (Dec 5, 2026) the
+/// rows are compared in every cell, hashed or not: replayed in one layout, unproven across two. Until then both
+/// hashed was replayed on the hashes and places alone, whatever the layouts.
 #[tokio::test]
 async fn each_cell_of_the_verdict_table_is_the_same_against_a_part_and_against_the_buffer() {
     let source = five();
@@ -57,11 +57,7 @@ async fn each_cell_of_the_verdict_table_is_the_same_against_a_part_and_against_t
                     layout5: same,
                     hashed: sent_hash,
                 };
-                let expected = if (sent_hash && stored_hash) || same {
-                    [0, 5, 0, 0, 0, 0]
-                } else {
-                    [0, 0, 0, 0, 0, 5]
-                };
+                let expected = if same { [0, 5, 0, 0, 0, 0] } else { [0, 0, 0, 0, 0, 5] };
                 // Against a part.
                 let dir = tempfile::tempdir().unwrap();
                 let server = lane_aa3_support::start(dir.path()).await;
@@ -377,6 +373,9 @@ async fn an_unreadable_object_after_a_restart_is_one_finding_and_new_rows_are_st
 /// Settlement on the folder route: rows the server's reader of a records folder took, still waiting in the buffer,
 /// and the same lines sent over Flight with the same places and hashes: the sent rows are held against the folder's
 /// and settled with them at the timed flush, replayed, with one part, one receipt of the whole file and no finding.
+/// Since lane S3 (Dec 5, 2026) the values are compared too, so the rows sent are those the sender makes of the lines
+/// (`converted`, the folder route's own converter); until then they were the tests' own short rows, other values
+/// under the same hashes, and read replayed.
 #[tokio::test]
 async fn lines_sent_again_over_rows_the_folder_route_holds_are_settled_with_them() {
     use std::sync::Arc;
@@ -413,8 +412,9 @@ async fn lines_sent_again_over_rows_the_folder_route_holds_are_settled_with_them
         },
     ));
     wait_held(&server).await;
-    let mut put = open(&server, true).await;
-    source.send(&mut put, 0, 6).await;
+    let rows = converted(&source, 0, 6);
+    let mut put = lane_aa3_support::open(&server.address, RUN, 0, rows.schema()).await;
+    put.send_meta(rows, &source.metadata(0, 6, &[])).await;
     let reply = put.reply().await.unwrap();
     assert_eq!(verdicts(&reply), [0, 6, 0, 0, 0, 0], "{reply}");
     let _ = stop.send(());

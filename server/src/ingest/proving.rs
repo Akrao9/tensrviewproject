@@ -6,8 +6,8 @@
 //!   as a `[start, end)` range, joined with the next where they meet, and a gzip member's line as `[start, end, line]`.
 //!   They are counted `stored`, and their receipts become the attempt's, only once their part or scalars object is
 //!   created (`New`, or `Same`: an earlier put of the same rows). A create that meets other rows under the name
-//!   (`Differs`) judges each row against the object found there: the same hash and place (or the same row), replayed;
-//!   another, a conflict; a key the object does not hold, late (not stored). A batch of metadata version 1 or 2 has no
+//!   (`Differs`) judges each row against the object found there: the same hash, place and values, replayed; another,
+//!   a conflict; a key the object does not hold, late (not stored). A batch of metadata version 1 or 2 has no
 //!   places: its `[start, end)` is kept as unplaced.
 //! - **The fault model** (decided Dec 5, 2026, round 6 of lane S2): the files the attempt's ledger names are the truth
 //!   about what is stored. A listing may leave out objects that exist (LocalFileSystem passes over what it cannot
@@ -22,11 +22,12 @@
 //! - **Rows at or below the watermark** are judged on their key: first against the buffer (rows not stored yet),
 //!   then against the attempt's stored objects, found by the ranges their names give (the attempt's folder is
 //!   listed once, at the first need, and every object a create meets is added to that list), each read for its key,
-//!   hash and place columns alone (`Storage::part_proofs`). A row whose stored twin or itself has no hash is compared
-//!   row by row (`proof::compare_rows`); rows of two layouts are `unproven`. A row judged against the buffer is held
-//!   with the buffered rows and settled with them when their object is created: as judged for `New` and `Same`,
-//!   against the object found for `Differs`. Conflicts, gaps, late and unproven rows are findings; so is a row of a
-//!   version 3 batch that cannot be stored (`dropped`, with the key it lacked).
+//!   hash and place columns alone (`Storage::part_proofs`). A row whose hash or place differs from its twin's is a
+//!   conflict, read no further; every other row is compared with its twin, values and all (`proof::compare_pairs`, as
+//!   `proof::compare_rows` row by row; lane S3, Dec 5, 2026); rows of two layouts are `unproven`. A row judged
+//!   against the buffer is held with the buffered rows and settled with them when their object is created: as judged
+//!   for `New` and `Same`, against the object found for `Differs`. Conflicts, gaps, late and unproven rows are
+//!   findings; so is a row of a version 3 batch that cannot be stored (`dropped`, with the key it lacked).
 //! - **The ledger** of each attempt is opened at the attempt's first use (`Ledger::open`, one handle per attempt in
 //!   the rank's buffer, behind its lock, never opened again after a lost race), and `orphans`, whose files the next
 //!   entry lists. A flush appends, per attempt, the files it created (`New` only, and a `Same` that no entry lists, by
@@ -42,7 +43,8 @@
 //!
 //! | sent has a hash | stored has a hash | layouts equal | verdict |
 //! |---|---|---|---|
-//! | yes | yes | either | replayed if the hashes and places are equal, else conflict |
+//! | yes | yes | yes | another hash or place: conflict; else the rows compared: replayed if equal, else conflict |
+//! | yes | yes | no | another hash or place: conflict; else unproven |
 //! | yes | no | yes | the rows compared: replayed if equal, else conflict |
 //! | yes | no | no | unproven |
 //! | no | yes | yes | the rows compared |
@@ -50,14 +52,27 @@
 //! | no | no | yes | the rows compared |
 //! | no | no | no | unproven |
 //!
-//! A row held against the buffer keeps a copy of itself (one row) whenever a side has no hash, so that, should its
-//! buffered twin meet another object under its name (`Differs`), it is compared with that object's row as a row in a
-//! part would be; one held as the same line as its twin (both hashed, equal) is what its twin is against that object.
+//! Until lane S3 (Dec 5, 2026) the first row read "yes | yes | either | replayed if the hashes and places are equal,
+//! else conflict": the values of a row whose hashes and places matched were never read, and on the Flight route both
+//! are the sender's word, so a row sent again with the first send's hash and place and another value read replayed.
+//! The rows compared are of the types a stored row reads as (each side through one Parquet round trip, or read from
+//! its part); floats by their bits (a NaN equals itself, -0.0 is not 0.0), JSON text as text.
+//!
+//! A row held against the buffer keeps a copy of itself (one row) unless it is the same line as its twin (both hashed,
+//! the same hash and place, and the same values), so that, should its buffered twin meet another object under its
+//! name (`Differs`), it is compared with that object's row as a row in a part would be; one held as the same line as
+//! its twin is what its twin is against that object.
 //! An object that cannot be read is never read again (its rows unproven, and one finding `unproven` naming it, no
 //! key; a watermark its footer would give comes from the objects' names), and stalls nothing; what makes an object
 //! unreadable is decided by the error's kind (`ledger::is_unreadable`, Dec 5, 2026): bytes fetched that do not
 //! decode, or permission denied on the get of that one object (a part of mode 000 on a local store). Missing is
-//! missing, and every other failure of the store (a timeout, a connection, a 5xx) is UNAVAILABLE, tried again. A
+//! missing, and every other failure of the store (a timeout, a connection, a 5xx) is UNAVAILABLE, tried again. The
+//! read of an object's rows to compare them (since lane S3, every replay whose hash and place match) follows the
+//! same model: unreadable, its rows unproven and the object named once, never fetched again; gone since its proofs
+//! were read, its rows here unproven and the object named once, its proofs let go so that the next lookup finds it
+//! gone (gap or late); any other failure UNAVAILABLE, nothing of the batch counted or recorded. At a `Differs` the
+//! object found is read once, keys and rows, before anything is recorded: gone or unreadable, its keys are unproven;
+//! any other failure is UNAVAILABLE and the flush is tried again with everything kept. A
 //! permission failure of the whole store fails the writes too (the part, the ledger's entry), and no offset is
 //! acknowledged before they succeed, so nothing is acknowledged on the strength of it.
 //!
@@ -66,21 +81,37 @@
 //! attempt's objects once listed; the proofs of at most two stored objects read (key, hash and place: 96 bytes a row by `size_of` on an Apple M1
 //! Pro, Dec 2026, and about 24 more in its index by key: about 60 KB for a part of 500 rows, an estimate; held in
 //! `Proofs::recent` across attempts); the decoded rows of one
-//! object, only while one batch's row comparisons run (`Ingest::judge`), released at its end; per row replayed
-//! against the buffer, its key, hashes and place, and, when a side has no hash, a copy of the row (one row), all of it
+//! object, only while one batch's row comparisons run (`Ingest::judge`), released at its end (one object at a time:
+//! an object's rows are read once for each batch that replays them, never kept from one batch to the next); per row
+//! replayed against the buffer, its key, hashes and place, and, unless it is the same line as its twin, a copy of
+//! the row (one row), all of it
 //! charged to the ingest quota (`Ingest::hold_judgements`; a full quota stores the rank's rows, which settles them) and
 //! counted toward `flush_steps`; and per stream, the one message read ahead of a batch being taken, charged to the
 //! quota once read and read only when the quota has room for a message of that batch's size (`Ingest::run_stream`).
 //!
 //! Cost: a batch of new rows above the watermark reads nothing more from the store than before; it costs the
 //! tiling check (one sort of its units) and one walk of its kept rows' places to make their receipts. Only a row at
-//! or below the watermark makes a lookup, and only one not in the buffer or the two objects held makes a read.
+//! or below the watermark makes a lookup, and only one not in the buffer or the two objects held makes a read of
+//! proofs. Since lane S3 every replay whose hash and place match is compared with its twin: the batch's replayed rows
+//! through one Parquet round trip, and each stored object they meet read whole once for the batch. Measured in release
+//! on an Apple M1 Pro, Dec 5, 2026: a whole-file resend of 200,000 rows of protocol 5's layout with twelve layers
+//! (`send --from-start`, 50 lines a batch, the server's defaults: 500 steps or 10 s a part, synced; the machine shared
+//! with other work) used 10.2 to 10.8 s of the server's CPU, against 1.5 to 2.3 s before; peak memory 42 to 45 MB
+//! against 20 MB; each 500-row part was read whole ten times, once a batch. 100,000 rows with 10,000 scalar-only rows
+//! among them: 8.4 s against 1.5 s, 47 MB against 21 MB. An independent review measured more on the same machine
+//! under heavier load (records of its own, Dec 5, 2026):
+//! 14.1 to 16.7 s against 1.8 to 2.4 s, linear in rows (2.5 s for 50,000, 51.7 s for 800,000 against 8.9 s), and
+//! more with larger parts, since each part a batch meets is read whole: 29.6 s against 1.6 s with 5,000 steps a
+//! part, 17.2 s against 9.5 s with 50; a live stream of the same rank beside an 800,000-row resend was not held up
+//! (its longest wait for an answer was 12.0 s with and without the change).
 //!
-//! Limits: an object held in memory is not read again, so a part deleted from under a running server is still taken
-//! as stored until a restart, or until two other objects have been read since. A receipt holds only places of rows
-//! stored or replayed, so a skipped line between two rows of a plain file starts a new range: a source's receipts
-//! grow with the number of its skipped lines, which nothing joins. On the Flight route `replayed` proves that the
-//! sender claims the same line as stored, not that the row sent equals the row stored (`proof::Verdict`).
+//! Limits: an object's proofs held in memory are not read again, so a row whose hash or place differs from its proof
+//! is a conflict without a read, even if the part was deleted, until a restart or until two other objects have been
+//! read since; a replay whose hash and place match reads the object and finds it gone. A receipt holds only places of
+//! rows stored or replayed, so a skipped line between two rows of a plain file starts a new range: a source's receipts
+//! grow with the number of its skipped lines, which nothing joins. What a batch finds (findings, receipts, objects met
+//! gone or unreadable) is staged and applied only when the batch is taken whole (`Staged`, round 2 of lane S3): a
+//! batch answered UNAVAILABLE leaves no trace.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -362,6 +393,23 @@ pub(super) struct AttemptProof {
     gone: HashSet<String>,
 }
 
+/// What a batch being taken found for an attempt, applied to the attempt's state only once the batch is taken whole
+/// (`Proofs::commit`) and let go when it fails partway (`abandon`), so that a batch answered UNAVAILABLE leaves no
+/// trace (lane S3, Dec 5, 2026, from the review of 764ace6d: a finding recorded for an object met gone at the first
+/// object a batch read stayed pending when a later object's read failed, and was written to the create-only ledger
+/// though the same batch sent again read replayed whole).
+enum Staged {
+    Finding(Finding),
+    Receipt(Arc<str>, Place),
+    Unplaced([i64; 2]),
+    /// A gzip member's line count, fixed by the first batch that names it (`check_members`).
+    Member(Arc<str>, i64, i64, i32),
+    /// An object fetched and found unreadable.
+    Unreadable(Path),
+    /// An object whose proofs were held and that a fetch found gone: its proofs and listing let go.
+    Gone(Path),
+}
+
 /// The two objects' proofs held in memory for a rank, the newest last.
 const RECENT: usize = 2;
 
@@ -396,6 +444,8 @@ pub(super) struct Proofs {
     touched: Vec<i64>,
     /// The lost race was said on stderr.
     lost_said: bool,
+    /// What the batch being taken found, by attempt, applied when it is taken whole (`Staged`).
+    staged: Vec<(i64, Staged)>,
 }
 
 impl Proofs {
@@ -409,6 +459,48 @@ impl Proofs {
 
     /// The batch being taken was taken whole: its counts join the acknowledgement's.
     pub(super) fn commit(&mut self) {
+        let Proofs {
+            attempts,
+            recent,
+            staged,
+            ..
+        } = self;
+        for (attempt, found) in std::mem::take(staged) {
+            let Some(held) = attempts.get_mut(&attempt) else {
+                continue;
+            };
+            match found {
+                Staged::Finding(finding) => record(held, Some(finding)),
+                Staged::Receipt(source, place) => add_receipt(held, &source, place),
+                Staged::Unplaced(range) => {
+                    if !proof::inside(&held.ledger.state().unplaced, range[0], range[1])
+                        && !proof::inside(&held.pending.unplaced, range[0], range[1])
+                    {
+                        add_range(&mut held.pending.unplaced, range);
+                    }
+                }
+                Staged::Member(source, start, end, lines) => {
+                    let member = (source.clone(), start, end);
+                    if let std::collections::hash_map::Entry::Vacant(vacant) = held.members.entry(member) {
+                        vacant.insert(lines);
+                        held.pending.member_lines.entry(source.to_string()).or_default().push([
+                            start,
+                            end,
+                            i64::from(lines),
+                        ]);
+                    }
+                }
+                Staged::Unreadable(location) => {
+                    held.unreadable.insert(location);
+                }
+                Staged::Gone(location) => {
+                    recent.retain(|object| object.proofs.location != location);
+                    if let Some(listed) = held.listed.as_mut() {
+                        listed.retain(|listed| listed.location != location);
+                    }
+                }
+            }
+        }
         if let Some(batch) = self.current.take() {
             for (number, _, taken) in &mut self.counts {
                 if *number == batch {
@@ -535,6 +627,8 @@ pub(super) fn forget(buffer: &mut RankBuffer, stream: u64) {
 /// its rows already kept stay in the buffer uncounted (the batch sent again judges them against the buffer).
 /// Returns the bytes its held rows had charged to the quota, for the caller to give back.
 pub(super) fn abandon(buffer: &mut RankBuffer) -> usize {
+    // What the batch found is let go with it: it leaves no trace (`Staged`).
+    buffer.proofs.staged.clear();
     let Some(batch) = buffer.proofs.current.take() else {
         return 0;
     };
@@ -704,16 +798,22 @@ fn is_missing(error: &crate::storage::Error) -> bool {
 }
 
 /// The row of `rows` (an object's rows read whole) holding `(attempt, key)` of `family`.
-fn row_of(rows: &RecordBatch, family: ObjectFamily, attempt: i64, key: i64) -> Option<usize> {
+/// `at`, the row the object's proofs give for it, is looked at first (an object's proofs are read in its row order, so
+/// it is that row unless a row was passed over), and the rows are walked only when it does not hold the key.
+fn row_of(rows: &RecordBatch, at: Option<usize>, family: ObjectFamily, attempt: i64, key: i64) -> Option<usize> {
     let keys = keys(rows, family)?;
     let attempts = rows
         .column_by_name("attempt")
         .and_then(|column| column.as_any().downcast_ref::<Int64Array>());
-    (0..rows.num_rows()).find(|row| {
-        keys.is_valid(*row)
-            && keys.value(*row) == key
-            && attempts.is_none_or(|attempts| attempts.is_null(*row) || attempts.value(*row) == attempt)
-    })
+    let holds = |row: usize| {
+        keys.is_valid(row)
+            && keys.value(row) == key
+            && attempts.is_none_or(|attempts| attempts.is_null(row) || attempts.value(row) == attempt)
+    };
+    match at {
+        Some(at) if at < rows.num_rows() && holds(at) => Some(at),
+        _ => (0..rows.num_rows()).find(|row| holds(*row)),
+    }
 }
 
 /// The finding of a verdict (none for `stored` and `replayed`).
@@ -1182,8 +1282,10 @@ impl Ingest {
                 Some(reason),
             );
             proofs.touch(of);
-            let held = self.attempt_proof(key, of, proofs).await?;
-            record(held, finding);
+            self.attempt_proof(key, of, proofs).await?;
+            if let Some(finding) = finding {
+                proofs.staged.push((of, Staged::Finding(finding)));
+            }
         }
         Ok(())
     }
@@ -1230,11 +1332,16 @@ impl Ingest {
             recent,
             counts,
             current,
+            staged,
             ..
         } = &mut *proofs;
         let held = attempts.get_mut(&attempt).expect("opened above");
         // Rows judged against the buffer, held; and the others, judged now (some by comparing rows, below).
         let mut holding: Vec<HeldJudgement> = Vec::new();
+        // The row of `sent` each held judgement is of, and those to compare with their buffered twin: (the held
+        // judgement, the row of `sent`, the buffered batch, its row).
+        let mut holding_rows: Vec<usize> = Vec::new();
+        let mut against_buffer: Vec<(usize, usize, usize, usize)> = Vec::new();
         let mut judged: Vec<Judged> = Vec::with_capacity(rows.len());
         let mut compare: Vec<(usize, Arc<Held>, usize)> = Vec::new();
         let unplaced = checked
@@ -1249,32 +1356,18 @@ impl Ingest {
                 let buffered_columns = proof::proof_columns(&held_batches[index]).ok().flatten();
                 let stored_hash = buffered_columns.as_ref().and_then(|columns| columns.hash(at));
                 let stored_place = buffered_columns.as_ref().and_then(|columns| columns.place(at));
-                let (verdict, kept_row) = match (sent_hash, stored_hash) {
-                    (Some(sent_hash), Some(stored_hash)) => (
-                        if sent_hash == stored_hash && place == stored_place {
-                            Verdict::Replayed
-                        } else {
-                            Verdict::Conflict
-                        },
-                        None,
-                    ),
-                    _ => {
-                        let internal = |error: String| Status::internal(error);
-                        let one =
-                            proof::round_trip(&proof::take_rows(sent, &[row]).map_err(internal)?).map_err(internal)?;
-                        let other =
-                            proof::round_trip(&proof::take_rows(&held_batches[index], &[at]).map_err(internal)?)
-                                .map_err(internal)?;
-                        let verdict = match proof::compare_rows(&other, 0, &one, 0) {
-                            Compared::Same => Verdict::Replayed,
-                            Compared::Differs => Verdict::Conflict,
-                            Compared::Incomparable => Verdict::Unproven,
-                        };
-                        // A copy of the one row (never a slice of the sent batch, whose message it would keep), so
-                        // that the verdict at the settlement is the same whichever way round it is compared.
-                        (verdict, Some(proof::take_rows(sent, &[row]).map_err(internal)?))
+                // Another hash or place is a conflict, read no further; any other row is compared with its buffered
+                // twin below, values and all, and is unproven until then (lane S3, Dec 5, 2026).
+                let verdict = match (sent_hash, stored_hash) {
+                    (Some(sent_hash), Some(stored_hash)) if sent_hash != stored_hash || place != stored_place => {
+                        Verdict::Conflict
                     }
+                    _ => Verdict::Unproven,
                 };
+                if verdict != Verdict::Conflict {
+                    against_buffer.push((holding.len(), row, index, at));
+                }
+                holding_rows.push(row);
                 holding.push(HeldJudgement {
                     batch,
                     key: value,
@@ -1285,7 +1378,7 @@ impl Ingest {
                     source: checked.source_id.clone(),
                     proved: checked.proved,
                     unplaced,
-                    row: kept_row,
+                    row: None,
                     charged: 0,
                 });
                 continue;
@@ -1296,7 +1389,7 @@ impl Ingest {
                 Found::Unreadable(name) => {
                     // The object itself is named once, as at the attempt's first use (an object the ledger lists,
                     // met unreadable later: a part made unreadable while the server was stopped).
-                    record(held, Some(object_unproven(attempt, name.clone())));
+                    staged.push((attempt, Staged::Finding(object_unproven(attempt, name.clone()))));
                     judged.push(Judged {
                         row,
                         verdict: Verdict::Unproven,
@@ -1328,65 +1421,147 @@ impl Ingest {
             };
             let proof_row = &object.proofs.rows[at];
             let (stored_hash, stored_place) = (proof_row.sha256, proof_row.place.map(Place::from));
+            // Another hash or place is a conflict, read no further; any other row is compared with the stored row
+            // below, values and all, and is unproven until then (lane S3, Dec 5, 2026: until then a row whose hash
+            // and place equalled the stored ones was replayed unread, so a row sent again with the first send's hash
+            // and place and another value was replayed).
+            let verdict = match (sent_hash, stored_hash) {
+                (Some(sent_hash), Some(stored_hash)) if sent_hash != stored_hash || place != stored_place => {
+                    Verdict::Conflict
+                }
+                _ => Verdict::Unproven,
+            };
             judged.push(Judged {
                 row,
-                verdict: match (sent_hash, stored_hash) {
-                    (Some(sent_hash), Some(stored_hash)) if sent_hash == stored_hash && place == stored_place => {
-                        Verdict::Replayed
-                    }
-                    (Some(_), Some(_)) => Verdict::Conflict,
-                    _ => Verdict::Unproven,
-                },
+                verdict,
                 key: value,
                 sent: sent_hash,
                 stored: stored_hash,
                 place,
                 file: Some(object.name.clone()),
             });
-            if sent_hash.is_none() || stored_hash.is_none() {
+            if verdict != Verdict::Conflict {
                 compare.push((judged.len() - 1, object.clone(), at));
             }
         }
+        if !against_buffer.is_empty() {
+            // Against the buffer: the sent rows through one Parquet round trip, and the twins of each buffered batch
+            // touched through one more, so that both are of the types a stored row reads as.
+            let internal = |error: String| Status::internal(error);
+            let picked: Vec<usize> = against_buffer.iter().map(|(_, row, _, _)| *row).collect();
+            let sent_rows = proof::round_trip(&proof::take_rows(sent, &picked).map_err(internal)?).map_err(internal)?;
+            let mut wanted: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (_, _, index, at) in &against_buffer {
+                wanted.entry(*index).or_default().push(*at);
+            }
+            let mut twins: HashMap<usize, (RecordBatch, HashMap<usize, usize>)> = HashMap::new();
+            for (index, mut ats) in wanted {
+                ats.sort_unstable();
+                ats.dedup();
+                let rows = proof::round_trip(&proof::take_rows(&held_batches[index], &ats).map_err(internal)?)
+                    .map_err(internal)?;
+                let by_at = ats.iter().enumerate().map(|(position, at)| (*at, position)).collect();
+                twins.insert(index, (rows, by_at));
+            }
+            for (index, (rows, by_at)) in &twins {
+                let mine: Vec<(usize, usize, usize)> = against_buffer
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, _, of, _))| of == index)
+                    .map(|(position, (slot, _, _, at))| (*slot, by_at[at], position))
+                    .collect();
+                let pairs: Vec<(usize, usize)> = mine.iter().map(|(_, twin, position)| (*twin, *position)).collect();
+                for ((slot, _, _), compared) in mine.iter().zip(proof::compare_pairs(rows, &sent_rows, &pairs)) {
+                    holding[*slot].verdict = verdict_of(compared);
+                }
+            }
+        }
+        // A row held as anything but the same line as its twin (the same hash, place and values) keeps a copy of
+        // itself, one row and never a slice of the sent batch, whose message it would keep: should the twin's create
+        // meet another object under its name (`Differs`), it is compared with that object's row as a row in a part
+        // would be, so that its verdict is the same whichever way round it is compared.
+        for (judgement, row) in holding.iter_mut().zip(&holding_rows) {
+            let same_line =
+                judgement.verdict == Verdict::Replayed && judgement.sent.is_some() && judgement.stored.is_some();
+            if !same_line {
+                judgement.row = Some(proof::take_rows(sent, &[*row]).map_err(Status::internal)?);
+            }
+        }
         if !compare.is_empty() {
-            // Row by row, where a side has no hash: the sent rows through one Parquet round trip, each object's rows
+            // Row by row, every replay whose hash and place match: the sent rows through one Parquet round trip, each object's rows
             // read once, one object held at a time, and let go at the end of this batch.
             let picked: Vec<usize> = compare.iter().map(|(index, _, _)| judged[*index].row).collect();
             let internal = |error: String| Status::internal(error);
             let sent_rows = proof::round_trip(&proof::take_rows(sent, &picked).map_err(internal)?).map_err(internal)?;
             let mut read: Option<(Path, RecordBatch)> = None;
-            for (position, (index, object, at)) in compare.iter().enumerate() {
-                let rows = match self.object_rows(&object.proofs.location, &mut read).await {
+            let mut gone: HashSet<Path> = HashSet::new();
+            // The entries in runs of one object (in key order, an object's are together), each object read once for
+            // its run and its rows compared at once.
+            let mut start = 0;
+            while start < compare.len() {
+                let object = compare[start].1.clone();
+                let location = &object.proofs.location;
+                let end = start
+                    + compare[start..]
+                        .iter()
+                        .take_while(|(_, other, _)| other.proofs.location == *location)
+                        .count();
+                let run = start..end;
+                start = end;
+                // Rows of an object found unreadable or gone stay unproven, and it is not fetched again.
+                if held.unreadable.contains(location) || gone.contains(location) {
+                    continue;
+                }
+                let rows = match self.object_rows(location, &mut read).await {
                     Ok(rows) => rows,
-                    // An object fetched and not readable: its rows stay unproven (decided Dec 5, 2026).
-                    Err(error) if crate::ledger::is_unreadable(&object.proofs.location, error.as_ref()) => {
-                        held.unreadable.insert(object.proofs.location.clone());
+                    // Gone since its proofs were read (deleted from under the server): its rows here are unproven
+                    // and the object is named once; its proofs are let go, so the next lookup of its keys asks the
+                    // store again and finds it gone, a gap or a late row, as after a restart (lane S3, Dec 5, 2026).
+                    Err(error) if is_missing(&error) => {
+                        gone.insert(location.clone());
+                        staged.push((attempt, Staged::Gone(location.clone())));
+                        staged.push((attempt, Staged::Finding(object_unproven(attempt, object.name.clone()))));
                         continue;
                     }
+                    // An object fetched and not readable: its rows stay unproven, and it is named once (decided Dec 5,
+                    // 2026; named since lane S3).
+                    Err(error) if crate::ledger::is_unreadable(location, error.as_ref()) => {
+                        gone.insert(location.clone());
+                        staged.push((attempt, Staged::Unreadable(location.clone())));
+                        staged.push((attempt, Staged::Finding(object_unproven(attempt, object.name.clone()))));
+                        continue;
+                    }
+                    // Any other failure is the store's: UNAVAILABLE, nothing of the batch counted or recorded, and the
+                    // batch is judged again when it is sent again.
                     Err(error) => return Err(status(error)),
                 };
-                let wanted = &object.proofs.rows[*at];
-                let Some(row) = row_of(&rows, family, wanted.attempt, wanted.key.unwrap_or(i64::MIN)) else {
-                    continue;
-                };
-                judged[*index].verdict = match proof::compare_rows(&rows, row, &sent_rows, position) {
-                    Compared::Same => Verdict::Replayed,
-                    Compared::Differs => Verdict::Conflict,
-                    Compared::Incomparable => Verdict::Unproven,
-                };
+                // The pairs (the object's row, the row's place among the rows sent) of the run's rows the object holds;
+                // a row whose key it does not hold after all stays unproven.
+                let mut found: Vec<(usize, (usize, usize))> = Vec::new();
+                for position in run {
+                    let (index, _, at) = &compare[position];
+                    let wanted = &object.proofs.rows[*at];
+                    let key = wanted.key.unwrap_or(i64::MIN);
+                    if let Some(row) = row_of(&rows, Some(*at), family, wanted.attempt, key) {
+                        found.push((*index, (row, position)));
+                    }
+                }
+                let pairs: Vec<(usize, usize)> = found.iter().map(|(_, pair)| *pair).collect();
+                for ((index, _), compared) in found.iter().zip(proof::compare_pairs(&rows, &sent_rows, &pairs)) {
+                    judged[*index].verdict = verdict_of(compared);
+                }
             }
             drop(read);
         }
         for judged in judged {
             if judged.verdict == Verdict::Replayed {
                 match (&checked.source_id, judged.place) {
-                    (Some(source), Some(place)) if checked.proved => add_receipt(held, source, place),
+                    (Some(source), Some(place)) if checked.proved => {
+                        staged.push((attempt, Staged::Receipt(source.clone(), place)));
+                    }
                     _ => {
                         if let Some(range) = unplaced {
-                            if !proof::inside(&held.ledger.state().unplaced, range[0], range[1])
-                                && !proof::inside(&held.pending.unplaced, range[0], range[1])
-                            {
-                                add_range(&mut held.pending.unplaced, range);
-                            }
+                            staged.push((attempt, Staged::Unplaced(range)));
                         }
                     }
                 }
@@ -1403,7 +1578,9 @@ impl Ingest {
                 judged.file,
                 None,
             );
-            record(held, finding);
+            if let Some(finding) = finding {
+                staged.push((attempt, Staged::Finding(finding)));
+            }
             proofs_count(counts, *current, batch, judged.verdict);
         }
         let _ = held_buffer;
@@ -1465,12 +1642,9 @@ impl Ingest {
                     ) {
                         continue;
                     }
-                    held.members.insert(member, place.lines);
-                    held.pending.member_lines.entry(source.to_string()).or_default().push([
-                        place.start,
-                        place.end,
-                        i64::from(place.lines),
-                    ]);
+                    proofs
+                        .staged
+                        .push((of, Staged::Member(source.clone(), place.start, place.end, place.lines)));
                 }
             }
         }
@@ -1512,10 +1686,10 @@ impl Ingest {
     /// entry lists is listed by `orphans`; for both, the rows are counted `stored`, their receipts become the
     /// attempt's, and the rows held against them are counted as judged (a replay receipted, a conflict or an unproven
     /// row recorded, naming the object). `Differs` (an object of the name holds other rows; nothing written) judges
-    /// each buffered and each held row against the object found: the same hash and place, or the same row where a
-    /// side has no hash, replayed and receipted; another, a conflict; rows that cannot be compared, unproven; a key the
-    /// object does not hold, late. Returns whether the rows are stored (not `Differs`). `buffered` is taken only once
-    /// nothing below can fail, so a retry keeps it.
+    /// each buffered and each held row against the object found: the same hash, place and values, replayed and
+    /// receipted; another, a conflict; rows that cannot be compared, unproven; a key the object does not hold, late.
+    /// Returns whether the rows are stored (not `Differs`). `buffered` is taken only once nothing below can fail, so a
+    /// retry keeps it.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn object_created(
         &self,
@@ -1549,15 +1723,30 @@ impl Ingest {
                 key.0,
                 key.1
             );
-            // The object found, read for its keys; one that cannot be read leaves every row unproven (lane S1 calls
-            // an unreadable object Differs too), so nothing here can fail and the flush is never tried again for it.
-            let object = self
-                .storage
-                .part_proofs(&created.location)
-                .await
-                .ok()
-                .map(|object| Held::of(&created.location, object));
-            let mut read: Option<(Path, RecordBatch)> = None;
+            // The object found, read for its keys and its rows, once, before anything is recorded or let go. One gone or
+            // that cannot be read (`ledger::is_unreadable`; lane S1 calls an unreadable object Differs too) leaves its
+            // keys unproven, and the flush is not tried again for it; any other failure is the store's, UNAVAILABLE,
+            // and the flush is tried again with everything kept (lane S3, Dec 5, 2026: until then every failure left
+            // the rows unproven, and a row whose hash and place equalled the object's was replayed unread).
+            let unread = |error: &crate::storage::Error| {
+                is_missing(error) || crate::ledger::is_unreadable(&created.location, error.as_ref())
+            };
+            let object = match self.storage.part_proofs(&created.location).await {
+                Ok(object) => Some(Held::of(&created.location, object)),
+                Err(error) if unread(&error) => None,
+                Err(error) => return Err(status(error)),
+            };
+            let rows = match &object {
+                Some(_) => match self.storage.read_part(&created.location).await {
+                    Ok(batches) => match batches.first().map(|batch| batch.schema()) {
+                        Some(schema) => Some(arrow::compute::concat_batches(&schema, &batches).map_err(status)?),
+                        None => None,
+                    },
+                    Err(error) if unread(&error) => None,
+                    Err(error) => return Err(status(error)),
+                },
+                None => None,
+            };
             // Each buffered row, by its batch; its verdict against the object kept by key, for the rows held against it.
             let mut verdicts: Vec<(u64, Verdict)> = Vec::new();
             let mut by_key: HashMap<i64, (Verdict, Option<[u8; 32]>)> = HashMap::new();
@@ -1574,18 +1763,16 @@ impl Ingest {
                     let sent = columns.as_ref().and_then(|columns| columns.hash(row));
                     let place = columns.as_ref().and_then(|columns| columns.place(row));
                     let one = batch.slice(row, 1);
-                    let (verdict, stored) = self
-                        .against_object(
-                            object.as_ref(),
-                            family,
-                            attempt,
-                            value,
-                            sent,
-                            place,
-                            Some(&one),
-                            &mut read,
-                        )
-                        .await;
+                    let (verdict, stored) = against_object(
+                        object.as_ref(),
+                        rows.as_ref(),
+                        family,
+                        attempt,
+                        value,
+                        sent,
+                        place,
+                        Some(&one),
+                    );
                     self.settle(
                         held,
                         family,
@@ -1614,19 +1801,16 @@ impl Ingest {
                 let same_line = judged.verdict == Verdict::Replayed && judged.sent.is_some() && judged.stored.is_some();
                 let (verdict, stored) = match by_key.get(&judged.key) {
                     Some(&(verdict, stored)) if same_line => (verdict, stored),
-                    _ => {
-                        self.against_object(
-                            object.as_ref(),
-                            family,
-                            attempt,
-                            judged.key,
-                            judged.sent,
-                            judged.place,
-                            judged.row.as_ref(),
-                            &mut read,
-                        )
-                        .await
-                    }
+                    _ => against_object(
+                        object.as_ref(),
+                        rows.as_ref(),
+                        family,
+                        attempt,
+                        judged.key,
+                        judged.sent,
+                        judged.place,
+                        judged.row.as_ref(),
+                    ),
                 };
                 self.settle(
                     held,
@@ -1645,8 +1829,8 @@ impl Ingest {
                 }
                 verdicts.push((judged.batch, verdict));
             }
-            drop(read);
-            // Nothing above could fail: what waited with the rows is let go now, and its charge given back.
+            drop(rows);
+            // Nothing below the reads above can fail: what waited with the rows is let go now, and its charge given back.
             let charged = buffered.charged();
             std::mem::take(buffered);
             self.used.fetch_sub(charged, std::sync::atomic::Ordering::SeqCst);
@@ -1742,52 +1926,6 @@ impl Ingest {
         Ok(true)
     }
 
-    /// The verdict on a row against the object a `Differs` met under its name, and that object's hash for the key.
-    #[allow(clippy::too_many_arguments)]
-    async fn against_object(
-        &self,
-        object: Option<&Held>,
-        family: ObjectFamily,
-        attempt: i64,
-        key: i64,
-        sent: Option<[u8; 32]>,
-        place: Option<Place>,
-        row: Option<&RecordBatch>,
-        read: &mut Option<(Path, RecordBatch)>,
-    ) -> (Verdict, Option<[u8; 32]>) {
-        // An object that cannot be read: its keys cannot be compared.
-        let Some(object) = object else {
-            return (Verdict::Unproven, None);
-        };
-        let Some(&at) = object.by_key.get(&(attempt, key)) else {
-            return (Verdict::Late, None);
-        };
-        let proof_row = &object.proofs.rows[at];
-        let stored = proof_row.sha256;
-        if let (Some(sent), Some(stored)) = (sent, stored) {
-            let same = sent == stored && place == proof_row.place.map(Place::from);
-            return (if same { Verdict::Replayed } else { Verdict::Conflict }, Some(stored));
-        }
-        let Some(row) = row else {
-            return (Verdict::Unproven, stored);
-        };
-        let Ok(rows) = self.object_rows(&object.proofs.location, read).await else {
-            return (Verdict::Unproven, stored);
-        };
-        let Some(stored_row) = row_of(&rows, family, attempt, key) else {
-            return (Verdict::Unproven, stored);
-        };
-        let Ok(sent_row) = proof::round_trip(row) else {
-            return (Verdict::Unproven, stored);
-        };
-        let verdict = match proof::compare_rows(&rows, stored_row, &sent_row, 0) {
-            Compared::Same => Verdict::Replayed,
-            Compared::Differs => Verdict::Conflict,
-            Compared::Incomparable => Verdict::Unproven,
-        };
-        (verdict, stored)
-    }
-
     /// Records the finding of a row settled against an object (`Differs`).
     #[allow(clippy::too_many_arguments)]
     fn settle(
@@ -1879,6 +2017,61 @@ fn replay_receipt(held: &mut AttemptProof, judged: &HeldJudgement) {
                 }
             }
         }
+    }
+}
+
+/// The verdict on a row against the object a `Differs` met under its name (its proofs, and its rows read whole), and
+/// that object's hash for the key: another hash or place, a conflict; otherwise the rows compared, values and all
+/// (lane S3, Dec 5, 2026), the row sent taken through one Parquet round trip first. A key the object does not hold is
+/// late; an object, or rows, that could not be read, or no copy of the row sent, unproven.
+#[allow(clippy::too_many_arguments)]
+fn against_object(
+    object: Option<&Held>,
+    rows: Option<&RecordBatch>,
+    family: ObjectFamily,
+    attempt: i64,
+    key: i64,
+    sent: Option<[u8; 32]>,
+    place: Option<Place>,
+    row: Option<&RecordBatch>,
+) -> (Verdict, Option<[u8; 32]>) {
+    // An object that cannot be read: its keys cannot be compared.
+    let Some(object) = object else {
+        return (Verdict::Unproven, None);
+    };
+    let Some(&at) = object.by_key.get(&(attempt, key)) else {
+        return (Verdict::Late, None);
+    };
+    let proof_row = &object.proofs.rows[at];
+    let stored = proof_row.sha256;
+    if let (Some(sent), Some(stored)) = (sent, stored) {
+        if sent != stored || place != proof_row.place.map(Place::from) {
+            return (Verdict::Conflict, Some(stored));
+        }
+    }
+    let (Some(row), Some(rows)) = (row, rows) else {
+        return (Verdict::Unproven, stored);
+    };
+    let Some(stored_row) = row_of(rows, Some(at), family, attempt, key) else {
+        return (Verdict::Unproven, stored);
+    };
+    let Ok(sent_row) = proof::round_trip(row) else {
+        return (Verdict::Unproven, stored);
+    };
+    let verdict = match proof::compare_rows(rows, stored_row, &sent_row, 0) {
+        Compared::Same => Verdict::Replayed,
+        Compared::Differs => Verdict::Conflict,
+        Compared::Incomparable => Verdict::Unproven,
+    };
+    (verdict, stored)
+}
+
+/// The verdict on a row compared with its stored twin.
+fn verdict_of(compared: Compared) -> Verdict {
+    match compared {
+        Compared::Same => Verdict::Replayed,
+        Compared::Differs => Verdict::Conflict,
+        Compared::Incomparable => Verdict::Unproven,
     }
 }
 

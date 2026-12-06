@@ -110,8 +110,8 @@ at least one in 256 entries, or sooner when the deltas since the last one outgro
 unplaced ranges whole, `totals` (files by family, findings by kind) and `prev`, the previous checkpoint, with the
 files and findings since that one. A batch that records nothing new writes no entry.
 
-A **finding** is a record the store does not hold as it was sent: `conflict` (its key stored with another hash or
-place), `gap` (not stored though its place lies inside a range received), `late` (not stored, at or below the
+A **finding** is a record the store does not hold as it was sent: `conflict` (its key stored with another hash,
+place or value), `gap` (not stored though its place lies inside a range received), `late` (not stored, at or below the
 stored steps and outside every range received), `unproven` (it cannot be compared with what is stored, or a stored
 object cannot be read) and `dropped` (a row of a version 3 batch that could not be stored, with the key it
 lacked). Each names its source, place, attempt and step, and for a conflict both hashes and the stored file. Every
@@ -124,7 +124,9 @@ no check of their hashes.
 Parts written by a sender of protocol 8 and by the folder route carry five more columns: `record_sha256`
 (FixedSizeBinary(32), the SHA-256 of the record's line without its newline) and the record's place in its file,
 `source_start`, `source_end` (Int64), `source_line` and `source_lines` (Int32). Parts from older senders have
-none, and their replays are compared row by row.
+none. Every replay whose hash and place match, or that has no hash on one side, is compared row by row with the
+stored row, value by value (since Dec 5, 2026; until then a row with the stored hash and place was replayed unread,
+and on the Flight route both are the sender's word). Rows of two layouts cannot be compared and are `unproven`.
 
 Its cost on a local store is one synced ledger entry for each part stored: measured on an Apple M-series SSD on
 Dec 5, 2026, 100,000 rows sent in 500-row batches on loopback were stored at 21 to 28 thousand rows a second with
@@ -132,9 +134,14 @@ sync, against 41 to 47 thousand before the ledger, about 11 ms an entry. What a 
 beside its buffered rows: per attempt seen, its ledger's state (the files of at most 256 entries, and the receipts,
 unplaced ranges and findings whole) and the names and ranges of the attempt's stored objects once listed; the
 proofs of at most two stored objects read (key, hash and place, about 120 bytes a row: about 60 KB for a part of 500
-rows, an estimate); the decoded rows of one object only while one batch's comparisons run; and, per row judged
-against rows not yet stored, its key, hashes and place (and a copy of the row when a side has no hash), charged to
-the ingest quota.
+rows, an estimate); the decoded rows of one object only while one batch's comparisons run, so a part is read whole
+once for each batch that replays its rows; and, per row judged against rows not yet stored, its key, hashes and
+place (and a copy of the row unless it is the same line as its twin), charged to the ingest quota. Comparing the
+values of every replay costs a resend: on an Apple M1 Pro, Dec 5, 2026 (release build, the defaults above, the machine shared with other work), a
+whole-file resend of 200,000 rows of twelve layers (50 a batch, after a restart) used 10.2 to 10.8 s of the server's
+CPU against 1.5 to 2.3 s before, and 42 to 45 MB at its peak against 20 MB; one of 100,000 rows with 10,000
+scalar-only rows among them, 8.4 s against 1.5 s and 47 MB against 21 MB; each 500-row part was read ten times, and
+each scalars object as often. An independent review measured more on the same machine under heavier load (records of its own, Dec 5, 2026): 14.1 to 16.7 s against 1.8 to 2.4 s, linear in rows (2.5 s for 50,000, 51.7 s for 800,000 against 8.9 s), and more with larger parts, since each part a batch meets is read whole: 29.6 s against 1.6 s with 5,000 steps a part, 17.2 s against 9.5 s with 50; a live stream of the same rank beside an 800,000-row resend was not held up (its longest wait for an answer was 12.0 s with and without the change).
 
 What the proof rests on, and its limits (decided Dec 5, 2026). The files the ledger names are the truth about what
 an attempt holds; a listing of the folder serves only to find objects no entry names and to take up an attempt
@@ -143,8 +150,10 @@ never below the last step the ledger's file names give, and before a row is call
 cover its key are asked for by name, once an attempt while the server holds the run (50 parts a listing left out, of 2,000:
 50 requests for the first batch that needed them and none after, on local disk on an Apple M1 Pro). A stored object
 that cannot be opened (bytes that do not decode, or permission denied on that one object) makes the rows compared
-with it `unproven`, with one finding naming it; a listing that fails, and any other error of the store, is
-`UNAVAILABLE`, and nothing is acknowledged or kept on the strength of it. The limits:
+with it `unproven`, with one finding naming it; so does one gone since its keys were read, whose next replay is
+then told `gap`; a listing that fails, and any other error of the store, is `UNAVAILABLE`, and nothing is
+acknowledged or kept on the strength of it: what a batch finds is applied only once the batch is taken whole, so a
+batch answered `UNAVAILABLE` records nothing (round 2 of lane S3). The limits:
 
 - An attempt with no ledger entry (stored before the ledger, or left by a crash between its first part and its
   first entry) under a listing that leaves its parts out cannot be proven: a replay of its rows is told `late`.
