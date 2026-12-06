@@ -94,18 +94,14 @@ def _by_step(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(records, key=lambda r: int(r["step"]))
 
 
-def detect_data_stalled(records: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The first stretch of `DATA_STALL_STEPS` recorded steps that drew no new batch.
+class DataStalled:
+    """`data_stalled`: the first stretch of `DATA_STALL_STEPS` recorded steps that drew no new batch.
 
     A record without `data` (capture not on yet, or a hand-made record) ends a stretch and
     tells nothing. `same_batch` needs the hashes; `no_batch` only the count.
-    """
-    return DataStalled().feed(_by_step(records)).result()
 
-
-class DataStalled:
-    """`detect_data_stalled`'s state, fed records in step order: the stretch so far and the hash
-    before; the incident once found, after which nothing more is read."""
+    The state, fed records in step order: the stretch so far and the hash before; the incident once
+    found, after which nothing more is read."""
 
     __slots__ = ("run", "first", "reason", "previous", "found")
 

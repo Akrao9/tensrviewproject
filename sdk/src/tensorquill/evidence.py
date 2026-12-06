@@ -59,7 +59,6 @@ from .data_checks import (
     DataStalled,
     EpochOrder,
     ResumeState,
-    detect_data_stalled,
     detect_epoch_order_repeated,
     detect_resume_state,
     resume_state_result,

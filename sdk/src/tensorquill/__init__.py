@@ -11,7 +11,6 @@ from .capture import Router, Session, init
 from .disabled import DisabledSession
 from .data import batch_hash, checkpoint_manifest
 from .data_checks import (
-    detect_data_stalled,
     detect_duplicate_batches,
     detect_epoch_order_repeated,
     detect_resume_state,
@@ -66,7 +65,6 @@ __all__ = [
     "build_evidence",
     "checkpoint_manifest",
     "compare_runs",
-    "detect_data_stalled",
     "detect_duplicate_batches",
     "detect_epoch_order_repeated",
     "detect_resume_state",

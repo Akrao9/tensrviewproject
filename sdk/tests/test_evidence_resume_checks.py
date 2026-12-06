@@ -150,10 +150,14 @@ def test_c16_a_stall_across_kinds_is_a_step_without_a_hash():
     # Three old-writer steps of I0, then the new writer's I0 three times from step 3: the step of
     # the change reads as a step without a hash, so the new writer's stretch starts at step 4.
     records = _drawn(0, range(3), [OLD[0]] * 3) + _drawn(1, range(3, 7), [NEW[0]] * 4)
-    found = dc.detect_data_stalled(ev.resolve_attempts(records))
-    assert found is None or found["step"] >= 4
+    def stalled(records):
+        return [i for i in tensorquill.build_evidence(ev.resolve_attempts(records))["incidents"]
+                if i["kind"] == "data_stalled"]
+
+    found = stalled(records)
+    assert found == [] or found[0]["step"] >= 4
     missing = [dict(r, data={"batches": 1}) if r["step"] == 3 else r for r in records]
-    assert found == dc.detect_data_stalled(ev.resolve_attempts(missing))
+    assert found == stalled(missing)
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "c16-batch-hash-versions.json"

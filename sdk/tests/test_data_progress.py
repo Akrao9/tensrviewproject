@@ -14,7 +14,6 @@ from torch.utils.data import DataLoader, DistributedSampler, IterableDataset, Te
 import tensorquill
 from tensorquill.data import batch_hash, checkpoint_manifest, files_manifest
 from tensorquill.data_checks import (
-    detect_data_stalled,
     detect_duplicate_batches,
     detect_epoch_order_repeated,
     detect_resume_state,
@@ -36,15 +35,20 @@ def drew(tag: object, **fields) -> dict:
 # --- data_stalled -------------------------------------------------------------------------------
 
 
+def stalled(records: list[dict]) -> dict | None:
+    """The `data_stalled` incident `build_evidence` gives for `records`, or None."""
+    return next((i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "data_stalled"), None)
+
+
 def test_three_steps_without_a_batch_are_a_stall_dated_at_the_first():
     records = [rec(s, data=drew(s) if s < 5 or s > 7 else {"batches": 0}) for s in range(10)]
-    hit = detect_data_stalled(records)
-    assert hit == {"kind": "data_stalled", "step": 5, "reason": "no_batch", "through_step": 7}
+    hit = stalled(records)
+    assert hit == {"kind": "data_stalled", "class": "invariant", "step": 5, "reason": "no_batch", "through_step": 7}
 
 
 def test_the_same_batch_three_steps_running_is_a_stall():
     records = [rec(s, data=drew(min(s, 4))) for s in range(8)]  # steps 4..7 draw batch 4
-    hit = detect_data_stalled(records)
+    hit = stalled(records)
     assert (hit["step"], hit["reason"], hit["through_step"], hit["batch_hash"]) == (5, "same_batch", 7, hx(4))
 
 
@@ -58,7 +62,7 @@ def test_the_same_batch_three_steps_running_is_a_stall():
     [rec(s) for s in range(6)],  # no data capture at all
 ])
 def test_no_stall(records):
-    assert detect_data_stalled(records) is None
+    assert stalled(records) is None
 
 
 # --- epoch_order_repeated -----------------------------------------------------------------------
