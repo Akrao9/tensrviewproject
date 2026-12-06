@@ -1427,19 +1427,18 @@ pub fn possible_run_id(run_id: &str) -> bool {
 /// A page token: JSON text as lowercase hex, so it travels in a query string as it is. Opaque to a
 /// client, which sends back the one it was given (section 2.4).
 fn token_of(document: &Json) -> String {
-    document.text().bytes().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(document.text())
 }
 
 fn token_from(text: &str) -> Result<Json, ReadError> {
     let bad = || ReadError::bad_parameter("page_token", "not a token this server gave");
-    if !text.len().is_multiple_of(2) || text.len() > 64 * 1024 {
+    if text.len() > 64 * 1024 {
         return Err(bad());
     }
-    let bytes: Option<Vec<u8>> = (0..text.len())
-        .step_by(2)
-        .map(|at| text.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
-        .collect();
-    let document = bytes.and_then(|bytes| Json::parse(&bytes)).ok_or_else(bad)?;
+    let document = hex::decode(text)
+        .ok()
+        .and_then(|bytes| Json::parse(&bytes))
+        .ok_or_else(bad)?;
     if document.get("v").and_then(Json::as_i64) != Some(1) {
         return Err(bad());
     }

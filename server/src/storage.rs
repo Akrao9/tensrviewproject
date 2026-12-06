@@ -56,7 +56,7 @@ fn no_conditional_create(path: &Path) -> String {
 pub(crate) fn new_store_id() -> Result<String, Error> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| format!("cannot draw a store ID: {error}"))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hex::encode(bytes))
 }
 
 /// One stored part of a rank, as its path says: `attempt=<attempt>/part-<first>-<last>.parquet`.

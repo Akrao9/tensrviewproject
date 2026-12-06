@@ -72,6 +72,9 @@ flate2 = "1.1.10"
 libc = "0.2"
 # The page's entity tags: FNV-1a over each file's bytes (`page.rs`). Already in the lock.
 fnv = "1"
+# Hex: the store ID (`storage.rs`), SHA-256 digests (`proof::hex`) and the read API's page tokens (`read.rs`), as
+# DataFusion and InfluxDB write and read it.
+hex = "0.4.3"
 
 [features]
 # Cloud stores are on by default: the server's job is to write to S3, GCS or local disk. A build

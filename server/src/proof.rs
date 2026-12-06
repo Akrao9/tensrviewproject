@@ -415,7 +415,7 @@ pub fn inside(ranges: &[[i64; 2]], start: i64, end: i64) -> bool {
 
 /// `hash` as 64 lowercase hex digits, as `hashlib.sha256(data).hexdigest()` writes it.
 pub fn hex(hash: &[u8; 32]) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    ::hex::encode(hash)
 }
 
 /// SHA-256 of `bytes`, by aws-lc-rs's digest (as `object_store`'s `client/crypto.rs` calls it).
