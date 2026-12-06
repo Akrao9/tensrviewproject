@@ -3446,14 +3446,14 @@ def _lr_values(record: Mapping[str, Any]) -> list[float] | None:
     return _lr_list(record)
 
 
-def detect_resume_lr_changes(
-    records: list[dict[str, Any]], *, not_checked: list[dict[str, Any]] | None = None
-) -> dict[str, Any] | None:
-    """Report where a resumed attempt's learning rate differs from the run's history.
+_NO_ATTEMPT = object()
 
-    Pass every attempt (`load_records(..., all_attempts=True)`). At the first step S of
-    each later attempt that resumed from a checkpoint (it starts after the run's first
-    step, so a restart of the numbering is left to `repeated_steps`), the learning rate is
+
+class _ResumeLr:
+    """`resume_lr_change`: where a resumed attempt's learning rate differs from the run's history.
+
+    Every attempt is read. At the first step S of each later attempt that resumed from a
+    checkpoint (it starts after the run's first step, so a restart of the numbering is left to `repeated_steps`), the learning rate is
     compared with the run's history as it stood before that attempt, which is every earlier
     attempt with each rollback applied:
 
@@ -3472,31 +3472,9 @@ def detect_resume_lr_changes(
 
     A checkpoint loaded inside an attempt is compared too, at the step it resumes at, where that step is known exactly
     (`data_checks.ResumeState.placed`: a save of this run the load is, or the checkpoint's `global_step`; lane H1).
-    """
-    by_rank: dict[Any, dict[int, dict[int, Mapping[str, Any]]]] = {}
-    for record in records:
-        attempts = by_rank.setdefault(record.get("rank", 0), {})
-        attempts.setdefault(record.get("attempt", 0), {})[int(record["step"])] = record
-    changes: list[dict[str, Any]] = []
-    for rank, attempts in sorted(by_rank.items(), key=lambda kv: str(kv[0])):
-        state, places = _ResumeLr(rank), ResumeState(rank)
-        for attempt, steps in attempts.items():
-            for step in sorted(steps):
-                places.row(attempt, step, steps[step])  # where a load inside the attempt resumes (lane H1)
-                state.row(attempt, step, _lr_values(steps[step]), places.placed)
-        changes.extend(state.changes)
-        if not_checked is not None:
-            not_checked.extend(state.skipped)
-    return resume_lr_incident(changes)
 
-
-_NO_ATTEMPT = object()
-
-
-class _ResumeLr:
-    """`detect_resume_lr_changes`'s state for one rank, fed its rows attempt by attempt in the order
-    the attempts first appear, each attempt's steps in order and each once (`row`). Kept per step:
-    the learning rate of the run's history as it stands (every earlier attempt with each rollback
+    The state for one rank, fed its rows attempt by attempt in the order the attempts first appear,
+    each attempt's steps in order and each once (`row`). Kept per step: the learning rate of the run's history as it stands (every earlier attempt with each rollback
     applied, and the attempt being read). `skipped` holds the rank's `not_checked` entries. A row of a later attempt
     is a resume; a row inside an attempt given `placed` is a checkpoint load there (lane H1)."""
 
@@ -3552,7 +3530,7 @@ class _ResumeLr:
 
 
 def resume_lr_incident(changes: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """`detect_resume_lr_changes`'s incident from every rank's changes."""
+    """`resume_lr_change`'s incident from every rank's changes (`_ResumeLr`)."""
     if not changes:
         return None
     changes = sorted(changes, key=lambda c: c["step"])

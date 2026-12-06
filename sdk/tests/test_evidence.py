@@ -1038,6 +1038,16 @@ def test_cli_reads_a_directory_of_parts(tmp_path, monkeypatch, capsys):
     assert len(json.loads((tmp_path / "one.json").read_text())["samples"]) == 5
 
 
+def _resume_lr(records):
+    """The `resume_lr_change` incident `build_evidence` gives for `records`, or None."""
+    return next((i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "resume_lr_change"), None)
+
+
+def _resume_lr_skipped(records):
+    """The `resume_lr` entries of the `not_checked` `build_evidence` gives for `records`."""
+    return [n for n in tensorquill.build_evidence(records).get("not_checked", []) if n["check"] == "resume_lr"]
+
+
 def _lr(attempt, steps, fn, rank=0):
     return [{"run_id": "r", "rank": rank, "attempt": attempt, "step": s, "lr": [fn(s)]} for s in steps]
 
@@ -1049,17 +1059,17 @@ def _warmup_then_decay(step):
 def test_a_resume_that_restores_the_scheduler_is_not_reported():
     # Attempt 1 reached step 59; the job resumed from step 40 with the scheduler restored.
     records = _lr(1, range(60), _warmup_then_decay) + _lr(2, range(40, 60), _warmup_then_decay)
-    assert tensorquill.detect_resume_lr_changes(records) is None
+    assert _resume_lr(records) is None
     # The same when the earlier attempt stopped before the resume step (extrapolated basis).
     gap = _lr(1, range(30), _warmup_then_decay) + _lr(2, range(32, 50), _warmup_then_decay)
-    assert tensorquill.detect_resume_lr_changes(gap) is None
+    assert _resume_lr(gap) is None
     assert not [i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "resume_lr_change"]
 
 
 def test_warmup_starting_over_after_a_resume_is_reported_as_an_observation():
     restarted = lambda s: _warmup_then_decay(s - 40)  # the scheduler began again at step 40
     records = _lr(1, range(60), _warmup_then_decay) + _lr(2, range(40, 60), restarted)
-    hit = tensorquill.detect_resume_lr_changes(records)
+    hit = _resume_lr(records)
     assert hit["kind"] == "resume_lr_change" and hit["step"] == 40
     change = hit["changes"][0]
     assert change["basis"] == "same_step"
@@ -1073,28 +1083,28 @@ def test_warmup_starting_over_after_a_resume_is_reported_as_an_observation():
 def test_a_resume_to_the_first_learning_rate_is_labelled():
     flat = lambda s: 3e-4
     records = _lr(1, range(30), lambda s: 3e-4 * 0.5 if s > 10 else 3e-4) + _lr(2, range(25, 35), flat)
-    hit = tensorquill.detect_resume_lr_changes(records)
+    hit = _resume_lr(records)
     assert hit["changes"][0]["equals_first_lr"] is True
 
 
 def test_a_resume_after_the_earlier_attempt_stopped_uses_its_slope():
     ramp = lambda s: 1e-4 * (s + 1)
     ok = _lr(1, range(30), ramp) + _lr(2, range(34, 40), ramp)
-    assert tensorquill.detect_resume_lr_changes(ok) is None
+    assert _resume_lr(ok) is None
     jump = _lr(1, range(30), ramp) + _lr(2, range(34, 40), lambda s: 1e-4)
-    hit = tensorquill.detect_resume_lr_changes(jump)
+    hit = _resume_lr(jump)
     assert hit["changes"][0]["basis"] == "extrapolated"
 
 
 def test_a_resume_without_a_recorded_learning_rate_is_listed_as_not_checked():
     records = _steps(1, range(30)) + _steps(2, range(20, 30))
-    skipped = []
-    assert tensorquill.detect_resume_lr_changes(records, not_checked=skipped) is None
+    assert _resume_lr(records) is None
+    skipped = _resume_lr_skipped(records)
     assert skipped == [{"check": "resume_lr", "step": 20, "rank": 0, "reason": "no learning rate recorded in the resumed attempt"}]
     assert tensorquill.build_evidence(records)["not_checked"] == skipped
     # A restart of the numbering is left to repeated_steps.
     restart = _lr(1, range(30), lambda s: 1e-3) + _lr(2, range(5), lambda s: 5e-4)
-    assert tensorquill.detect_resume_lr_changes(restart) is None
+    assert _resume_lr(restart) is None
 
 
 def test_weight_norm_trends_are_numbers_by_kind_and_never_an_incident():
@@ -1122,10 +1132,9 @@ def test_a_third_attempt_is_compared_with_the_history_that_survives_the_rollback
     # rolls both back. Step 50's learning rate comes from attempt 1, not from attempt 2.
     fn = _warmup_then_decay
     base = _lr(1, range(150), fn) + _lr(2, range(100, 120), fn)
-    skipped = []
-    assert tensorquill.detect_resume_lr_changes(base + _lr(3, range(50, 60), fn), not_checked=skipped) is None
-    assert skipped == []
-    hit = tensorquill.detect_resume_lr_changes(base + _lr(3, range(50, 60), lambda s: 7e-4))
+    assert _resume_lr(base + _lr(3, range(50, 60), fn)) is None
+    assert _resume_lr_skipped(base + _lr(3, range(50, 60), fn)) == []
+    hit = _resume_lr(base + _lr(3, range(50, 60), lambda s: 7e-4))
     assert hit["step"] == 50 and hit["resumes"] == 1
     assert hit["changes"][0]["previous_attempt"] == 1 and hit["changes"][0]["basis"] == "same_step"
 
@@ -1136,17 +1145,17 @@ def test_a_scheduler_milestone_at_the_resume_step_is_not_reported_when_the_earli
     # the same as a reset, so it is listed as not checked, with its numbers, not reported.
     step_lr = lambda s: 1e-3 if s < 40 else 1e-4
     records = _lr(1, range(40), step_lr) + _lr(2, range(40, 50), step_lr)
-    skipped = []
-    assert tensorquill.detect_resume_lr_changes(records, not_checked=skipped) is None
+    assert _resume_lr(records) is None
+    skipped = _resume_lr_skipped(records)
     assert len(skipped) == 1 and skipped[0]["step"] == 40
     assert skipped[0]["expected_lr"] == [pytest.approx(1e-3)] and skipped[0]["resumed_lr"] == [pytest.approx(1e-4)]
     # Warmup starting over from the same ending point is still reported.
     reset = _lr(1, range(40), lambda s: 1e-3 if s > 5 else 1e-4 * (s + 1)) + _lr(2, range(40, 50), lambda s: 1e-4)
-    hit = tensorquill.detect_resume_lr_changes(reset)
+    hit = _resume_lr(reset)
     assert hit["changes"][0]["basis"] == "extrapolated" and hit["changes"][0]["equals_first_lr"] is True
     # Small learning rates are compared relatively, not against an absolute floor.
     tiny = lambda s: 1e-9 * (1 + s)
-    assert tensorquill.detect_resume_lr_changes(_lr(1, range(30), tiny) + _lr(2, range(30, 40), tiny)) is None
+    assert _resume_lr(_lr(1, range(30), tiny) + _lr(2, range(30, 40), tiny)) is None
 
 
 def test_build_evidence_reads_one_rank_of_a_run_directory(tmp_path):
