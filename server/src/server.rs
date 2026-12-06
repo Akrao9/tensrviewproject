@@ -54,15 +54,6 @@ pub fn cleartext_token(address: &SocketAddr, has_token: bool, has_tls: bool) -> 
     })
 }
 
-/// Compares every byte, so the time taken does not reveal how much of a guess was right.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut difference = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        difference |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
-    }
-    difference == 0
-}
-
 fn check_token(request: Request<()>, token: Option<&str>) -> Result<Request<()>, Status> {
     let Some(token) = token else { return Ok(request) };
     let expected = format!("Bearer {token}");
@@ -71,7 +62,9 @@ fn check_token(request: Request<()>, token: Option<&str>) -> Result<Request<()>,
         .get("authorization")
         .map(|value| value.as_bytes())
         .unwrap_or_default();
-    if constant_time_eq(given, expected.as_bytes()) {
+    // Compared in constant time for equal lengths (aws-lc's CRYPTO_memcmp), so the time taken does not reveal how much
+    // of a guess was right; a guess of another length is refused at once.
+    if aws_lc_rs::constant_time::verify_slices_are_equal(given, expected.as_bytes()).is_ok() {
         Ok(request)
     } else {
         Err(Status::unauthenticated("missing or wrong Bearer token"))
@@ -257,9 +250,14 @@ mod tests {
 
     #[test]
     fn token_comparison() {
-        assert!(constant_time_eq(b"Bearer abc", b"Bearer abc"));
-        assert!(!constant_time_eq(b"Bearer abc", b"Bearer abd"));
-        assert!(!constant_time_eq(b"Bearer abc", b"Bearer abcd"));
-        assert!(!constant_time_eq(b"", b"Bearer abc"));
+        let given = |value: &str| {
+            let mut request = Request::new(());
+            request.metadata_mut().insert("authorization", value.parse().unwrap());
+            check_token(request, Some("abc")).is_ok()
+        };
+        assert!(given("Bearer abc"));
+        assert!(!given("Bearer abd"));
+        assert!(!given("Bearer abcd"));
+        assert!(check_token(Request::new(()), Some("abc")).is_err());
     }
 }
