@@ -473,6 +473,23 @@ def test_a_reachable_server_refusing_one_file_is_not_taken_for_unreachable(tmp_p
     assert stored_steps(tmp_path / "store", "b", 0) == list(range(5))
 
 
+def test_a_line_past_64_mib_with_its_newline_is_not_said_to_have_no_newline(tmp_path):
+    # Left from the fix wave of Dec 6, 2026: the sender does not read a line of more than 64 MiB, and the command said
+    # of such a line, newline and all, "a line with no newline (cut short when its writer stopped)".
+    out = tmp_path / "out"
+    out.mkdir()
+    with open(out / "a.rank0.jsonl", "w", encoding="utf-8") as file:
+        file.write(json.dumps({"schema_version": 1, "run_id": "a", "rank": 0, "step": 0, "ts": 1.0,
+                               "note": "x" * (70 * 1024 * 1024)}) + "\n")
+    server = Server(tmp_path / "store")
+    try:
+        result = send(tmp_path, "out", "--endpoint", server.endpoint, "--timeout", "10", timeout=300)
+    finally:
+        server.terminate()
+    assert result.returncode == 1
+    assert "no newline" not in result.stdout and "64 MiB" in result.stdout, result.stdout
+
+
 def test_an_unreadable_file_is_not_said_to_end_in_a_line_cut_short(tmp_path):
     # At 7c4c3baa read_lines swallows the PermissionError and returns no line, so the reason given is "a line with no
     # newline (cut short when its writer stopped)" for a file of whole lines that cannot be opened.

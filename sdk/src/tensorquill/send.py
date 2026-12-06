@@ -396,7 +396,9 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     end is told only when its marker is of that attempt. `stop`, once set, ends this send where it is (another file's
     verdict, above, or Ctrl-C); what the server confirmed until then is kept. `flights` gets this send's `_Flight`
     while it runs, for Ctrl-C to keep."""
-    from .flight import NOT_PROVEN, FlightSender, OverTheLimit, ProxyUnusable, RunIdRefused, read_binding, read_lines
+    from .flight import (
+        LINE_BYTES_CAP, NOT_PROVEN, FlightSender, OverTheLimit, ProxyUnusable, RunIdRefused, read_binding, read_lines,
+    )
     from .sink import is_gzip_records
 
     path = file.path
@@ -520,7 +522,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
                        "server's verdicts than it acknowledged, so the file is not known to be whole there")
     left = sender.unacked_bytes()
     unreadable = _cannot_read(path, acked) if left is not None else None
-    owed = left is not None and unreadable is None and bool(read_lines(path, acked, 1, 64 * 1024 * 1024)[0])
+    owed = left is not None and unreadable is None and bool(read_lines(path, acked, 1, LINE_BYTES_CAP)[0])
     if kind is None and error is None and acked == 0 and owed:
         kind = "silent"  # nothing went wrong and nothing came back: the server answered nothing in the time given
     if left is None or unreadable is not None:
@@ -531,9 +533,13 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         elif kind == "silent":
             reasons.append(f"{endpoint} answered nothing within {timeout:g} s (--timeout)")
         elif not owed:
-            # Nothing after the confirmed offset is a whole line: a last line with no newline, or a gzip member cut
-            # short, which the writer can no longer finish once it has stopped; or, in a .jsonl.gz file, damage.
+            # Nothing after the confirmed offset is a whole line the sender reads: a last line with no newline, or a
+            # gzip member cut short, which the writer can no longer finish once it has stopped; a line of more than
+            # LINE_BYTES_CAP, which the sender never reads; or, in a .jsonl.gz file, damage.
             damage = _gzip_damage(path, acked) if is_gzip_records(path) else None
+            if damage is None and not is_gzip_records(path) and left > LINE_BYTES_CAP:
+                damage = (f"the line at byte {acked:,} is longer than {LINE_BYTES_CAP // (1024 * 1024)} MiB, the most "
+                          "the sender reads of a line, so it is never sent")
             reasons.append(damage or f"the last {_plural(left, 'byte')} are a line with no newline (cut short when its "
                            "writer stopped), which is never sent")
         elif error is not None:
