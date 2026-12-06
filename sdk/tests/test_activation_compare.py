@@ -508,3 +508,22 @@ def test_a_rank_judged_again_that_gives_the_same_parts_never_spoils_the_compare(
         compare.settle()
         assert compare.spoiled is change, shape
         assert compare.result() == before
+
+
+@pytest.mark.parametrize("group", [[[0], [1], [2]], [0, "1", 2], [{"rank": 0}, 1, 2], ["0", "1", "2"], [True, 1, 2]],
+                         ids=["unhashable", "mixed", "mapping", "text", "bool"])
+def test_a_group_whose_members_are_not_ranks_is_read_as_no_group(group: list) -> None:
+    """Audit B-12 (Dec 6, 2026): a `replica_probe.group` with unhashable members raised TypeError (unhashable type) out
+    of `compare_probes` and `ProbeCompare`, and one of mixed types beside the other ranks' group raised it from the
+    sort of the steps. A group whose members are not all ranks (integers, not bools) is read as a group that is not a
+    list already is, as none: the rank's step is counted not compared (`one_rank`), never passed over."""
+    records = json.loads(json.dumps(CASES["three_ranks_equal"]["records"]))
+    records[1]["replica_probe"]["group"] = group
+    compare = ac.ProbeCompare()
+    for record in records:
+        compare.take(record["rank"], [ac.probe_part(record)])
+    compare.finalize(lambda rank, launch, step: False)
+    for found in (ac.compare_probes(records), compare.result()):
+        assert found["steps"]["count"] == 2 and found["compared"]["count"] == 1
+        assert found["not_compared"]["by_why"] == {"one_rank": 1}
+        assert found["not_compared"]["latest"][0]["group"] == [] and found["not_compared"]["latest"][0]["observed"] == [1]

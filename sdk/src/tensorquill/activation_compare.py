@@ -438,7 +438,10 @@ class ProbeCompare:
             self.not_run.setdefault(rank, str(probe.get("not_run")))
             return
         launch = probe.get("launch") if isinstance(probe.get("launch"), str) else None
-        group = tuple(probe.get("group") or ()) if isinstance(probe.get("group"), (list, tuple)) else ()
+        group = probe.get("group")
+        # A group that is not a list of ranks (integers, not bools) is none: unhashable or mixed members would raise.
+        group = tuple(group) if isinstance(group, (list, tuple)) and all(
+            isinstance(r, int) and not isinstance(r, bool) for r in group) else ()
         if launch is not None:
             keeper = self.keeps.setdefault((rank, launch), part.get("attempt"))
             if keeper != part.get("attempt"):
