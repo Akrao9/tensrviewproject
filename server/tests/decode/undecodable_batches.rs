@@ -485,3 +485,104 @@ fn the_cut_short_stream_panics_arrow_s_own_reader() {
         "{text}"
     );
 }
+
+// --- a column Parquet cannot write (AUDIT.md A-8, Dec 6, 2026) ---------------------------------------------------
+
+/// A batch with a union column, which `parquet` 60.1.0 cannot write (`unimplemented!` at
+/// `arrow/schema/mod.rs:980`), plain or as a dictionary's values, is refused at its accept, and the timed flushes of
+/// every other rank go on. Until Dec 6, 2026 the batch was kept, the first timed flush of it panicked the flusher's
+/// task, and from then on no rank was stored by the timer: a held-open stream's rows waited for its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_union_column_is_refused_and_timed_flushes_go_on() {
+    use arrow::array::{Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, StringArray, UnionArray};
+    use arrow::datatypes::{DataType, Field, Schema, UnionFields};
+    use arrow::record_batch::RecordBatch;
+    use arrow_flight::encode::DictionaryHandling;
+    for (shape, in_a_dictionary) in [("plain", false), ("dictionary", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = IngestConfig {
+            flush_steps: 100_000,
+            flush_interval: Duration::from_millis(200),
+            ..IngestConfig::default()
+        };
+        let server = start(dir.path(), config).await;
+        server.ingest.spawn_flusher();
+        let run = "a8_union";
+        let rows = batch(&steps(run, 0..3));
+        let count = rows.num_rows();
+        let union = UnionArray::try_new(
+            UnionFields::try_new(
+                [0, 1],
+                [
+                    Field::new("i", DataType::Int64, false),
+                    Field::new("s", DataType::Utf8, false),
+                ],
+            )
+            .unwrap(),
+            vec![0i8; count].into(),
+            None,
+            vec![
+                Arc::new(Int64Array::from(vec![1; count])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["x"; count])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let column: ArrayRef = if in_a_dictionary {
+            Arc::new(DictionaryArray::new(Int32Array::from(vec![0; count]), Arc::new(union)))
+        } else {
+            Arc::new(union)
+        };
+        let mut fields = rows.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("u", column.data_type().clone(), false)));
+        let mut columns = rows.columns().to_vec();
+        columns.push(column);
+        let with_union = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 2,
+                              "end_byte_offset": 30, "sender_attempt": 1})
+        .to_string();
+        let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), "rank=0".into()]);
+        let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
+            .with_flight_descriptor(Some(descriptor))
+            .with_dictionary_handling(DictionaryHandling::Resend)
+            .build(futures::stream::iter([Ok(with_union)]))
+            .try_collect()
+            .await
+            .unwrap();
+        let channel = Channel::from_shared(server.address.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let (sender, outgoing) = mpsc::unbounded_channel();
+        for (index, mut message) in encoded.into_iter().enumerate() {
+            if index > 0 {
+                message.app_metadata = metadata.clone().into();
+            }
+            sender.send(Ok(message)).unwrap();
+        }
+        let acks = FlightClient::new(channel)
+            .do_put(UnboundedReceiverStream::new(outgoing))
+            .await
+            .unwrap();
+        let mut union_put = Put { messages: sender, acks };
+        // Several of the flusher's rounds pass while the union batch could be held.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = "a8_after";
+        let mut put = open(&server.address, after).await;
+        put.send(messages(after, &steps(after, 0..3), 30).await);
+        until(
+            &format!("{shape}: a timed flush of a rank whose stream is still open"),
+            || !parts(dir.path(), after).is_empty(),
+        )
+        .await;
+        assert!(matches!(put.reply(BOUND).await, Reply::Ack(30)), "{shape}");
+        let refused = union_put.reply(PROMPT).await;
+        let Reply::Error(status) = &refused else {
+            panic!("{shape}: wanted the union batch refused; got {refused:?}")
+        };
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{shape}: {status:?}");
+        assert!(status.message().contains("union"), "{shape}: {status:?}");
+        assert!(parts(dir.path(), run).is_empty(), "{shape}");
+        put.finish().await;
+    }
+}

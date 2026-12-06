@@ -3952,6 +3952,27 @@ pub const ROWS_REFUSED_COLUMN_KEY: &str = "tensorquill-refused-column";
 type DroppedRows = Vec<(usize, &'static str)>;
 
 fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordBatch, Dropped, DroppedRows), Refused> {
+    // Parquet cannot write a union, plain or as a dictionary's values (`parquet` 60.1.0 panics,
+    // `arrow/schema/mod.rs:980`): refused before any row is kept, or the first flush of it panics the timed flusher's
+    // task for good (AUDIT.md A-8, Dec 6, 2026).
+    let schema = batch.schema();
+    let union = |data_type: &DataType| match data_type {
+        DataType::Dictionary(_, values) => matches!(**values, DataType::Union(..)),
+        other => matches!(other, DataType::Union(..)),
+    };
+    if let Some(field) = schema
+        .flattened_fields()
+        .into_iter()
+        .find(|field| union(field.data_type()))
+    {
+        return Err(Refused {
+            column: None,
+            status: Status::invalid_argument(format!(
+                "column `{}` is a union, which Parquet cannot store; the batch is refused",
+                field.name()
+            )),
+        });
+    }
     let mut keep = vec![true; batch.num_rows()];
     let mut reasons: Vec<Option<&'static str>> = vec![None; batch.num_rows()];
     let mut dropped = Vec::new();
