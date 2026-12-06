@@ -175,14 +175,14 @@ def test_a_status_that_does_not_say_names_both(tmp_path, no_part_is_opened, run_
     assert NO_JUDGE_OR_OLDER in said["detail"]
 
 
-def test_the_words_are_true_for_a_real_server_started_with_no_detect(tmp_path):
+def test_the_words_are_true_for_a_real_server_started_without_a_judge(tmp_path):
     """Through the real server with no judge beside it: its status has no `replica`, its `run_state`
     says its reports come from a judge, and the view names the missing judge. Fail before: the detail
     called it an older server."""
     twa, quick = _server()
     from tensorquill.flight import send_file
 
-    run = twa.Run(tmp_path, *twa.FAST, *quick, "--no-detect")
+    run = twa.Run(tmp_path, *twa.FAST, *quick, judge=False)
     run.file(0).write_text("".join(json.dumps({**r, "rank": 0}) + "\n" for r in twa.steady(20)))
     assert send_file(run.file(0), run.server.endpoint, twa.RUN, 0, timeout=30.0)
     status = _wait_for_status(run, lambda s: (s.get("run_state") or {}).get("state") == "unknown")

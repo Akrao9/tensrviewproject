@@ -14,7 +14,7 @@ evidence file of its own shape (`"view": "all_ranks"`). What these tests hold it
 - one look of 64 ranks is cheap.
 
 Each rank's report is the judge's: `Run` starts `python -m tensorquill serve` (`_judge_harness.start_server`), whose
-judge reports on every rank the server stores; a server started with `--no-detect` has no judge and writes no report.
+judge reports on every rank the server stores; a server started with `judge=False` has no judge and writes no report.
 
 Needs `pyarrow` (the `flight` extra) and the server binary
 (`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`).
@@ -89,16 +89,16 @@ def steady(steps: int = 60, spike: tuple[int, float] | None = None, nan_at: tupl
 class Run:
     """One server and several ranks of one run, each sending its own `.jsonl` file."""
 
-    def __init__(self, tmp_path: Path, *server_args: str) -> None:
+    def __init__(self, tmp_path: Path, *server_args: str, judge: bool = True) -> None:
         self.tmp = tmp_path
         self.store = tmp_path / "store"
         self.server_args = server_args
-        self.server = self.start(*server_args)
+        self.server = self.start(*server_args, judge=judge)
 
-    def start(self, *server_args: str) -> Server:
-        """The judge beside the server (`python -m tensorquill serve`), or the server alone with `--no-detect`
-        among `server_args` (`_judge_harness.start_server`)."""
-        server = start_server(self.store, *server_args)
+    def start(self, *server_args: str, judge: bool = True) -> Server:
+        """The judge beside the server (`python -m tensorquill serve`), or the server alone with `judge=False`
+        (`_judge_harness.start_server`)."""
+        server = start_server(self.store, *server_args, judge=judge)
         STARTED.append(server)
         return server
 
@@ -142,13 +142,13 @@ class Run:
         self.wait_for(rank, records[-1])
         return sender
 
-    def restart(self, *server_args: str, kill: bool = False) -> None:
+    def restart(self, *server_args: str, kill: bool = False, judge: bool = True) -> None:
         if kill:
             self.server.kill()
         else:
             assert self.server.terminate() == 0
         self.server_args = server_args
-        self.server = self.start(*server_args)
+        self.server = self.start(*server_args, judge=judge)
 
 
 def healthy_run(tmp_path: Path, ranks: int = 4, *server_args: str, steps: int = 60) -> Run:
@@ -500,7 +500,7 @@ def test_after_a_restart_without_detection_the_rank_that_sent_again_is_stale_and
         if len(seen) == 1:
             # The server is killed and comes back with no judge beside it. Only rank 1 reconnects, and
             # what it sends is stored without being judged.
-            run.restart(*FAST, "--no-detect", *QUICK_STATUS, kill=True)
+            run.restart(*FAST, *QUICK_STATUS, kill=True, judge=False)
             for sender in senders:
                 sender.close(0.0)
             run.send(1, steady(120)[60:], judged=False)

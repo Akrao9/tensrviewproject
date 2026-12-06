@@ -253,7 +253,7 @@ def _not_reported(tmp_path: Path, name: str):
     # The judge looks once as serve starts (0 to 0.06 s after "listening"), then not for an hour: rows that arrive
     # before that look ends are reported on at it, and the rank is never pending. So a run is stored first by a bare
     # server, and the rows go only once the judge has reported on that run, which proves its first look is over.
-    bare = start_server(store, "--no-detect", "--flush-steps", "5", "--flush-seconds", "0.2")
+    bare = start_server(store, "--flush-steps", "5", "--flush-seconds", "0.2", judge=False)
     try:
         seed = _Stream(bare.endpoint, "seed")
         seed.close()

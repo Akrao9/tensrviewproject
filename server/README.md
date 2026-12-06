@@ -57,8 +57,8 @@ judges each rank, and hands the server each rank's report and the run's cross-ra
 judge's intake ("The judge's intake"). A server started without the judge's token stores, watches
 liveness and serves as before, and its run state reads every rank `unknown`, the reason saying that
 no judge has reported for it and naming `python -m tensorquill serve`; with the judge's intake on (a judge
-attached), the reason says instead that the judge has not yet reported a current one for it. `--no-detect` is accepted and
-changes nothing; `detect` and `--thresholds` are gone (a usage error, exit 2). A store whose reports
+attached), the reason says instead that the judge has not yet reported a current one for it.
+`detect` and `--thresholds` are gone (a usage error, exit 2). A store whose reports
 the server's own detectors wrote before is read and served as it is.
 
 Each attempt's folder holds its training steps as Parquet parts (`part-*.parquet`) and, since
@@ -290,8 +290,8 @@ A server given `--http-listen` without `--listen` or `--records` is a viewer: it
 from the store, binds no Flight port, takes no ingest lock and never writes to the store, not even
 its folder, and an ingest server started beside it, before or after, takes the store. A viewer
 refuses at start the flags only an ingest server reads (`--catalog PATH`, `--token`,
-`--allow-unauthenticated`, the TLS flags, the quota, flush, watchdog and abandon flags, and
-`--no-detect`), and its catalog is off.
+`--allow-unauthenticated`, the TLS flags, the quota, flush, watchdog and abandon flags and
+`--no-fsync`), and its catalog is off.
 
 **One ingest server a store.** An ingest server takes an advisory lock on `ingest.lock` at a local
 store's root and holds it for its life; the lock goes with the process, so a server killed by
@@ -729,8 +729,7 @@ to 1.8 GB after (macOS keeps freed blocks).
 
 **Off by default.** The intake is on only when `TENSORQUILL_JUDGE_TOKEN` holds a token of at least
 32 printable characters at the start, and then the server must ingest with `--http-listen` (it
-stops at the start saying so; a viewer is refused). Until Nov 30, 2026 it needed `--no-detect` too,
-which now changes nothing. Every call
+stops at the start saying so; a viewer is refused). Every call
 needs `Authorization: Bearer <token>` (`401` otherwise; compared in constant time, never logged)
 besides the read API's host and origin rules. Without the token a `PUT` on either path is `404`
 and nothing else changes: every other request, other paths under `/v1/judge` among them, is answered

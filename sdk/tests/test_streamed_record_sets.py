@@ -7,7 +7,7 @@
   block names do not sort). These need neither pyarrow nor the server binary.
 - `Stream` sends one rank's records to a server a stretch at a time and waits for the rank's `incidents.json` to
   cover them. It starts the server through `_judge_harness.start_server`: the judge beside it
-  (`python -m tensorquill serve`), whose reports are the rank's `incidents.json`, or with `--no-detect` the server
+  (`python -m tensorquill serve`), whose reports are the rank's `incidents.json`, or with `judge=False` the server
   alone, which stores parts and writes no report. Other test files use it, with `FAST` and the record sets
   imported from here.
 - Two tests run the server: one with no judge beside it writes no `incidents.json`, and the parts a server stores
@@ -62,20 +62,21 @@ def flagged(records):
 
 class Stream:
     """One rank's `.jsonl` file, sent to a server a stretch at a time. The server is started through
-    `_judge_harness.start_server`: with the judge beside it, or alone with `--no-detect` among `server_args`."""
+    `_judge_harness.start_server`: with the judge beside it, or alone with `judge=False`."""
 
-    def __init__(self, tmp_path: Path, *server_args: str, run: str = RUN, server=None) -> None:
+    def __init__(self, tmp_path: Path, *server_args: str, run: str = RUN, server=None, judge: bool = True) -> None:
         self.store = tmp_path / "store"
         self.run = run
         self.file = tmp_path / f"{run}.rank0.jsonl"
         self.file.write_text("")
         self.server_args = server_args
-        self.server = server or start_server(self.store, *server_args)
+        self.judge = judge
+        self.server = server or start_server(self.store, *server_args, judge=judge)
         self.sent: list[dict] = []
 
     def restart(self) -> None:
         assert self.server.terminate() == 0
-        self.server = start_server(self.store, *self.server_args)
+        self.server = start_server(self.store, *self.server_args, judge=self.judge)
 
     @property
     def incidents_file(self) -> Path:
@@ -259,7 +260,7 @@ def test_a_server_with_no_judge_beside_it_writes_no_incidents_file(tmp_path):
     needs_server()
     from tensorquill.flight import send_file
 
-    stream = Stream(tmp_path, *FAST, "--no-detect")
+    stream = Stream(tmp_path, *FAST, judge=False)
     with stream.file.open("a", encoding="utf-8") as out:
         for item in everything(120):
             out.write(json.dumps(item) + "\n")
@@ -295,7 +296,7 @@ def test_the_stored_parts_keep_the_model_s_block_order(tmp_path):
     from tensorquill.flight import send_file
 
     records = _unpadded_layers_run()
-    stream = Stream(tmp_path, *FAST, "--no-detect")
+    stream = Stream(tmp_path, *FAST, judge=False)
     try:
         stream.file.write_text("".join(json.dumps(item) + "\n" for item in records))
         assert send_file(stream.file, stream.server.endpoint, RUN, timeout=30.0)

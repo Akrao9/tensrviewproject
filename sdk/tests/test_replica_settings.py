@@ -358,7 +358,7 @@ def test_the_object_with_settings_is_taken_and_kept_by_the_intake(tmp_path):
     holds the step entries and the table as sent. (The intake's shared cases hold the 204 for cargo too:
     `cross_rank_with_settings_in_replica` in `fixtures/one_engine/cases.json`.)"""
     obj = DOCUMENT["cases"]["settings_object_accepted_by_intake"]["object"]
-    case = {"name": "settings", "server": {"token": "ok", "no_detect": True},
+    case = {"name": "settings", "server": {"token": "ok"},
             "steps": [intake_put(0), intake_put(1),
                       {"do": "put_cross_rank", "object": obj, "expect": {"status": 204}},
                       {"do": "watchdog", "expect": {"replica": True}}]}

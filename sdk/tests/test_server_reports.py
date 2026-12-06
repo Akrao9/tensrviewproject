@@ -7,7 +7,7 @@ stored part. The report is the judge's (`python -m tensorquill serve`, through
 report that is missing, behind the store, from another server or about other thresholds is not
 "no incidents", and then the watcher reads the parts and runs the detectors itself. Each case
 here is produced by a real server: a healthy run, a server with no judge beside it
-(`--no-detect`), a restart with no judge, a kill, a clean stop, and a resume.
+(`judge=False`), a restart with no judge, a kill, a clean stop, and a resume.
 
 Needs `pyarrow` (the `flight` extra) and the server binary
 (`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`).
@@ -190,9 +190,9 @@ def test_the_incidents_of_a_current_report_are_python_s_and_the_summary_shows_th
     assert stream.server.terminate() == 0
 
 
-def test_a_store_written_with_no_detect_is_worked_out_here(tmp_path):
+def test_a_store_written_with_no_judge_is_worked_out_here(tmp_path):
     records = everything(150)
-    stream = Stream(tmp_path, *FAST, "--no-detect")
+    stream = Stream(tmp_path, *FAST, judge=False)
     push(stream, records)
     assert read_server_report(stream.incidents_file.parent)["state"] == "missing"
     evidence, summary = look(stream, tmp_path)
@@ -243,7 +243,7 @@ def test_a_report_left_behind_by_a_restart_without_detection_goes_stale(tmp_path
             # steps in which most of the run's incidents happen are stored unjudged.
             assert evidence["incidents"] and differences(reference(records[:100]), evidence["incidents"]) == []
             assert stream.server.terminate() == 0
-            stream.server = start_server(stream.store, *FAST, "--no-detect")
+            stream.server = start_server(stream.store, *FAST, judge=False)
             push(stream, records[100:])
 
     # Within the grace the watcher waits for the report to catch up and writes nothing new.

@@ -359,11 +359,10 @@ class JudgedServer:
                 time.sleep(0.05)
 
 
-def start_server(store: Path, *extra: str, interval: float = 0.1):
-    """The server a store's tests start: with the judge beside it (`JudgedServer`), or, when `extra` holds
-    `--no-detect`, the binary alone (`test_flight_e2e.Server`), which judges nothing and writes no report: what a
-    server started with `--no-detect` was before the Rust detectors were retired."""
-    if "--no-detect" in extra:
+def start_server(store: Path, *extra: str, interval: float = 0.1, judge: bool = True):
+    """The server a store's tests start: with the judge beside it (`JudgedServer`), or, with `judge=False`, the
+    binary alone (`test_flight_e2e.Server`), which judges nothing and writes no report."""
+    if not judge:
         from test_flight_e2e import Server
 
         return Server(store, 0, *extra)

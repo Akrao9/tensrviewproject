@@ -126,11 +126,6 @@ struct Args {
     /// least 0.01 (10 ms).
     #[arg(long, default_value_t = 10.0, value_parser = seconds)]
     watchdog_seconds: f64,
-    /// Accepted and changes nothing, so command lines written before keep working: the server has no detectors of
-    /// its own since Nov 30, 2026 (a rank's report comes from the judge, through the judge's intake, which
-    /// TENSORQUILL_JUDGE_TOKEN turns on).
-    #[arg(long)]
-    no_detect: bool,
     /// How long a failing request to S3 or GCS is retried before the stream is told the store is unavailable
     /// (the sender keeps its rows and tries again). Also bounds each wait for a failing store at SIGTERM:
     /// a write in progress, then the last parts, then the stopped status.
@@ -593,7 +588,7 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     }
     // The judge's intake (one-engine contract I1): on only with a token in the environment, and then only on an
     // ingest server with --http-listen; refused at start, naming what is missing, before any port is bound. The token
-    // is never printed. Until Nov 30, 2026 it needed --no-detect as well, which now changes nothing.
+    // is never printed.
     let judge_token = JudgeToken::from_env(std::env::var_os(judge::TOKEN_ENV))?;
     if judge_token.is_some() {
         if args.records.is_none() && !listen_given && args.http_listen.is_some() {
@@ -1421,9 +1416,8 @@ fn main() -> ExitCode {
 /// --handshake-seconds), the
 /// ingest's (--quota-mib, --flush-steps, --flush-seconds, --abandon-hours), the watchdog's (--silent-seconds,
 /// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds), --no-fsync (a viewer
-/// writes nothing) and --no-detect, which changes nothing since Nov 30, 2026 and is still an ingest server's flag.
-/// --listen and --records make a server no viewer at all.
-const INGEST_ONLY: [&str; 21] = [
+/// writes nothing). --listen and --records make a server no viewer at all.
+const INGEST_ONLY: [&str; 20] = [
     "tls_cert",
     "tls_key",
     "allow_unauthenticated",
@@ -1444,7 +1438,6 @@ const INGEST_ONLY: [&str; 21] = [
     "receive_mib",
     "handshake_seconds",
     "no_fsync",
-    "no_detect",
 ];
 
 async fn start_main() -> ExitCode {

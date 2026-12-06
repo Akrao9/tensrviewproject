@@ -207,15 +207,14 @@ fn r8_a_viewer_refuses_the_flags_of_an_ingest_server() {
     for (extra, named) in [
         (vec!["--catalog", "/tmp/fr2-catalog.sqlite3"], "--catalog PATH"),
         (vec!["--silent-seconds", "5"], "--silent-seconds"),
-        (vec!["--no-detect"], "--no-detect"),
         (vec!["--quota-mib", "8"], "--quota-mib"),
         (vec!["--flush-seconds", "1"], "--flush-seconds"),
         (vec!["--token", "t"], "--token"),
         (vec!["--allow-unauthenticated"], "--allow-unauthenticated"),
         (vec!["--tls-cert", c, "--tls-key", c], "--tls-cert, --tls-key"),
         (
-            vec!["--watchdog-seconds", "1", "--no-detect"],
-            "--watchdog-seconds, --no-detect",
+            vec!["--watchdog-seconds", "1", "--no-fsync"],
+            "--watchdog-seconds, --no-fsync",
         ),
     ] {
         let http = format!("127.0.0.1:{}", free_port());

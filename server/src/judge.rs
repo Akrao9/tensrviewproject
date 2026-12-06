@@ -11,7 +11,7 @@
 //! **Off unless asked.** The intake is on only when `TENSORQUILL_JUDGE_TOKEN` holds a token at the start
 //! (at least [`TOKEN_MIN`] characters, each printable ASCII other than a space), and then only on a server
 //! started with `--http-listen` that holds the store's ingest role; otherwise the start stops with a line saying
-//! what is missing. (Until Nov 30, 2026 it also needed `--no-detect`, which changes nothing since.) Without the token a `PUT` on either path answers `404` and nothing
+//! what is missing. Without the token a `PUT` on either path answers `404` and nothing
 //! else changes (every other request is answered as by a server without the intake). `/v1/status` says which
 //! (`judge_intake`).
 //!

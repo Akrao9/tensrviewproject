@@ -659,7 +659,7 @@ async fn each_rank_gets_its_own_dropped_row_line_on_stderr() {
     let state_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
         .env("XDG_STATE_HOME", state_home.path())
-        .args(["--listen", "127.0.0.1:0", "--watchdog-seconds", "0", "--no-detect"])
+        .args(["--listen", "127.0.0.1:0", "--watchdog-seconds", "0"])
         .arg("--store")
         .arg(dir.path())
         .env_remove("TENSORQUILL_TOKEN")

@@ -1,6 +1,6 @@
 {
  "contract": "ONE_ENGINE_CONTRACT.md, section 3 (I1 to I8)",
- "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order`, `incidents` when given) and `incidents` (GET /v1/runs/{run}/incidents: `kinds`, [rank, kind] pairs, sorted; with `sentences`, also [rank, kind, the entry's `sentence` or null], sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped. A `put_report` with `within` expects its answer within that many seconds. `raw` sends `method` to `path` with no Authorization and no Connection header, reads the answer by its Content-Length, and expects its `status`, `Allow` header (`allow`, null for none), error `code` (null for none) and `Connection` header (null for none). `pipelined` sends `first` (with the token when its `auth` is \"token\") and `GET /v1/status` in one write and expects both statuses. `cut_body` starts a report PUT of the usual body's length and sends its first 50 bytes (`chunked_*`: as one chunk of the whole length), then closes (`close`), half-closes and reads the answer (`half_close`), waits a second and closes (`wait_close`), or reads the answer (`silent`); `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored; `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds, having written `line` once. `raw_hex` is a body given as hex (its `fault` or `neighbour` says what it holds); a `report` step with `strict` also reads the body with a strict JSON parser (no NaN or infinity, no number a double does not hold, every string valid UTF-8). `split_half_close` sends, `repeat` times on fresh connections, a rank 0 report PUT's head, then (20 ms later) its body holding \"n\": the try's number, then a half-close, and expects every answer to be `expect`; with `stored`, the stored incidents.json holds that try's \"n\" after each.",
+ "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order`, `incidents` when given) and `incidents` (GET /v1/runs/{run}/incidents: `kinds`, [rank, kind] pairs, sorted; with `sentences`, also [rank, kind, the entry's `sentence` or null], sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped. A `put_report` with `within` expects its answer within that many seconds. `raw` sends `method` to `path` with no Authorization and no Connection header, reads the answer by its Content-Length, and expects its `status`, `Allow` header (`allow`, null for none), error `code` (null for none) and `Connection` header (null for none). `pipelined` sends `first` (with the token when its `auth` is \"token\") and `GET /v1/status` in one write and expects both statuses. `cut_body` starts a report PUT of the usual body's length and sends its first 50 bytes (`chunked_*`: as one chunk of the whole length), then closes (`close`), half-closes and reads the answer (`half_close`), waits a second and closes (`wait_close`), or reads the answer (`silent`); `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored; `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds, having written `line` once. `raw_hex` is a body given as hex (its `fault` or `neighbour` says what it holds); a `report` step with `strict` also reads the body with a strict JSON parser (no NaN or infinity, no number a double does not hold, every string valid UTF-8). `split_half_close` sends, `repeat` times on fresh connections, a rank 0 report PUT's head, then (20 ms later) its body holding \"n\": the try's number, then a half-close, and expects every answer to be `expect`; with `stored`, the stored incidents.json holds that try's \"n\" after each.",
  "run": "judge-run",
  "steps": 10,
  "record": {
@@ -32,8 +32,7 @@
    ],
    "why": "Without a token both paths answer 404, whatever the method or the token sent, and /v1/status says so.",
    "server": {
-    "token": null,
-    "no_detect": true
+    "token": null
    },
    "steps": [
     {
@@ -82,33 +81,6 @@
    ]
   },
   {
-   "name": "intake_off_with_the_detectors",
-   "rules": [
-    "I1"
-   ],
-   "why": "A server started without --no-detect and without a token has no intake either.",
-   "server": {
-    "token": null,
-    "no_detect": false
-   },
-   "steps": [
-    {
-     "do": "v1_status",
-     "expect": {
-      "judge_intake": false
-     }
-    },
-    {
-     "do": "put_report",
-     "rank": 0,
-     "expect": {
-      "status": 404,
-      "code": "not_found"
-     }
-    }
-   ]
-  },
-  {
    "name": "start_refused_without_http_listen",
    "rules": [
     "I1"
@@ -116,20 +88,6 @@
    "why": "With a token, a server with no read API listener stops at the start, naming the flag.",
    "server": {
     "token": "ok",
-    "no_detect": true,
-    "http": false
-   },
-   "refused": "needs --http-listen"
-  },
-  {
-   "name": "start_refused_without_either",
-   "rules": [
-    "I1"
-   ],
-   "why": "With a token and neither flag, only the listener is named: the server has no detectors of its own, so --no-detect is not needed (until Nov 30, 2026 the intake needed both).",
-   "server": {
-    "token": "ok",
-    "no_detect": false,
     "http": false
    },
    "refused": "needs --http-listen"
@@ -141,8 +99,7 @@
    ],
    "why": "A token of fewer than 32 characters stops the start; the line says how many it has, never the token.",
    "server": {
-    "token": "short",
-    "no_detect": true
+    "token": "short"
    },
    "refused": "needs at least 32"
   },
@@ -154,7 +111,6 @@
    "why": "A viewer (--http-listen without --records or --listen) writes nothing, so it takes no token.",
    "server": {
     "token": "ok",
-    "no_detect": true,
     "viewer": true
    },
    "refused": "viewer"
@@ -166,8 +122,7 @@
    ],
    "why": "/v1/status says judge_intake true, with no token asked for it.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -185,8 +140,7 @@
    ],
    "why": "On the intake's two paths, the read API's Host and Origin rules first, then the bearer token (scheme in any case); a wrong, missing or other-scheme token is 401 before the method is looked at; then PUT only. Any other path under /v1/judge is the read API's as before (405 for a PUT).",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -283,8 +237,7 @@
    ],
    "why": "Each required key wrong is 400 naming the key; a body that is not JSON (NaN among them) is 400; a body declared past 64 MiB is 413 before it is read; a run or rank with no stored part is 404.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -529,8 +482,7 @@
    ],
    "why": "A report taken is 204 with no body; it reads back through GET .../report with attempt_order added and its own keys kept, through the catalog's /incidents, and judges its rank in watchdog.json's run_state; the rank without one is unknown, with words that name the judge.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -603,8 +555,7 @@
    ],
    "why": "An incident's `sentence` and `proven` are keys the intake does not read: a report that gives them to some incidents and not to others is taken, served by GET .../report as given, and by /incidents with the first incident of each kind as it is, also after a restart; a report from a judge without the keys reads as before.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -804,8 +755,7 @@
    ],
    "why": "The same (attempt, last_step) again replaces what is held.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -869,8 +819,7 @@
    ],
    "why": "A report of the same attempt with a lower last_step than the one held is 409, and the one held stays.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -919,8 +868,7 @@
    ],
    "why": "A report before the newest stored part is taken and read behind (GET .../report); in watchdog.json it still judges its rank for report_grace (30 s) from when the part was stored, as the server's own does.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -960,8 +908,7 @@
    ],
    "why": "After a restart the part's time is not known, so a trailing report reads behind in watchdog.json at once: its rank is unknown while the report is held.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1023,8 +970,7 @@
    ],
    "why": "I5b (the coordinator, Nov 30, 2026): a report that stops after the newest part stored for its attempt is 409 report_ahead_of_store, and nothing is held or written; the report of the stored step is then taken, and one ahead is still refused beside it.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1099,8 +1045,7 @@
    ],
    "why": "I5b: a report of an attempt the store holds no part of for the rank is ahead of the store: 409, nothing held or written, also beside a report held.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1175,8 +1120,7 @@
    ],
    "why": "Decided by lane 2S: a report whose last_step is null judged no step, so it is before every stored part: taken, and read behind, never ahead.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1206,8 +1150,7 @@
    ],
    "why": "A store write that fails is 503 and nothing is held; the same report taken once the store takes it.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1263,8 +1206,7 @@
    ],
    "why": "The cross-rank object is held for the run and written into its status in the shapes a status carries them: ranks_compared always, replica and duplicate_batches when objects (also among the status's incidents, with its class); nulls leave the two keys out.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1359,8 +1301,7 @@
    ],
    "why": "`replica` may carry the ranks' numerical settings (a `settings` table its step entries point at): the intake checks only `steps`, `replica_drift` and `tolerance` there, answers 204 and writes the object into the status.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1470,8 +1411,7 @@
    ],
    "why": "Each key missing, unknown or of the wrong shape is 400 naming it; a run with no stored part is 404.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1560,8 +1500,7 @@
    ],
    "why": "After a restart, with no judge call since, an unfinished run's current stored reports judge their ranks and its status keeps the cross-rank object.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1654,8 +1593,7 @@
    ],
    "why": "A stored report before the rank's newest part, or of another attempt, is not taken at a start: its incidents are not listed (a report held is listed even when it is not current, so taking one up would make the run unhealthy), and its rank reads unknown.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1750,8 +1688,7 @@
    ],
    "why": "A stored report that stops after the rank's newest part (written before I5b) is not taken up at a start, so its rank reads unknown; and it is not what a new report is compared with, so the truthful report of the newest part is taken, not 409.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -1818,10 +1755,9 @@
    "rules": [
     "I8"
    ],
-   "why": "A finished run judged by the judge keeps its judged state after a restart of the bare binary with --no-detect and no token: its status is not rewritten.",
+   "why": "A finished run judged by the judge keeps its judged state after a restart of the bare binary with no token: its status is not rewritten.",
    "server": {
     "token": "ok",
-    "no_detect": true,
     "finished": true
    },
    "steps": [
@@ -1888,7 +1824,6 @@
    "why": "The same with the intake on again and no judge call: the finished run is let go of at the start and its status is not rewritten.",
    "server": {
     "token": "ok",
-    "no_detect": true,
     "finished": true
    },
    "steps": [
@@ -1940,7 +1875,6 @@
    "why": "Decided by lane 2S: a report of a run let go of brings it back, and the other ranks' current stored reports are taken up with it, so the rewritten status judges every rank.",
    "server": {
     "token": "ok",
-    "no_detect": true,
     "finished": true
    },
    "steps": [
@@ -2004,7 +1938,6 @@
    "why": "With no report held (a run let go of at a start), a report is compared with the rank's stored incidents.json.",
    "server": {
     "token": "ok",
-    "no_detect": true,
     "finished": true
    },
    "steps": [
@@ -2048,7 +1981,6 @@
    "why": "Decided by lane 2S: a report of a run let go of (finished, found so at a start) is stored and brings the run back, so its status is written again, still finished, judged by the new report; the rank with no report stays unknown.",
    "server": {
     "token": null,
-    "no_detect": true,
     "finished": true
    },
    "steps": [
@@ -2115,8 +2047,7 @@
    ],
    "why": "With no token a server answers every request as the base binary did, but a PUT on the intake's two paths (404); only that PUT's answer closes its connection, so a request pipelined behind any other is answered.",
    "server": {
-    "token": null,
-    "no_detect": true
+    "token": null
    },
    "steps": [
     {
@@ -2388,8 +2319,7 @@
    ],
    "why": "With the token, a request on any path but the intake's two is answered as the base binary did (the method before the host); a GET on an intake path is 405 and keeps its connection.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -2527,8 +2457,7 @@
    ],
    "why": "A run ID longer than a folder's name (the read API's possible_run_id) has nothing stored: 404 before the store is asked, never 503.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -2565,8 +2494,7 @@
    ],
    "why": "Lane 2S, third round: every body answered 204 is one every reader of the server reads back (GET .../report 200 and a strict JSON parser, the catalog's /incidents, the take-up at a start); a report with invalid UTF-8, a lone surrogate escape (which Python's json.dumps writes for a string holding one), a number no double holds, or nesting past serde_json's limit, anywhere in it, is 400 and leaves the stored and held report as they were; the valid neighbours of each are taken.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -3082,8 +3010,7 @@
    ],
    "why": "A request whose head and declared body have arrived is answered whole and acted on, whatever the client then does with its sending side: the head, then the body in a second send, then a half-close, 30 times; a refusal is answered the same way.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -3114,8 +3041,7 @@
    ],
    "why": "With no token, a PUT on an intake path sent as a head, then its body, then a half-close is answered 404, 30 times of 30.",
    "server": {
-    "token": null,
-    "no_detect": true
+    "token": null
    },
    "steps": [
     {
@@ -3140,8 +3066,7 @@
    ],
    "why": "A body its connection ends inside (closed, half-closed, closed after a wait, a chunked body cut) is 400 at once and gives the intake back; one that stalls is 408 after 5 s with nothing coming; after each, the next PUT is taken at once.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {
@@ -3237,8 +3162,7 @@
    ],
    "why": "While a body stalls, a read is answered at once and records go on being stored; a stop is not held up by it (nor by a second call waiting for the intake), and says once that it refuses the judge.",
    "server": {
-    "token": "ok",
-    "no_detect": true
+    "token": "ok"
    },
    "steps": [
     {

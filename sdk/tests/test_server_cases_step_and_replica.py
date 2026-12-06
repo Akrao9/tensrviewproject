@@ -82,7 +82,7 @@ def test_the_live_server_writes_attribution_and_keeps_it_over_a_restart(tmp_path
     finally:
         assert server.terminate() == 0
     written = json.loads((store / "runs" / "r1" / "watchdog.json").read_text(encoding="utf-8"))["replica"]
-    again = start_server(store, *FAST, "--no-detect")
+    again = start_server(store, *FAST, judge=False)
     try:
         # The restarted server takes up what it wrote, and writes it again unchanged. (The stopped
         # server's last status says it is not running; the restarted one's first says it is.)

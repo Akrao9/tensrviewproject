@@ -311,9 +311,6 @@ impl Harness {
                 command.args(["--http-listen", "127.0.0.1:0"]);
             }
         }
-        if server["no_detect"] == true {
-            command.arg("--no-detect");
-        }
         command
     }
 
@@ -861,8 +858,7 @@ fn the_shared_cases_hold() {
             }
         });
     }
-    // Every case of the file is run: none is passed over (until later on Nov 30, 2026, the two cases that
-    // expected a start refused for want of `--no-detect` were, until `make_cases.py` wrote the file without them).
+    // Every case of the file is run: none is passed over.
     assert_eq!(
         ran.load(std::sync::atomic::Ordering::SeqCst),
         document["cases"].as_array().unwrap().len(),
@@ -918,7 +914,7 @@ fn every_answer_code_is_in_a_case() {
 #[test]
 fn judge_puts_leave_no_connection_behind() {
     let document = document();
-    let case = json!({"name": "connections", "server": {"token": "ok", "no_detect": true}});
+    let case = json!({"name": "connections", "server": {"token": "ok"}});
     let mut harness = Harness::new(&document, &case);
     harness.start(&json!("ok"));
     let auth = vec![(
@@ -985,13 +981,12 @@ const NO_JUDGE: &str = "no judge has reported a current one for them: python -m 
 /// The same with the intake on (a judge attached that has not reported yet), as `watchdog.rs`'s `JUDGE_PENDING`.
 const JUDGE_PENDING: &str = "its reports come from the judge, which has not yet reported a current one for them";
 
-/// Since Nov 30, 2026: `--no-detect` changes nothing, and the intake needs only the
-/// token and `--http-listen`. A server given the token without `--no-detect` starts with the intake on and takes a
+/// The intake needs only the token and `--http-listen`. A server given the token starts with the intake on and takes a
 /// report; one without `--http-listen` is refused naming that flag alone.
 #[test]
 fn the_intake_needs_only_the_token_and_the_http_listener() {
     own_case(
-        json!({"token": "ok", "no_detect": false}),
+        json!({"token": "ok"}),
         json!([
             {"do": "v1_status", "expect": {"judge_intake": true}},
             {"do": "put_report", "rank": 0, "expect": {"status": 204}},
@@ -1000,33 +995,29 @@ fn the_intake_needs_only_the_token_and_the_http_listener() {
         ]),
     );
     let document = document();
-    let case = json!({"name": "own", "server": {"token": "ok", "no_detect": false, "http": false}});
+    let case = json!({"name": "own", "server": {"token": "ok", "http": false}});
     let said = Harness::new(&document, &case).refused();
     assert!(said.contains("needs --http-listen"), "{said}");
-    assert!(!said.contains("--no-detect"), "{said}");
 }
 
-/// What a bare server shows (no token: no intake, no judge), with `--no-detect` as old command lines give it or
-/// without: every rank reads unknown, the reason naming the judge's command and no `--no-detect`, also after a
-/// restart; the status carries an empty `ranks_compared` and no `replica` or `duplicate_batches`, as a server with
-/// `--no-detect` wrote it before; a rank has no report to serve.
+/// What a bare server shows (no token: no intake, no judge): every rank reads unknown, the reason naming the judge's
+/// command, also after a restart; the status carries an empty `ranks_compared` and no `replica` or
+/// `duplicate_batches`; a rank has no report to serve.
 #[test]
 fn a_bare_server_reads_every_rank_unknown_naming_the_judge_also_after_a_restart() {
     let bare = json!({"unknown_ranks": [0, 1], "reason_has": NO_JUDGE, "ranks_compared": [], "replica": false,
         "duplicate_batches": false});
-    for no_detect in [false, true] {
-        own_case(
-            json!({"token": null, "no_detect": no_detect}),
-            json!([
-                {"do": "v1_status", "expect": {"judge_intake": false}},
-                {"do": "watchdog", "expect": bare},
-                {"do": "report", "rank": 0, "expect": {"status": 404}},
-                {"do": "restart", "token": null},
-                {"do": "watchdog", "expect": bare},
-                {"do": "report", "rank": 1, "expect": {"status": 404}},
-            ]),
-        );
-    }
+    own_case(
+        json!({"token": null}),
+        json!([
+            {"do": "v1_status", "expect": {"judge_intake": false}},
+            {"do": "watchdog", "expect": bare},
+            {"do": "report", "rank": 0, "expect": {"status": 404}},
+            {"do": "restart", "token": null},
+            {"do": "watchdog", "expect": bare},
+            {"do": "report", "rank": 1, "expect": {"status": 404}},
+        ]),
+    );
 }
 
 /// A store whose reports the server's own detectors wrote (before Nov 30, 2026) is read and served: each rank's
@@ -1036,7 +1027,7 @@ fn a_bare_server_reads_every_rank_unknown_naming_the_judge_also_after_a_restart(
 #[test]
 fn a_store_whose_reports_the_old_engine_wrote_is_read_and_served() {
     let document = document();
-    let case = json!({"name": "old-engine", "server": {"token": "ok", "no_detect": false}});
+    let case = json!({"name": "old-engine", "server": {"token": "ok"}});
     let mut harness = Harness::new(&document, &case);
     harness.start(&json!("ok"));
     harness.stop();

@@ -409,7 +409,7 @@ def test_item5_a_server_started_again_with_other_thresholds_carries_no_earlier_r
 
 def test_item5_nothing_judged(tmp_path):
     run = _run(tmp_path)
-    _part(run, 0, 1, 0, 9)  # a part, and no report (the server runs with --no-detect)
+    _part(run, 0, 1, 0, 9)  # a part, and no report (no judge beside the server)
     evidence = ev.all_ranks_evidence(run)
     # fail-before: no block
     assert evidence["freshness"] == {"current": False, "judged_to_step": None, "records_to_step": 9,

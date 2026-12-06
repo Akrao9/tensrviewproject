@@ -3117,8 +3117,7 @@ impl Ingest {
 
     /// Adds each run's cross-rank data to its status: the judge's cross-rank object when the intake holds one
     /// (`cross_rank_into`), and otherwise `ranks_compared` as an empty list (no rank's batch hashes were
-    /// compared) and no `replica` or `duplicate_batches`, as a server with `--no-detect` wrote them before the
-    /// server's own detectors were taken out (Nov 30, 2026).
+    /// compared) and no `replica` or `duplicate_batches`.
     fn with_data(&self, mut statuses: BTreeMap<String, serde_json::Value>) -> BTreeMap<String, serde_json::Value> {
         for (run_id, status) in statuses.iter_mut() {
             if !self.cross_rank_into(run_id, status) {

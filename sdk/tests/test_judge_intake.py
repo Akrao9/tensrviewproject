@@ -80,8 +80,6 @@ class Harness:
                     "--flush-seconds", "0.2"]
             if server.get("http", True):
                 args += ["--http-listen", "127.0.0.1:0"]
-        if server.get("no_detect"):
-            args.append("--no-detect")
         return [BINARY, *args], env
 
     def start(self, token: str | None) -> None:
@@ -502,7 +500,7 @@ def test_shared_case(case, tmp_path):
 @NEEDS_BINARY
 def test_a_client_killed_inside_its_body_frees_the_intake(tmp_path):
     """A judge process killed (SIGKILL) while it sends a body: the next PUT is taken at once (lane 2S, round 2)."""
-    case = {"name": "killed", "server": {"token": "ok", "no_detect": True}, "steps": []}
+    case = {"name": "killed", "server": {"token": "ok"}, "steps": []}
     harness = Harness(tmp_path, case)
     try:
         harness.start("ok")

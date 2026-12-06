@@ -228,22 +228,16 @@ def test_a_stop_signal_that_lands_while_the_command_waits_on_its_stop_event_stop
     assert _servers_on(tmp_path / "store") == []
 
 
-@pytest.mark.parametrize("given", ["no-detect", "token"])
 @needs_server
-def test_a_no_detect_or_a_token_given_by_the_user_is_taken_or_replaced(tmp_path, given):
-    """`--no-detect` given is what the command gives, and is not given twice (the server refuses a flag given twice);
-    a `TENSORQUILL_JUDGE_TOKEN` of the caller's is not used, and said so: the server gets a fresh one."""
-    extra = ("--no-detect",) if given == "no-detect" else ()
-    env = {"TENSORQUILL_JUDGE_TOKEN": "x" * 40} if given == "token" else {}
-    served = Served(tmp_path, _records(tmp_path / "records"), tmp_path / "store", *extra, env=env)
+def test_a_judge_token_given_by_the_user_is_replaced(tmp_path):
+    """A `TENSORQUILL_JUDGE_TOKEN` of the caller's is not used, and said so: the server gets a fresh one."""
+    env = {"TENSORQUILL_JUDGE_TOKEN": "x" * 40}
+    served = Served(tmp_path, _records(tmp_path / "records"), tmp_path / "store", env=env)
     try:
         served.wait_for(lambda: judged(served.store, "cmd", {0: 29}), "the rank judged")
         said = [line for line in served.err if line.startswith("python -m tensorquill serve:")]
-        if given == "token":
-            assert said == ["python -m tensorquill serve: TENSORQUILL_JUDGE_TOKEN is set in this environment and is"
-                            " not used: the server gets a fresh token of its own"]
-        else:
-            assert said == []
+        assert said == ["python -m tensorquill serve: TENSORQUILL_JUDGE_TOKEN is set in this environment and is"
+                        " not used: the server gets a fresh token of its own"]
     finally:
         assert served.stop() == 0, served.said()
 

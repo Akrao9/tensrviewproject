@@ -337,11 +337,11 @@ def test_a_rule_that_is_still_warming_up_leaves_the_run_healthy_in_both(tmp_path
     assert run.server.terminate() == 0
 
 
-def test_no_detect_is_unknown_in_both(tmp_path):
+def test_a_server_without_a_judge_is_unknown_in_both(tmp_path):
     twa = _server()
     from test_server_reports import QUICK_STATUS
 
-    run = twa.Run(tmp_path, *twa.FAST, *QUICK_STATUS, "--no-detect")
+    run = twa.Run(tmp_path, *twa.FAST, *QUICK_STATUS, judge=False)
     # Sent directly: `keep_open` waits for a report, which this server never writes.
     run.file(0).write_text("".join(json.dumps({**r, "rank": 0}) + "\n" for r in twa.steady(60)))
     from tensorquill.flight import send_file
@@ -351,8 +351,7 @@ def test_no_detect_is_unknown_in_both(tmp_path):
     evidence, _ = twa.look(run, tmp_path / "a")
     assert comparable(evidence["run_state"]) == comparable(found)
     assert {r["code"] for r in found["reasons"]} == {"no_steps", "ranks_unknown"}
-    # The reason says the ranks' reports come from a judge, none of which runs here (`--no-detect` in the words of a
-    # server of protocol 5, the judge's command in those of one of protocol 6).
+    # The reason says the ranks' reports come from a judge, none of which runs here (the judge's command).
     assert ev._status_says_no_judge({"run_state": found})
     assert run.server.terminate() == 0
 

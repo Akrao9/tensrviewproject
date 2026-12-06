@@ -55,7 +55,7 @@ class Server:
         self.stderr = self.stderr_path.open("w")
         self.process = subprocess.Popen(
             [str(BINARY), "--listen", "127.0.0.1:0", "--store", str(tmp_path / "store"),
-             "--flush-steps", "1", "--no-detect", "--watchdog-seconds", "0", *extra],
+             "--flush-steps", "1", "--watchdog-seconds", "0", *extra],
             stdout=subprocess.PIPE, stderr=self.stderr, text=True, env=env,
         )
         line = self.process.stdout.readline()

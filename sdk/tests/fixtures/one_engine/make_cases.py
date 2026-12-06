@@ -184,40 +184,32 @@ CASES = [
     # --- I1: on only with a token ---------------------------------------------------------------------------------
     {"name": "intake_off_paths_are_404", "rules": ["I1"],
      "why": "Without a token both paths answer 404, whatever the method or the token sent, and /v1/status says so.",
-     "server": {"token": None, "no_detect": True},
+     "server": {"token": None},
      "steps": [{"do": "v1_status", "expect": {"judge_intake": False}},
                put(expect=404, code="not_found"),
                cross({"duplicate_batches": None, "ranks_compared": [], "replica": None}, expect=404, code="not_found"),
                {"do": "request", "method": "GET", "path": "/v1/judge/runs/{run}/ranks/0/report", "auth": "none",
                 "expect": {"status": 404, "code": "not_found"}},
                {"do": "report", "rank": 0, "expect": {"status": 404}}]},
-    {"name": "intake_off_with_the_detectors", "rules": ["I1"],
-     "why": "A server started without --no-detect and without a token has no intake either.",
-     "server": {"token": None, "no_detect": False},
-     "steps": [{"do": "v1_status", "expect": {"judge_intake": False}}, put(expect=404, code="not_found")]},
     {"name": "start_refused_without_http_listen", "rules": ["I1"],
      "why": "With a token, a server with no read API listener stops at the start, naming the flag.",
-     "server": {"token": "ok", "no_detect": True, "http": False}, "refused": "needs --http-listen"},
-    {"name": "start_refused_without_either", "rules": ["I1"],
-     "why": "With a token and neither flag, only the listener is named: the server has no detectors of its own, so"
-            " --no-detect is not needed (until Nov 30, 2026 the intake needed both).",
-     "server": {"token": "ok", "no_detect": False, "http": False}, "refused": "needs --http-listen"},
+     "server": {"token": "ok", "http": False}, "refused": "needs --http-listen"},
     {"name": "start_refused_short_token", "rules": ["I1"],
      "why": "A token of fewer than 32 characters stops the start; the line says how many it has, never the token.",
-     "server": {"token": "short", "no_detect": True}, "refused": "needs at least 32"},
+     "server": {"token": "short"}, "refused": "needs at least 32"},
     {"name": "start_refused_for_a_viewer", "rules": ["I1"],
      "why": "A viewer (--http-listen without --records or --listen) writes nothing, so it takes no token.",
-     "server": {"token": "ok", "no_detect": True, "viewer": True}, "refused": "viewer"},
+     "server": {"token": "ok", "viewer": True}, "refused": "viewer"},
     {"name": "intake_on_is_said", "rules": ["I1"],
      "why": "/v1/status says judge_intake true, with no token asked for it.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [{"do": "v1_status", "expect": {"judge_intake": True}}]},
     # --- I2: who may call ------------------------------------------------------------------------------------------
     {"name": "who_may_call", "rules": ["I2"],
      "why": "On the intake's two paths, the read API's Host and Origin rules first, then the bearer token (scheme in"
             " any case); a wrong, missing or other-scheme token is 401 before the method is looked at; then PUT only."
             " Any other path under /v1/judge is the read API's as before (405 for a PUT).",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(auth="none", expect=401, code="unauthorized"),
                put(auth="wrong", expect=401, code="unauthorized"),
                put(auth="basic", expect=401, code="unauthorized"),
@@ -234,7 +226,7 @@ CASES = [
     {"name": "report_checks", "rules": ["I3"],
      "why": "Each required key wrong is 400 naming the key; a body that is not JSON (NaN among them) is 400; a body"
             " declared past 64 MiB is 413 before it is read; a run or rank with no stored part is 404.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(raw="[1]", expect=400, code="bad_request", names="JSON object"),
                put(raw="{", expect=400, code="bad_request", names="not JSON"),
                put(raw='{"schema_version": NaN}', expect=400, code="bad_request", names="not JSON"),
@@ -262,7 +254,7 @@ CASES = [
      "why": "A report taken is 204 with no body; it reads back through GET .../report with attempt_order added and its"
             " own keys kept, through the catalog's /incidents, and judges its rank in watchdog.json's run_state;"
             " the rank without one is unknown, with words that name the judge.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "behind": False, "engine": "python",
                                                        "attempt_order": "first_seen"}},
@@ -274,7 +266,7 @@ CASES = [
      "why": "An incident's `sentence` and `proven` are keys the intake does not read: a report that gives them to some"
             " incidents and not to others is taken, served by GET .../report as given, and by /incidents with the first incident of"
             " each kind as it is, also after a restart; a report from a judge without the keys reads as before.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(report=report(incidents=SENTENCES)),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "incidents": SENTENCES}},
                {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"], [0, "non_finite"]],
@@ -289,7 +281,7 @@ CASES = [
                                                             [1, "non_finite", None]]}}]},
     {"name": "same_report_again_replaces", "rules": ["I5"],
      "why": "The same (attempt, last_step) again replaces what is held.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])), put(rank=1),
                watchdog(state="unhealthy", unknown_ranks=[]),
                put(report=report(incidents=[])),
@@ -297,21 +289,21 @@ CASES = [
                watchdog(state="degraded", unknown_ranks=[])]},
     {"name": "report_before_held_is_409", "rules": ["I5"],
      "why": "A report of the same attempt with a lower last_step than the one held is 409, and the one held stays.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(), put(report=report(last_step=5), expect=409, code="report_before_held"),
                put(report=report(last_step=None), expect=409, code="report_before_held"),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9}}]},
     {"name": "trailing_report_taken_and_behind", "rules": ["I4"],
      "why": "A report before the newest stored part is taken and read behind (GET .../report); in watchdog.json it"
             " still judges its rank for report_grace (30 s) from when the part was stored, as the server's own does.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(report=report(last_step=5)),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 5, "behind": True}},
                watchdog(unknown_ranks=[1])]},
     {"name": "trailing_report_after_a_restart_is_behind_at_once", "rules": ["I4", "I8"],
      "why": "After a restart the part's time is not known, so a trailing report reads behind in watchdog.json at"
             " once: its rank is unknown while the report is held.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [{"do": "restart", "token": "ok"},
                put(rank=1, report=report(last_step=5, incidents=[{"kind": "grad_spike", "step": 3}])),
                {"do": "report", "rank": 1, "expect": {"status": 200, "last_step": 5, "behind": True}},
@@ -321,7 +313,7 @@ CASES = [
      "why": "I5b (the coordinator, Nov 30, 2026): a report that stops after the newest part stored for its attempt is"
             " 409 report_ahead_of_store, and nothing is held or written; the report of the stored step is then taken,"
             " and one ahead is still refused beside it.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(report=report(last_step=50), expect=409, code="report_ahead_of_store", names="ahead of the store"),
                {"do": "report", "rank": 0, "expect": {"status": 404}},
                watchdog(unknown_ranks=[0, 1]),
@@ -331,7 +323,7 @@ CASES = [
     {"name": "report_of_an_attempt_not_stored_is_409", "rules": ["I5b"],
      "why": "I5b: a report of an attempt the store holds no part of for the rank is ahead of the store: 409, nothing"
             " held or written, also beside a report held.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(report=report(attempt=7, incidents=[{"kind": "grad_spike", "step": 3}]), expect=409,
                    code="report_ahead_of_store", names="attempt 7"),
                {"do": "report", "rank": 0, "expect": {"status": 404}},
@@ -341,12 +333,12 @@ CASES = [
     {"name": "report_with_no_last_step_is_behind_not_ahead", "rules": ["I4", "I5b"],
      "why": "Decided by lane 2S: a report whose last_step is null judged no step, so it is before every stored part:"
             " taken, and read behind, never ahead.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(report=report(last_step=None)),
                {"do": "report", "rank": 0, "expect": {"status": 200, "behind": True}}]},
     {"name": "store_write_that_fails_is_503", "rules": ["I7"],
      "why": "A store write that fails is 503 and nothing is held; the same report taken once the store takes it.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [{"do": "block_report", "rank": 0}, put(expect=503, code="store_unavailable"),
                put(rank=1), watchdog(unknown_ranks=[0]),
                {"do": "unblock_report", "rank": 0}, put(), watchdog(unknown_ranks=[])]},
@@ -355,7 +347,7 @@ CASES = [
      "why": "The cross-rank object is held for the run and written into its status in the shapes a status carries"
             " them: ranks_compared always, replica and duplicate_batches when objects (also among the status's"
             " incidents, with its class); nulls leave the two keys out.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(), put(rank=1),
                cross({"duplicate_batches": DUPLICATES, "ranks_compared": [0, 1], "replica": REPLICA}),
                watchdog(ranks_compared=[0, 1], replica=True, duplicate_batches=True,
@@ -367,12 +359,12 @@ CASES = [
      "why": "`replica` may carry the ranks' numerical settings (a `settings` table its step entries point at): the"
             " intake checks only `steps`, `replica_drift` and `tolerance` there, answers 204 and writes the object"
             " into the status.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(), put(rank=1), cross(SETTINGS_OBJECT),
                watchdog(ranks_compared=[], replica=True, duplicate_batches=False)]},
     {"name": "cross_rank_checks", "rules": ["I6"],
      "why": "Each key missing, unknown or of the wrong shape is 400 naming it; a run with no stored part is 404.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [cross({"ranks_compared": [], "replica": None}, expect=400, names="duplicate_batches"),
                cross({"duplicate_batches": None, "ranks_compared": [], "replica": None, "extra": 1}, expect=400,
                      names="extra"),
@@ -388,7 +380,7 @@ CASES = [
     {"name": "a_restart_keeps_reports_and_cross_rank", "rules": ["I8"],
      "why": "After a restart, with no judge call since, an unfinished run's current stored reports judge their ranks"
             " and its status keeps the cross-rank object.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])), put(rank=1),
                cross({"duplicate_batches": None, "ranks_compared": [0, 1], "replica": REPLICA}),
                watchdog(state="unhealthy", unknown_ranks=[], ranks_compared=[0, 1], replica=True),
@@ -399,7 +391,7 @@ CASES = [
      "why": "A stored report before the rank's newest part, or of another attempt, is not taken at a start: its"
             " incidents are not listed (a report held is listed even when it is not current, so taking one up would"
             " make the run unhealthy), and its rank reads unknown.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(), put(rank=1), watchdog(unknown_ranks=[]),
                {"do": "stop"},
                {"do": "edit_stored_report", "rank": 0,
@@ -413,7 +405,7 @@ CASES = [
      "why": "A stored report that stops after the rank's newest part (written before I5b) is not taken up at a start,"
             " so its rank reads unknown; and it is not what a new report is compared with, so the truthful report of"
             " the newest part is taken, not 409.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(), put(rank=1), watchdog(unknown_ranks=[]),
                {"do": "stop"},
                {"do": "edit_stored_report", "rank": 0, "set": {"last_step": 50}},
@@ -422,8 +414,8 @@ CASES = [
                put(), watchdog(unknown_ranks=[])]},
     {"name": "a_finished_run_reads_judged_after_a_restart_with_no_judge", "rules": ["I8"],
      "why": "A finished run judged by the judge keeps its judged state after a restart of the bare binary with"
-            " --no-detect and no token: its status is not rewritten.",
-     "server": {"token": "ok", "no_detect": True, "finished": True},
+            " no token: its status is not rewritten.",
+     "server": {"token": "ok", "finished": True},
      "steps": [put(), put(rank=1), watchdog(summary="finished", state="healthy", unknown_ranks=[]),
                {"do": "restart", "token": None},
                {"do": "v1_status", "expect": {"judge_intake": False}},
@@ -433,7 +425,7 @@ CASES = [
     {"name": "a_finished_run_reads_judged_after_a_restart_with_the_token", "rules": ["I8"],
      "why": "The same with the intake on again and no judge call: the finished run is let go of at the start and its"
             " status is not rewritten.",
-     "server": {"token": "ok", "no_detect": True, "finished": True},
+     "server": {"token": "ok", "finished": True},
      "steps": [put(), put(rank=1), watchdog(summary="finished", state="healthy", unknown_ranks=[]),
                {"do": "restart", "token": "ok"},
                {"do": "watchdog_kept", "seconds": 1.5},
@@ -441,7 +433,7 @@ CASES = [
     {"name": "a_finished_run_brought_back_takes_up_its_stored_reports", "rules": ["I8"],
      "why": "Decided by lane 2S: a report of a run let go of brings it back, and the other ranks' current stored"
             " reports are taken up with it, so the rewritten status judges every rank.",
-     "server": {"token": "ok", "no_detect": True, "finished": True},
+     "server": {"token": "ok", "finished": True},
      "steps": [put(), put(rank=1), watchdog(summary="finished", state="healthy", unknown_ranks=[]),
                {"do": "restart", "token": "ok"},
                put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])),
@@ -449,7 +441,7 @@ CASES = [
     {"name": "a_report_before_the_stored_one_is_409_with_nothing_held", "rules": ["I5", "I8"],
      "why": "With no report held (a run let go of at a start), a report is compared with the rank's stored"
             " incidents.json.",
-     "server": {"token": "ok", "no_detect": True, "finished": True},
+     "server": {"token": "ok", "finished": True},
      "steps": [put(), {"do": "restart", "token": "ok"},
                put(report=report(last_step=5), expect=409, code="report_before_held"),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9}}]},
@@ -457,7 +449,7 @@ CASES = [
      "why": "Decided by lane 2S: a report of a run let go of (finished, found so at a start) is stored and brings the"
             " run back, so its status is written again, still finished, judged by the new report; the rank with no"
             " report stays unknown.",
-     "server": {"token": None, "no_detect": True, "finished": True},
+     "server": {"token": None, "finished": True},
      "steps": [watchdog(summary="finished", unknown_ranks=[0, 1]),
                {"do": "restart", "token": "ok"},
                put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])),
@@ -468,7 +460,7 @@ CASES = [
      "why": "With no token a server answers every request as the base binary did, but a PUT on the intake's two"
             " paths (404); only that PUT's answer closes its connection, so a request pipelined behind any other"
             " is answered.",
-     "server": {"token": None, "no_detect": True},
+     "server": {"token": None},
      "steps": parity_steps(False) + [
          {"do": "pipelined", "first": {"method": "GET", "path": "/v1/judge/runs/{run}/ranks/0/report"},
           "expect": [404, 200]},
@@ -476,14 +468,14 @@ CASES = [
     {"name": "with_the_token_other_judge_paths_are_the_base", "rules": ["I1", "I2"],
      "why": "With the token, a request on any path but the intake's two is answered as the base binary did (the"
             " method before the host); a GET on an intake path is 405 and keeps its connection.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": parity_steps(True) + [
          {"do": "pipelined", "first": {"method": "GET", "path": "/v1/judge/runs/{run}/ranks/0/report", "auth": "token"},
           "expect": [405, 200]}]},
     {"name": "a_run_id_no_run_can_have_is_404", "rules": ["I3", "I6"],
      "why": "A run ID longer than a folder's name (the read API's possible_run_id) has nothing stored: 404 before the"
             " store is asked, never 503.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [put(path_run="a" * 300, report=report(run_id="a" * 300), expect=404, code="not_found"),
                cross({"duplicate_batches": None, "ranks_compared": [], "replica": None}, path_run="a" * 300,
                      expect=404, code="not_found")]},
@@ -493,27 +485,27 @@ CASES = [
             " UTF-8, a lone surrogate escape (which Python's json.dumps writes for a string holding one), a number no"
             " double holds, or nesting past serde_json's limit, anywhere in it, is 400 and leaves the stored and held"
             " report as they were; the valid neighbours of each are taken.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": unreadable_steps()},
     {"name": "a_whole_body_then_a_half_close_is_answered", "rules": ["I3", "I7"],
      "why": "A request whose head and declared body have arrived is answered whole and acted on, whatever the client"
             " then does with its sending side: the head, then the body in a second send, then a half-close, 30 times;"
             " a refusal is answered the same way.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [{"do": "split_half_close", "repeat": 30, "auth": "token", "expect": 204, "stored": True},
                {"do": "split_half_close", "repeat": 30, "auth": "wrong", "expect": 401},
                {"do": "split_half_close", "repeat": 30, "auth": "none", "expect": 401}]},
     {"name": "without_a_token_a_split_put_is_answered", "rules": ["I1"],
      "why": "With no token, a PUT on an intake path sent as a head, then its body, then a half-close is answered 404,"
             " 30 times of 30.",
-     "server": {"token": None, "no_detect": True},
+     "server": {"token": None},
      "steps": [{"do": "split_half_close", "repeat": 30, "auth": "token", "expect": 404},
                {"do": "split_half_close", "repeat": 30, "auth": "none", "expect": 404}]},
     {"name": "a_body_that_never_finishes_frees_the_intake", "rules": ["I3", "I7"],
      "why": "A body its connection ends inside (closed, half-closed, closed after a wait, a chunked body cut) is 400"
             " at once and gives the intake back; one that stalls is 408 after 5 s with nothing coming; after each,"
             " the next PUT is taken at once.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [{"do": "cut_body", "how": "close"}, put(within=1.0),
                {"do": "cut_body", "how": "half_close", "expect": {"status": 400, "within": 1.0}}, put(within=1.0),
                {"do": "cut_body", "how": "wait_close"}, put(within=1.0),
@@ -524,7 +516,7 @@ CASES = [
     {"name": "a_stalled_body_leaves_reads_and_ingest_alone", "rules": ["I7"],
      "why": "While a body stalls, a read is answered at once and records go on being stored; a stop is not held"
             " up by it (nor by a second call waiting for the intake), and says once that it refuses the judge.",
-     "server": {"token": "ok", "no_detect": True},
+     "server": {"token": "ok"},
      "steps": [{"do": "stall", "count": 1}, {"do": "v1_status", "expect": {"judge_intake": True}, "within": 1.0},
                {"do": "append", "rank": 0, "steps": 5},
                {"do": "stall", "count": 2},
@@ -538,8 +530,8 @@ def main() -> None:
         "contract": "ONE_ENGINE_CONTRACT.md, section 3 (I1 to I8)",
         "how_to_read": (
             "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`,"
-            " `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when"
-            " `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`),"
+            " `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`,"
+            " no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`),"
             " with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters"
             " (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines"
             " each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when"

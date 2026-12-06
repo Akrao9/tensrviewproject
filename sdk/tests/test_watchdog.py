@@ -432,7 +432,7 @@ def test_watch_surfaces_watchdog_and_external_sources_during_report_grace(tmp_pa
         nonlocal poll_count, has_fr
         poll_count += 1
         if poll_count == 3:
-            # Server still hasn't caught up on incidents.json (e.g. restarted with --no-detect),
+            # Server still hasn't caught up on incidents.json (e.g. restarted with no judge),
             # but the job stalls -> must emit immediately without waiting out report_grace.
             status.write_text(json.dumps(_status("stalled", [_rank(0, "silent", 4, 900.0, beat=2.0, severity="critical")])))
         elif poll_count == 4:

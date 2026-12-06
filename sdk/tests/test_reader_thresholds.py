@@ -215,7 +215,7 @@ def test_a_watcher_that_adopted_keeps_the_servers_thresholds_when_it_has_to_judg
     def lose_the_report(evidence, path):
         seen.append(evidence)
         if len(seen) == 1:
-            stream.incidents_file.unlink()  # as after a restart with --no-detect and a cleaned store
+            stream.incidents_file.unlink()  # as after a restart with no judge and a cleaned store
 
     watch(folder, tmp_path / "live.json", interval=0.0, polls=3, report_grace=0.0, on_update=lose_the_report)
     assert [(e["detection"]["source"], e["detection"]["state"]) for e in seen] == [("server", "current"), ("python", "missing")]
