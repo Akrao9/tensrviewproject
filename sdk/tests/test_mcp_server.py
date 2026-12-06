@@ -1036,6 +1036,27 @@ def test_a_tool_argument_is_never_taken_as_a_path(start, kept, tmp_path):
     assert nowhere.call("list_incidents")["run_state"]["state"] == "healthy"  # the run itself still answers
 
 
+def test_a_run_id_read_from_a_record_never_names_a_manifest_outside_the_folder(tmp_path):
+    """B-1 (audit of Dec 6, 2026): the run ID of a record was joined to the folder to find its manifest,
+    so `"run_id": "../../elsewhere/x"` (or an absolute path) had list_runs and compare_runs show the
+    project, name, tags and group of `elsewhere/x.run.json`, a file outside the folder the server reads."""
+    folder = tmp_path / "store" / "out"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "x.run.json").write_text(json.dumps(
+        {"project": "hidden-project", "name": "hidden-name", "tags": ["hidden-tag"], "group": "hidden-group"}))
+    labelled(folder, "run-1", dense(12, run="run-1"), evidence=False, project="granite", name="baseline")
+    for run_id in ("../../elsewhere/x", str(elsewhere / "x")):
+        source = mcp_server.Source(write_capture(folder / "mine.jsonl", dense(12, run=run_id)))
+        listed = mcp_server.list_runs(source, {})
+        assert "hidden" not in json.dumps(listed), run_id
+        rows = {row["run_id"]: row for row in listed["runs"]}
+        assert (rows[run_id]["project"], rows[run_id]["name"]) == ("uncategorized", run_id)
+        assert (rows["run-1"]["project"], rows["run-1"]["name"]) == ("granite", "baseline")  # a manifest in the folder is still read
+        compared = mcp_server.compare_runs(source, {"runs": [run_id, "run-1"]})
+        assert "hidden" not in json.dumps(compared), run_id
+
+
 def test_a_run_folder_lists_and_compares_the_runs_of_its_store(start, store):
     """`store` is `runs/two-ranks` with two ranks; a second run is put beside it."""
     other = store.parent / "one-rank"

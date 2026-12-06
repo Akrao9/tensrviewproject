@@ -881,6 +881,8 @@ def find_manifest(source: Any, run_id: Any = None) -> dict[str, Any] | None:
     if isinstance(source, Mapping):
         found: dict[str, Any] | None = dict(source)
     elif isinstance(source, (str, Path)):
+        if run_id is not None and os.path.basename(str(run_id)) != str(run_id):
+            return None  # a run ID with a path in it, read from a record, would name a file outside the folder
         found = next((m for m in map(read_manifest, manifest_candidates(source, _text(run_id))) if m is not None), None)
     else:
         return None
