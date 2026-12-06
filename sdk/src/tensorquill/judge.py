@@ -1997,7 +1997,8 @@ def _without_flag(args: list[str], name: str) -> list[str]:
 
 def server_command(binary: str, args: list[str], parent: int) -> list[str]:
     """The child's command line: `binary` with the server flags given, less `--thresholds`, which the judge
-    applies itself and the server no longer takes; `--exit-with-parent=<parent>` unless given; and an HTTP
+    applies itself and the server no longer takes; `--exit-with-parent=<parent>` unless given; `--listen 127.0.0.1:50051`
+    unless `--listen` or `--records` is given; and an HTTP
     listener on `DEFAULT_HTTP` unless `--http-listen` or `--ui` is given. `--no-detect` is not added (the server
     has no detectors of its own since protocol 6) and one given is passed on: the server takes it and it changes
     nothing there."""
@@ -2007,6 +2008,8 @@ def server_command(binary: str, args: list[str], parent: int) -> list[str]:
         # this process's pid, a server that starts after this process ended (a SIGKILL a moment after the start)
         # sees it at once.
         command.append(f"--exit-with-parent={parent}")
+    if not _flag_value(args, "--listen")[0] and not _flag_value(args, "--records")[0]:
+        command += ["--listen", "127.0.0.1:50051"]  # the server's default, given: without it --http-listen is a viewer's
     if not _flag_value(args, "--http-listen")[0] and "--ui" not in args:
         command += ["--http-listen", DEFAULT_HTTP]
     return command

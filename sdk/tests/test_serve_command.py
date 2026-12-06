@@ -136,8 +136,19 @@ def test_the_servers_command_line_keeps_thresholds_for_the_judge_and_adds_no_no_
                            "--http-listen", jd.DEFAULT_HTTP]
     command = jd.server_command("/bin/tq", ["--store", "/s", "--no-detect", "--http-listen", "127.0.0.1:0"], 42)
     assert command == ["/bin/tq", "--store", "/s", "--no-detect", "--http-listen", "127.0.0.1:0",
-                       "--exit-with-parent=42"]
+                       "--exit-with-parent=42", "--listen", "127.0.0.1:50051"]
     assert command.count("--no-detect") == 1
+
+
+def test_a_store_alone_is_served_with_the_default_flight_listener():
+    """Until Dec 6, 2026 `serve --store S` gave the server --http-listen without --listen, which the server reads as a
+    viewer, and the judge's token then stopped it at its start (AUDIT.md B-4). Neither --listen nor --records: the
+    listener the senders' token is made for (127.0.0.1:50051) is given."""
+    for given in ([], ["--ui"], ["--http-listen", "127.0.0.1:0"]):
+        command = jd.server_command("/bin/tq", ["--store", "/s", *given], 42)
+        assert command[command.index("--listen") + 1] == "127.0.0.1:50051", command
+    assert "--listen" not in jd.server_command("/bin/tq", ["--records", "/r"], 42)
+    assert jd.server_command("/bin/tq", ["--store", "/s", "--listen=127.0.0.1:0"], 42).count("--listen") == 0
 
 
 def test_the_store_is_read_from_a_url_or_a_path():
