@@ -74,10 +74,10 @@ async fn a_stale_handle_of_one_process_loses_the_race_and_lists_nothing_twice() 
     let double = Double::memory();
     let storage = storage(double.clone());
     let me = writer("same-process");
-    let mut first = Ledger::open(&storage, "r", 0, 1, me.clone(), None).await.unwrap();
+    let mut first = Ledger::open(&storage, "r", 0, 1, me.clone()).await.unwrap();
     first.append(receipt(0)).await.unwrap();
-    let mut fresh = Ledger::open(&storage, "r", 0, 1, me.clone(), None).await.unwrap();
-    let mut stale = Ledger::open(&storage, "r", 0, 1, me.clone(), None).await.unwrap();
+    let mut fresh = Ledger::open(&storage, "r", 0, 1, me.clone()).await.unwrap();
+    let mut stale = Ledger::open(&storage, "r", 0, 1, me.clone()).await.unwrap();
     let x = real_part(&storage, 0, 9).await;
     let told = stale.orphans().await.unwrap();
     assert_eq!(told.len(), 1);
@@ -99,7 +99,7 @@ async fn a_stale_handle_of_one_process_loses_the_race_and_lists_nothing_twice() 
         .await
         .unwrap();
     assert_eq!(appended, Appended::LostRace { n: 2, winner: me });
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer("c"), None).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer("c")).await.unwrap();
     let keys = all_keys(&reopened).await;
     assert_eq!(keys.iter().filter(|key| **key == x.key).count(), 1, "listed once");
     assert_eq!(reopened.state().totals.files(), 1);
@@ -110,9 +110,9 @@ async fn a_stale_handle_of_one_process_loses_the_race_and_lists_nothing_twice() 
 async fn each_handle_writes_a_token_of_its_own() {
     let double = Double::memory();
     let storage = storage(double.clone());
-    let mut one = Ledger::open(&storage, "r", 0, 1, writer("p"), None).await.unwrap();
+    let mut one = Ledger::open(&storage, "r", 0, 1, writer("p")).await.unwrap();
     one.append(receipt(0)).await.unwrap();
-    let mut two = Ledger::open(&storage, "r", 0, 1, writer("p"), None).await.unwrap();
+    let mut two = Ledger::open(&storage, "r", 0, 1, writer("p")).await.unwrap();
     two.append(receipt(1)).await.unwrap();
     let handle = |n: u64| {
         let double = double.clone();
@@ -132,7 +132,7 @@ async fn each_handle_writes_a_token_of_its_own() {
 async fn a_key_in_the_window_with_other_facts_is_refused_naming_it() {
     let double = Double::memory();
     let storage = storage(double.clone());
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer("a"), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer("a")).await.unwrap();
     let a = real_part(&storage, 0, 9).await;
     ledger
         .append(Additions {
@@ -171,7 +171,7 @@ async fn a_key_in_the_window_with_other_facts_is_refused_naming_it() {
 async fn a_window_holding_a_key_twice_does_not_hide_an_orphan() {
     let double = Double::memory();
     let storage = storage(double.clone());
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer("a"), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer("a")).await.unwrap();
     let a = real_part(&storage, 0, 9).await;
     ledger
         .append(Additions {
@@ -191,7 +191,7 @@ async fn a_window_holding_a_key_twice_does_not_hide_an_orphan() {
         .await
         .unwrap();
     let b = real_part(&storage, 10, 19).await;
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer("b"), None).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer("b")).await.unwrap();
     assert_eq!(reopened.state().totals.files(), 2);
     let orphans: Vec<String> = reopened
         .orphans()
@@ -227,7 +227,7 @@ async fn a_checkpoint_without_totals_or_prev_is_refused_naming_it() {
             .put(&entry_path(1), PutPayload::from(body.into_bytes()))
             .await
             .unwrap();
-        let error = Ledger::open(&storage, "r", 0, 1, writer("a"), None)
+        let error = Ledger::open(&storage, "r", 0, 1, writer("a"))
             .await
             .err()
             .expect("refused")
@@ -279,7 +279,7 @@ async fn the_probe_on_a_read_only_local_folder_says_so_with_the_way_out() {
 async fn a_prev_that_does_not_go_back_ends_the_walk_with_an_error() {
     let double = Double::memory();
     let storage = storage(double.clone());
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer("a"), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer("a")).await.unwrap();
     for i in 0..600 {
         ledger.append(receipt(i)).await.unwrap();
     }
@@ -295,7 +295,7 @@ async fn a_prev_that_does_not_go_back_ends_the_walk_with_an_error() {
         .await
         .unwrap();
     let walked = tokio::time::timeout(Duration::from_secs(10), async {
-        let reopened = Ledger::open(&storage, "r", 0, 1, writer("b"), Some(newest)).await?;
+        let reopened = Ledger::open(&storage, "r", 0, 1, writer("b")).await?;
         let stream = reopened.all_files().await?;
         stream.try_collect::<Vec<_>>().await.map(|_| ())
     })

@@ -33,7 +33,7 @@ fn finding(kind: FindingKind, step: i64, reason: Option<&str>) -> Finding {
 async fn unproven_and_dropped_findings_are_recorded_once_and_read_back() {
     let double = Double::memory();
     let storage = storage(double.clone());
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     let unproven = finding(FindingKind::Unproven, 3, None);
     let dropped = finding(FindingKind::Dropped, 4, Some("step"));
     let additions = Additions {
@@ -42,7 +42,7 @@ async fn unproven_and_dropped_findings_are_recorded_once_and_read_back() {
     };
     ledger.append(additions.clone()).await.unwrap();
     ledger.append(additions).await.unwrap();
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert_eq!(reopened.state().findings, vec![unproven, dropped]);
     let names = crate::support::names_under(double.as_ref(), "root/runs/r/rank=0/attempt=1/ledger").await;
     let first = crate::support::bytes_of(double.as_ref(), &object_store::path::Path::from(names[0].as_str())).await;
@@ -61,7 +61,7 @@ async fn unproven_and_dropped_findings_are_recorded_once_and_read_back() {
 #[tokio::test]
 async fn line_receipts_are_kept_until_a_receipt_of_their_member_covers_them() {
     let storage = storage(Double::memory());
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     let mut lines = BTreeMap::new();
     lines.insert("s".to_string(), vec![[0, 50, 2], [0, 50, 0], [60, 90, 1], [0, 50, 0]]);
     ledger
@@ -75,7 +75,7 @@ async fn line_receipts_are_kept_until_a_receipt_of_their_member_covers_them() {
         ledger.state().receipt_lines["s"],
         vec![[0, 50, 0], [0, 50, 2], [60, 90, 1]]
     );
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert_eq!(
         reopened.state().receipt_lines["s"],
         vec![[0, 50, 0], [0, 50, 2], [60, 90, 1]]
@@ -92,7 +92,7 @@ async fn line_receipts_are_kept_until_a_receipt_of_their_member_covers_them() {
         .await
         .unwrap();
     assert_eq!(ledger.state().receipt_lines["s"], vec![[60, 90, 1]]);
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert_eq!(reopened.state().receipt_lines["s"], vec![[60, 90, 1]]);
     assert_eq!(reopened.state().receipts["s"], vec![[0, 50]]);
 }
@@ -120,7 +120,7 @@ fn dropped_finding(step: i64) -> Finding {
 async fn twenty_thousand_findings_keep_each_entry_and_the_state_near_one_append() {
     let double = Double::memory();
     let storage = storage(double.clone());
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     let batch = |at: i64| Additions {
         findings: (at * 500..at * 500 + 500).map(dropped_finding).collect(),
         ..Additions::default()
@@ -148,7 +148,7 @@ async fn twenty_thousand_findings_keep_each_entry_and_the_state_near_one_append(
         last < 4.0 * first + 0.05,
         "appends grew from {first:.4} s to {last:.4} s (5 each)"
     );
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert!(
         reopened.state().findings.len() <= 1_500,
         "{}",
@@ -192,7 +192,7 @@ async fn a_ledger_whose_checkpoints_hold_every_finding_still_dedupes() {
             .await
             .unwrap();
     }
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     let appended = ledger
         .append(Additions {
             findings: (0..3).map(dropped_finding).collect(),
@@ -212,7 +212,7 @@ async fn a_ledger_whose_checkpoints_hold_every_finding_still_dedupes() {
 #[tokio::test]
 async fn member_line_counts_are_kept_until_their_member_is_received_whole() {
     let storage = storage(Double::memory());
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     let mut members = BTreeMap::new();
     members.insert("s".to_string(), vec![[0, 50, 3], [60, 90, 2]]);
     ledger
@@ -222,7 +222,7 @@ async fn member_line_counts_are_kept_until_their_member_is_received_whole() {
         })
         .await
         .unwrap();
-    let mut reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert_eq!(reopened.state().member_lines["s"], vec![[0, 50, 3], [60, 90, 2]]);
     let mut receipts = BTreeMap::new();
     receipts.insert("s".to_string(), vec![[0, 50]]);
@@ -233,7 +233,7 @@ async fn member_line_counts_are_kept_until_their_member_is_received_whole() {
         })
         .await
         .unwrap();
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert_eq!(reopened.state().member_lines["s"], vec![[60, 90, 2]]);
 }
 
@@ -251,7 +251,7 @@ async fn an_unreadable_object_is_named_and_passed_over_at_open_and_by_orphans() 
         )
         .await
         .unwrap();
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert!(ledger.state().adopt.is_empty());
     assert_eq!(
         ledger.state().unreadable,
@@ -268,7 +268,7 @@ async fn an_unreadable_object_is_named_and_passed_over_at_open_and_by_orphans() 
 #[tokio::test]
 async fn a_member_received_across_a_checkpoint_joins_once_every_line_is_in() {
     let storage = storage(Double::memory());
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     let line = |line: i64| {
         let mut lines = BTreeMap::new();
         lines.insert("s".to_string(), vec![[0, 50, line]]);
@@ -292,14 +292,14 @@ async fn a_member_received_across_a_checkpoint_joins_once_every_line_is_in() {
             .await
             .unwrap();
     }
-    let mut reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert!(reopened.state().checkpoint > 1, "a checkpoint between");
     assert_eq!(reopened.state().receipt_lines["s"], vec![[0, 50, 0]]);
     assert_eq!(reopened.state().member_lines["s"], vec![[0, 50, 2]]);
     let mut whole = line(1);
     whole.receipts.insert("s".to_string(), vec![[0, 50]]);
     reopened.append(whole).await.unwrap();
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert_eq!(reopened.state().receipts["s"], vec![[0, 50]]);
     assert!(!reopened.state().receipt_lines.contains_key("s"));
     assert!(!reopened.state().member_lines.contains_key("s"));

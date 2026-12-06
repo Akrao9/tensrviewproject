@@ -276,7 +276,6 @@ async fn d1_member_lines_out_of_order_across_a_restart_join_once() {
         0,
         ATTEMPT,
         tensorquill_server::ledger::Writer::new("0123456789abcdef0123456789abcdef", "x"),
-        None,
     )
     .await
     .unwrap();
@@ -629,7 +628,6 @@ async fn f4_twenty_thousand_findings_keep_the_ledger_bounded() {
         0,
         ATTEMPT,
         tensorquill_server::ledger::Writer::new("0123456789abcdef0123456789abcdef", "x"),
-        None,
     )
     .await
     .unwrap();

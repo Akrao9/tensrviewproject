@@ -43,8 +43,7 @@
 //! the larger of the checkpoint and [`DELTAS_FLOOR_BYTES`] (64 KiB). The floor keeps checkpoints, and so the walk of
 //! `prev`, to about one in 256 entries for small deltas; the size rule bounds what an open reads.
 //!
-//! **Bounded reads.** [`Ledger::open`] lists the folder (from a checkpoint the caller knows, with `list_with_offset`,
-//! or whole), reads the newest entry, then its checkpoint and the deltas between: at most 256 objects, and at most the
+//! **Bounded reads.** [`Ledger::open`] lists the folder, reads the newest entry, then its checkpoint and the deltas between: at most 256 objects, and at most the
 //! checkpoint plus the larger of it and 64 KiB plus one delta in bytes. A checkpoint is bounded apart from its
 //! findings and receipts: its files are those of at most 256 entries. The in-memory state holds the files of the
 //! newest checkpoint and of the deltas after it, never every file.
@@ -349,8 +348,7 @@ pub struct LedgerState {
     pub last: u64,
     /// The newest entry's writer.
     pub last_writer: Option<Writer>,
-    /// The number of the newest checkpoint; 0 when there is none. A caller can keep it to open later with
-    /// `known_checkpoint`.
+    /// The number of the newest checkpoint; 0 when there is none.
     pub checkpoint: u64,
     /// The newest checkpoint's previous checkpoint; none for the first.
     pub prev: Option<u64>,
@@ -554,8 +552,7 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Opens the ledger of `attempt` of `rank` of `run_id` for `writer`: lists the ledger's folder (after
-    /// `known_checkpoint`'s entry, with `list_with_offset`, when the caller knows one; otherwise whole), reads the
+    /// Opens the ledger of `attempt` of `rank` of `run_id` for `writer`: lists the ledger's folder, reads the
     /// newest entry and, unless it is a checkpoint, the checkpoint it extends and the deltas between. An attempt with
     /// no entry is read for its parts and scalars objects (footers only), which the first entry will list
     /// ([`LedgerState::adopt`]). Nothing is written.
@@ -570,7 +567,6 @@ impl Ledger {
         rank: i32,
         attempt: i64,
         writer: Writer,
-        known_checkpoint: Option<u64>,
     ) -> Result<Ledger, Error> {
         let attempt_dir = storage.attempt_dir(run_id, rank, attempt);
         let folder = attempt_dir.clone().join(LEDGER_FOLDER);
@@ -590,13 +586,10 @@ impl Ledger {
             deltas_bytes: 0,
             lost: None,
         };
-        let known = known_checkpoint.filter(|n| *n > 0);
-        let offset = known.map(|n| ledger.entry_path(n));
-        let listed = ledger.storage.list_under(&ledger.folder, offset.as_ref()).await?;
+        let listed = ledger.storage.list_under(&ledger.folder).await?;
         let mut numbers: Vec<u64> = listed
             .iter()
             .filter_map(|meta| ledger.number_of(&meta.location))
-            .chain(known)
             .collect();
         numbers.sort_unstable();
         numbers.dedup();
@@ -614,11 +607,9 @@ impl Ledger {
             )
             .into());
         }
-        let first = known.unwrap_or(1);
-        // The listing is the numbers from the first (1, or the known checkpoint) to the newest, each once: a number
-        // missing is a hole.
-        let hole = if numbers[0] != first {
-            Some(first)
+        // The listing is the numbers from 1 to the newest, each once: a number missing is a hole.
+        let hole = if numbers[0] != 1 {
+            Some(1)
         } else {
             numbers
                 .windows(2)

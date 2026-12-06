@@ -913,7 +913,7 @@ impl Ingest {
         };
         let store_id = self.store_id().await.map_err(status)?;
         let writer = Writer::of_this_process(&store_id).map_err(status)?;
-        let ledger = Ledger::open(&self.storage, &key.0, key.1, attempt, writer, None)
+        let ledger = Ledger::open(&self.storage, &key.0, key.1, attempt, writer)
             .await
             .map_err(|error| {
                 Status::unavailable(format!(

@@ -1272,13 +1272,9 @@ impl Storage {
         }
     }
 
-    /// Every object under `prefix`, or, with `after`, those whose name sorts after it (`list_with_offset`), in no
-    /// particular order: the ledger's listings of its folder and of its attempt's folder.
-    pub(crate) async fn list_under(&self, prefix: &Path, after: Option<&Path>) -> Result<Vec<ObjectMeta>, Error> {
-        Ok(match after {
-            Some(offset) => self.store.list_with_offset(Some(prefix), offset).try_collect().await?,
-            None => self.store.list(Some(prefix)).try_collect().await?,
-        })
+    /// Every object under `prefix`, in no particular order: the ledger's listing of its folder.
+    pub(crate) async fn list_under(&self, prefix: &Path) -> Result<Vec<ObjectMeta>, Error> {
+        Ok(self.store.list(Some(prefix)).try_collect().await?)
     }
 
     /// The objects directly in the folder `prefix`, not those in folders below it (`list_with_delimiter`): an attempt's

@@ -51,7 +51,7 @@ fn one_part(i: i64) -> Additions {
 }
 
 async fn open(storage: &Storage, who: &str) -> Result<Ledger, tensorquill_server::storage::Error> {
-    Ledger::open(storage, "r", 0, 1, writer(who), None).await
+    Ledger::open(storage, "r", 0, 1, writer(who)).await
 }
 
 async fn entry_json(store: &dyn ObjectStore, n: u64) -> serde_json::Value {
@@ -276,31 +276,6 @@ async fn an_entry_numbered_u64_max_makes_the_next_append_an_error_not_a_panic() 
     }
 }
 
-/// From a known checkpoint numbered u64::MAX - 1, the next append writes entry u64::MAX, and the one after is an
-/// error naming that entry (`checked_add`), not a panic or a wrap to 0.
-#[tokio::test]
-async fn the_append_after_entry_u64_max_is_an_error_naming_it() {
-    let double = Double::memory();
-    let storage = storage(double.clone());
-    let n = u64::MAX - 1;
-    put(
-        double.inner.as_ref(),
-        n,
-        format!(
-            r#"{{"ledger":1,"n":{n},"kind":"checkpoint","folds":{},"prev":null,"writer":{{"server":"x","store_id":"y"}},"at_ms":0,"totals":{{"part":{{"files":0,"rows":0,"bytes":0,"first":null,"last":null}},"scalars":{{"files":0,"rows":0,"bytes":0,"first":null,"last":null}}}}}}"#,
-            n - 1
-        ),
-    )
-    .await;
-    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer("a"), Some(n)).await.unwrap();
-    assert!(matches!(
-        ledger.append(Additions::default()).await.unwrap(),
-        Appended::Written { n: u64::MAX, .. }
-    ));
-    let error = ledger.append(Additions::default()).await.unwrap_err().to_string();
-    assert!(error.contains(entry_path(u64::MAX).as_ref()), "{error}");
-}
-
 /// The probe's first create is stored and its reply lost: the probe fails and leaves no object. (The review's third
 /// fault.)
 #[tokio::test]
@@ -470,8 +445,8 @@ async fn an_orphan_behind_several_checkpoints_is_found_by_walking_prev() {
     assert!(open(&storage, "b").await.unwrap().orphans().await.unwrap().is_empty());
 }
 
-/// A missing `prev` reached by the walk itself: opened from the newest checkpoint, whose listing does not show the
-/// hole, `all_files` names the missing checkpoint.
+/// A missing `prev` reached by the walk itself: deleted after the ledger was opened (an open's listing would show the
+/// hole), `all_files` names the missing checkpoint.
 #[tokio::test]
 async fn a_missing_prev_found_by_the_walk_is_an_error_naming_it() {
     let double = Double::memory();
@@ -480,11 +455,9 @@ async fn a_missing_prev_found_by_the_walk_is_an_error_naming_it() {
     for i in 0..600 {
         ledger.append(one_part(i)).await.unwrap();
     }
-    let (newest, prev) = (ledger.state().checkpoint, ledger.state().prev.unwrap());
+    let prev = ledger.state().prev.unwrap();
+    let reopened = open(&storage, "b").await.unwrap();
     double.inner.delete(&entry_path(prev)).await.unwrap();
-    let reopened = Ledger::open(&storage, "r", 0, 1, writer("b"), Some(newest))
-        .await
-        .unwrap();
     let error = match reopened.all_files().await {
         Err(error) => error.to_string(),
         Ok(stream) => stream

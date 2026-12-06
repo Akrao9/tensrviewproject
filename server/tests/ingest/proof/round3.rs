@@ -196,7 +196,7 @@ async fn a_lost_race_with_replays_held_acknowledges_and_publishes_nothing() {
         "".into(),
     );
     let store_id = storage.store_id().await.unwrap();
-    let mut ledger = Ledger::open(&storage, RUN, 0, ATTEMPT, Writer::new("f".repeat(32), store_id), None)
+    let mut ledger = Ledger::open(&storage, RUN, 0, ATTEMPT, Writer::new("f".repeat(32), store_id))
         .await
         .unwrap();
     ledger.append(Additions::default()).await.unwrap();

@@ -45,7 +45,7 @@ fn file(key: &str, first: i64, last: i64) -> FileEntry {
 }
 
 async fn open(storage: &Storage, who: &str) -> Ledger {
-    Ledger::open(storage, "r", 0, 1, writer(who), None).await.unwrap()
+    Ledger::open(storage, "r", 0, 1, writer(who)).await.unwrap()
 }
 
 async fn entry(store: &dyn ObjectStore, n: u64) -> serde_json::Value {
@@ -420,11 +420,6 @@ async fn ten_thousand_growing_deltas_open_by_a_bounded_read() {
         .unwrap();
     assert_eq!(every.len(), 10_000);
     assert_eq!(reopened.state(), ledger.state());
-    // Opened from the checkpoint the caller knows, by listing after it only.
-    let from = Ledger::open(&storage, "r", 0, 1, writer("c"), Some(last_checkpoint))
-        .await
-        .unwrap();
-    assert_eq!(from.state(), ledger.state());
 }
 
 /// Nothing that lists a rank's objects takes a ledger entry for a part or a scalars object.
@@ -440,7 +435,7 @@ async fn the_listings_of_a_rank_do_not_take_ledger_entries() {
     ledger.append(receipt("s", 0, 10)).await.unwrap();
     ledger.append(receipt("s", 10, 20)).await.unwrap();
     // A ledger folder in an attempt that has no part.
-    let mut other = Ledger::open(&storage, "r", 0, 3, writer("a"), None).await.unwrap();
+    let mut other = Ledger::open(&storage, "r", 0, 3, writer("a")).await.unwrap();
     other.append(receipt("s", 0, 10)).await.unwrap();
     assert_eq!(storage.rank_parts("r", 0).await.unwrap().len(), 1);
     assert_eq!(storage.max_step("r", 0, 1).await.unwrap(), Some(1));
@@ -463,7 +458,7 @@ async fn an_entry_of_another_version_is_an_error() {
         )
         .await
         .unwrap();
-    let error = Ledger::open(&storage, "r", 0, 1, writer("a"), None)
+    let error = Ledger::open(&storage, "r", 0, 1, writer("a"))
         .await
         .err()
         .expect("refused");

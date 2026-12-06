@@ -115,7 +115,7 @@ async fn a_ledger_entry_of_another_writer_stops_the_acknowledgements_and_says_wh
     );
     let store_id = storage.store_id().await.unwrap();
     let other = Writer::new("0123456789abcdef0123456789abcdef", store_id);
-    let mut ledger = Ledger::open(&storage, RUN, 0, ATTEMPT, other, None).await.unwrap();
+    let mut ledger = Ledger::open(&storage, RUN, 0, ATTEMPT, other).await.unwrap();
     ledger.append(Additions::default()).await.unwrap();
     assert_eq!(ledger_entries(dir.path(), ATTEMPT).len(), 2);
     source.send(&mut put, 5, 10).await;
