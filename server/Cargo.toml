@@ -27,7 +27,8 @@ include = [
 ]
 
 [dependencies]
-arrow = "60.1.0"
+# No default features: csv is used nowhere, and ipc and json only by the tests ([dev-dependencies]).
+arrow = { version = "60.1.0", default-features = false }
 arrow-flight = "60.1.0"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -79,6 +80,8 @@ s3 = ["object_store/aws"]
 gcs = ["object_store/gcp"]
 
 [dev-dependencies]
+# The tests build batches from JSON text and read and write Arrow IPC files.
+arrow = { version = "60.1.0", default-features = false, features = ["ipc", "json"] }
 tempfile = "3"
 # A bare HTTP/2 client, for Flight messages sent in part (`tests/ingest/server/limits.rs`). Already in the lock
 # through tonic.
