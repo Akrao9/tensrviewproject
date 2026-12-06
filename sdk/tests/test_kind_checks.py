@@ -1160,8 +1160,8 @@ def test_duplicate_batches_is_checked_on_the_ranks_the_servers_status_says_it_co
     evidence, summary, _ = three_ways(restarted, tmp_path)
     assert evidence["kind_checks"]["duplicate_batches"] == {
         "value": "not_configured", "enough_history": False, "needs": needs, "not_compared_ranks": [0, 1],
-        "note": "ranks 0-1 recorded data and are not in the server's `ranks_compared`: it compares the ranks whose"
-                " stores it has read since it started (none right after a restart), and only batches with a batch hash",
+        "note": "ranks 0-1 recorded data and are not in the server's `ranks_compared`: the judge compares the ranks whose"
+                " parts it has read since it started (none right after a restart), and only batches with a batch hash",
     }
     assert evidence["run_state"]["state"] == "healthy"
     assert count_line(summary) == "7 of 35 kinds checked on both ranks, 28 not configured"

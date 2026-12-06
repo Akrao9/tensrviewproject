@@ -2347,8 +2347,8 @@ def detect_watchdog_incidents(status: Mapping[str, Any] | None) -> list[dict[str
 
     `job_stalled`: no rank is making progress. `rank_silent`: some ranks are silent, lost
     (their stream dropped and did not return) or never connected while others progress.
-    `duplicate_batches` (see `data_checks.detect_duplicate_batches`) is the server's comparison of
-    the ranks' batch hashes, whatever the summary.
+    `duplicate_batches` (see `data_checks.detect_duplicate_batches`) is the judge's comparison of
+    the ranks' batch hashes, put in the server's status, whatever the summary.
     The others are observations of the stream the server receives, and the cause is not known:
     a hang, a long evaluation or checkpoint pause, a crashed launcher and a dead telemetry
     sender all look the same. The server's `--silent-seconds` is the pause it tolerates.
@@ -7882,12 +7882,12 @@ def _group_incidents(looks: Mapping[int, Mapping[str, Any]], judged: list[int]) 
 #   5. The two cross-rank kinds are judged for the run, by rule 2 over what each judged rank
 #      brings to the comparison, and need two ranks: `memory_imbalance` is `checked` when
 #      every judged rank's report has a peak memory reading and there are at least two;
-#      `duplicate_batches`, which the server compares and puts in its status, when the
+#      `duplicate_batches`, which the judge compares and the server puts in its status, when the
 #      status's `ranks_compared` lists every judged rank and at least two ranks
 #      (`unavailable` without a status). A judged rank it does not list is `not_configured`
 #      for the comparison, unless its own report says its data could not be read, and is
-#      named under `not_compared_ranks` when it recorded `data`: the server compares the
-#      ranks whose stores it has read since it started, and only hashed batches. A status
+#      named under `not_compared_ranks` when it recorded `data`: the judge compares the
+#      ranks whose parts it has read since it started, and only hashed batches. A status
 #      from a server before `ranks_compared` (Nov 18, 2026) does not say which ranks it
 #      compared, so then the ranks that recorded `data` count, with a `note` that says so.
 #   6. When no rank is judged, or a judged rank's report has no usable `kind_checks` (a
@@ -8123,7 +8123,7 @@ def run_kind_checks(
                 duplicates["note"] = ("the server compares the ranks whose stores it has read since it started, and"
                                       " its status names them only when it finds a duplicate")
     else:
-        # What the server compared: one rank alone compared with nothing.
+        # What the judge compared: one rank alone compared with nothing.
         listed = set(compared) if len(set(compared)) >= 2 else set()
         duplicates = _cross_rank_check("duplicate_batches", brings(lambda rank: rank in listed, _DATA_KIND))
         missed = sorted(rank for rank in recorded if rank not in compared)
@@ -8136,7 +8136,7 @@ def run_kind_checks(
             many = len(missed) != 1
             duplicates["note"] = (
                 f"rank{'s' if many else ''} {_rank_ranges(missed, 8)} recorded data and {'are' if many else 'is'} not"
-                " in the server's `ranks_compared`: it compares the ranks whose stores it has read since it started"
+                " in the server's `ranks_compared`: the judge compares the ranks whose parts it has read since it started"
                 " (none right after a restart), and only batches with a batch hash")
     # A rank whose batches could not be read on some steps (its data_json, `CROSS_RANK_COLUMNS`) was not compared there.
     # Only from the judge's count (`_cross_unread`), which counts the rows the comparison reads: a rank's own data
@@ -8155,7 +8155,7 @@ def run_kind_checks(
 
 
 def _ranks_compared(status: Mapping[str, Any] | None) -> list[int] | None:
-    """The ranks whose batch hashes the server compared, from its status (`ranks_compared`,
+    """The ranks whose batch hashes the judge compared, from the server's status (`ranks_compared`,
     written whether or not a duplicate is found); None when the status does not say: none was
     read, or a server before the key wrote it."""
     found = status.get("ranks_compared") if isinstance(status, Mapping) else None
@@ -8239,7 +8239,7 @@ def combine_rank_evidence(
     it. `unknown_ranks` are the ranks with no evidence, with why: they are in no value.
 
     `status` is the server's status for a store (`status_expected=True`); a local run has none,
-    and then `duplicate_batches`, which only the server compares, is `not_configured`.
+    and then `duplicate_batches`, which only the judge beside a server compares, is `not_configured`.
     `memory` is each rank's latest memory reading where its evidence does not carry it (a
     server report's `memory`). An evidence may carry `last_step`, which the caller knows from
     the records or the report; the run's is `{"min", "max"}` over the judged ranks.
@@ -8346,7 +8346,7 @@ def combine_rank_evidence(
                                    flight_recorder=False, traincheck=False)
         checks = run_kind_checks(stated, others, memory=readings, status=status)
         if status is None and not status_expected:
-            # No server compared the ranks' batches: not looked for, which is not "unavailable".
+            # No judge compared the ranks' batches: not looked for, which is not "unavailable".
             checks["duplicate_batches"] = {"value": "not_configured", "enough_history": False,
                                            "needs": _CROSS_RANK_NEEDS["duplicate_batches"]}
         combined["kind_checks"] = checks
