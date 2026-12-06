@@ -691,7 +691,7 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     }
     let token = args.token.filter(|token| !token.is_empty());
     if records.is_none() {
-        check_bind(&args.listen, token.is_some(), args.allow_unauthenticated)?;
+        check_bind(&args.listen, token.as_deref(), args.allow_unauthenticated)?;
     }
     // The read API's address and names are refused before anything is opened (section 2.1, Q26).
     if let Some(address) = &args.http_listen {

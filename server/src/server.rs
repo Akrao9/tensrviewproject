@@ -21,10 +21,18 @@ pub use limits::{FlightIo, Limits, ReceiveBudget, SMALL, WINDOW};
 /// A batch is at most 4 MiB of JSON lines on the sender; leave room for wide rows.
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
-/// A server that anyone on the network can reach must check a token, unless the operator
-/// says otherwise.
-pub fn check_bind(address: &SocketAddr, has_token: bool, allow_unauthenticated: bool) -> Result<(), String> {
-    if address.ip().is_loopback() || has_token || allow_unauthenticated {
+/// A server that anyone on the network can reach must check a token of at least `judge::TOKEN_MIN` characters, unless
+/// the operator says otherwise.
+pub fn check_bind(address: &SocketAddr, token: Option<&str>, allow_unauthenticated: bool) -> Result<(), String> {
+    let minimum = crate::judge::TOKEN_MIN;
+    if let Some(short) = token.filter(|token| !address.ip().is_loopback() && token.chars().count() < minimum) {
+        return Err(format!(
+            "refusing to listen on {address} with a token of {} characters: beyond loopback TENSORQUILL_TOKEN needs at \
+             least {minimum}",
+            short.chars().count()
+        ));
+    }
+    if address.ip().is_loopback() || token.is_some() || allow_unauthenticated {
         return Ok(());
     }
     Err(format!(
@@ -202,11 +210,30 @@ mod tests {
         let public: SocketAddr = "0.0.0.0:50051".parse().unwrap();
         let loopback: SocketAddr = "127.0.0.1:50051".parse().unwrap();
         let loopback6: SocketAddr = "[::1]:50051".parse().unwrap();
-        assert!(check_bind(&public, false, false).is_err());
-        assert!(check_bind(&public, true, false).is_ok());
-        assert!(check_bind(&public, false, true).is_ok());
-        assert!(check_bind(&loopback, false, false).is_ok());
-        assert!(check_bind(&loopback6, false, false).is_ok());
+        let long = "t".repeat(crate::judge::TOKEN_MIN);
+        assert!(check_bind(&public, None, false).is_err());
+        assert!(check_bind(&public, Some(&long), false).is_ok());
+        assert!(check_bind(&public, None, true).is_ok());
+        assert!(check_bind(&loopback, None, false).is_ok());
+        assert!(check_bind(&loopback6, None, false).is_ok());
+    }
+
+    /// Beyond loopback a sender's token needs as many characters as the judge's (`judge::TOKEN_MIN`, 32; `serve`
+    /// makes one of 43), so a guessable one is not all that guards a listener anyone on the network can reach; on
+    /// loopback any token is taken as before (AUDIT.md A-9, Dec 6, 2026).
+    #[test]
+    fn a_short_token_is_refused_beyond_loopback_only() {
+        let public: SocketAddr = "0.0.0.0:50051".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:50051".parse().unwrap();
+        let short = "t".repeat(crate::judge::TOKEN_MIN - 1);
+        let refused = check_bind(&public, Some(&short), false).unwrap_err();
+        assert!(
+            refused.contains("31 characters") && refused.contains("at least 32"),
+            "{refused}"
+        );
+        assert!(!refused.contains(&short), "{refused}");
+        assert!(check_bind(&public, Some("x"), false).is_err());
+        assert!(check_bind(&loopback, Some("x"), false).is_ok());
     }
 
     #[test]
@@ -217,7 +244,7 @@ mod tests {
         let loopback6: SocketAddr = "[::1]:50051".parse().unwrap();
         for address in [public, host] {
             assert!(cleartext_token(&address, true, false).is_some_and(|line| line.contains("cleartext")));
-            assert!(check_bind(&address, true, false).is_ok());
+            assert!(check_bind(&address, Some(&"t".repeat(crate::judge::TOKEN_MIN)), false).is_ok());
             assert_eq!(cleartext_token(&address, true, true), None);
             assert_eq!(cleartext_token(&address, false, false), None);
         }

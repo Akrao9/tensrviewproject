@@ -200,7 +200,7 @@ fn a_token_beyond_loopback_without_tls_is_said_once_at_start() {
         let state_home = tempfile::tempdir().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
             .env("XDG_STATE_HOME", state_home.path())
-            .env("TENSORQUILL_TOKEN", "s3cret")
+            .env("TENSORQUILL_TOKEN", "s3cret-of-at-least-thirty-two-chars")
             .args(["--listen", listen, "--catalog", "off", "--store"])
             .arg(dir.path())
             .stdout(Stdio::piped())
