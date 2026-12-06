@@ -8118,7 +8118,9 @@ MIXED_MAIN_GRAD = (
 def _eager_only(hook: Callable[..., Any]) -> Callable[..., Any]:
     """`hook`, skipped while Dynamo traces: the global optimizer step pre-hook of an `auto_step=False` session returns
     at once inside a compiled function, which then compiles as with no session (review of 175e54e2: the disabled call
-    added frames, 131 against 110 in its test). What is not learned then: what an optimizer holds whose step runs only
+    added frames, 131 against 110 in its test; on Python 3.14 with PyTorch 2.15 any global step pre-hook, this one
+    too, makes Dynamo run the optimizer's step wrapper eagerly, with the same graphs compiled: 75 frames looked at
+    against 62 with no session, CPython 3.14.10, Dec 5, 2026). What is not learned then: what an optimizer holds whose step runs only
     inside compiled code (its ownership stays unknown unless given as `init(optimizers=...)`), and Megatron's sharded
     optimizer seen only there. `torch.compiler.is_compiling` is there from PyTorch 2.3."""
     compiling = getattr(torch.compiler, "is_compiling", None)
