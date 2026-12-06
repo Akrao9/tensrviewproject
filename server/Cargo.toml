@@ -67,14 +67,16 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 # pure-Rust backend (miniz_oxide); the header, the trailer and the members' ends are read in folder/gz.rs.
 flate2 = "1.1.10"
 # The system calls the standard library does not wrap: a filesystem's type (`statfs`, to keep the
-# catalog off a network filesystem), signal masks, socket options and a socket's
-# send queue. Already in the lock.
+# catalog off a network filesystem), signal masks and a socket's send queue. Already in the lock.
 libc = "0.2"
 # The page's entity tags: FNV-1a over each file's bytes (`page.rs`). Already in the lock.
 fnv = "1"
 # Hex: the store ID (`storage.rs`), SHA-256 digests (`proof::hex`) and the read API's page tokens (`read.rs`), as
 # DataFusion and InfluxDB write and read it.
 hex = "0.4.3"
+# A read API connection closed at its deadline (`http.rs`, `Shared::expire`): SO_LINGER and shutdown on its socket.
+# Already in the lock through tokio and hyper.
+socket2 = "0.6"
 
 [features]
 # Cloud stores are on by default: the server's job is to write to S3, GCS or local disk. A build

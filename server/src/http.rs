@@ -1418,24 +1418,16 @@ impl Shared {
         }
         state.expired = true;
         #[cfg(unix)]
-        // SAFETY: the descriptor is the connection's own and still open: `closed` is set, under this lock,
-        // before the stream that owns it is dropped. `linger` is this frame's.
-        unsafe {
+        {
+            // SAFETY: the descriptor is the connection's own and still open: `closed` is set, under this lock,
+            // before the stream that owns it is dropped.
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.fd) };
+            let socket = socket2::SockRef::from(&fd);
             if abort {
-                let linger = libc::linger {
-                    l_onoff: 1,
-                    l_linger: 0,
-                };
-                libc::setsockopt(
-                    self.fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    (&linger as *const libc::linger).cast(),
-                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
-                );
-                libc::shutdown(self.fd, libc::SHUT_RD);
+                let _ = socket.set_linger(Some(Duration::ZERO));
+                let _ = socket.shutdown(std::net::Shutdown::Read);
             } else {
-                libc::shutdown(self.fd, libc::SHUT_RDWR);
+                let _ = socket.shutdown(std::net::Shutdown::Both);
             }
         }
         // Both wakers: hyper may be waiting to write (a client that takes nothing), not to read, and is to
