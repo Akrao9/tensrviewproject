@@ -21,9 +21,8 @@
 //! A **delta** holds only what it adds. A **checkpoint** holds receipts (with `receipt_lines` and `member_lines`, a
 //! gzip member taken in part) and unplaced ranges whole (ranges joined where they adjoin or overlap) and the totals
 //! (files by family, findings by kind), but only the **files listed and the findings recorded since the previous
-//! checkpoint** (those of the deltas between, and its own; findings so since Dec 5, 2026): every file and finding is
-//! read on demand by walking `prev` (`Ledger::all_findings`, for the crate's tests, for findings)
-//! ([`Ledger::all_files`]). Until the review of Dec 5, 2026 a checkpoint held every file, so one-part appends wrote
+//! checkpoint** (those of the deltas between, and its own; findings so since Dec 5, 2026): every file is read on
+//! demand by walking `prev` ([`Ledger::all_files`]), and an older finding stays in the checkpoint that recorded it. Until the review of Dec 5, 2026 a checkpoint held every file, so one-part appends wrote
 //! bytes that grew with the square of the parts (100.8 MB for a state of 2.4 MB at 20,000 parts); now they grow with
 //! the run. A file's `key` is its name within the attempt's folder; `"adopted": true` marks a file taken from the
 //! store rather than written through an entry. `folds`: for a checkpoint, the highest entry it folds in (`n - 1`);
@@ -341,7 +340,7 @@ pub struct LedgerState {
     pub unplaced: Vec<[i64; 2]>,
     /// The findings of the newest checkpoint (those added since the checkpoint before it) and of the deltas after it,
     /// in the order they were added: **not every finding** once there is more than one checkpoint (since Dec 5, 2026;
-    /// `Ledger::all_findings` reads every one in the crate's tests, [`Totals::findings`] counts them). A ledger written before then holds
+    /// [`Totals::findings`] counts them all). A ledger written before then holds
     /// every finding in each checkpoint, and is read the same way.
     pub findings: Vec<Finding>,
     /// The newest entry's number; 0 when there is none.
@@ -731,30 +730,6 @@ impl Ledger {
         Ok(())
     }
 
-    /// Every finding the ledger holds, once each, in the order recorded: the older checkpoints' by walking `prev`,
-    /// then the state's. Reads each older checkpoint once. Only tests read it.
-    #[cfg(test)]
-    pub async fn all_findings(&self) -> Result<Vec<Finding>, Error> {
-        let mut chain = self.older_checkpoints().await?;
-        chain.reverse();
-        let mut seen = HashSet::new();
-        let mut all = Vec::new();
-        for n in chain {
-            let (entry, _) = self.read_entry(n).await?;
-            for finding in entry.findings {
-                if seen.insert(digest(&finding)) {
-                    all.push(finding);
-                }
-            }
-        }
-        for finding in &self.state.findings {
-            if seen.insert(digest(finding)) {
-                all.push(finding.clone());
-            }
-        }
-        Ok(all)
-    }
-
     /// The checkpoints before the newest, newest first, by walking `prev`.
     async fn older_checkpoints(&self) -> Result<Vec<u64>, Error> {
         let mut chain = Vec::new();
@@ -1033,7 +1008,7 @@ impl Ledger {
         }
         settle_all_lines(&mut member_lines, &receipts);
         // The findings since the previous checkpoint: the deltas' since the newest checkpoint, then this entry's; the
-        // older ones are read by walking `prev` (`all_findings`), and the totals count them all.
+        // older ones stay in the checkpoints before, and the totals count them all.
         let mut findings = self.state.findings[self.findings_since.min(self.state.findings.len())..].to_vec();
         findings.extend_from_slice(&delta.findings);
         for finding in &delta.findings {
