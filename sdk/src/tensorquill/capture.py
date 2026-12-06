@@ -4810,8 +4810,12 @@ class Session:
                     if where[0] == "newest":
                         # A held step's row is replaced, not changed in place, and marked (`_mark_held`), so its
                         # scalars are read again, in one transfer, only when it is written; no tensor is read here.
-                        self._ring_scalars[-1] = {**row, **values}
-                        self._mark_held("scalars")
+                        try:
+                            self._ring_scalars[-1] = {**row, **values}
+                        except IndexError:  # a signal handler's close() or flush() took the ring since (AUDIT B-19)
+                            said = said or self._no_step_for(values, "log", mirrored=take is not None)
+                        else:
+                            self._mark_held("scalars")
                     else:
                         row.update(values)
         finally:

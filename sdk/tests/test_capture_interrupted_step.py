@@ -1233,3 +1233,28 @@ def test_a_close_cut_inside_the_left_out_warning_says_it_once_when_made_again(tm
         assert len(left_out) == 1, f"line {line}: {[str(w.message)[:60] for w in said]}"
         assert read_end_marker(path)["state"] == "closed", f"line {line}"
     assert fired >= 3
+
+
+
+@pytest.mark.parametrize("call", ["close", "flush"])
+def test_a_handler_that_closes_or_flushes_inside_a_log_under_eval_raises_nothing(tmp_path, call):
+    """AUDIT B-19 (stated by 2037d867's message): a signal handler that calls `close()` while `log` under "eval" is
+    between reading the newest step's row and writing it back took the ring away, and the write raised IndexError out
+    of the log into training. The handler is run at that line; the value is then left out, as one logged with no step
+    in memory is, and every step already ended is written."""
+    code, lines = _code_lines("_write_scalars")
+    source = inspect.getsource(capture).splitlines()
+    line = next(n for n in lines if "self._ring_scalars[-1] = {**row, **values}" in source[n - 1])
+    path = tmp_path / f"{call}.jsonl"
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    session = tensorquill.init(model, run_id=call, every=50, sink=JsonlSink(path), heartbeat_seconds=None)
+    for it in range(3):
+        _step(model, opt, session, it)
+    fired = [False]
+    with session.phase("eval"), _cut_at(code, line, fired, action=getattr(session, call)):
+        session.log({"eval/loss": 1.0})
+    assert fired[0]
+    session.close()
+    steps = [r for r in _records(path) if r.get("seq") is None]
+    assert [r["step"] for r in steps] == [0, 1, 2] and "eval/loss" not in steps[-1].get("scalars", {})
