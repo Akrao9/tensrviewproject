@@ -4959,7 +4959,8 @@ COLUMN_KINDS: dict[str, tuple[str, ...]] = {
     "moe_stats_json": ("moe_imbalance",),
     "probe_json": ATTN_KINDS,
     "data_json": ("resume_data_mismatch", "data_stalled", "epoch_order_repeated"),
-    "checkpoint_json": ("resume_incomplete",),
+    # resume_lr_change too (Dec 5, 2026): a load recorded inside an attempt decides where the rate is compared.
+    "checkpoint_json": ("resume_incomplete", "resume_lr_change"),
     "system_json": ("memory_growth", "memory_pressure", "allocator_retries", "hardware_errors", "gpu_throttled"),
 }
 COLUMNS_NOT_READ_CHECK = "columns_not_read"

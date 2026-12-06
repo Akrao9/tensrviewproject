@@ -773,6 +773,9 @@ def test_the_writer_thread_never_takes_the_scalars_lock(monkeypatch, wandb_, pin
         def _is_owned(self):
             return self.lock._is_owned()
 
+        def locked(self):  # Python 3.14's threading.Condition takes it from its lock
+            return self.lock.locked()
+
         def __enter__(self):
             return self.acquire()
 

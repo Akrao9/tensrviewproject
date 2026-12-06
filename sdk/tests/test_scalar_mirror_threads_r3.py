@@ -221,10 +221,11 @@ def test_a_handler_that_logs_under_eval_while_the_ring_is_refilled_raises_nothin
 
 
 def test_a_handler_that_logs_at_the_entry_of_the_step_ends_give_raises_nothing(monkeypatch):
-    """A signal handler that logs runs on the training thread at the entry of the step end's give-back, after its
-    section's count ended: its own section heals the lock as one left behind (only its own section is counted), so the
-    step's end then gives back a lock it no longer holds. That RuntimeError is passed over; raised, it went into
-    training from the optimizer's step."""
+    """A signal handler that logs runs on the training thread at the entry of the step end's give-back. With a count
+    kept by each section (round 3's first form) its own section healed the lock as one left behind, and the step's end
+    then gave back a lock it no longer held: that RuntimeError is passed over; raised, it went into training from the
+    optimizer's step. Since the frames are looked at instead (`Session._section_holds`), the step's end is seen
+    holding the lock and the handler takes it again; nothing is raised either way."""
     session, model, opt = _open()
     _step(model, opt)
     real = capture.Session._give
@@ -243,6 +244,34 @@ def test_a_handler_that_logs_at_the_entry_of_the_step_ends_give_raises_nothing(m
     _step(model, opt)
     session.close()
     assert not session._scalars_lock._is_owned()
+
+
+def test_a_handler_that_logs_inside_a_locked_section_leaves_the_section_its_lock():
+    """A signal handler that logs while the training thread is inside session.log's locked section, the lock taken:
+    its take finds the lock its thread's own, sees the section's frame holding it (`Session._section_holds`) and takes
+    it again, so the section still holds the lock when the handler returns, and both values are on the step. Fails
+    with `_section_holds` answering False (the handler then gives the section's lock back as one left behind)."""
+    session, model, opt = _open()
+    _step(model, opt)
+    owned = []
+
+    def handler():
+        session.log({"from_handler": 1.0})
+        owned.append(session._scalars_lock._is_owned())
+
+    tracer, fired = _at_line(capture.Session._write_scalars,
+                             'where, row = ("pending", self._steps_committed), self._pending_scalars', handler)
+    try:
+        sys.settrace(tracer)
+        session.log({"mine": 2.0})
+    finally:
+        sys.settrace(None)
+    assert fired[0] and owned == [True]
+    assert not session._scalars_lock._is_owned()
+    _step(model, opt)
+    session.close()
+    record = _by_step(session)[1]
+    assert record["from_handler"] == 1.0 and record["mine"] == 2.0
 
 
 def test_a_left_out_warning_cut_short_is_said_by_the_next_value_left_out(monkeypatch):

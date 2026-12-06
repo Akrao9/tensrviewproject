@@ -1580,19 +1580,13 @@ SCALARS_FLUSH_SECONDS = 10.0
 _is_dynamo_compiling = torch.compiler.is_dynamo_compiling
 
 
-class _LockDepth(threading.local):
-    """Each thread's count of its locked sections under way on a session's scalars lock (`Session._take`)."""
-
-    n = 0
-
-
 # Every open session, for the scalars locks' renewal in a forked child (`_renew_scalars_locks`).
 _scalar_sessions: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
 
 def _renew_scalars_locks() -> None:
     """In a child process just forked (`os.register_at_fork`): each open session's scalars lock, the hand-over's lock,
-    condition and marks and the section counts are made again, as `logging` makes its handlers' locks again. A lock
+    condition and marks are made again, as `logging` makes its handlers' locks again. A lock
     another thread of the parent held at the fork would stay taken in the child, where that thread does not exist:
     every log there waited the lock's bound, and a log under "eval" or close() waited for the hand-over's lock for
     ever."""
@@ -3427,7 +3421,6 @@ class Session:
             total = new if before is None else before + new
             locked = False
             try:
-                self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
                 locked = self._take_for_newest()
                 row = self._ring_scalars[-1]
                 if row.get(name) is before or attempt == 99:
@@ -3435,7 +3428,6 @@ class Session:
                     self._mark_held("scalars")
                     return
             finally:
-                self._lock_depth.n -= 1
                 if locked:
                     self._give()
 
@@ -4645,12 +4637,11 @@ class Session:
 
     def _new_scalars_locks(self) -> None:
         """The scalars lock and what goes with it, made at `init` and again in a forked child (`_renew_scalars_locks`):
-        `_scalars_lock`; `_lock_depth`, each thread's count of its locked sections under way (`_take`); and the
+        `_scalars_lock`; and the
         hand-over's marks (`_freezers`, each thread handing the ring over with its count), under a lock of their own
         that only `_freeze_scalars`, `_thaw_scalars`, `_handed_over_elsewhere` and `_wait_thawed` take, with its
         condition (`_thawed`)."""
         self._scalars_lock = threading.RLock()
-        self._lock_depth = _LockDepth()
         # Re-entrant: a signal handler that closes, flushes or logs under "eval" runs on a thread that may hold it
         # (inside `_freeze_scalars` or `_thaw_scalars`) and takes it again.
         self._freeze_lock = threading.RLock()
@@ -4662,19 +4653,21 @@ class Session:
         is made without the lock (said once per session) and the next take tries again: nothing is latched.
 
         A lock left taken can only belong to the thread signal handlers run on (an exception raised into it between
-        the lock's taking and the count of its section, or between that count's end and the lock's giving back, as
-        W&B's run-stop checker raises KeyboardInterrupt in the main thread). Each locked section counts itself on its
-        thread (`_lock_depth.n`, the first statement of its `try` and of its `finally`, with no call in between, so
-        no signal handler runs there), so a thread that finds the lock its own while only the section now taking it
-        is counted gives it back first: a lock left taken is healed at its owner's next locked section, the next
-        step's end at the latest. Never raises."""
+        the lock's taking and its section's note of it, or in the section's `finally` before the lock is given back, as
+        W&B's run-stop checker raises KeyboardInterrupt in the main thread). A thread that finds the lock its own
+        while none of its frames is inside a locked section holding it (`_section_holds`) gives it back first: a lock
+        left taken is healed at its owner's next locked section, the next step's end at the latest. The frames are
+        looked at, and nothing is counted: a count kept by each section (`n += 1` in its `try`, `n -= 1` in its
+        `finally`) can be cut between two bytecodes by an exception raised into the thread on Python 3.10 and 3.11,
+        which check for one there, and is then wrong for the rest of the session (CI's Python 3.10 cell, Dec 5, 2026:
+        a lock left taken for good at the 41st of 60 interrupts). Never raises."""
         lock = self._scalars_lock
-        if self._lock_depth.n <= 1:
-            try:
+        try:
+            if lock._is_owned() and not self._section_holds():
                 while lock._is_owned():
                     lock.release()
-            except Exception:  # noqa: BLE001  a lock that is not an RLock (a test's stand-in)
-                pass
+        except Exception:  # noqa: BLE001  a lock that is not an RLock (a test's stand-in)
+            pass
         if self._hold_scalars():
             return True
         if not self._lock_slow_said:
@@ -4685,9 +4678,23 @@ class Session:
                   "replaced an explicit one. Later writes take the lock again. Said once per session.", stacklevel=4)
         return False
 
+    def _section_holds(self) -> bool:
+        """Whether a frame of this thread is inside one of this session's locked sections with the lock taken: each
+        section keeps its take in a local named `locked`, True from its take to its return. A section an exception
+        was raised out of has no frame left, so a lock it left taken is not held by any. Read only when the lock is
+        found this thread's own at a take (a signal handler's take inside a section, or a lock left taken)."""
+        frame = sys._getframe(2)
+        while frame is not None:
+            if frame.f_code.co_filename == __file__:
+                names = frame.f_locals
+                if names.get("locked") is True and names.get("self") is self:
+                    return True
+            frame = frame.f_back
+        return False
+
     def _hold_scalars(self) -> bool:
         """`_take`'s taking of the lock itself: at once if free, else within `SCALARS_LOCK_SECONDS`. An exception
-        raised into this thread right after it took the lock leaves it taken with no take counted, which `_take`
+        raised into this thread right after it took the lock leaves it taken with no section holding it, which `_take`
         heals at this thread's next take."""
         lock = self._scalars_lock
         if lock.acquire(False) or lock.acquire(True, SCALARS_LOCK_SECONDS):
@@ -4696,7 +4703,7 @@ class Session:
 
     def _give(self) -> None:
         """Give back a take of `_take`'s. A signal handler that ran on this thread between the take and its section's
-        count may have healed the lock already (`_take`): there is then nothing to give back."""
+        note of it may have healed the lock already (`_take`): there is then nothing to give back."""
         try:
             self._scalars_lock.release()
         except RuntimeError:  # "cannot release un-acquired lock": healed meanwhile
@@ -4740,7 +4747,6 @@ class Session:
         said = None
         locked = False
         try:
-            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
             if self._evaluating.on:
                 locked = self._take_for_newest()
                 said = self._drain_traced_held() if self._late_traced else None
@@ -4763,7 +4769,6 @@ class Session:
                     else:
                         row.update(values)
         finally:
-            self._lock_depth.n -= 1
             if locked:
                 self._give()
         if said is not None:
@@ -4807,11 +4812,9 @@ class Session:
         said = None
         locked = False
         try:
-            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
             locked = self._take_for_newest()
             said = self._drain_traced_held()
         finally:
-            self._lock_depth.n -= 1
             if locked:
                 self._give()
         if said is not None:
@@ -4825,14 +4828,12 @@ class Session:
         made changes nothing (`_thaw_scalars`). Never waits for another thread's hand-over."""
         locked = False
         try:
-            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
             locked = self._take()
             with self._freeze_lock:
                 me = threading.get_ident()
                 frozen[0] = True
                 self._freezers[me] = self._freezers.get(me, 0) + 1
         finally:
-            self._lock_depth.n -= 1
             if locked:
                 self._give()
 
@@ -4904,7 +4905,6 @@ class Session:
         said = None
         locked = False
         try:
-            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
             locked = self._take_for_newest()
             pending = self._pending_scalars
             if pending:
@@ -4920,7 +4920,6 @@ class Session:
                         self._mark_held("scalars")
                 self._pending_scalars = {}
         finally:
-            self._lock_depth.n -= 1
             if locked:
                 self._give()
         if said is not None:
@@ -5820,13 +5819,11 @@ class Session:
         # the next, and the mirror's marks, named by the count, change with the row.
         locked = False
         try:
-            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
             locked = self._take()
             self._ring_scalars.append(self._pending_scalars)
             self._pending_scalars = {}
             self._steps_committed += 1
         finally:
-            self._lock_depth.n -= 1
             if locked:
                 self._give()
         self._commit_cut = None  # the step is committed: this store is the point (`_take_back_step`)
@@ -5883,7 +5880,6 @@ class Session:
         # count and the pending values are set back together for a `log` on another thread.
         locked = False
         try:
-            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
             locked = self._take()
             cut, self._commit_cut = self._commit_cut, None
             if cut is not None:
@@ -5904,7 +5900,6 @@ class Session:
                 if self._pending_checkpoint]
             self._pending_lr, self._pending_amp, self._pending_scalars, self._pending_checkpoint = None, {}, {}, {}
         finally:
-            self._lock_depth.n -= 1
             if locked:
                 self._give()
         if self._data_step is not None:
