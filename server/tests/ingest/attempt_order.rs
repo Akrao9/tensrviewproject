@@ -719,3 +719,25 @@ async fn a_streams_store_query_naming_a_newer_attempt_owns_the_rank_at_once() {
 async fn a_streams_batch_of_older_rows_naming_a_newer_attempt_owns_the_rank_at_once() {
     a_streams_claim_owns_the_rank(false).await;
 }
+
+/// A negative `sender_attempt` refuses the batch before anything of it is placed, as a negative `attempt` in a row
+/// does (`split_by_attempt`). Until Dec 6, 2026 the claim was placed in the rank's order and told to the watchdog
+/// (AUDIT.md B-6).
+#[tokio::test]
+async fn a_negative_sender_attempt_is_refused_and_places_nothing() {
+    let run = "b6_negative_sender_attempt";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = start(root).await;
+    send(&server, run, Some(A), vec![batch(&[step_row(run, A, 0)])]).await;
+    let mut put = open(&server.address, run, schema(), Some(-5)).await;
+    put.send(batch(&[step_row(run, A, 1)]), 2).await;
+    let refused = put
+        .reply()
+        .await
+        .expect_err("a negative sender_attempt refuses the batch");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    assert!(refused.message().contains("sender_attempt"), "{refused:?}");
+    assert_eq!(attempts_json(root, run), [A], "nothing of the refused batch is placed");
+    server.ingest.shutdown().await.unwrap();
+}

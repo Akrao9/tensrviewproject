@@ -489,7 +489,7 @@ fn the_cut_short_stream_panics_arrow_s_own_reader() {
 // --- a column Parquet cannot write (AUDIT.md A-8, Dec 6, 2026) ---------------------------------------------------
 
 /// A batch with a union column, which `parquet` 60.1.0 cannot write (`unimplemented!` at
-/// `arrow/schema/mod.rs:980`), plain or as a dictionary's values, is refused at its accept, and the timed flushes of
+/// `arrow/schema/mod.rs:980`), plain or as a dictionary's values, is refused (since B-6 the second as a dictionary), and the timed flushes of
 /// every other rank go on. Until Dec 6, 2026 the batch was kept, the first timed flush of it panicked the flusher's
 /// task, and from then on no rank was stored by the timer: a held-open stream's rows waited for its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -581,8 +581,79 @@ async fn a_union_column_is_refused_and_timed_flushes_go_on() {
             panic!("{shape}: wanted the union batch refused; got {refused:?}")
         };
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{shape}: {status:?}");
-        assert!(status.message().contains("union"), "{shape}: {status:?}");
+        // A dictionary batch is refused as one (B-6), before the union in it is read.
+        let said = if in_a_dictionary { "dictionary batch" } else { "union" };
+        assert!(status.message().contains(said), "{shape}: {status:?}");
         assert!(parts(dir.path(), run).is_empty(), "{shape}");
         put.finish().await;
     }
+}
+
+// --- dictionary messages (AUDIT.md B-6, Dec 6, 2026) ----------------------------------------------------------------
+
+/// A dictionary batch message ends its stream with `INVALID_ARGUMENT`. The SDK sends none, and a dictionary, a delta
+/// most of all, is state Arrow's decoder keeps for the stream's life outside the ingest quota (`update_dictionaries`
+/// in `arrow-ipc` 60.1.0 concatenates each delta to what it holds). Until Dec 6, 2026 every one was taken: here a
+/// first dictionary and fifteen deltas of 64 KiB each, 1 MiB held by the decoder beside a quota of 256 KiB, and the
+/// stream ended cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictionary_message_is_refused() {
+    use arrow::array::{DictionaryArray, Int32Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::ipc::writer::{
+        DictionaryHandling, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions,
+    };
+    use arrow::record_batch::RecordBatch;
+    let dir = tempfile::tempdir().unwrap();
+    let config = IngestConfig {
+        quota_bytes: 256 * 1024,
+        ..held_in_the_buffer()
+    };
+    let server = start(dir.path(), config).await;
+    let run = "b6_dictionary";
+    let schema = Schema::new(vec![Field::new(
+        "d",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        true,
+    )]);
+    let options = IpcWriteOptions::default().with_dictionary_handling(DictionaryHandling::Delta);
+    let (generator, mut tracker) = (IpcDataGenerator::default(), DictionaryTracker::new(false));
+    let mut opening =
+        FlightData::from(generator.schema_to_bytes_with_dictionary_tracker(&schema, &mut tracker, &options));
+    opening.flight_descriptor = Some(FlightDescriptor::new_path(vec![
+        "runs".into(),
+        run.into(),
+        "rank=0".into(),
+    ]));
+    let channel = Channel::from_shared(server.address.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let (sender, outgoing) = mpsc::unbounded_channel();
+    sender.send(Ok(opening)).unwrap();
+    let value = "v".repeat(1024);
+    for round in 1..=16 {
+        let values = StringArray::from((0..round * 64).map(|n| format!("{n}{value}")).collect::<Vec<_>>());
+        let column = DictionaryArray::new(Int32Array::from(vec![0]), Arc::new(values));
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+        let (dictionaries, _batch) = generator
+            .encode(&batch, &mut tracker, &options, &mut IpcWriteContext::default())
+            .unwrap();
+        assert_eq!(dictionaries.len(), 1);
+        for dictionary in dictionaries {
+            sender.send(Ok(FlightData::from(dictionary))).unwrap();
+        }
+    }
+    let acks = FlightClient::new(channel)
+        .do_put(UnboundedReceiverStream::new(outgoing))
+        .await
+        .unwrap();
+    let mut put = Put { messages: sender, acks };
+    let refused = put.reply(PROMPT).await;
+    let Reply::Error(status) = &refused else {
+        panic!("wanted the dictionary refused; got {refused:?}")
+    };
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(status.message().contains("dictionar"), "{status:?}");
 }

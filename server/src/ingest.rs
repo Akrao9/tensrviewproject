@@ -2381,9 +2381,7 @@ impl Ingest {
                     // the decode covers Arrow's reader and nothing of the transport (`Decoder`). A malformed
                     // batch ends the stream here with `INVALID_ARGUMENT`, before anything of it is counted,
                     // placed or kept, and `do_put` cleans up as for any stream that ends in an error.
-                    let Some(message) = decoder.decode(data?)? else {
-                        continue;
-                    };
+                    let message = decoder.decode(data?)?;
                     let inner = &message.inner;
                     let bytes = inner.data_header.len() + inner.data_body.len() + inner.app_metadata.len();
                     tally.bytes.fetch_add(bytes as u64, Ordering::SeqCst);
@@ -2448,8 +2446,7 @@ impl Ingest {
                             self.messages.fetch_add(1, Ordering::SeqCst);
                             decoder.decode(data)
                         }) {
-                            Ok(None) => {}
-                            Ok(Some(message)) => {
+                            Ok(message) => {
                                 let inner = &message.inner;
                                 let bytes = inner.data_header.len() + inner.data_body.len() + inner.app_metadata.len();
                                 tally.bytes.fetch_add(bytes as u64, Ordering::SeqCst);
@@ -3952,18 +3949,14 @@ pub const ROWS_REFUSED_COLUMN_KEY: &str = "tensorquill-refused-column";
 type DroppedRows = Vec<(usize, &'static str)>;
 
 fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordBatch, Dropped, DroppedRows), Refused> {
-    // Parquet cannot write a union, plain or as a dictionary's values (`parquet` 60.1.0 panics,
-    // `arrow/schema/mod.rs:980`): refused before any row is kept, or the first flush of it panics the timed flusher's
-    // task for good (AUDIT.md A-8, Dec 6, 2026).
+    // Parquet cannot write a union (`parquet` 60.1.0 panics, `arrow/schema/mod.rs:980`): refused before any row is
+    // kept, or the first flush of it panics the timed flusher's task for good (AUDIT.md A-8, Dec 6, 2026). A union as a
+    // dictionary's values never comes here: a dictionary batch ends its stream (`Decoder::decode`).
     let schema = batch.schema();
-    let union = |data_type: &DataType| match data_type {
-        DataType::Dictionary(_, values) => matches!(**values, DataType::Union(..)),
-        other => matches!(other, DataType::Union(..)),
-    };
     if let Some(field) = schema
         .flattened_fields()
         .into_iter()
-        .find(|field| union(field.data_type()))
+        .find(|field| matches!(field.data_type(), DataType::Union(..)))
     {
         return Err(Refused {
             column: None,
@@ -4236,8 +4229,9 @@ const MALFORMED_BATCH: &str = "a malformed record batch, which the Arrow IPC rea
 /// The decoder reads from a channel this holds the sending end of: [`Decoder::decode`] puts one message
 /// in and polls the decoder once, synchronously, inside [`crate::decode_guard::guard`]. The poll reaches
 /// the message at once, so it runs Arrow's reader and nothing of the transport, and the guard's flag
-/// never spans an `.await`. A message that only changes the decoder's state (a dictionary batch) gives
-/// `None`, and the next message is read, as the decoder did when it read the transport itself.
+/// never spans an `.await`. A message that only changes the decoder's state (a dictionary batch) is refused: the SDK
+/// sends none, and what the decoder keeps of one, a delta most of all, is outside the quota (AUDIT.md B-6, Dec 6,
+/// 2026).
 struct Decoder {
     feed: futures::channel::mpsc::UnboundedSender<Result<FlightData, FlightError>>,
     decoder: FlightDataDecoder,
@@ -4252,10 +4246,10 @@ impl Decoder {
         }
     }
 
-    /// `data` decoded, `None` for a message that only changed the decoder's state, or the status the
-    /// stream ends with: the decoder's own error as before (`stream_error`), `MALFORMED_BATCH` for a
-    /// panic raised in Arrow, and `INTERNAL` for any other panic, which the panic hook prints.
-    fn decode(&mut self, data: FlightData) -> Result<Option<DecodedFlightData>, Status> {
+    /// `data` decoded, or the status the stream ends with: `INVALID_ARGUMENT` for a dictionary batch, the
+    /// decoder's own error as before (`stream_error`), `MALFORMED_BATCH` for a panic raised in Arrow, and
+    /// `INTERNAL` for any other panic, which the panic hook prints.
+    fn decode(&mut self, data: FlightData) -> Result<DecodedFlightData, Status> {
         if self.feed.unbounded_send(Ok(data)).is_err() {
             return Err(Status::internal("the stream's decoder has ended"));
         }
@@ -4265,10 +4259,12 @@ impl Decoder {
         // a panic the caller ends the stream with the error and drops the decoder unpolled.
         let polled = crate::decode_guard::guard(std::panic::AssertUnwindSafe(|| decoder.next().now_or_never()));
         match polled {
-            Ok(Some(Some(decoded))) => decoded.map(Some).map_err(stream_error),
+            Ok(Some(Some(decoded))) => decoded.map_err(stream_error),
             // Waiting for the next message (a dictionary batch was read), or, which cannot be while this
             // holds the channel, the decoder's end.
-            Ok(Some(None) | None) => Ok(None),
+            Ok(Some(None) | None) => Err(Status::invalid_argument(
+                "a dictionary batch, which this server does not take; send columns without dictionary encoding",
+            )),
             Err(crate::decode_guard::Caught::Arrow(_)) => Err(Status::invalid_argument(MALFORMED_BATCH)),
             Err(crate::decode_guard::Caught::Other(_)) => {
                 Err(Status::internal("the decode of a message of the stream panicked"))
@@ -4295,6 +4291,13 @@ fn batch_metadata(key: &Key, app_metadata: &[u8]) -> Result<BatchMetadata, Statu
     if metadata.run_id != key.0 || metadata.rank != key.1 {
         return Err(Status::invalid_argument(
             "app_metadata names another run or rank than the descriptor",
+        ));
+    }
+    // A negative claim is refused as a negative `attempt` in a row is (`split_by_attempt`), before it is placed
+    // (AUDIT.md B-6, Dec 6, 2026).
+    if metadata.sender_attempt.is_some_and(|attempt| attempt < 0) {
+        return Err(Status::invalid_argument(
+            "sender_attempt holds a negative value; the batch is refused",
         ));
     }
     // A world size over the limit would name ranks the watchdog cannot walk (lane AR-4): the batch is
@@ -4384,9 +4387,7 @@ pub fn decode_put(messages: Vec<FlightData>) -> Result<Vec<DecodedBatch>, Status
     let mut key: Option<Key> = None;
     let mut out = Vec::new();
     for data in messages {
-        let Some(message) = decoder.decode(data)? else {
-            continue;
-        };
+        let message = decoder.decode(data)?;
         if key.is_none() {
             if let Some(descriptor) = &message.inner.flight_descriptor {
                 key = Some(parse_descriptor(descriptor)?);
