@@ -1999,9 +1999,7 @@ def server_command(binary: str, args: list[str], parent: int) -> list[str]:
     """The child's command line: `binary` with the server flags given, less `--thresholds`, which the judge
     applies itself and the server no longer takes; `--exit-with-parent=<parent>` unless given; `--listen 127.0.0.1:50051`
     unless `--listen` or `--records` is given; and an HTTP
-    listener on `DEFAULT_HTTP` unless `--http-listen` or `--ui` is given. `--no-detect` is not added (the server
-    has no detectors of its own since protocol 6) and one given is passed on: the server takes it and it changes
-    nothing there."""
+    listener on `DEFAULT_HTTP` unless `--http-listen` or `--ui` is given."""
     command = [binary, *_without_flag(args, "--thresholds")]
     if not any(arg == "--exit-with-parent" or arg.startswith("--exit-with-parent=") for arg in args):
         # The server stops when this process ends, however it ends (a SIGKILL among them): never left running. With
@@ -2114,8 +2112,7 @@ def serve_main(argv: list[str]) -> int:
     """`python -m tensorquill serve [--judge-interval S] <server flags>` (one-engine contract J1): the server as a
     child and the judge in this process. Returns the exit status.
 
-    Decisions, with why: a `--no-detect` given is passed on (old command lines keep working; it changes nothing
-    in a server of protocol 6); a `TENSORQUILL_JUDGE_TOKEN` in the environment is not used, and said so: the child
+    Decisions, with why: a `TENSORQUILL_JUDGE_TOKEN` in the environment is not used, and said so: the child
     gets a fresh token, so no other process holds the intake's token unless it reads this process's child's
     environment; for a Flight listener on loopback with no token given (`sender_token_wanted`), the server also gets a
     fresh senders' token, another secret, handed to this user's senders on this host in a file of mode 0600 (`flight.serve_token_path`) that this

@@ -127,17 +127,15 @@ def test_a_binary_of_another_protocol_or_of_none_is_refused_before_anything_star
     assert not (tmp_path / "bin" / "tensorquill-server.ran").exists() and not (tmp_path / "store").exists()
 
 
-def test_the_servers_command_line_keeps_thresholds_for_the_judge_and_adds_no_no_detect():
-    """`--thresholds` is the judge's, in either form, and is not passed to the server; `--no-detect` is not added
-    (a server of protocol 6 has no detectors), and one given is passed on once."""
+def test_the_servers_command_line_keeps_thresholds_for_the_judge():
+    """`--thresholds` is the judge's, in either form, and is not passed to the server."""
     for given in (["--thresholds", '{"starve_window": 7}'], ['--thresholds={"starve_window": 7}']):
         command = jd.server_command("/bin/tq", ["--store", "/s", *given, "--listen", "127.0.0.1:0"], 42)
         assert command == ["/bin/tq", "--store", "/s", "--listen", "127.0.0.1:0", "--exit-with-parent=42",
                            "--http-listen", jd.DEFAULT_HTTP]
-    command = jd.server_command("/bin/tq", ["--store", "/s", "--no-detect", "--http-listen", "127.0.0.1:0"], 42)
-    assert command == ["/bin/tq", "--store", "/s", "--no-detect", "--http-listen", "127.0.0.1:0",
+    command = jd.server_command("/bin/tq", ["--store", "/s", "--http-listen", "127.0.0.1:0"], 42)
+    assert command == ["/bin/tq", "--store", "/s", "--http-listen", "127.0.0.1:0",
                        "--exit-with-parent=42", "--listen", "127.0.0.1:50051"]
-    assert command.count("--no-detect") == 1
 
 
 def test_a_store_alone_is_served_with_the_default_flight_listener():
