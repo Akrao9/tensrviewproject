@@ -290,6 +290,30 @@ def test_l3_an_ack_naming_another_store_on_the_same_stream_is_not_taken(tmp_path
         **file_identity(path, len(data)), "store_id": "store-A"}
 
 
+def test_l3_the_replay_for_another_store_is_said_to_a_stderr_that_raises_without_raising(tmp_path, monkeypatch):
+    """Left from the fix wave of Dec 6, 2026: the line that says a file goes again from its start for want of the same
+    store was printed outside the guard its sibling lines have, so a standard error that raises ended the stream on
+    the sender's thread there."""
+    import sys
+
+    class Closed:
+        def write(self, *_):
+            raise ValueError("I/O operation on closed file")
+
+        def flush(self):
+            raise ValueError("closed")
+
+    path = tmp_path / "run-a.rank0.jsonl"
+    write_steps(path, range(3))
+    with monkeypatch.context() as patched:
+        patched.setattr(FlightSender, "_run", lambda self: None)
+        sender = FlightSender(path, "grpc://127.0.0.1:9", "run-a", 0)
+    sender._binding, sender._store_id = {"offset": 1, "store_id": "store-A"}, "store-B"
+    monkeypatch.setattr(sys, "stderr", Closed())
+    sender._replay(STORE_REPLACED)  # before the fix: ValueError
+    assert sender.replayed == STORE_REPLACED and sender._said_store
+
+
 def test_l3_a_store_id_that_is_not_a_string_is_no_store_id(tmp_path, servers):
     path = tmp_path / "run-a.rank0.jsonl"
     write_steps(path, range(3))

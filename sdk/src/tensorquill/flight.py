@@ -2837,11 +2837,12 @@ class FlightSender:
             self._said_store = True
             saved, named = _store_of(self._binding), self._store_id
             which = f" (store {named}; the offset was saved for store {saved})" if saved else f" (store {named})"
-            print(
-                f"tensorquill: {reason}{which}, so {self.path} is sent to {self.endpoint} again from its start, "
-                f"once. The server keeps each step once; training is not affected.",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(Exception):  # a closed stderr is not the stream's failure
+                print(
+                    f"tensorquill: {reason}{which}, so {self.path} is sent to {self.endpoint} again from its start, "
+                    f"once. The server keeps each step once; training is not affected.",
+                    file=sys.stderr,
+                )
 
     def _say_cleared(self, reason: str) -> None:
         """Once per sender: the file goes again from its first byte (`reason`) while its offset file counted batches
