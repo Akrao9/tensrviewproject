@@ -1627,56 +1627,15 @@ mod proofs {
     use std::sync::Arc;
 
     use arrow::array::{Array, FixedSizeBinaryArray, Int32Array, Int64Array, RecordBatch};
-    use bytes::Bytes;
-    use futures::future::BoxFuture;
-    use futures::{FutureExt, TryStreamExt};
+    use futures::TryStreamExt;
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt};
-    use parquet::arrow::async_reader::AsyncFileReader;
     use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
-    use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 
     use super::{
-        is_part, is_scalars, leaf_index, Error, FooterSuffixFetch, ObjectFamily, PartProofs, ProofPlace, ProofRow,
-        FOOTER_PREFETCH_BYTES, PLACE_COLUMNS, RECORD_SHA256, SEQ,
+        is_part, is_scalars, leaf_index, Error, ObjectFamily, ObjectFile, PartProofs, ProofPlace, ProofRow,
+        PLACE_COLUMNS, RECORD_SHA256, SEQ,
     };
-
-    /// An object read by ranges, for Parquet's stream reader.
-    struct ObjectFile {
-        store: Arc<dyn ObjectStore>,
-        path: Path,
-        size: u64,
-    }
-
-    impl AsyncFileReader for ObjectFile {
-        fn get_bytes(&mut self, range: std::ops::Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
-            async move {
-                self.store
-                    .get_range(&self.path, range)
-                    .await
-                    .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))
-            }
-            .boxed()
-        }
-
-        fn get_metadata<'a>(
-            &'a mut self,
-            _options: Option<&'a parquet::arrow::arrow_reader::ArrowReaderOptions>,
-        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
-            async move {
-                let metadata = ParquetMetaDataReader::new()
-                    .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
-                    .load_via_suffix_and_finish(FooterSuffixFetch {
-                        store: self.store.as_ref(),
-                        path: &self.path,
-                        size: self.size,
-                    })
-                    .await?;
-                Ok(Arc::new(metadata))
-            }
-            .boxed()
-        }
-    }
 
     /// The attempt of the folder an object is in (`attempt=<a>/<name>`), 0 when its folder is no attempt's.
     fn folder_attempt(location: &Path) -> i64 {
@@ -1864,6 +1823,44 @@ pub(crate) fn leaf_index(schema: &parquet::schema::types::SchemaDescriptor, name
 
 fn to_parquet_err(err: object_store::Error) -> ParquetError {
     ParquetError::External(Box::new(err))
+}
+
+/// An object of the store read by ranges, for Parquet's stream reader (a row group's columns at a time), its footer
+/// read as [`FooterSuffixFetch`] reads it. The read API's scans and series read parts through it too.
+pub(crate) struct ObjectFile {
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) path: Path,
+    pub(crate) size: u64,
+}
+
+impl parquet::arrow::async_reader::AsyncFileReader for ObjectFile {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        async move {
+            self.store
+                .get_range(&self.path, range)
+                .await
+                .map_err(|error| ParquetError::External(Box::new(error)))
+        }
+        .boxed()
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        _options: Option<&'a parquet::arrow::arrow_reader::ArrowReaderOptions>,
+    ) -> BoxFuture<'a, parquet::errors::Result<Arc<parquet::file::metadata::ParquetMetaData>>> {
+        async move {
+            let metadata = ParquetMetaDataReader::new()
+                .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
+                .load_via_suffix_and_finish(FooterSuffixFetch {
+                    store: self.store.as_ref(),
+                    path: &self.path,
+                    size: self.size,
+                })
+                .await?;
+            Ok(Arc::new(metadata))
+        }
+        .boxed()
+    }
 }
 
 /// A Parquet footer read from the end of an object (`max_step`, `max_seq`, and the read API's column

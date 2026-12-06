@@ -46,7 +46,8 @@ use crate::catalog::read::{
 };
 use crate::catalog::{CatalogReader, CatalogState};
 use crate::storage::{
-    attempt_of, name_seqs, name_steps, AttemptOrder, FooterSuffixFetch, ATTEMPTS_FILE, SCALARS_PREFIX, STORE_FILE,
+    attempt_of, name_seqs, name_steps, AttemptOrder, FooterSuffixFetch, ObjectFile, ATTEMPTS_FILE,
+    FOOTER_PREFETCH_BYTES, SCALARS_PREFIX, STORE_FILE,
 };
 use crate::watchdog::MAX_RANKS;
 
@@ -67,10 +68,6 @@ pub const LISTED_RANKS: usize = crate::catalog::read::RUN_RANKS_LISTED;
 /// How many store requests one read makes at once when it reads many small objects (each run's
 /// `watchdog.json` for a page of runs, each rank's `incidents.json`).
 const FAN_OUT: usize = 64;
-
-/// The first read from the end of a part when only its columns are wanted, as `storage.rs` reads a
-/// footer.
-const FOOTER_PREFETCH_BYTES: usize = 64 * 1024;
 
 /// Parts a series or a scan reads at once.
 pub const PARTS_AT_ONCE: usize = 8;
@@ -3186,7 +3183,7 @@ fn decode(bytes: Bytes, wanted: &[String], mut each: impl FnMut(&RecordBatch) ->
 /// A part as a page's scan reads it: its bytes whole, or by ranges, a row group's columns asked at a time.
 enum Source {
     Whole(Bytes),
-    Ranges(StoreFile, tokio::runtime::Handle),
+    Ranges(ObjectFile, tokio::runtime::Handle),
 }
 
 impl Source {
@@ -4159,7 +4156,7 @@ impl StoreReader {
                 Source::Whole(self.object_bytes(part).await?)
             } else {
                 Source::Ranges(
-                    StoreFile {
+                    ObjectFile {
                         store: Arc::clone(&self.store),
                         path: part.location.clone(),
                         size: part.size,
@@ -4630,7 +4627,7 @@ struct ScalarPoint {
 /// back) read whole and sorted.
 enum ObjectPoints {
     Streamed {
-        stream: parquet::arrow::async_reader::ParquetRecordBatchStream<StoreFile>,
+        stream: parquet::arrow::async_reader::ParquetRecordBatchStream<ObjectFile>,
         batch: std::collections::VecDeque<ScalarPoint>,
         attempt: i64,
     },
@@ -4778,7 +4775,7 @@ impl<'a> ScalarMerge<'a> {
                 });
                 continue;
             }
-            let file = StoreFile {
+            let file = ObjectFile {
                 store: Arc::clone(&reader.store),
                 path: object.location.clone(),
                 size: object.size,
@@ -4926,43 +4923,6 @@ impl ScalarFeed for ScalarMerge<'_> {
 
     fn stopped(&mut self) -> Option<Disorder> {
         self.stopped.take()
-    }
-}
-
-/// An object of the store read by ranges, for Parquet's stream reader (a row group's columns at a time).
-struct StoreFile {
-    store: Arc<dyn ObjectStore>,
-    path: Path,
-    size: u64,
-}
-
-impl parquet::arrow::async_reader::AsyncFileReader for StoreFile {
-    fn get_bytes(&mut self, range: std::ops::Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
-        async move {
-            self.store
-                .get_range(&self.path, range)
-                .await
-                .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))
-        }
-        .boxed()
-    }
-
-    fn get_metadata<'a>(
-        &'a mut self,
-        _options: Option<&'a parquet::arrow::arrow_reader::ArrowReaderOptions>,
-    ) -> BoxFuture<'a, parquet::errors::Result<Arc<parquet::file::metadata::ParquetMetaData>>> {
-        async move {
-            let metadata = ParquetMetaDataReader::new()
-                .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
-                .load_via_suffix_and_finish(FooterSuffixFetch {
-                    store: self.store.as_ref(),
-                    path: &self.path,
-                    size: self.size,
-                })
-                .await?;
-            Ok(Arc::new(metadata))
-        }
-        .boxed()
     }
 }
 
