@@ -598,7 +598,10 @@ def bounded(found: dict[str, Any], limit: int = SECTION_BYTES) -> dict[str, Any]
         if len(json.dumps(out, default=repr)) <= limit:
             break
     if len(json.dumps(out, default=repr)) > limit and out.get("incidents"):
+        total = out.get("incidents_total", len(out["incidents"]))
         out["incidents"] = [{k: v for k, v in out["incidents"][0].items() if k != "numbers"}]
+        if total > 1:
+            out["incidents_total"] = total
         cut.append("incidents")
     out["cut"] = {"limit_bytes": limit, "lists": cut}
     return out
@@ -768,12 +771,16 @@ def line(found: Any, check: Any) -> str | None:
 def not_raised_words(found: Mapping[str, Any]) -> str:
     """The differences the judge withheld because a row their comparison reads could not be read (`not_raised`), in
     words and bounded: their count, first and last step, and the first `NOT_RAISED` of them with the rows that
-    withheld each. Empty when there is none."""
+    withheld each, or, where `bounded` cut that list, the count and steps alone. Empty when there is none."""
     held = [e for e in found.get("not_raised") or () if isinstance(e, Mapping)]
-    if not held:
-        return ""
     span = found.get("not_raised_steps") if isinstance(found.get("not_raised_steps"), Mapping) else {}
     count = _number(span.get("count")) or len(held)
+    cut = found.get("cut") if isinstance(found.get("cut"), Mapping) else {}
+    if not held:
+        return "" if not count or "not_raised" not in (cut.get("lists") or ()) else (
+            f"{count} difference{'s' if count != 1 else ''} in the activations {'were' if count != 1 else 'was'} seen"
+            f" and not raised, from step {span.get('first')} to {span.get('last')}; the list of them was cut to keep"
+            " the result within its size")
     said = []
     for entry in held:
         group = ", ".join(str(rank) for rank in entry.get("group") or ())

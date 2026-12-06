@@ -527,3 +527,31 @@ def test_a_group_whose_members_are_not_ranks_is_read_as_no_group(group: list) ->
         assert found["steps"]["count"] == 2 and found["compared"]["count"] == 1
         assert found["not_compared"]["by_why"] == {"one_rank": 1}
         assert found["not_compared"]["latest"][0]["group"] == [] and found["not_compared"]["latest"][0]["observed"] == [1]
+
+
+def test_a_result_cut_to_its_first_incident_keeps_the_count_of_incidents_and_of_differences_withheld() -> None:
+    """Audit B-17 (Dec 6, 2026): `bounded` cut three incidents to the first with no `incidents_total`, and cut the list of
+    four differences withheld (`not_raised`) to none, after which `not_raised_words` said nothing, as for a run that
+    withheld none. The cut keeps the total, and the words give the count and steps and say the list was cut."""
+    pad = "x" * 400
+    incidents = [{"kind": ac.KIND, "step": step, "last_step": step, "steps": 1, "launch": "L", "group": [0, 1],
+                  "blocks": ["b"], "blocks_total": 1, "numbers": {"pad": pad}} for step in (3, 5, 7)]
+    held = [{"kind": ac.KIND, "step": step, "launch": "L", "group": [0, 1],
+             "not_read": [{"rank": 1, "column": "extra_json", "step": step}], "pad": pad} for step in (10, 11, 12, 13)]
+    found = {"v": 2, "steps": {"count": 7, "first": 3, "last": 13}, "compared": {"count": 7, "can_raise": 7},
+             "incidents": incidents, "not_raised": held, "not_raised_steps": {"count": 4, "first": 10, "last": 13}}
+    assert "4 differences in the activations were seen and not raised" in ac.not_raised_words(found)
+    cut = ac.bounded(found, limit=600)
+    assert cut["cut"]["lists"] == ["not_raised", "incidents"]
+    assert [i["step"] for i in cut["incidents"]] == [3] and cut["incidents_total"] == 3
+    assert ac.not_raised_words(cut) == ("4 differences in the activations were seen and not raised, from step 10 to 13;"
+                                        " the list of them was cut to keep the result within its size")
+    view = {"kind_checks": {ac.KIND: {"value": "checked", "enough_history": True, "needs": ac.NEEDS}}}
+    unread = {"1": {"extra_json": {"records": 4, "first_step": 10, "last_step": 13, "kinds": ["replica_drift"]}}}
+    ev._fold_activation(view, cut, [], [], replica={"columns_not_read": unread})
+    assert view["activation_not_raised"] == ac.not_raised_words(cut) and view["kind_checks"][ac.KIND]["not_raised"] == []
+    one = {**found, "incidents": incidents[:1], "not_raised": held[:1], "not_raised_steps": {"count": 1, "first": 10, "last": 10}}
+    cut = ac.bounded(one, limit=300)
+    assert "incidents_total" not in cut  # one incident listed of one, as `_Fold.result` writes it
+    assert ac.not_raised_words(cut) == ("1 difference in the activations was seen and not raised, from step 10 to 10;"
+                                        " the list of them was cut to keep the result within its size")
