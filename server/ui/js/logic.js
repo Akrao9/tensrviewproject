@@ -121,9 +121,7 @@ export function retryDelay(failures, poll) {
 
 export function formatStep(step) {
   if (typeof step !== "number" || !Number.isFinite(step)) return "unknown";
-  const whole = Math.round(step);
-  const sign = whole < 0 ? "-" : "";
-  return sign + String(Math.abs(whole)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(Math.round(step) || 0);
 }
 
 export function stepText(first, last) {

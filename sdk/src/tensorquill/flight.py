@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -1700,12 +1701,10 @@ def _is_loopback(host: str) -> bool:
 
 def _ipv4(text: str) -> tuple[int, ...] | None:
     """The four numbers of a dotted IPv4 address written in decimal (0 to 255, no leading zero), else None."""
-    parts = text.split(".")
-    if len(parts) != 4 or not all(p.isdigit() and p.isascii() and (p == "0" or not p.startswith("0")) and len(p) <= 3
-                                  for p in parts):
+    try:
+        return tuple(ipaddress.IPv4Address(text).packed)
+    except ValueError:
         return None
-    numbers = tuple(int(p) for p in parts)
-    return numbers if all(n <= 255 for n in numbers) else None
 
 
 # What gRPC's URI parser takes (src/core/util/uri.cc at grpc v1.81.1, the gRPC pyarrow 26.0.1 carries): a scheme of

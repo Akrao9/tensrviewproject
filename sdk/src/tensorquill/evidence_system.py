@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import copy
 import math
+from statistics import median as _median
 from typing import Any, Iterable, Mapping
 
 MEMORY_GROWTH_READINGS = 6
@@ -77,10 +78,6 @@ def _number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _median(values: list[float]) -> float:
-    ordered = sorted(values)
-    mid = len(ordered) // 2
-    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
 
 
 def _part(record: Mapping[str, Any], name: str) -> dict[str, Any] | None:
