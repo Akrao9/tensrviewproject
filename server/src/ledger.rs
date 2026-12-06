@@ -22,7 +22,7 @@
 //! gzip member taken in part) and unplaced ranges whole (ranges joined where they adjoin or overlap) and the totals
 //! (files by family, findings by kind), but only the **files listed and the findings recorded since the previous
 //! checkpoint** (those of the deltas between, and its own; findings so since Dec 5, 2026): every file and finding is
-//! read on demand by walking `prev` ([`Ledger::all_findings`] for findings)
+//! read on demand by walking `prev` (`Ledger::all_findings`, for the crate's tests, for findings)
 //! ([`Ledger::all_files`]). Until the review of Dec 5, 2026 a checkpoint held every file, so one-part appends wrote
 //! bytes that grew with the square of the parts (100.8 MB for a state of 2.4 MB at 20,000 parts); now they grow with
 //! the run. A file's `key` is its name within the attempt's folder; `"adopted": true` marks a file taken from the
@@ -341,7 +341,7 @@ pub struct LedgerState {
     pub unplaced: Vec<[i64; 2]>,
     /// The findings of the newest checkpoint (those added since the checkpoint before it) and of the deltas after it,
     /// in the order they were added: **not every finding** once there is more than one checkpoint (since Dec 5, 2026;
-    /// [`Ledger::all_findings`] reads every one, [`Totals::findings`] counts them). A ledger written before then holds
+    /// `Ledger::all_findings` reads every one in the crate's tests, [`Totals::findings`] counts them). A ledger written before then holds
     /// every finding in each checkpoint, and is read the same way.
     pub findings: Vec<Finding>,
     /// The newest entry's number; 0 when there is none.
