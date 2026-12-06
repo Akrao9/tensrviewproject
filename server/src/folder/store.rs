@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use crate::catalog::place::{filesystem_kind, real_path, FsKind};
 
-use super::sha256;
+use crate::proof::{hex, sha256};
 
 /// The hex digits of the key (`rules.store_key_hex_digits` of the shared cases).
 pub const KEY_HEX_DIGITS: usize = 16;
@@ -38,9 +38,9 @@ pub fn store_key(real: &Path, host: Option<&str>) -> String {
         text.push(b'\n');
         text.extend_from_slice(host.as_bytes());
     }
-    let mut hex = sha256::hex(&text);
-    hex.truncate(KEY_HEX_DIGITS);
-    hex
+    let mut key = hex(&sha256(&text));
+    key.truncate(KEY_HEX_DIGITS);
+    key
 }
 
 #[cfg(unix)]

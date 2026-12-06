@@ -50,6 +50,10 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
 url = "2"
+# SHA-256 of every record line on the folder route, of each ledger entry and of a records file's identity: aws-lc-rs's
+# digest, which object_store (src/client/crypto.rs) and rustls already call. Already in every build through tonic's
+# tls-aws-lc, with these features.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 # The catalog: a SQLite index of the store, rebuilt from it, on the server's local disk.
 # `bundled` compiles SQLite into the binary, so no system library is needed.
 rusqlite = { version = "0.43.0", features = ["bundled"] }

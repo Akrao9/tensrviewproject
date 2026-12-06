@@ -413,16 +413,16 @@ pub fn inside(ranges: &[[i64; 2]], start: i64, end: i64) -> bool {
     at > 0 && ranges[at - 1][1] >= end
 }
 
-/// `hash` as 64 lowercase hex digits.
+/// `hash` as 64 lowercase hex digits, as `hashlib.sha256(data).hexdigest()` writes it.
 pub fn hex(hash: &[u8; 32]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// SHA-256 of `bytes`, by the crate's own (`folder::sha256`).
+/// SHA-256 of `bytes`, by aws-lc-rs's digest (as `object_store`'s `client/crypto.rs` calls it).
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let mut digest = crate::folder::sha256::Sha256::new();
-    digest.update(bytes);
-    digest.finish()
+    let mut out = [0u8; 32];
+    out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref());
+    out
 }
 
 /// What a comparison of two rows found ([`compare_rows`]).
@@ -710,11 +710,24 @@ mod tests {
         assert!(!inside(&[], 0, 1));
     }
 
+    /// The standard's examples (FIPS 180-4's companion, NIST's "SHA-256" example document) and the empty message.
     #[test]
     fn the_hash_is_fips_180_4_s() {
         assert_eq!(
+            hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
             hex(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            hex(&sha256(&vec![b'a'; 1_000_000])),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
     }
 }

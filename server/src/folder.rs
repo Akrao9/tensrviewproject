@@ -52,7 +52,6 @@ pub mod follow;
 pub mod gz;
 pub mod names;
 pub mod offset;
-pub mod sha256;
 pub mod sink;
 pub mod store;
 pub mod to_ingest_fr4;

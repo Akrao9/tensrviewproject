@@ -24,7 +24,9 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde::{Deserialize, Serialize};
 
-use super::sha256::{self, Sha256};
+use aws_lc_rs::digest::{Context, SHA256};
+
+use crate::proof::{hex, sha256};
 
 /// The offset object's version.
 pub const OFFSET_VERSION: u64 = 1;
@@ -68,12 +70,33 @@ impl Saved {
 /// The identity of the bytes fed so far, kept as they are read: the SHA-256 state of the first [`HEAD_BYTES`]
 /// (the hash itself, not the bytes: at most 64 KiB are fed to it, and it is about 100 bytes) and the last
 /// [`TAIL_BYTES`] bytes, which the next offset's tail is made from. 4 KiB and a hash state a rank.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct Fingerprint {
-    head: Sha256,
+    head: Context,
     head_fed: u64,
     tail: Vec<u8>,
     length: u64,
+}
+
+impl Default for Fingerprint {
+    fn default() -> Self {
+        Self {
+            head: Context::new(&SHA256),
+            head_fed: 0,
+            tail: Vec::new(),
+            length: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fingerprint")
+            .field("head_fed", &self.head_fed)
+            .field("tail", &self.tail.len())
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Fingerprint {
@@ -96,8 +119,14 @@ impl Fingerprint {
 
     pub fn identity(&self) -> Identity {
         Identity {
-            head: sha256::to_hex(&self.head.clone().finish()),
-            tail: sha256::hex(&self.tail),
+            head: hex(self
+                .head
+                .clone()
+                .finish()
+                .as_ref()
+                .try_into()
+                .expect("a SHA-256 is 32 bytes")),
+            tail: hex(&sha256(&self.tail)),
         }
     }
 }
@@ -117,7 +146,7 @@ pub fn fingerprint_of(file: &mut std::fs::File, offset: u64) -> std::io::Result<
     if read_full(file, &mut tail)? < tail.len() {
         return Ok(None);
     }
-    let mut hash = Sha256::new();
+    let mut hash = Context::new(&SHA256);
     hash.update(&head);
     Ok(Some(Fingerprint {
         head: hash,
