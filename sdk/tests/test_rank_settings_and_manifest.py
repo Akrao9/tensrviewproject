@@ -391,6 +391,28 @@ def test_compare_says_when_the_other_ranks_settings_were_not_recorded(here, monk
                result["summary"].splitlines())
 
 
+def test_a_run_id_with_a_path_in_it_never_names_a_settings_file_outside_the_folder(here, monkeypatch):
+    """The fix wave's last item (audit of Dec 6, 2026, beside B-1): compare built a rank's settings path from the
+    run ID it read, so a run ID of `../elsewhere/x` or an absolute path read `elsewhere/x.rank1.settings.json`, a
+    file outside the folder. Such a run ID now reads no settings file, as `manifest.find_manifest` reads no manifest."""
+    import json
+
+    from tensorquill import compare as _compare
+
+    _two_ranks(monkeypatch, "pair")
+    out = here / "tensorquill-out"
+    manifest = mf.find_manifest(out / "pair.run.json", "pair")
+    document = json.loads((out / "pair.rank1.settings.json").read_text(encoding="utf-8"))
+    elsewhere = here / "elsewhere"
+    elsewhere.mkdir()
+    for run_id in ("../elsewhere/x", str(elsewhere / "x")):
+        (elsewhere / "x.rank1.settings.json").write_text(json.dumps({**document, "run_id": run_id}), encoding="utf-8")
+        opened = {"run_id": run_id, "manifest": manifest, "read_from": {"kind": "local records"},
+                  "records": {"ranks": {0: str(out / "pair.rank0.jsonl"), 1: str(out / "pair.rank1.jsonl")}}}
+        assert _compare._compare_rank_settings([opened], ["A"]) == {"A": {"compared_with_rank_0": [],
+                                                                          "not_recorded": [1]}}, run_id
+
+
 def test_compare_of_runs_of_one_rank_adds_nothing_for_the_other_ranks(here):
     _run("solo1")
     _run("solo2")

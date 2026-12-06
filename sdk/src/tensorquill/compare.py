@@ -82,6 +82,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Mapping
@@ -898,8 +899,11 @@ def _compare_rank_settings(opened: list[Mapping[str, Any]], labels: list[str]) -
         compared: list[int] = []
         differ: list[dict[str, Any]] = []
         missing: list[int] = []
+        # A run ID with a path in it, read from a record, would name a file outside the folder (as `find_manifest`).
+        own = os.path.basename(str(run["run_id"])) == str(run["run_id"])
         for number, path in sorted(others.items()):
-            document = _manifest.read_rank_settings(_manifest.rank_settings_path(path, str(run["run_id"]), number))
+            document = (_manifest.read_rank_settings(_manifest.rank_settings_path(path, str(run["run_id"]), number))
+                        if own else None)
             if document is None or document.get("run_id") != run["run_id"] or document.get("rank") != number:
                 missing.append(number)
                 continue
