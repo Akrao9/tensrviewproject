@@ -3156,19 +3156,7 @@ class FlightSender:
             with self._pending_lock:
                 identity = self._pending.get(offset)
             if identity is None:
-                # An offset this stream did not send: the server keeps the highest offset of a
-                # stream that ended before it stored it, and acks it on the next stream. When this
-                # stream started again at byte 0 because the file was replaced, that offset is the
-                # old file's, so it is not taken. Otherwise it is this file's, if the file reaches it.
-                if self.replayed is not None:
-                    return False
-                try:
-                    identity = file_identity(self.path, offset)
-                except (OSError, ValueError):
-                    return False  # later acks name the batches this stream sends
-            if "left_out" not in identity and self._left_out_acked:
-                # An offset this stream did not send: the count confirmed so far, never more than is known.
-                identity = {**identity, "left_out": self._left_out_acked}
+                return False  # an offset this stream did not send: a server acknowledges only its own stream's (L4)
             with self._pending_lock:
                 done = [end for end in self._pending if end <= offset]
                 rows = sum(self._batch_rows.pop(end, 0) for end in done)

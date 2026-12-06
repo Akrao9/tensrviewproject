@@ -286,11 +286,6 @@ def test_c08_ack_beyond_the_end_of_the_file_is_not_taken(tmp_path, monkeypatch):
     assert sender._resume() == 0 and sender.replayed is None
     sender._ack(path.stat().st_size + 100)  # an offset no stream of this file sent
     assert sender.acked_offset == 0 and not offset_path(path).exists()
-    middle = len(lines(path)[0]) + 1
-    sender._ack(middle)  # one this stream did not send but the file has: bound to its bytes
-    assert read_binding(offset_path(path)) == {
-        "version": 2, "offset": middle, "endpoint": "grpc://127.0.0.1:9", "run_id": "run-a", "rank": 0,
-        **flight.file_identity(path, middle)}
 
 
 # --- C09: the retry loop after a long outage ---------------------------------------------
