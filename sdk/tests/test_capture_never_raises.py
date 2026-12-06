@@ -457,6 +457,30 @@ def test_a_rejected_init_does_not_remove_a_finished_runs_end_marker(tmp_path):
     assert marker.exists()
 
 
+def test_a_beat_file_that_cannot_start_leaves_the_end_marker_and_the_streams_heartbeat_as_they_were(tmp_path, monkeypatch):
+    """AUDIT B-21: `init` cleared an earlier run's end marker before it built the beat file, and rebound the name
+    `beat` that its undo for the stream's heartbeat closes over; so a beat file that could not start (no thread to be
+    had) made `init` raise with the finished run's end marker gone and the heartbeat still counting the dead
+    session's steps."""
+    from tensorquill import beatfile
+
+    path = tmp_path / "run.rank0.jsonl"
+    tensorquill.init(nn.Linear(4, 4), sink=tensorquill.JsonlSink(path), run_id="run").close()
+    marker = tmp_path / "run.rank0.end.json"
+    assert marker.exists()
+
+    def cannot_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(beatfile.BeatFile, "start", cannot_start)
+    sink = tensorquill.JsonlSink(path)
+    sink.heartbeat = type("Heartbeat", (), {})()  # a stream's heartbeat, as a Flight sink has
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        tensorquill.init(nn.Linear(4, 4), sink=sink, run_id="run")
+    assert marker.exists()
+    assert not hasattr(sink.heartbeat, "counter")
+
+
 # --- C19: the scaler's update ---------------------------------------------------------------------
 
 

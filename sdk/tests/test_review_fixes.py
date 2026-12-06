@@ -170,6 +170,36 @@ def test_a_step_that_raised_does_not_stop_later_steps_from_counting():
     assert [r["step"] for r in sink.records] == [0, 1]
 
 
+def test_a_step_that_raised_leaves_no_gradient_norm_on_the_next_record():
+    """AUDIT B-21: the pre-step hook read the gradients of a step that then raised, and the next step, starting afresh,
+    took them as read: its record had the raised step's gradient norm (4471.89 for its own 4.47 with a loss scaled by
+    1000). Not covered: a clipping norm recorded before the raised step still adds to the next one's."""
+    torch.manual_seed(0)
+    model = nn.Linear(4, 1)
+
+    class Flaky(torch.optim.SGD):
+        calls = 0
+
+        def step(self, closure=None):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise RuntimeError("transient")
+            return super().step(closure)
+
+    opt = Flaky(model.parameters(), lr=0.0)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, every=1)
+    (model(torch.ones(1, 4)).sum() * 1000).backward()
+    with pytest.raises(RuntimeError, match="transient"):
+        opt.step()
+    opt.zero_grad()
+    model(torch.ones(1, 4)).sum().backward()
+    own = torch.linalg.vector_norm(torch.cat([p.grad.flatten() for p in model.parameters()])).item()
+    opt.step()
+    session.close()
+    assert sink.records[0]["grad_norm"] == pytest.approx(own, rel=1e-6)
+
+
 @pytest.mark.parametrize("kwargs", [{"layers": ()}, {}])
 def test_probe_on_a_model_without_capture_buffers(kwargs):
     model = nn.Linear(4, 2)

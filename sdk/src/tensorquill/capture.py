@@ -2912,7 +2912,6 @@ class Session:
         if path is not None:
             # This session's turn first, so a late write of an earlier session here lands nowhere (`sink.take_turn`).
             take_turn(path, self.attempt)
-            clear_end_marker(path)  # the file is being written again (see `sink.write_end_marker`)
         interval = _beat_interval(self._beat_seconds)
         if path is not None and interval is not None:
             this = weakref.ref(self)  # the beat file's thread keeps no session alive (as `LaunchRead`)
@@ -2921,11 +2920,14 @@ class Session:
                 session = this()
                 return None if session is None else session._steps_committed + session._ticks
 
-            beat = BeatFile(path, run_id=self.run.run_id, rank=self.run.rank, attempt=self.attempt,
-                            counter=work, interval=interval, phase=self._phase)
-            undo.append(beat.close)
-            beat.start()
-            self._beat_file = beat
+            # Not `beat`: the undo above for the stream's heartbeat closes over that name (AUDIT B-21).
+            beat_file = BeatFile(path, run_id=self.run.run_id, rank=self.run.rank, attempt=self.attempt,
+                                 counter=work, interval=interval, phase=self._phase)
+            undo.append(beat_file.close)
+            beat_file.start()
+            self._beat_file = beat_file
+        if path is not None:  # once nothing is left that can fail, so a failed init leaves it (AUDIT B-21)
+            clear_end_marker(path)  # the file is being written again (see `sink.write_end_marker`)
 
     # ---- training-loop side -------------------------------------------------------
 
@@ -3123,6 +3125,9 @@ class Session:
             if self._step_depth and _on_stack(self._outer_frame, wrapper.f_back):
                 self._step_depth += 1
                 return
+            if self._step_depth:  # the outer call raised: the gradients it read belong to no step (AUDIT B-21)
+                self._grads_recorded = self._grads_partial = self._read_all = False
+                self._read_now.clear()
             self._step_depth, self._outer_frame = 1, wrapper
             # One TensorQuill step per training iteration. With several optimizers on one
             # model, the first one that ever stepped leads: its steps end TensorQuill steps,
