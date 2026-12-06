@@ -974,3 +974,20 @@ def test_with_a_value_whose_transfer_fails_the_trainings_own_exception_comes_out
                 raise KeyError("the training's own failure")
     assert not session._worker.is_alive()
     assert path.with_name("r.rank0.end.json").exists()
+
+
+def test_records_logged_at_their_own_steps_with_no_step_ending_are_handed_to_the_writer_past_a_bound(tmp_path):
+    """AUDIT B-9: in a stretch where no step ends (an evaluation alone), every `log(..., step=N)` record stayed in memory,
+    each with its tensor copy, until a step's block, `flush()` or `close()` took them (200,000 kept for 200,000
+    calls). Past `SCALAR_RECORDS_HELD` pending, a call on the thread that made the session hands them to the writer;
+    each is still written once, in `seq` order."""
+    path = tmp_path / "bound.jsonl"
+    model = _model()
+    session, opt = _open(model, path, every=4)
+    bound = getattr(capture, "SCALAR_RECORDS_HELD", 1000)
+    for i in range(2 * bound + 1):
+        session.log({"eval/loss": torch.tensor(float(i))}, step=i)
+    assert len(session._scalar_records) < bound
+    session.close()
+    records = _scalar_records(path)
+    assert [(r["step"], r["seq"]) for r in records] == [(i, i) for i in range(2 * bound + 1)]

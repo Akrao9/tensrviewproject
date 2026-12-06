@@ -127,6 +127,9 @@ PROBE_EVERY = 1000
 # QUEUE_MIN_RINGS rings (`_queue_rings`). Training never waits for the sink.
 QUEUE_STEPS = 400
 QUEUE_MIN_RINGS = 2
+# Records logged at their own steps (`log(..., step=N)`) kept for the next block at most: past it, a call on the thread
+# that made the session hands them to the writer, so a stretch with no step (an evaluation alone) does not keep them all.
+SCALAR_RECORDS_HELD = 1000
 # How long `close()` waits for the writer to take and write what is left, at most, in seconds; then
 # capture is taken as stopped (no end marker) and `close()` returns. After a stop it waits
 # `STOPPED_CLOSE_SECONDS` at most for a writer that may be stuck in the sink.
@@ -4533,8 +4536,10 @@ class Session:
         A bool (`True`, `False`), a float (`1.0` too), a string or anything else that is not an
         integer raises `TypeError`, and a negative integer `ValueError`, before anything is
         recorded. A tensor value is copied on its device and read with the block that writes the
-        record, so the call adds no sync. The record is written with the next block of step
-        records, at an explicit `flush()` (also with no step in memory), or at `close()`; the
+        record, so the call adds no sync, except a call on the thread that made the session that finds
+        `SCALAR_RECORDS_HELD` records pending: it hands them to the writer as `flush()` does (a sync on the
+        blocking path for a CUDA value). The record is written with the next block of step
+        records, at an explicit `flush()` (also with no step in memory), at that hand-over, or at `close()`; the
         writer thread writes it, as it writes step records. Records of one session are numbered
         `seq` 0, 1, 2... in the order of these calls, and a reader takes the highest `seq` where
         two meet at a step. A key `"step"` in the dictionary is an ordinary scalar.
@@ -4595,6 +4600,9 @@ class Session:
         finally:
             if locked:
                 self._give()
+        if (len(self._scalar_records) >= SCALAR_RECORDS_HELD and threading.get_ident() == self._data_thread
+                and self._commit_cut is None and self._hand_over_saved is None):
+            self._put_scalar_records()  # no step ends to take them (AUDIT B-9); not inside a step end or a hand-over
 
     @staticmethod
     def _scalar_values(items: Mapping[Any, Any]) -> dict[str, Any]:
