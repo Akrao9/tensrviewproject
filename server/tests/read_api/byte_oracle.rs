@@ -7,6 +7,10 @@
 //! string, and the page tokens (the hex of a JSON text). Added before the writer is replaced: the
 //! replacement is right only if no recorded byte changes.
 //!
+//! Not recorded: the catalog's own object in `/v1/status` (it names the time the catalog was built), a folder
+//! reader's `records` with ranks behind or files listed (an empty one is recorded), and `ranks_omitted` (a run of
+//! more than 1,000 ranks).
+//!
 //! `TENSORQUILL_WRITE_ORACLE=1 cargo test --test read_api byte_oracle` writes the file again; read its diff
 //! before keeping it.
 
@@ -26,8 +30,9 @@ use object_store::local::LocalFileSystem;
 use object_store::ObjectStore;
 use serde_json::Value;
 use tensorquill_server::catalog::{self, Catalog, CatalogConfig, CatalogSetting, CatalogStart, CatalogState};
+use tensorquill_server::folder::Progress;
 use tensorquill_server::http::{self, Api, HttpConfig};
-use tensorquill_server::read::CatalogIndex;
+use tensorquill_server::read::{CatalogIndex, Held, HeldRows};
 use tensorquill_server::storage::{AttemptEntry, AttemptOrder, PlacedBy, Storage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -504,8 +509,25 @@ const PATHS: &[&str] = &[
     "/v1/nothing",
 ];
 
+/// Rows held and not yet written, for rank 0 only: a body's `held` that is not null.
+struct Holding;
+
+impl HeldRows for Holding {
+    fn held(&self, _run_id: &str, rank: i32) -> Option<Held> {
+        (rank == 0).then_some(Held {
+            rows: 3,
+            first_step: 14,
+            last_step: 16,
+        })
+    }
+}
+
 async fn record(address: SocketAddr, label: &str, out: &mut String) {
     for path in PATHS {
+        // With rows held and a folder reader: the bodies that name them.
+        if label == "held" && !(*path == "/v1/status" || path.contains("/ranks/0/")) {
+            continue;
+        }
         // The catalog's status names the time it was built, which no store can pin.
         if label == "catalog" && *path == "/v1/status" {
             continue;
@@ -551,6 +573,13 @@ async fn every_route_gives_the_recorded_bytes() {
     let mut got = String::new();
     let plain = listen(Api::new(config(), store.clone(), "".into())).await;
     record(plain, "store", &mut got).await;
+    let held = listen(
+        Api::new(config(), store.clone(), "".into())
+            .with_held(Arc::new(Holding))
+            .with_records(Progress::default()),
+    )
+    .await;
+    record(held, "held", &mut got).await;
 
     let settings = CatalogConfig {
         setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
