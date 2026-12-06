@@ -243,3 +243,16 @@ def test_a_run_id_that_names_another_folder_is_not_the_default_output_path(tmp_p
     for run_id in ("../../escaped", "a/b", "..", "/abs"):
         assert ev.default_evidence_path(folder, [{"run_id": run_id}]) == Path("rank=0.evidence.json"), run_id
     assert ev.default_evidence_path(folder, [{"run_id": "run-1"}]) == Path("run-1.evidence.json")
+
+
+
+def test_o_beside_a_records_file_not_written_yet_is_watched(tmp_path, monkeypatch):
+    """The check that -o is not the input asks only of an input that is there: --watch on a records file a job has not
+    written yet, with -o naming an evidence file already there, is watched as before."""
+    out = tmp_path / "run.evidence.json"
+    out.write_text("{}", encoding="utf-8")
+    watched = []
+    monkeypatch.setattr(ev, "watch", lambda source, output, **options: watched.append((source, output)))
+    monkeypatch.setattr("sys.argv", ["tensorquill", str(tmp_path / "run.rank0.jsonl"), "--watch", "-o", str(out)])
+    ev.main()
+    assert watched == [(tmp_path / "run.rank0.jsonl", out)]
