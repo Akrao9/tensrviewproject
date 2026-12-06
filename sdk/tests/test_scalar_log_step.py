@@ -976,14 +976,21 @@ def test_with_a_value_whose_transfer_fails_the_trainings_own_exception_comes_out
     assert path.with_name("r.rank0.end.json").exists()
 
 
-def test_records_logged_at_their_own_steps_with_no_step_ending_are_handed_to_the_writer_past_a_bound(tmp_path):
+@pytest.mark.parametrize("pinned", [False, True], ids=["blocking", "pinned"])
+def test_records_logged_at_their_own_steps_with_no_step_ending_are_handed_to_the_writer_past_a_bound(tmp_path,
+                                                                                                   monkeypatch, pinned):
     """AUDIT B-9: in a stretch where no step ends (an evaluation alone), every `log(..., step=N)` record stayed in memory,
     each with its tensor copy, until a step's block, `flush()` or `close()` took them (200,000 kept for 200,000
     calls). Past `SCALAR_RECORDS_HELD` pending, a call on the thread that made the session hands them to the writer;
     each is still written once, in `seq` order."""
+    if pinned:
+        from test_pinned_flush import FakeCopies
+
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("eager"))
     path = tmp_path / "bound.jsonl"
     model = _model()
-    session, opt = _open(model, path, every=4)
+    session, opt = _open(model, path, every=4, pinned_flush=pinned)
+    assert session._pinned_mode is pinned
     bound = getattr(capture, "SCALAR_RECORDS_HELD", 1000)
     for i in range(2 * bound + 1):
         session.log({"eval/loss": torch.tensor(float(i))}, step=i)
@@ -991,3 +998,27 @@ def test_records_logged_at_their_own_steps_with_no_step_ending_are_handed_to_the
     session.close()
     records = _scalar_records(path)
     assert [(r["step"], r["seq"]) for r in records] == [(i, i) for i in range(2 * bound + 1)]
+
+
+def test_records_past_the_bound_wait_for_a_writer_a_whole_queue_behind_and_capture_goes_on(tmp_path):
+    """The hand-over past `SCALAR_RECORDS_HELD` (AUDIT B-9) is not made while the writer's queue is full: a put then
+    would stop capture for the session (a writer behind). Measured before this guard on an Apple M1 Pro, Dec 6, 2026:
+    200,000 float values logged in a tight loop at every=400 (a queue of two blocks) stopped capture after 5,000."""
+    import threading
+
+    release = threading.Event()
+
+    class Slow(JsonlSink):
+        def write(self, records):
+            release.wait(20.0)
+            super().write(records)
+
+    path = tmp_path / "slow.jsonl"
+    session = tensorquill.init(_model(), sink=Slow(path), run_id="slow", every=400, heartbeat_seconds=None)
+    bound = capture.SCALAR_RECORDS_HELD
+    for i in range(6 * bound):
+        session.log({"eval/loss": float(i)}, step=i)
+    assert not session._stopped
+    release.set()
+    session.close()
+    assert [r["seq"] for r in _scalar_records(path)] == list(range(6 * bound))

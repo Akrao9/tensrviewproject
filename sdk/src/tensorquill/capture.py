@@ -4620,8 +4620,10 @@ class Session:
             if locked:
                 self._give()
         if (len(self._scalar_records) >= SCALAR_RECORDS_HELD and threading.get_ident() == self._data_thread
-                and self._commit_cut is None and self._hand_over_saved is None):
-            self._put_scalar_records()  # no step ends to take them (AUDIT B-9); not inside a step end or a hand-over
+                and self._commit_cut is None and self._hand_over_saved is None and not self._queue.full()):
+            # No step ends to take them (AUDIT B-9). Not inside a step end or a hand-over, and not while the writer is
+            # a whole queue behind: they then wait for it, as before, rather than stop capture.
+            self._put_scalar_records()
 
     @staticmethod
     def _scalar_values(items: Mapping[Any, Any]) -> dict[str, Any]:
