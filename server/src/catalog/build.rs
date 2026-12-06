@@ -4,9 +4,8 @@
 //!
 //! A build reads `store.json` (the ID the file is named by, read before the catalog opens), lists `runs/`
 //! with a delimiter, and for each run reads `watchdog.json` and `run.json`, lists the run's folder with a
-//! delimiter for its ranks, and for each rank reads `attempts.json` and `incidents.json` and lists the
-//! rank's folder once for its files. It reads no part: a file learned from a listing has its size and
-//! the steps or `seq` its name gives, and no row count or layout. Runs are read newest status first.
+//! delimiter for its ranks, and for each rank reads `incidents.json` and lists the rank's folder once
+//! for its files. It reads no part: a part learned from a listing has the last step its name gives. Runs are read newest status first.
 //! A resync of some runs reads the same objects for those runs only.
 
 use std::sync::atomic::Ordering;
@@ -20,7 +19,7 @@ use object_store::ObjectStoreExt;
 use crate::read::Json;
 
 use super::events::{now_ms, Message, Shared};
-use crate::storage::{AttemptOrder, RankObject, Storage};
+use crate::storage::{RankObject, Storage};
 
 /// A JSON document as stored: its value, for the columns read out of it, and the same document in its
 /// own order (`read::Json`), whose compact text is what the catalog keeps, so a document it returns whole
@@ -70,7 +69,6 @@ async fn read_doc(storage: &Storage, relative: &[&str]) -> Result<Option<Doc>, c
 #[derive(Debug)]
 pub(crate) struct RankSnapshot {
     pub rank: i32,
-    pub attempts: Option<AttemptOrder>,
     pub report: Option<Doc>,
     pub objects: Vec<RankObject>,
 }
@@ -203,7 +201,6 @@ async fn read_run(
     for rank in storage.list_ranks(run_id).await? {
         ranks.push(RankSnapshot {
             rank,
-            attempts: storage.read_attempts(run_id, rank).await?,
             report: read_doc(storage, &["runs", run_id, &format!("rank={rank}"), "incidents.json"]).await?,
             objects: storage.rank_objects(run_id, rank).await?,
         });

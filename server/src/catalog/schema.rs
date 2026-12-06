@@ -2,8 +2,8 @@
 //! and what a server does with the file it finds at start (section 1.5).
 //!
 //! Every column is derived from an object already in the store; none is the only copy of anything.
-//! Schema 1 holds `catalog`, `runs`, `ranks`, `attempts`, `files`, `reports`, `incidents` and
-//! `kind_checks`; `files.family` is `part` or `scalars`. The columns `listed_in` and `retired_in` and
+//! Schema 1 holds `catalog`, `runs`, `ranks`, `files`, `reports`, `incidents` and `kind_checks`;
+//! `files.family` is `part` or `scalars`. The columns `listed_in` and `retired_in` and
 //! the tables `manifests` and `snapshots` are 0.2.0's, which raises the number.
 //!
 //! **A schema change, with no migration crate:** any change to a table or to what a column means
@@ -48,29 +48,13 @@ CREATE TABLE ranks (
     status_json TEXT,
     PRIMARY KEY (run_id, rank)
 );
-CREATE TABLE attempts (
-    run_id TEXT NOT NULL,
-    rank INTEGER NOT NULL,
-    attempt INTEGER NOT NULL,
-    position INTEGER,
-    placed_by TEXT,
-    first_step INTEGER,
-    last_step INTEGER,
-    PRIMARY KEY (run_id, rank, attempt)
-);
 CREATE TABLE files (
     key TEXT PRIMARY KEY NOT NULL,
     run_id TEXT NOT NULL,
     rank INTEGER NOT NULL,
     attempt INTEGER NOT NULL,
     family TEXT NOT NULL,
-    first_step INTEGER,
-    last_step INTEGER,
-    first_seq INTEGER,
-    last_seq INTEGER,
-    rows INTEGER,
-    bytes INTEGER,
-    layout INTEGER
+    last_step INTEGER
 );
 CREATE INDEX files_by_rank ON files (run_id, rank, attempt);
 CREATE TABLE reports (
@@ -107,11 +91,10 @@ CREATE TABLE kind_checks (
 ";
 
 /// The table names of schema 1, in the order [`TABLES`] makes them.
-pub const TABLE_NAMES: [&str; 8] = [
+pub const TABLE_NAMES: [&str; 7] = [
     "catalog",
     "runs",
     "ranks",
-    "attempts",
     "files",
     "reports",
     "incidents",

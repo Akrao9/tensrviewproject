@@ -26,28 +26,17 @@ pub enum CatalogEvent {
         rank: i32,
         attempt: i64,
         key: String,
-        first_step: i64,
         last_step: i64,
-        rows: u64,
-        bytes: u64,
-        /// 5 for protocol 5's typed columns, 4 for protocol 4's JSON-text ones, none when the
-        /// batch has neither ([`layout_of`]).
-        layout: Option<u8>,
     },
-    /// `attempt=<a>/scalars-<first_seq>-<last_seq>.parquet` stored. `rows` and `bytes` are none when
-    /// the object was already there (a create that met it with the same range).
+    /// `attempt=<a>/scalars-<first_seq>-<last_seq>.parquet` stored.
     Scalars {
         run_id: String,
         rank: i32,
         attempt: i64,
         key: String,
-        first_seq: i64,
-        last_seq: i64,
-        rows: Option<u64>,
-        bytes: Option<u64>,
     },
-    /// The rank's `attempts.json` written.
-    Attempts { run_id: String, rank: i32, document: Bytes },
+    /// The rank's `attempts.json` written: the run is one the store holds.
+    Attempts { run_id: String, rank: i32 },
     /// The run's `run.json` written.
     Manifest { run_id: String, document: Bytes },
     /// The run's `watchdog.json` written.

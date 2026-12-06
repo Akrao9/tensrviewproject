@@ -3,15 +3,14 @@
 //! at a time and applies each handful inside one `BEGIN IMMEDIATE` transaction.
 //!
 //! Every statement is an insert-or-replace that is safe to repeat, and a document (a status, a report,
-//! a manifest, an attempt order) replaces what a row holds only when its message comes later in the
+//! a manifest) replaces what a row holds only when its message comes later in the
 //! catalog's order (`Shared::next_seq`): an event takes its number when it is offered, after its put
 //! returned; a build or resync takes one before each read. The order is a counter in this process, not
 //! the wall clock, so a clock stepping back loses nothing; wall times are kept only as data. Within a
 //! process the numbers held for each row are kept in memory and changed only when a transaction
 //! commits; a new process starts with none, since everything it applies came after what the file holds
 //! (a clean stop leaves the file level with the store; any other start resyncs or builds from it).
-//! Files are immutable and keyed by their store key; a part learned from a listing gets its row count
-//! and layout when its event is applied, and an event's values are never replaced by a listing's nulls.
+//! Files are immutable and keyed by their store key, written once whether learned from an event or a listing.
 //!
 //! A handful that cannot be applied (its transaction fails or panics) is counted, not retried: each of
 //! its messages goes on the stale count and its run on the list for a resync, which waits for the next
@@ -32,7 +31,7 @@ use super::build::{sweep, Doc, RunSnapshot, Sweep};
 use super::events::{now_ms, CatalogEvent, CatalogState, Message, Shared};
 use super::schema::{self, Found, StartAction};
 use crate::lock::locked;
-use crate::storage::{AttemptOrder, ObjectFamily, Storage};
+use crate::storage::{ObjectFamily, Storage};
 
 /// What the thread reports once its file is open.
 #[derive(Debug)]
@@ -95,7 +94,6 @@ struct Stamp {
 enum Held {
     Manifest(String),
     Status(String),
-    Attempts(String, i32),
     Report(String, i32),
 }
 
@@ -525,18 +523,13 @@ fn apply_event(
             .prepare_cached("INSERT OR IGNORE INTO runs (run_id) VALUES (?1)")?
             .execute([run_id])?;
     }
-    let parse = |document: &bytes::Bytes| serde_json::from_slice::<Value>(document).ok();
     match event {
         CatalogEvent::Part {
             run_id,
             rank,
             attempt,
             key,
-            first_step,
             last_step,
-            rows,
-            bytes,
-            layout,
         } => {
             put_file(
                 transaction,
@@ -545,10 +538,7 @@ fn apply_event(
                 *rank,
                 *attempt,
                 ObjectFamily::Part,
-                Some((*first_step, *last_step)),
-                Some(*rows),
-                Some(*bytes),
-                layout.map(i64::from),
+                Some(*last_step),
             )?;
         }
         CatalogEvent::Scalars {
@@ -556,28 +546,11 @@ fn apply_event(
             rank,
             attempt,
             key,
-            first_seq,
-            last_seq,
-            rows,
-            bytes,
         } => {
-            put_file(
-                transaction,
-                key,
-                run_id,
-                *rank,
-                *attempt,
-                ObjectFamily::Scalars,
-                Some((*first_seq, *last_seq)),
-                *rows,
-                *bytes,
-                None,
-            )?;
+            put_file(transaction, key, run_id, *rank, *attempt, ObjectFamily::Scalars, None)?;
         }
-        CatalogEvent::Attempts { run_id, rank, document } => {
-            if let Some(order) = parse(document).as_ref().and_then(AttemptOrder::from_json) {
-                put_attempts(transaction, memo, run_id, *rank, &order, stamp)?;
-            }
+        CatalogEvent::Attempts { .. } => {
+            // The run's row, made above, is all the catalog keeps of an attempt order.
         }
         CatalogEvent::Manifest { run_id, document } => {
             if let Some(manifest) = Doc::parse(document) {
@@ -619,13 +592,14 @@ fn apply_snapshot(transaction: &Transaction<'_>, memo: &mut Memo, snapshot: &Run
         put_status(transaction, memo, run_id, status, status_stamp)?;
     }
     for rank in &snapshot.ranks {
-        if let Some(order) = &rank.attempts {
-            put_attempts(transaction, memo, run_id, rank.rank, order, stamp)?;
-        }
         if let Some(report) = &rank.report {
             put_report(transaction, memo, run_id, rank.rank, report, stamp)?;
         }
         for object in &rank.objects {
+            let last_step = match object.family {
+                ObjectFamily::Part => object.range.map(|(_, last)| last),
+                ObjectFamily::Scalars => None,
+            };
             put_file(
                 transaction,
                 object.location.as_ref(),
@@ -633,18 +607,14 @@ fn apply_snapshot(transaction: &Transaction<'_>, memo: &mut Memo, snapshot: &Run
                 rank.rank,
                 object.attempt,
                 object.family,
-                object.range,
-                None,
-                Some(object.bytes),
-                None,
+                last_step,
             )?;
         }
     }
     Ok(())
 }
 
-/// One stored object; a part also widens its attempt's step span.
-#[allow(clippy::too_many_arguments)]
+/// One stored object, with the last step its name gives (a part's).
 fn put_file(
     transaction: &Transaction<'_>,
     key: &str,
@@ -652,73 +622,14 @@ fn put_file(
     rank: i32,
     attempt: i64,
     family: ObjectFamily,
-    range: Option<(i64, i64)>,
-    rows: Option<u64>,
-    bytes: Option<u64>,
-    layout: Option<i64>,
+    last_step: Option<i64>,
 ) -> rusqlite::Result<()> {
-    let (first, last) = (range.map(|(first, _)| first), range.map(|(_, last)| last));
-    let (first_step, last_step, first_seq, last_seq) = match family {
-        ObjectFamily::Part => (first, last, None, None),
-        ObjectFamily::Scalars => (None, None, first, last),
-    };
-    let rows = rows.map(|rows| rows as i64);
-    let bytes = bytes.map(|bytes| bytes as i64);
     transaction
         .prepare_cached(
-            "INSERT INTO files (key, run_id, rank, attempt, family, first_step, last_step, first_seq, last_seq, rows, bytes, layout)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT (key) DO UPDATE SET
-                 rows = coalesce(excluded.rows, rows),
-                 bytes = coalesce(excluded.bytes, bytes),
-                 layout = coalesce(excluded.layout, layout)",
+            "INSERT INTO files (key, run_id, rank, attempt, family, last_step) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (key) DO NOTHING",
         )?
-        .execute(params![
-            key,
-            run_id,
-            rank,
-            attempt,
-            family.as_str(),
-            first_step,
-            last_step,
-            first_seq,
-            last_seq,
-            rows,
-            bytes,
-            layout
-        ])?;
-    if let (ObjectFamily::Part, Some((first, last))) = (family, range) {
-        transaction
-            .prepare_cached(
-                "INSERT INTO attempts (run_id, rank, attempt, first_step, last_step) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (run_id, rank, attempt) DO UPDATE SET
-                     first_step = min(coalesce(first_step, excluded.first_step), excluded.first_step),
-                     last_step = max(coalesce(last_step, excluded.last_step), excluded.last_step)",
-            )?
-            .execute(params![run_id, rank, attempt, first, last])?;
-    }
-    Ok(())
-}
-
-fn put_attempts(
-    transaction: &Transaction<'_>,
-    memo: &mut Memo,
-    run_id: &str,
-    rank: i32,
-    order: &AttemptOrder,
-    stamp: Stamp,
-) -> rusqlite::Result<()> {
-    if !memo.admit(Held::Attempts(run_id.to_string(), rank), stamp.seq) {
-        return Ok(());
-    }
-    for (position, entry) in order.entries.iter().enumerate() {
-        transaction
-            .prepare_cached(
-                "INSERT INTO attempts (run_id, rank, attempt, position, placed_by) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (run_id, rank, attempt) DO UPDATE SET position = excluded.position, placed_by = excluded.placed_by",
-            )?
-            .execute(params![run_id, rank, entry.attempt, position as i64, entry.by.as_str()])?;
-    }
+        .execute(params![key, run_id, rank, attempt, family.as_str(), last_step])?;
     Ok(())
 }
 

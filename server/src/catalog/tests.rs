@@ -125,39 +125,13 @@ async fn every_put_offers_its_event_once_it_has_returned_and_a_failed_one_none()
     match &found[6] {
         CatalogEvent::Part {
             key,
-            first_step,
             last_step,
-            rows,
-            bytes,
-            layout,
             attempt,
             ..
         } => {
             assert_eq!(key, part.as_ref());
-            assert_eq!(
-                (*first_step, *last_step, *rows, *attempt, *layout),
-                (0, 3, 4, 7, Some(5))
-            );
-            let size = store.head(&part).await.unwrap().size;
-            assert_eq!(*bytes, size);
+            assert_eq!((*last_step, *attempt), (3, 7));
         }
-        other => panic!("{other:?}"),
-    }
-    match (&found[7], &found[8]) {
-        (
-            CatalogEvent::Scalars {
-                first_seq: 0,
-                last_seq: 1,
-                rows: Some(2),
-                bytes: Some(_),
-                ..
-            },
-            CatalogEvent::Scalars {
-                rows: None,
-                bytes: None,
-                ..
-            },
-        ) => {}
         other => panic!("{other:?}"),
     }
 }

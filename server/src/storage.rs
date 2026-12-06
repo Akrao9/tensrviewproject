@@ -28,7 +28,7 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 
-use crate::catalog::events::{layout_of, CatalogEvent, CatalogEvents};
+use crate::catalog::events::{CatalogEvent, CatalogEvents};
 
 /// The first read from the end of a part. The server's own parts have footers of about
 /// 7.2 to 7.7 KiB (measured Nov 14, 2026 on router-only and full captures), and longer
@@ -105,7 +105,6 @@ pub struct RankObject {
     /// The first and last step (a part) or `seq` (a scalars object) its name gives; none for a name
     /// this server did not give.
     pub range: Option<(i64, i64)>,
-    pub bytes: u64,
 }
 
 /// Why a create-only write of a part or a scalars object was refused ([`Storage::write_part`],
@@ -746,8 +745,7 @@ impl Storage {
         Ok(ranks)
     }
 
-    /// The parts and scalars objects of a rank, from one listing of its folder, each with its size and
-    /// what its name says, in key order; no object is read. For the catalog's `files` table.
+    /// The parts and scalars objects of a rank, from one listing of its folder, each with what its name says, in key order; no object is read. For the catalog's `files` table.
     pub async fn rank_objects(&self, run_id: &str, rank: i32) -> Result<Vec<RankObject>, Error> {
         let dir = self.rank_dir(run_id, rank);
         let objects: Vec<_> = self.store.list(Some(&dir)).try_collect().await?;
@@ -765,7 +763,6 @@ impl Storage {
                     attempt: attempt_of(&dir, &object.location),
                     family,
                     range,
-                    bytes: object.size,
                     location: object.location,
                 })
             })
@@ -915,7 +912,6 @@ impl Storage {
         self.offer(|| CatalogEvent::Attempts {
             run_id: run_id.to_string(),
             rank,
-            document: bytes,
         });
         Ok(())
     }
@@ -1081,19 +1077,15 @@ impl Storage {
                 rank,
                 attempt,
                 key: path.to_string(),
-                first_step: min_step,
                 last_step: max_step,
-                rows: created.rows,
-                bytes: created.bytes,
-                layout: batches.first().and_then(|batch| layout_of(&batch.schema())),
             });
         }
         Ok(created)
     }
 
     /// Writes `batches` as one scalars object, created only if no object has its name, and says what it found there
-    /// ([`Outcome`]), as [`Storage::create_part`] does. The catalog is offered the object with its rows and bytes
-    /// for `New`, and without them for `Same` (nothing new to count).
+    /// ([`Outcome`]), as [`Storage::create_part`] does. The catalog is offered the object for `New`
+    /// and `Same`.
     pub async fn create_scalars(
         &self,
         run_id: &str,
@@ -1110,20 +1102,14 @@ impl Storage {
         let created = self
             .create_object(&path, ObjectFamily::Scalars, batches, &these)
             .await?;
-        let counted = match created.outcome {
-            Outcome::New => Some((created.rows, created.bytes)),
-            Outcome::Same => None,
-            Outcome::Differs(_) => return Ok(created),
-        };
+        if matches!(created.outcome, Outcome::Differs(_)) {
+            return Ok(created);
+        }
         self.offer(|| CatalogEvent::Scalars {
             run_id: run_id.to_string(),
             rank,
             attempt,
             key: path.to_string(),
-            first_seq,
-            last_seq,
-            rows: counted.map(|(rows, _)| rows),
-            bytes: counted.map(|(_, bytes)| bytes),
         });
         Ok(created)
     }
