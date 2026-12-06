@@ -1154,7 +1154,7 @@ def test_duplicate_batches_is_checked_on_the_ranks_the_servers_status_says_it_co
     assert evidence["kind_checks"]["duplicate_batches"] == {"value": "checked", "enough_history": True, "needs": needs}
     # (These records draw no batch, so the two kinds that compare a drawn batch's hash are not configured, AUDIT.md A-2.)
     assert count_line(compared_summary) == "8 of 35 kinds checked on both ranks, 27 not configured"
-    # Right after a restart the server has read no rank's store: nothing was compared, so nothing
+    # Right after a restart the judge has read no rank's store: nothing was compared, so nothing
     # is checked, and the ranks that recorded data are named. It degrades nothing.
     restarted = hand_store(tmp_path / "restarted", {0: steps(60, **data), 1: steps(60, **data)}, ranks_compared=[])
     evidence, summary, _ = three_ways(restarted, tmp_path)
