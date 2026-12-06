@@ -213,3 +213,22 @@ def test_two_triggers_saving_one_state_file_do_not_fail(tmp_path, monkeypatch):
     failed = _together(*(trigger._save for trigger in triggers))
     assert failed == [] and not [line for line in logs if "could not be written" in line]  # main: logged a failed save
     assert json.loads((tmp_path / "fired.json").read_text())["version"] == 1
+
+
+# --- -o never names a records file (AUDIT.md A-1, Dec 6, 2026) -------------------------------------
+
+
+def test_o_naming_a_records_file_is_refused_and_the_records_are_left_alone(tmp_path, monkeypatch, capsys):
+    """Until Dec 6, 2026 `-o` over the records file it read replaced the 50 lines with the evidence:
+    the file that is the source of truth, which a live capture goes on appending to."""
+    capture = tmp_path / "g.rank0.jsonl"
+    capture.write_text("".join(json.dumps({"run_id": "g", "rank": 0, "step": s, "grad_norm": 1.0}) + "\n"
+                               for s in range(50)), encoding="utf-8")
+    before = capture.read_bytes()
+    other = tmp_path / "h.rank0.jsonl"
+    for out in (capture, other, tmp_path / "h.rank0.jsonl.gz"):
+        monkeypatch.setattr("sys.argv", ["tensorquill", str(capture), "-o", str(out)])
+        with pytest.raises(SystemExit) as stopped:
+            ev.main()
+        assert stopped.value.code == 2 and "records file" in capsys.readouterr().err
+    assert capture.read_bytes() == before and not other.exists()

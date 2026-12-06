@@ -1862,6 +1862,9 @@ def main(argv: list[str]) -> None:
     parser.add_argument("-o", "--output", type=Path, default=Path(DEFAULT_OUTPUT),
                         help=f"where the comparison is written (default: {DEFAULT_OUTPUT})")
     args = parser.parse_args(argv)
+    if is_records_path(args.output) or args.output.exists() and any(
+            Path(run).exists() and args.output.samefile(run) for run in args.runs):
+        parser.error(f"-o {args.output} names a records file or an input: the comparison is never written over records")
     try:
         result = compare_runs(*args.runs, source=args.source, project=args.project, rank=args.rank)
     except MalformedRecordError:

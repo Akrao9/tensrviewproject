@@ -1551,3 +1551,15 @@ def test_the_last_step_of_a_file_of_several_ranks_is_the_furthest_ranks_as_compa
     write_capture(folder / "extra.jsonl", lines[:-1] + [dense(61, run="s", rank=1)[60], dense(60, run="s", rank=2)[59]])
     (row,) = tensorquill.list_runs(folder)
     assert row["last_step"] == 60
+
+
+def test_compare_o_naming_a_records_file_is_refused_and_the_records_are_left_alone(tmp_path, capsys):
+    """`compare -o` naming one of the captures compared replaced it with the comparison until
+    Dec 6, 2026 (AUDIT.md A-1)."""
+    a = write_capture(tmp_path / "a.rank0.jsonl", dense(5, run="a"))
+    b = write_capture(tmp_path / "b.rank0.jsonl", dense(5, run="b"))
+    before = a.read_bytes()
+    with pytest.raises(SystemExit) as stopped:
+        cmp.main([str(a), str(b), "-o", str(a)])
+    assert stopped.value.code == 2 and "records file" in capsys.readouterr().err
+    assert a.read_bytes() == before

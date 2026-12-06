@@ -14078,6 +14078,9 @@ def _main() -> None:
 
     if args.rank != ALL_RANKS:
         args.input = _records_folder_file(args.input, args.rank, parser)
+    if args.output is not None and (
+            is_records_path(args.output) or args.output.exists() and args.output.samefile(args.input)):
+        parser.error(f"-o {args.output} names a records file or the input: the evidence is never written over records")
     if args.rank == ALL_RANKS:
         _main_all_ranks(args, parser)
         return

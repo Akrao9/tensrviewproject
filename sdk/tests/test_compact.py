@@ -591,3 +591,15 @@ def test_a_short_one_rank_list_keeps_its_latest_and_a_list_of_one_is_left_whole(
     assert len(single["kind_checks"]["replica_drift"]["coverage"]["not_compared"]) == 1
     assert compact_evidence(single)["kind_checks"] == single["kind_checks"]
     assert "replica_not_compared" not in compact_evidence(single)["compact"]
+
+
+def test_compact_o_naming_the_records_file_is_refused(tmp_path, monkeypatch, capsys):
+    """`--compact -o` over the records file read: refused, the file left whole (AUDIT.md A-1, Dec 6, 2026)."""
+    source = tmp_path / "run.jsonl"
+    _write_jsonl(source, _moe_records(20, collapse_from=10))
+    before = source.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["tensorquill", str(source), "--compact", "-o", str(source)])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 2 and "records file" in capsys.readouterr().err
+    assert source.read_bytes() == before
