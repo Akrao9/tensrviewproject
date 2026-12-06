@@ -34,6 +34,21 @@ caller, or an adapter) is never replaced by a mirrored one. Under `phase("eval")
 newest one still in memory (`Session.log`), and the same holds there: neither an explicit value
 logged after it ended nor its own value from before is replaced by a mirrored one.
 
+Across threads (Dec 5, 2026): the choice of which values the mirror may write and their write are one
+operation under the session's scalars lock, taken inside `session.log` (`_take`, `Session._write_scalars`), and
+the same lock covers the caller's own `session.log` and a step's end. So for any interleaving of one explicit
+`session.log` and one mirrored log of the same key on the same step, the step keeps the explicit value; a value
+lands on exactly one step. The mark that a call is the mirror's travels with the call (`capture._MirrorCall`),
+never on the session. The mirror holds at most one session's lock at a time and calls no tracker under it. A value
+`session.log` records inside a compiled function is written into the step's row when the function runs, without the
+lock, as before; a write under "eval" waits while the training thread hands the ring over to the writer (a mark the
+hand-over never gave back is forgotten after one wait of at most `capture.SCALARS_FLUSH_SECONDS`). In real use the overlap needs the job to log from several threads: W&B's
+`Run.log` and MLflow's fluent `log_metric` / `log_metrics` run on the thread that calls them; a search of W&B's
+SDK found its only caller of `log` (autologging of API clients) on the patched call's own thread, and none on a
+thread W&B starts; `wandb.watch`'s hooks call the private `Run._log`; MLflow's system metrics
+(`BatchMetricsLogger`) and Lightning autologging log through an `MlflowClient` (read in their repositories on
+Dec 5, 2026).
+
 The wrappers are shared by every session that mirrors, installed by the first and taken out when
 the last one closes or stops; a name that someone else has wrapped again since is left as it is,
 with ours under it passing every call through. Nothing here raises, also under `python -W error`:
@@ -51,6 +66,8 @@ from typing import Any, Callable
 
 import torch
 
+from .capture import _MirrorCall
+
 _MISSING = object()
 
 
@@ -62,8 +79,8 @@ class _Mirrored(float):
 
 
 class _MirroredInt(int):
-    """An integer the mirror leaves in the row in place of the one `session.log` stored for a key it
-    brought (`_log_into`). `session.log` stores `int(value)`, which is the caller's own object for a
+    """An integer the mirror stores in the row in place of the one `session.log` would store for a key it
+    brought (`_take`). `session.log` stores `int(value)`, which is the caller's own object for a
     Python int and, for -5 to 256, the one object CPython keeps for each whatever is passed, so no
     integer handed to `session.log` could be told from the same integer logged by the caller. This one
     is equal to it, hashes and compares the same, and is written the same by every sink (`json` and
@@ -84,11 +101,10 @@ class _Patch:
         self.owner, self.name, self.original, self.wrapper = owner, name, original, wrapper
 
 
-# The sessions that mirror, in the order they began; the names wrapped while any is open; what the
-# mirror stored where each session records a value (`_log_into`); and every wrapper made, weakly.
+# The sessions that mirror, in the order they began; the names wrapped while any is open; and every wrapper made,
+# weakly. What the mirror stored where is each session's own (`Session._mirror_marks`, under its scalars lock).
 _sessions: list[Any] = []
 _patches: list[_Patch] = []
-_written: dict[int, dict[tuple[str, int], dict[str, Any]]] = {}
 _ours: "weakref.WeakSet[Callable[..., Any]]" = weakref.WeakSet()
 _lock = threading.RLock()  # install and removal only; never taken on a tracker's call
 _depth = threading.local()
@@ -112,7 +128,6 @@ def unwatch(session: Any) -> None:
     try:
         with _lock:
             _sessions[:] = [s for s in _sessions if s is not session]
-            _written.pop(id(session), None)
             if _sessions:
                 return
             patches, _patches[:] = list(_patches), []
@@ -310,57 +325,46 @@ def _record(values: list[tuple[str, Any]]) -> None:
 
 
 def _log_into(session: Any, values: list[tuple[str, Any]]) -> None:
-    """`session.log` the values whose key the step they go on does not hold from anyone else.
-
-    Where `session.log` puts a value now is `session._scalars_for_log()`: the step in progress, or,
-    under the "eval" phase, the newest step still in memory (lane AK-5), each named by a key that
-    changes when a step ends. The mirror remembers, for each of the last two such places, the object
-    it stored under each key: a key holding anything else was logged by the caller or an adapter, or
-    was the step's own before it ended, and is kept. A float the mirror stored is a new object
-    (`_Mirrored`); an integer is the caller's own or CPython's shared one, so the mirror puts an equal
-    `_MirroredInt` in the row in its place. With nowhere to go the value is passed to `session.log`
-    all the same, which leaves it out and says so once.
-
-    Every value goes through `session._log_mirrored`, which calls `session.log` with the mirror's mark
-    set: a value left out for want of a step is then said to be the mirror's, which cannot pass a step
-    (`WAVE_AL_CONTRACT.md` section Q5; the tracker's own `step=` is ignored, Q7)."""
+    """`session.log` the values, marked as the mirror's (`capture._MirrorCall`) and carrying the mirror's rule
+    (`_take`), which `session.log` runs under the session's scalars lock with the write it decides: a key the step
+    they go on holds from anyone else is kept. With nowhere to go the values are left out by `session.log` all the
+    same, which says so once, with the sentence that the mirror cannot pass a step (`WAVE_AL_CONTRACT.md` section
+    Q5; the tracker's own `step=` is ignored, Q7). Called with no lock held: the mirror iterates sessions
+    (`_record`) and so holds at most one session's lock at a time, inside that session's `log`."""
     if session._closed or session._stopped:
         return
-    where, row = session._scalars_for_log()
-    if row is None:
-        session._log_mirrored(dict(values))  # left out, with the warning's sentence for the mirror's values
-        return
-    marks = _written.get(id(session))
-    if not isinstance(marks, dict):
-        marks = _written[id(session)] = {}
+    call = _MirrorCall(values)
+    call.take = _take
+    session._log_mirrored(call)
+
+
+def _take(marks: dict[tuple[str, int], dict[str, Any]], where: tuple[str, int], row: Mapping[str, Any],
+          values: Mapping[str, Any]) -> dict[str, Any]:
+    """The values the mirror may write into `row`, the scalars `session.log` writes to now, named by `where`: the step
+    in progress, or under the "eval" phase the newest step still in memory (lane AK-5), each with the count of
+    steps ended, which changes when a step ends. Run by the session under its scalars lock, which it holds until it
+    has written what this returns, unchanged, so the objects remembered here are the ones in the row.
+
+    `marks` (the session's `_mirror_marks`) holds, for each of the last two such places, the object the mirror
+    stored under each key: a key holding anything else was logged by the caller or an adapter, or was the step's
+    own before it ended, and is kept. A float the session got from the mirror is a new object (`_Mirrored` read
+    by `float()`); an integer would be the caller's own or CPython's shared one, so the mirror stores an equal
+    `_MirroredInt` instead, and an explicit `session.log` of that integer stores another object, kept from then on."""
     mine = marks.get(where)
     if mine is None:
-        # The newest step was the step in progress until it ended: what the mirror stored there is
-        # still its own (the row's Python numbers are the same objects, also once copied to the CPU).
+        # The newest step was the step in progress until it ended: what the mirror stored there is still its own
+        # (the row's Python numbers are the same objects, also once copied to the CPU).
         before = marks.get(("pending", where[1] - 1)) if where[0] == "newest" else None
         while len(marks) >= 2:  # the step in progress and the newest step are all a value can go on
             del marks[next(iter(marks))]
         mine = marks[where] = dict(before) if before else {}
     take = {}
-    for key, number in values:
+    for key, number in values.items():
         held = row.get(key, _MISSING)
         if held is not _MISSING and mine.get(key, _MISSING) is not held:
             continue
+        if type(number) is int:
+            number = _MirroredInt(number)
         take[key] = number
-    if not take:
-        return
-    try:
-        session._log_mirrored(take)
-    finally:
-        now, row = session._scalars_for_log()
-        if now == where and row is not None:
-            for key in take:
-                stored = row.get(key, _MISSING)
-                if stored is _MISSING:
-                    continue
-                if type(stored) is int:
-                    # An integer the caller could log as the same object (`_MirroredInt`): ours is
-                    # put in its place, so an explicit `session.log` of that integer replaces it with
-                    # another object and is kept from then on.
-                    stored = row[key] = _MirroredInt(stored)
-                mine[key] = stored
+        mine[key] = number
+    return take

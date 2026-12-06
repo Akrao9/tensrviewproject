@@ -182,3 +182,46 @@ def test_real_mlflow_late_values(tmp_path, monkeypatch, explicit_first):
         session.close()
     scalars = {r["step"]: r.get("scalars", {}) for r in session._sink.records}
     assert scalars[1] == {"train/loss": 1.0, "eval/loss": 1.0, "eval/acc": 0.5}
+
+
+# ==== Across threads ===============================================================================
+# The real trackers called on another thread than the user's `session.log`, in the two orders that let the user's
+# call land between the mirror's choice and its write (`test_scalar_mirror_threads.py`, which runs every order against
+# the stand-ins). Offline as above. On 2fb75ebc the record held the tracker's value.
+
+
+@pytest.mark.parametrize("order", [("Ma", "Ua", "Ub", "Mb"), ("Ua", "Ma", "Ub", "Mb")], ids=["Ma-Ua-Ub-Mb", "Ua-Ma-Ub-Mb"])
+@pytest.mark.parametrize("tracker", ["wandb", "mlflow"])
+def test_real_trackers_on_another_thread_never_replace_an_explicit_value(tmp_path, monkeypatch, tracker, order):
+    from test_scalar_mirror_threads import _by_step, _pending_seam, _race, _step
+
+    from tensorquill import capture
+
+    monkeypatch.setattr(capture, "SCALARS_LOCK_SECONDS", 60.0, raising=False)
+    if tracker == "wandb":
+        wandb = pytest.importorskip("wandb")
+        monkeypatch.setenv("WANDB_MODE", "offline")
+        monkeypatch.setenv("WANDB_DIR", str(tmp_path))
+        monkeypatch.setenv("WANDB_SILENT", "true")
+        run = wandb.init(project="threads", mode="offline")
+        mirror_call, finish = (lambda: wandb.log({"k": 0.9})), run.finish
+    else:
+        mlflow = pytest.importorskip("mlflow")
+        uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
+        mlflow.set_tracking_uri(uri)
+        mlflow.start_run()
+        mirror_call, finish = (lambda: mlflow.log_metric("k", 0.9)), mlflow.end_run
+    torch.manual_seed(0)
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    session = tensorquill.init(model, sink=MemorySink(), run_id="threads-real", layers=(), grads=False,
+                               weights=False, heartbeat_seconds=None, stack_seconds=None, mirror_scalars=True)
+    try:
+        _step(model, opt)
+        _race(session, _pending_seam(session), order, mirror_call, lambda: session.log({"k": 0.2}))
+        _step(model, opt)
+    finally:
+        session.close()
+        finish()
+    assert _by_step(session)[1]["k"] == 0.2

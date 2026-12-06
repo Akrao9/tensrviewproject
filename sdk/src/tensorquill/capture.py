@@ -1561,6 +1561,59 @@ class _WriterQueue(queue.Queue):
 # How long the training thread waits for the writer queue's lock before it takes the lock as lost (`_WriterQueue`).
 QUEUE_LOCK_SECONDS = 1.0
 
+# How long any thread waits for a session's scalars lock (`Session._take`). Every holder keeps it for a few dictionary
+# operations; one that does not give it back within this (a process stopped and resumed, a long pause of its thread)
+# is not waited for further: that one write is made without the lock, said once per session.
+SCALARS_LOCK_SECONDS = 1.0
+
+# How long a write to the newest step's row from another thread waits for a hand-over of the ring to the writer to end
+# (`Session._wait_thawed`). A hand-over takes a device copy of the ring (milliseconds); one that has not ended by then
+# (a thread that died in it, a device that hangs) is forgotten.
+SCALARS_FLUSH_SECONDS = 10.0
+
+
+# `torch.compiler.is_dynamo_compiling`, bound once (`log` reads it at every call). It returns False when run and is read
+# as True only by Dynamo's tracing, on PyTorch 2.6 and 2.15 alike (torch/compiler/__init__.py); `is_compiling` is not
+# the same: 2.15 holds its flag True on every thread for a whole compilation (torch/_dynamo/convert_frame.py), so a
+# `session.log` on another thread then took the traced branch.
+_is_dynamo_compiling = torch.compiler.is_dynamo_compiling
+
+
+class _LockDepth(threading.local):
+    """Each thread's count of its locked sections under way on a session's scalars lock (`Session._take`)."""
+
+    n = 0
+
+
+# Every open session, for the scalars locks' renewal in a forked child (`_renew_scalars_locks`).
+_scalar_sessions: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def _renew_scalars_locks() -> None:
+    """In a child process just forked (`os.register_at_fork`): each open session's scalars lock, the hand-over's lock,
+    condition and marks and the section counts are made again, as `logging` makes its handlers' locks again. A lock
+    another thread of the parent held at the fork would stay taken in the child, where that thread does not exist:
+    every log there waited the lock's bound, and a log under "eval" or close() waited for the hand-over's lock for
+    ever."""
+    for session in list(_scalar_sessions):
+        try:
+            session._new_scalars_locks()
+        except Exception:  # noqa: BLE001  a child that cannot log under the lock still runs
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_scalars_locks)
+
+
+class _MirrorCall(dict):
+    """The values the scalar mirror hands to `Session.log` (`mirror._log_into`). Its type is the mark that the call
+    is the mirror's, carried by the call itself and never set on the session, so a value another thread logs
+    meanwhile is never taken for the mirror's. `take` is the mirror's explicit-wins rule (`mirror._take`), which
+    `log` runs under the session's scalars lock with the write it decides (`Session._write_scalars`)."""
+
+    __slots__ = ("take",)
+
 # The longest the writer sleeps on an empty queue before it looks again. `offer` puts, then notifies; an exception
 # raised into the training thread between the two (a handler's, in a close() cut short and made again) leaves an item
 # queued and the writer asleep, and with no timeout it slept for good: the steps were never written and the file read
@@ -2534,12 +2587,18 @@ class Session:
         # While `close()` runs: what `_no_step_for` would say, held until the writer has ended and said
         # only if capture did not stop (lane AR-5). None at any other time.
         self._close_said: list[str] | None = None
-        # The mirror's mark (`mirror._log_into`, section Q5): set while it logs a value it brought, and
-        # the names it left pending, with the count of steps ended when it did. The mark is the thread's own
-        # (`on`, absent for False): on the session, a value another thread logged while the mirror logged one was
-        # said to be the mirror's.
-        self._mirroring = threading.local()
-        self._mirrored_pending: tuple[int, set[str]] = (0, set())
+        # The scalars `log` writes, the step in progress's (`_pending_scalars`) and the newest step's (the last row of
+        # `_ring_scalars`), are read and written under this lock, one per session, by every thread that logs, and
+        # with them the scalar mirror's choice of what it may write (`_write_scalars`, `mirror._take`), so that an
+        # explicit value is never replaced by a mirrored one whatever the threads' order. A step's end swaps the
+        # pending row and counts the step under it (`_commit`). Re-entrant: a signal handler that logs or closes
+        # runs on the thread that may hold it. The lock, the hand-over's lock and marks and the take counts
+        # (`_new_scalars_locks`).
+        self._new_scalars_locks()
+        _scalar_sessions.add(self)
+        self._lock_slow_said = False  # a take that did not get the lock in time was said (`_take`)
+        # What the scalar mirror stored where (`mirror._take`): changed and read only under `_scalars_lock`.
+        self._mirror_marks: dict[tuple[str, int], dict[str, Any]] = {}
         self._late_traced: dict[str, Any] = {}  # logged late inside a compiled function (`_log_late`)
         # Scalar-only records (`log(..., step=N)`) not yet handed to the writer, their values as
         # logged (a tensor still on its device), and the next one's `seq`, counted from 0 per session.
@@ -3339,10 +3398,25 @@ class Session:
         """Add `value` to the scalar `name` of the newest step in the ring (or set it there): the
         loss back-propagated for an optimizer that steps after the lead ended the step."""
         new = self._scalar_values({name: value})[name]  # the same checks and the same copy on the device as `log`
-        row = dict(self._ring_scalars[-1])
-        row[name] = new if row.get(name) is None else row[name] + new
-        self._ring_scalars[-1] = row
-        self._mark_held("scalars")
+        # The sum is a device operation, made outside the scalars lock; the row is replaced under it only if the
+        # value added to is still there (a `log` under "eval" on another thread may have replaced it meanwhile:
+        # then the sum is made again, at most 100 times, the last stored whatever came between).
+        for attempt in range(100):
+            before = self._ring_scalars[-1].get(name)
+            total = new if before is None else before + new
+            locked = False
+            try:
+                self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
+                locked = self._take_for_newest()
+                row = self._ring_scalars[-1]
+                if row.get(name) is before or attempt == 99:
+                    self._ring_scalars[-1] = {**row, name: total}
+                    self._mark_held("scalars")
+                    return
+            finally:
+                self._lock_depth.n -= 1
+                if locked:
+                    self._give()
 
     def _watch_scaler(self, scaler: Any) -> None:
         """Have `scaler.update()` end this session's steps (`_scaler_update`), by an instance
@@ -4454,12 +4528,18 @@ class Session:
             self._log_at(step, dict(values or {}, **named))
             return
         converted = self._scalar_values(dict(values or {}, **named))
-        # The phase as the hooks read it (`_Evaluating`): a compiled step that logs guards on that
-        # one flag, which its hooks already read, and not on the phase's name.
-        if self._evaluating.on:
-            self._log_late(converted)
-        else:
-            self._pending_scalars.update(converted)
+        if _is_dynamo_compiling():
+            # Traced, as at 2fb75ebc: Dynamo traces no lock and makes the change when the compiled function runs, on
+            # its thread, into the step's own row, which no thread empties (a buffer emptied by other threads' writes
+            # let Dynamo's code for the changed dictionary raise KeyError into training). Never a mirror's call: its
+            # wrapper is `torch.compiler.disable`d, so it always comes here eagerly. The phase as the hooks read it
+            # (`_Evaluating`): a compiled step that logs guards on that one flag, which its hooks already read.
+            if self._evaluating.on:
+                self._log_late(converted)
+            else:
+                self._pending_scalars.update(converted)
+            return
+        self._write_scalars(converted, values.take if type(values) is _MirrorCall else None)
 
     @torch.compiler.disable
     def _log_at(self, step: Any, values: Mapping[str, Any]) -> None:
@@ -4509,7 +4589,7 @@ class Session:
                 out[name] = tensor.reshape(()).to(dtype, copy=True)
             elif isinstance(value, numbers.Integral):
                 number = int(value)  # kept exactly up to 4300 digits: a reader counts one past a float
-                if (not torch.compiler.is_compiling() and number.bit_length() > _MOST_INT_BITS
+                if (not _is_dynamo_compiling() and number.bit_length() > _MOST_INT_BITS
                         and abs(number) >= _TOO_MANY_DIGITS):
                     # It stopped capture: the writer's `json.dumps` raised ValueError past Python's limit of 4300
                     # digits (`sys.get_int_max_str_digits`), and every reader's `json.loads` has the same limit. The
@@ -4536,83 +4616,279 @@ class Session:
 
     def _newest_scalars(self) -> dict[str, Any] | None:
         """The scalars of the newest step still in memory (the ring's last row, or the step kept back
-        when the ring filled, which is then its only row), or None when no step is."""
-        return self._ring_scalars[-1] if self._steps else None
+        when the ring filled, which is then its only row), or None when no step is. A flush on the training
+        thread empties the ring's lists and refills them one by one: read from another thread in between, an
+        empty `_ring_scalars` beside a step reads as no step, not an IndexError."""
+        rows = self._ring_scalars
+        return rows[-1] if self._steps and rows else None
 
-    def _scalars_for_log(self) -> tuple[tuple[str, int], dict[str, Any] | None]:
-        """Where `log` records a value now, for the mirror's explicit-wins rule (`mirror._log_into`):
-        a key naming those scalars, unchanged until a step ends, and the dictionary itself, or None
-        when the value would be left out."""
-        if self._evaluating.on:
-            self._take_traced_late()
-            return ("newest", self._steps_committed), self._newest_scalars()
-        return ("pending", self._steps_committed), self._pending_scalars
+    def _new_scalars_locks(self) -> None:
+        """The scalars lock and what goes with it, made at `init` and again in a forked child (`_renew_scalars_locks`):
+        `_scalars_lock`; `_lock_depth`, each thread's count of its locked sections under way (`_take`); and the
+        hand-over's marks (`_freezers`, each thread handing the ring over with its count), under a lock of their own
+        that only `_freeze_scalars`, `_thaw_scalars`, `_handed_over_elsewhere` and `_wait_thawed` take, with its
+        condition (`_thawed`)."""
+        self._scalars_lock = threading.RLock()
+        self._lock_depth = _LockDepth()
+        # Re-entrant: a signal handler that closes, flushes or logs under "eval" runs on a thread that may hold it
+        # (inside `_freeze_scalars` or `_thaw_scalars`) and takes it again.
+        self._freeze_lock = threading.RLock()
+        self._thawed = threading.Condition(self._freeze_lock)
+        self._freezers: dict[int, int] = {}
+
+    def _take(self) -> bool:
+        """Take the scalars lock; whether it was taken. Waits at most `SCALARS_LOCK_SECONDS`; past that, this one write
+        is made without the lock (said once per session) and the next take tries again: nothing is latched.
+
+        A lock left taken can only belong to the thread signal handlers run on (an exception raised into it between
+        the lock's taking and the count of its section, or between that count's end and the lock's giving back, as
+        W&B's run-stop checker raises KeyboardInterrupt in the main thread). Each locked section counts itself on its
+        thread (`_lock_depth.n`, the first statement of its `try` and of its `finally`, with no call in between, so
+        no signal handler runs there), so a thread that finds the lock its own while only the section now taking it
+        is counted gives it back first: a lock left taken is healed at its owner's next locked section, the next
+        step's end at the latest. Never raises."""
+        lock = self._scalars_lock
+        if self._lock_depth.n <= 1:
+            try:
+                while lock._is_owned():
+                    lock.release()
+            except Exception:  # noqa: BLE001  a lock that is not an RLock (a test's stand-in)
+                pass
+        if self._hold_scalars():
+            return True
+        if not self._lock_slow_said:
+            self._lock_slow_said = True
+            _warn("TensorQuill's scalars lock was not free within "
+                  f"{SCALARS_LOCK_SECONDS:g} s (another thread held it: a process stopped and resumed, a long pause): "
+                  "this value was written without it, so a mirrored value written at the same moment could have "
+                  "replaced an explicit one. Later writes take the lock again. Said once per session.", stacklevel=4)
+        return False
+
+    def _hold_scalars(self) -> bool:
+        """`_take`'s taking of the lock itself: at once if free, else within `SCALARS_LOCK_SECONDS`. An exception
+        raised into this thread right after it took the lock leaves it taken with no take counted, which `_take`
+        heals at this thread's next take."""
+        lock = self._scalars_lock
+        if lock.acquire(False) or lock.acquire(True, SCALARS_LOCK_SECONDS):
+            return True
+        return False
+
+    def _give(self) -> None:
+        """Give back a take of `_take`'s. A signal handler that ran on this thread between the take and its section's
+        count may have healed the lock already (`_take`): there is then nothing to give back."""
+        try:
+            self._scalars_lock.release()
+        except RuntimeError:  # "cannot release un-acquired lock": healed meanwhile
+            pass
+
+    def _take_for_newest(self) -> bool:
+        """`_take`, for a write to the newest step's row: while another thread hands the ring over to the writer (it
+        copies that row and then drops or replaces it), the lock is given back and the hand-over waited for
+        (`_wait_thawed`), then taken again; so the write lands on the row the hand-over leaves, or finds no step in
+        memory and is said left out, never on a row already copied. A hand-over cannot start while the lock is held
+        (`_freeze_scalars` takes it)."""
+        locked = self._take()
+        while locked and self._handed_over_elsewhere():
+            self._give()
+            locked = False
+            self._wait_thawed()  # a hand-over still running past its bound is forgotten there, so this ends
+            locked = self._take()
+        return locked
+
+    def _handed_over_elsewhere(self) -> bool:
+        me = threading.get_ident()
+        with self._freeze_lock:
+            return any(thread != me for thread in self._freezers)
+
+    def _write_scalars(self, values: dict[str, Any], take: Callable[..., dict[str, Any]] | None = None) -> None:
+        """`log`'s write, made eagerly: `values` (already checked and copied, `_scalar_values`) go on the step in
+        progress, or under the "eval" phase on the newest step in memory, after what a compiled function logged late
+        (`_late_traced`). `take` is the scalar mirror's rule (`_MirrorCall`, `mirror._take`): given the mirror's
+        marks, where the values go and that row, it returns the values the mirror may write there; with it, a value
+        left out is said to be the mirror's.
+
+        One operation under the session's scalars lock (`_take`): where the values go, the mirror's choice, and the
+        write. So for any order of one `session.log` and one mirrored log of a key on one step, on any two threads,
+        the step keeps the explicit value; a step's end (`_commit`) moves the row on and counts the step under the
+        same lock, so a value lands on exactly one step. Nothing under the lock reads a tensor, does I/O, calls a
+        tracker or warns: a value left out is said once it is given back (`_say_left_out`). The writer thread never
+        takes it: the rows it writes are copies made on the training thread (`_scalars_to_cpu`, `_scalars_gather`).
+        A write to the newest step's row waits while another thread hands the ring over (`_take_for_newest`)."""
+        if not values:
+            return  # nothing to write, nothing to say: as `log({})` always was
+        said = None
+        locked = False
+        try:
+            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
+            if self._evaluating.on:
+                locked = self._take_for_newest()
+                said = self._drain_traced_held() if self._late_traced else None
+                where, row = ("newest", self._steps_committed), self._newest_scalars()
+            else:
+                locked = self._take()
+                where, row = ("pending", self._steps_committed), self._pending_scalars
+            if row is None:
+                left_out = self._no_step_for(values, "log", mirrored=take is not None)
+                said = said if said is not None else left_out
+            else:
+                if take is not None:
+                    values = take(self._mirror_marks, where, row, values)
+                if values:
+                    if where[0] == "newest":
+                        # A held step's row is replaced, not changed in place, and marked (`_mark_held`), so its
+                        # scalars are read again, in one transfer, only when it is written; no tensor is read here.
+                        self._ring_scalars[-1] = {**row, **values}
+                        self._mark_held("scalars")
+                    else:
+                        row.update(values)
+        finally:
+            self._lock_depth.n -= 1
+            if locked:
+                self._give()
+        if said is not None:
+            self._say_left_out(said)
+
+    def _drain_traced_held(self) -> str | None:
+        """Under the scalars lock: what a compiled function logged late (`_log_late`) goes on the newest step, a
+        name logged again keeping the last value. Emptied in place, so the traced function's guard on it holds.
+        Returns the warning to give for values left out for want of a step, or None."""
+        traced = self._late_traced
+        if not traced:
+            return None
+        values = dict(traced)
+        traced.clear()
+        row = self._newest_scalars()
+        if row is None:
+            return self._no_step_for(values, "log")
+        self._ring_scalars[-1] = {**row, **values}
+        self._mark_held("scalars")
+        return None
 
     def _log_late(self, values: dict[str, Any]) -> None:
         """Values logged after the newest step ended (under the "eval" phase): on that step while it is
-        in memory, a name logged again keeping the last value. A held step's row is replaced, not
-        changed in place, and marked (`_mark_held`), so its scalars are read again, in one transfer,
-        only when it is written; a tensor is never read here."""
+        in memory, a name logged again keeping the last value (`_write_scalars`)."""
         if not values:
             return
-        if torch.compiler.is_compiling():
+        if _is_dynamo_compiling():
             # Traced: the ring is not read (its length, its steps and the held step would each be a
             # guard that changes at every step, and the function would compile again). Kept here and
             # put on the newest step by the next eager call (`_take_traced_late`).
             self._late_traced.update(values)
             return
-        self._take_traced_late()
-        row = self._newest_scalars()
-        if row is None:
-            self._no_step_for(values, "log")
-            return
-        self._ring_scalars[-1] = {**row, **values}
-        self._mark_held("scalars")
+        self._write_scalars(values)
 
     def _take_traced_late(self) -> None:
         """Put on the newest step what a compiled function logged late (`_log_late`), eagerly: at the
         next eager `log` under "eval", the mirror's next value, the next step's end, `flush()` and
-        `close()`. Emptied in place, so the traced function's guard on it holds."""
-        traced = self._late_traced
-        if traced:
-            values = dict(traced)
-            traced.clear()
-            self._log_late(values)
+        `close()`."""
+        if not self._late_traced:
+            return
+        said = None
+        locked = False
+        try:
+            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
+            locked = self._take_for_newest()
+            said = self._drain_traced_held()
+        finally:
+            self._lock_depth.n -= 1
+            if locked:
+                self._give()
+        if said is not None:
+            self._say_left_out(said)
+
+    def _freeze_scalars(self, frozen: list[bool]) -> None:
+        """Mark this thread as handing the ring over (`_hand_over`), so a write to the newest step's row from another
+        thread waits until it is done (`_take_for_newest`). The scalars lock is taken first, so a write under way
+        ends before the mark is made. `frozen[0]` is set before the mark is counted, so the caller's `finally` gives
+        back any mark made, even when an exception raised into this thread cuts this short; giving back one never
+        made changes nothing (`_thaw_scalars`). Never waits for another thread's hand-over."""
+        locked = False
+        try:
+            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
+            locked = self._take()
+            with self._freeze_lock:
+                me = threading.get_ident()
+                frozen[0] = True
+                self._freezers[me] = self._freezers.get(me, 0) + 1
+        finally:
+            self._lock_depth.n -= 1
+            if locked:
+                self._give()
+
+    def _thaw_scalars(self) -> None:
+        """`_freeze_scalars` undone, once; the threads waiting are woken when no hand-over is left."""
+        with self._freeze_lock:
+            me = threading.get_ident()
+            count = self._freezers.get(me, 0) - 1
+            if count > 0:
+                self._freezers[me] = count
+            else:
+                self._freezers.pop(me, None)
+            self._thawed.notify_all()
+
+    def _wait_thawed(self) -> None:
+        """With the scalars lock given up: wait while another thread hands the ring over, on the hand-over's own lock
+        and condition (held by `_freeze_scalars` and `_thaw_scalars` for a dictionary operation each), so the wait
+        and its taking back are bounded whatever becomes of the scalars lock. At most `SCALARS_FLUSH_SECONDS`; a
+        hand-over still running then is taken as one whose mark was never given back (a thread that died in it, a
+        device that hangs) and forgotten, so no later write waits for it."""
+        me = threading.get_ident()
+        ends = time.monotonic() + SCALARS_FLUSH_SECONDS
+        with self._freeze_lock:
+            while any(thread != me for thread in self._freezers):
+                left = ends - time.monotonic()
+                if left <= 0:
+                    for thread in [thread for thread in self._freezers if thread != me]:
+                        del self._freezers[thread]
+                    return
+                self._thawed.wait(left)
+
+    def _say_left_out(self, message: str) -> None:
+        """Give the warning `_no_step_for` made for a value left out, after the scalars lock is given back. It was
+        marked said under the lock, so two threads never both give it; an exception raised into this thread
+        before it was given (a signal handler's) marks it unsaid again, so the next value left out says it."""
+        try:
+            _warn(message, stacklevel=4)
+        except BaseException:
+            self._late_said = False
+            raise
 
     def _attach_pending(self) -> None:
         """At `close()`: what was logged since the last step ended goes on the newest step in memory,
         but for a name that step already holds (a loop that logs its loss after `optimizer.step()`
-        has every loss one step late, and the last one pending: it does not replace the step's own)."""
-        pending = self._pending_scalars
-        if not pending:
-            return
-        # Cleared only once attached (or said left out), so a close() cut short here keeps it pending for the close
-        # that finishes; attaching again adds nothing, since a name the step holds is not replaced.
-        row = self._newest_scalars()
-        if row is None:
-            self._no_step_for(pending, "close")
-            self._pending_scalars = {}
-            return
-        added = {name: value for name, value in pending.items() if name not in row}
-        if added:
-            self._ring_scalars[-1] = {**row, **added}
-            self._mark_held("scalars")
-        self._pending_scalars = {}
-
-    def _log_mirrored(self, values: dict[str, Any]) -> None:
-        """`log(values)` for a value the mirror brought from a tracker's call (`mirror._log_into`): the
-        mark `_no_step_for` reads, so its warning says the mirror cannot pass a step (section Q5, Q7).
-        Through `self.log` itself, so what replaces `log` on the session sees the mirror's call too."""
-        self._mirroring.on = True
+        has every loss one step late, and the last one pending: it does not replace the step's own).
+        Under the scalars lock, as `log` writes."""
+        said = None
+        locked = False
         try:
-            self.log(values)
+            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
+            locked = self._take_for_newest()
+            pending = self._pending_scalars
+            if pending:
+                # Cleared only once attached (or said left out), so a close() cut short here keeps it pending for
+                # the close that finishes; attaching again adds nothing, since a name the step holds is not replaced.
+                row = self._newest_scalars()
+                if row is None:
+                    said = self._no_step_for(pending, "close")
+                else:
+                    added = {name: value for name, value in pending.items() if name not in row}
+                    if added:
+                        self._ring_scalars[-1] = {**row, **added}
+                        self._mark_held("scalars")
+                self._pending_scalars = {}
         finally:
-            self._mirroring.on = False
-        if not self._evaluating.on:  # pending: left out at `close()` if no step takes it
-            committed, names = self._mirrored_pending
-            if committed != self._steps_committed:
-                names = set()
-            self._mirrored_pending = (self._steps_committed, names | set(values))
+            self._lock_depth.n -= 1
+            if locked:
+                self._give()
+        if said is not None:
+            self._say_left_out(said)
+
+    def _log_mirrored(self, values: _MirrorCall) -> None:
+        """`log(values)` for values the mirror brought from a tracker's call (`mirror._log_into`). The call's type
+        (`_MirrorCall`) is the mark: `log` runs the mirror's rule with its write under the scalars lock, and a
+        value left out is said to be the mirror's, which cannot pass a step (section Q5, Q7). Through `self.log`
+        itself, so what replaces `log` on the session sees the mirror's call too."""
+        self.log(values)
 
     def _suggested_step(self) -> int:
         """The step a value with no step in memory is shown to be logged at (section Q5's table): the
@@ -4620,7 +4896,7 @@ class Session:
         finished. Host integers the session keeps, the ones `_record_manifest` uses: no device read."""
         return self._next_step if self._steps_committed == 0 else self._next_step - 1
 
-    def _no_step_for(self, values: Mapping[str, Any], at: str) -> None:
+    def _no_step_for(self, values: Mapping[str, Any], at: str, mirrored: bool = False) -> str | None:
         """A scalar with no step in memory to be recorded on, and no `step=`: left out, said once per
         session (`WAVE_AL_CONTRACT.md` section Q5, the owner's decision of Nov 24).
 
@@ -4628,9 +4904,11 @@ class Session:
         warning names the case and shows the explicit call that records it, `log({...}, step=N)`,
         which writes a scalar-only record, with `N` from `_suggested_step`. `at` is "log" for a value
         logged under "eval", "close" for one pending at `close()`. A value the mirror brought (its
-        mark, `_log_mirrored`) gets one more sentence: the mirror passes no step (Q7). The text is
-        the case of the first value left out; later ones are left out silently. This is the one
-        place that decides it.
+        mark, `_MirrorCall`, passed here as `mirrored`; at "close", a pending value that is the very object
+        the mirror stored, `_mirror_marks`) gets one more sentence: the mirror passes no step (Q7). The text
+        is the case of the first value left out; later ones are left out silently. This is the one
+        place that decides it. Called under the scalars lock: it returns the warning for the caller to give
+        once the lock is given back (`_say_left_out`), or None when it was said already or is held.
 
         Inside `close()` the warning is held (`_close_said`) until the writer has ended, and given
         only if capture has not stopped by then (lane AR-5, the coordinator's rule): once capture
@@ -4638,7 +4916,7 @@ class Session:
         and the stop's one warning is what the session says. Before, which was said depended on how
         far the writer thread had got when `close()` took the value as pending."""
         if self._late_said:
-            return
+            return None
         names = sorted(values)
         shown = ", ".join(repr(n) for n in names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
         if self._steps_committed == 0:
@@ -4652,9 +4930,9 @@ class Session:
         else:
             case = "it was logged after flush() with no training step since (an evaluation after flush())"
             which = "the last step training finished"
-        committed, pending = self._mirrored_pending
-        mirrored = getattr(self._mirroring, "on", False) or (at == "close" and committed == self._steps_committed
-                                       and any(name in pending for name in names))
+        if not mirrored and at == "close":
+            mine = self._mirror_marks.get(("pending", self._steps_committed)) or {}
+            mirrored = any(name in mine and mine[name] is values[name] for name in names)
         mirror = (" It came from your tracker's log call through mirror_scalars, which cannot pass a step (the "
                   "tracker's own step is ignored): call session.log(..., step=...) yourself for it.") if mirrored else ""
         message = (
@@ -4667,9 +4945,9 @@ class Session:
         if self._close_said is not None:
             self._close_said.append(message)  # said by `close()` once the writer has ended, if nothing stopped
             self._late_said = True
-            return
-        _warn(message, stacklevel=4)
-        self._late_said = True
+            return None
+        self._late_said = True  # marked under the lock, so no other thread says it too; unmarked if cut before given
+        return message
 
     def data(
         self,
@@ -5433,7 +5711,6 @@ class Session:
         self._ring_lr.append(self._pending_lr)
         self._ring_ts.append(time.time())  # when the step ended, Unix seconds
         self._pending_lr = None
-        self._ring_scalars.append(self._pending_scalars)
         if caller_skipped is not None:
             # What `step(skipped=...)` said, a Python bool beside the scaler's verdict (still on the
             # device): the two are combined when the record is written (`_decode`).
@@ -5451,7 +5728,6 @@ class Session:
         else:
             self._ring_wait.append(None)
         self._pending_amp = {}
-        self._pending_scalars = {}
         if self._data_step is not None:
             self._ring_data.append(self._data_step.record())
             self._data_step = DataStep()
@@ -5460,7 +5736,20 @@ class Session:
         self._ring_checkpoint.append(self._pending_checkpoint or None)
         self._pending_checkpoint = {}
         self._next_step = current + 1
-        self._steps_committed += 1
+        # The step's logged values move to the ring and the step is counted in one operation under the scalars lock
+        # (`_write_scalars`): a `log` on another thread writes wholly before it, on this step, or wholly after, on
+        # the next, and the mirror's marks, named by the count, change with the row.
+        locked = False
+        try:
+            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
+            locked = self._take()
+            self._ring_scalars.append(self._pending_scalars)
+            self._pending_scalars = {}
+            self._steps_committed += 1
+        finally:
+            self._lock_depth.n -= 1
+            if locked:
+                self._give()
         self._commit_cut = None  # the step is committed: this store is the point (`_take_back_step`)
         if self._commit_abandoned is not None:
             self._mend_abandoned()  # a flush() or close() inside this step's end took it back (a handler that returned)
@@ -5511,22 +5800,34 @@ class Session:
         value pending at close. A second signal whose exception comes out of that `close()` before the writer was
         told to end undoes the close (`close()`), so a later one writes what is left. Never raises: the host
         stores cannot fail, and a device buffer that cannot be zeroed is said in a warning (`_warn` never raises)."""
-        cut, self._commit_cut = self._commit_cut, None
-        if cut is not None:
-            row, current, steps_committed, probe_off_written, _ = cut
-            for name in _RING_LISTS:
-                del getattr(self, name)[row:]
-            self._next_step, self._steps_committed, self._probe_off_written = current, steps_committed, probe_off_written
-        # The host's pending values first: plain stores, which cannot fail.
-        self._grads_recorded = self._clip_recorded = self._update_recorded = False
-        self._grads_partial = self._read_all = self._by_hand = False
-        self._read_now.clear()
-        self._clip_unread = None
-        self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
-        self._stepped = self._foreign_stepped = False
-        lost = sorted(self._pending_scalars) + [f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})"
-                                                  for _ in [0] if self._pending_checkpoint]
-        self._pending_lr, self._pending_amp, self._pending_scalars, self._pending_checkpoint = None, {}, {}, {}
+        # Under the scalars lock, as `_commit` moves the logged values and counts the step: the ring's scalars, the
+        # count and the pending values are set back together for a `log` on another thread.
+        locked = False
+        try:
+            self._lock_depth.n += 1  # this section's own count, before any call (`_take`)
+            locked = self._take()
+            cut, self._commit_cut = self._commit_cut, None
+            if cut is not None:
+                row, current, steps_committed, probe_off_written, _ = cut
+                for name in _RING_LISTS:
+                    del getattr(self, name)[row:]
+                self._next_step, self._steps_committed, self._probe_off_written = (current, steps_committed,
+                                                                                   probe_off_written)
+            # The host's pending values first: plain stores, which cannot fail.
+            self._grads_recorded = self._clip_recorded = self._update_recorded = False
+            self._grads_partial = self._read_all = self._by_hand = False
+            self._read_now.clear()
+            self._clip_unread = None
+            self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
+            self._stepped = self._foreign_stepped = False
+            lost = sorted(self._pending_scalars) + [
+                f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})" for _ in [0]
+                if self._pending_checkpoint]
+            self._pending_lr, self._pending_amp, self._pending_scalars, self._pending_checkpoint = None, {}, {}, {}
+        finally:
+            self._lock_depth.n -= 1
+            if locked:
+                self._give()
         if self._data_step is not None:
             self._data_step = DataStep()
         self._pending_data_wait, self._paused_seconds, self._last_step_clock = 0.0, 0.0, None
@@ -5647,13 +5948,19 @@ class Session:
         self._handing = self._launched = None
         self._update_moved = False
         outer, self._hand_over_saved = self._hand_over_saved, (threading.get_ident(), saved, said)
+        frozen = [False]
         try:
+            # A write to the newest step's row from another thread waits until the ring is handed over
+            # (`_wait_thawed`): the hand-over copies that row and then drops or replaces it.
+            self._freeze_scalars(frozen)
             hand(*args, **kwargs)
         except BaseException:
             self._set_back_unless_put(saved, said)
             raise
         finally:
             self._hand_over_saved = outer
+            if frozen[0]:
+                self._thaw_scalars()
 
     def _set_back_unless_put(self, saved: list[Any], said: list[Any]) -> None:
         """`_hand_over`'s setting back: the ring as `saved` and `said` hold it, unless the item was put."""

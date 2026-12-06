@@ -398,8 +398,10 @@ def test_a_writer_a_full_queue_behind_stops_capture_at_the_same_step_as_on_the_b
         def __init__(self):
             super().__init__()
             self.go = threading.Event()
+            self.entered = threading.Event()
 
         def write(self, records):
+            self.entered.set()
             self.go.wait(10)
             super().write(records)
 
@@ -415,6 +417,13 @@ def test_a_writer_a_full_queue_behind_stops_capture_at_the_same_step_as_on_the_b
                 opt.zero_grad()
                 model(torch.randn(16, 8)).pow(2).mean().backward()
                 opt.step()
+                # Where capture stops depends on whether the writer has taken the first block before the queue
+                # fills (the pinned path queues a step one step later): until the writer is inside the sink, wait
+                # (at most 10 s) for it to take what is queued, so both paths stop at the same step on a loaded
+                # machine too. A test's timing, not capture's: it failed 1 of 30 runs at 2fb75ebc under load.
+                ends = time.monotonic() + 10
+                while not sink.entered.is_set() and session._queue.qsize() and time.monotonic() < ends:
+                    time.sleep(0.001)
             sink.go.set()
             session.close()
         assert session._stopped and "behind training" in str(session.writer_error)
