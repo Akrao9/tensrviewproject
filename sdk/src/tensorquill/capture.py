@@ -4567,18 +4567,24 @@ class Session:
         converted = self._scalar_values(values)
         if not converted:
             return
-        seq, self._scalar_seq = self._scalar_seq, self._scalar_seq + 1
-        self._scalar_records.append({
-            "schema_version": SCALARS_SCHEMA_VERSION,
-            "record": "scalars",
-            "run_id": self.run.run_id,
-            "rank": self.run.rank,
-            "attempt": self.attempt,
-            "step": step,
-            "seq": seq,
-            "ts": time.time(),
-            "scalars": converted,
-        })
+        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+        try:  # a flush on another thread swaps the list out under the lock (AUDIT A-6)
+            locked = self._take()
+            seq, self._scalar_seq = self._scalar_seq, self._scalar_seq + 1
+            self._scalar_records.append({
+                "schema_version": SCALARS_SCHEMA_VERSION,
+                "record": "scalars",
+                "run_id": self.run.run_id,
+                "rank": self.run.rank,
+                "attempt": self.attempt,
+                "step": step,
+                "seq": seq,
+                "ts": time.time(),
+                "scalars": converted,
+            })
+        finally:
+            if locked:
+                self._give()
 
     @staticmethod
     def _scalar_values(items: Mapping[Any, Any]) -> dict[str, Any]:
@@ -6467,7 +6473,13 @@ class Session:
         """`_put`'s scalar-only records, their tensors added to `moves` (None when none is pending)."""
         if not self._scalar_records:
             return None
-        pending, self._scalar_records = self._scalar_records, []
+        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+        try:  # `_log_at` appends under the lock (AUDIT A-6)
+            locked = self._take()
+            pending, self._scalar_records = self._scalar_records, []
+        finally:
+            if locked:
+                self._give()
         rows = [record["scalars"] for record in pending]
         if not any(isinstance(value, torch.Tensor) for row in rows for value in row.values()):
             return pending, (rows, [])
@@ -6876,7 +6888,13 @@ class Session:
         if self._stopped:
             return
         if self._scalar_records:
-            pending, self._scalar_records = self._scalar_records, []
+            locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+            try:  # `_log_at` appends under the lock (AUDIT A-6)
+                locked = self._take()
+                pending, self._scalar_records = self._scalar_records, []
+            finally:
+                if locked:
+                    self._give()
             rows = [record["scalars"] for record in pending]
             if any(isinstance(value, torch.Tensor) for row in rows for value in row.values()):
                 try:

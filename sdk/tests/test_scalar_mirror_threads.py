@@ -1063,3 +1063,45 @@ def test_two_sessions_and_one_tracker_on_several_threads(wandb_):
         assert len(keys) == len(set(keys))
         assert set(keys) == mirrored | {f"u{index}/{i}" for i in range(each)}
         assert len(_by_step(session)) > 10  # steps did end while the values came
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["blocking", "pinned"])
+def test_a_value_logged_at_its_own_step_on_another_thread_during_a_flush_is_kept(monkeypatch, pinned):
+    """AUDIT A-6: `log(..., step=N)` appended its record to the pending list with no lock, and a flush on another
+    thread swapped that list out: a record appended to the list the flush had already taken was lost, with nothing
+    said (9 of 2.6 million records in 10 s of two real threads). The append and the flush's swap are held in order
+    here: the logging thread is held inside its append until the flush has run or is seen waiting."""
+    from tensorquill import capture
+
+    if pinned:
+        from test_pinned_flush import FakeCopies
+
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("eager"))
+    torch.manual_seed(0)
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    session = tensorquill.init(model, sink=MemorySink(), run_id="own-step", layers=(), grads=False, weights=False,
+                               heartbeat_seconds=None, stack_seconds=None, every=4, pinned_flush=pinned)
+    assert session._pinned_mode is pinned
+    _step(model, opt)
+    session.log({"x": 0.0}, step=100)  # one record pending, so the flush takes the list
+    arrived, go = threading.Event(), threading.Event()
+
+    class _HeldList(list):
+        def append(self, item):
+            if threading.current_thread().name == "user":
+                arrived.set()
+                go.wait(WAIT)
+            super().append(item)
+
+    session._scalar_records = _HeldList(session._scalar_records)
+    user = threading.Thread(target=lambda: session.log({"x": 1.0}, step=101), name="user")
+    user.start()
+    assert arrived.wait(WAIT)
+    flusher = threading.Thread(target=session.flush, name="train")
+    flusher.start()
+    flusher.join(BLOCKED)  # done here without the lock; held behind the logging thread's lock with it
+    go.set()
+    _join(user, flusher)
+    session.close()
+    assert sorted(r["step"] for r in session._sink.records if r.get("seq") is not None) == [100, 101]
