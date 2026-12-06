@@ -370,3 +370,38 @@ def test_a_failing_probe_keeps_the_step_and_records_the_error():
     assert sink.records[1]["probe"] == {"error": "RuntimeError: probe broke"}
     assert "histograms" in sink.records[2]["probe"]
     assert model.training and not model.frozen.training
+
+
+def test_a_probe_leaves_a_module_whose_train_merges_weights_as_it_was():
+    """AUDIT A-13: the probe called `model.eval()`, which runs each module's own `train(False)`, and restored only the
+    `training` flags afterwards. A module that merges weights on eval and unmerges on train (loralib's `Linear`,
+    `merge_weights=True` by default) was left merged while training, so its LoRA weights got no gradient from then on.
+    The probe now sets the flags alone, as it restores them."""
+
+    class Merging(nn.Linear):  # written like loralib/layers.py `Linear.train`
+        def __init__(self):
+            super().__init__(4, 4)
+            self.lora = nn.Parameter(torch.full((4, 4), 0.1))
+            self.merged = False
+
+        def train(self, mode=True):
+            super().train(mode)
+            if mode and self.merged:
+                self.weight.data -= self.lora.data
+                self.merged = False
+            elif not mode and not self.merged:
+                self.weight.data += self.lora.data
+                self.merged = True
+            return self
+
+        def forward(self, x):
+            out = F.linear(x, self.weight, self.bias)
+            return out if self.merged else out + F.linear(x, self.lora)
+
+    model = nn.Sequential(Merging())
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), probe=lambda m: m(torch.ones(1, 4)))
+    session._probe()
+    assert model.training and not model[0].merged
+    model(torch.ones(1, 4)).sum().backward()
+    assert model[0].lora.grad is not None
+    session.close()

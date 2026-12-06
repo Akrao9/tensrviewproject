@@ -1078,7 +1078,8 @@ def run_probe(
     state.compare_blocks, state.compare_unread = {}, {}
     state.thread = threading.get_ident()
     try:
-        model.eval()
+        for module in training:  # the flags alone: a module's own train() may change weights (AUDIT A-13)
+            module.training = False
         if state.compare:
             _note_buffers(state, model)  # as they are when the forward starts
         with contextlib.ExitStack() as stack:
