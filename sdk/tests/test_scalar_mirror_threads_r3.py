@@ -276,8 +276,9 @@ def test_a_handler_that_logs_inside_a_locked_section_leaves_the_section_its_lock
 
 def test_every_take_of_the_scalars_lock_is_kept_in_a_local_named_locked_in_capture():
     """`Session._section_holds` tells a section holding the lock by its frame: a function of capture.py with a local
-    `locked` that is True. So every call of `_take` or `_take_for_newest` on a session must be `locked = ...` (or
-    the return of `_take_for_newest` itself), and no other module may take the lock."""
+    `locked` that is True, or None while the section is taking. So every call of `_take` or `_take_for_newest` on a
+    session must be `locked = ...`, every function that makes one outside `_take_for_newest` must start its local at
+    None, and no other module may take the lock."""
     import ast
     import pathlib
 
@@ -294,6 +295,39 @@ def test_every_take_of_the_scalars_lock_is_kept_in_a_local_named_locked_in_captu
              and n.func.attr in takers and getattr(n.func.value, "id", None) == "self"]
     assert len(calls) >= 8, len(calls)
     assert [n.lineno for n in calls if id(n) not in kept] == []
+    for function in (n for n in ast.walk(session) if isinstance(n, ast.FunctionDef) and n.name != "_take_for_newest"):
+        if any(id(n.value) in kept for n in ast.walk(function) if isinstance(n, ast.Assign)):
+            starts = [n for n in ast.walk(function) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+                      and [getattr(t, "id", None) for t in n.targets] == ["locked"]]
+            assert [n.value.value for n in starts] == [None], function.name
+
+
+def test_a_handler_that_logs_between_a_sections_take_and_its_storing_leaves_the_section_its_lock():
+    """A signal handler that logs after session.log's section took the lock and before the section stored that in
+    `locked` (here at the return of `_hold_scalars`): the section's local still reads None, "taking", which
+    `Session._section_holds` counts as holding, so the handler takes the lock again and the section still owns it
+    afterwards. With the local starting at False the handler gave the section's lock back and the section wrote
+    without it (an independent review's finding, Dec 5, 2026)."""
+    session, model, opt = _open()
+    _step(model, opt)
+    owned = []
+
+    def handler():
+        session.log({"from_handler": 1.0})
+        owned.append(session._scalars_lock._is_owned())
+
+    tracer, fired = _at_line(capture.Session._hold_scalars, "return True", handler)
+    try:
+        sys.settrace(tracer)
+        session.log({"mine": 2.0})
+    finally:
+        sys.settrace(None)
+    assert fired[0] and owned == [True]
+    assert not session._scalars_lock._is_owned()
+    _step(model, opt)
+    session.close()
+    record = _by_step(session)[1]
+    assert record["from_handler"] == 1.0 and record["mine"] == 2.0
 
 
 def test_a_left_out_warning_cut_short_is_said_by_the_next_value_left_out(monkeypatch):

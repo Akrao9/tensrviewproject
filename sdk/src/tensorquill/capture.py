@@ -3419,7 +3419,7 @@ class Session:
         for attempt in range(100):
             before = self._ring_scalars[-1].get(name)
             total = new if before is None else before + new
-            locked = False
+            locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
             try:
                 locked = self._take_for_newest()
                 row = self._ring_scalars[-1]
@@ -4679,21 +4679,30 @@ class Session:
         return False
 
     def _section_holds(self) -> bool:
-        """Whether a frame of this thread is inside one of this session's locked sections with the lock taken: each
-        section keeps its take in a local named `locked`, True from its take to its return. A section an exception
-        was raised out of has no frame left, so a lock it left taken is not held by any. Read only when the lock is
+        """Whether a frame of this thread, other than the section now taking the lock, is inside one of this session's
+        locked sections and holds the lock or may: each section keeps its take in a local named `locked`, None from
+        its start until its take is stored (it may have the lock already) and True from then to its return. The
+        innermost frame whose `locked` is None is the section making this take and is passed over. A section an
+        exception was raised out of has no frame left, so a lock it left taken is not held by any. Read only when the lock is
         found this thread's own at a take (a signal handler's take inside a section, or a lock left taken): never in
         200 plain steps with a log each and an "eval" log every tenth (counted on an Apple M1 Pro, Dec 5, 2026). It
         rests on every taker of the lock being a function of this module that keeps its take in `locked`
-        (`test_scalar_mirror_threads_r3.py` holds that). Not closed: a handler that logs between a section's take and
-        the storing of `locked`, a few bytecodes, sees no section holding the lock and gives it back, so that
-        section writes its values without the lock."""
+        that starts at None (`test_scalar_mirror_threads_r3.py` holds that). With `locked` starting at False, a
+        handler that logged between a section's take and the storing of it gave the section's lock back, and the
+        section wrote without it: an independent review counted that in about 0.3% of real signals with a logging
+        handler (173 of 62,713 on Python 3.10, 142 of 63,142 on 3.12, 184 of 62,536 on 3.14) and in none of about
+        91,500 on each with the None start (an Apple M1 Pro, Dec 5, 2026)."""
         frame = sys._getframe(2)
+        taker = True
         while frame is not None:
             if frame.f_globals is globals():  # this module's functions only: no other frame's locals are read
                 names = frame.f_locals
-                if names.get("locked") is True and names.get("self") is self:
-                    return True
+                if names.get("self") is self and "locked" in names:
+                    held = names["locked"]
+                    if held is None and taker:
+                        taker = False  # the section making this take
+                    elif held is True or held is None:
+                        return True  # holding, or interrupted in its own take (it may have the lock already)
             frame = frame.f_back
         return False
 
@@ -4750,7 +4759,7 @@ class Session:
         if not values:
             return  # nothing to write, nothing to say: as `log({})` always was
         said = None
-        locked = False
+        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
         try:
             if self._evaluating.on:
                 locked = self._take_for_newest()
@@ -4815,7 +4824,7 @@ class Session:
         if not self._late_traced:
             return
         said = None
-        locked = False
+        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
         try:
             locked = self._take_for_newest()
             said = self._drain_traced_held()
@@ -4831,7 +4840,7 @@ class Session:
         ends before the mark is made. `frozen[0]` is set before the mark is counted, so the caller's `finally` gives
         back any mark made, even when an exception raised into this thread cuts this short; giving back one never
         made changes nothing (`_thaw_scalars`). Never waits for another thread's hand-over."""
-        locked = False
+        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
         try:
             locked = self._take()
             with self._freeze_lock:
@@ -4908,7 +4917,7 @@ class Session:
         has every loss one step late, and the last one pending: it does not replace the step's own).
         Under the scalars lock, as `log` writes."""
         said = None
-        locked = False
+        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
         try:
             locked = self._take_for_newest()
             pending = self._pending_scalars
@@ -5822,7 +5831,7 @@ class Session:
         # The step's logged values move to the ring and the step is counted in one operation under the scalars lock
         # (`_write_scalars`): a `log` on another thread writes wholly before it, on this step, or wholly after, on
         # the next, and the mirror's marks, named by the count, change with the row.
-        locked = False
+        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
         try:
             locked = self._take()
             self._ring_scalars.append(self._pending_scalars)
@@ -5883,7 +5892,7 @@ class Session:
         stores cannot fail, and a device buffer that cannot be zeroed is said in a warning (`_warn` never raises)."""
         # Under the scalars lock, as `_commit` moves the logged values and counts the step: the ring's scalars, the
         # count and the pending values are set back together for a `log` on another thread.
-        locked = False
+        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
         try:
             locked = self._take()
             cut, self._commit_cut = self._commit_cut, None
