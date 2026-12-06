@@ -960,7 +960,7 @@ def offset_path(jsonl_path: str | Path) -> Path:
 # sender resumes at the offset only when the server (its store, or for a server that names none its
 # address; see below), the run, the rank and both digests match;
 # anything else (another server, a file deleted and written again, a file rewritten in place,
-# a file shorter than the offset, an offset file from before the binding) sends the file again
+# a file shorter than the offset, an offset file that names no server) sends the file again
 # from its start, which is safe because the server drops the steps it already has. The file's
 # inode is not part of it: a copy of the same bytes resumes, which is right, and a new file under
 # the same inode is told apart by its bytes.
@@ -1015,16 +1015,12 @@ def read_binding(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {"offset": 0}
     try:
-        document = _json_loads(text) if text else 0
+        document = _json_loads(text)
     except ValueError:
         return {"offset": 0}
-    if isinstance(document, dict):
-        offset = document.get("offset")
-        if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 0:
-            return document
-        return {"offset": 0}
-    if isinstance(document, int) and not isinstance(document, bool):
-        return {"offset": max(0, document)}  # an offset file from before the binding
+    offset = document.get("offset") if isinstance(document, dict) else None
+    if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 0:
+        return document
     return {"offset": 0}
 
 
@@ -1083,7 +1079,7 @@ def write_offset(path: Path, offset: int, binding: Mapping[str, Any] | None = No
     and a `send_file` of the same file, say) never write into each other's scratch file.
     Without `binding` the offset names no server and no file, and a sender reading it starts
     again from the start of the file."""
-    text = json.dumps({"version": OFFSET_VERSION, "offset": offset, **binding}) if binding else f"{offset}"
+    text = json.dumps({"version": OFFSET_VERSION, "offset": offset, **(binding or {})})
     tmp = thread_scratch_path(path)
     try:
         tmp.write_text(text + "\n", encoding="ascii")
