@@ -234,6 +234,8 @@ mod tests {
         assert!(!refused.contains(&short), "{refused}");
         assert!(check_bind(&public, Some("x"), false).is_err());
         assert!(check_bind(&loopback, Some("x"), false).is_ok());
+        // --allow-unauthenticated does not let a short token through: a token given is checked.
+        assert!(check_bind(&public, Some(&short), true).is_err());
     }
 
     #[test]
