@@ -405,3 +405,41 @@ def test_a_probe_leaves_a_module_whose_train_merges_weights_as_it_was():
     model(torch.ones(1, 4)).sum().backward()
     assert model[0].lora.grad is not None
     session.close()
+
+
+class _NoisyOn(nn.Module):
+    """Draws from its device's generator in every forward, eval too (a VAE's reparameterisation, say)."""
+
+    def __init__(self, device, trainable=True):
+        super().__init__()
+        self.lin = nn.Linear(4, 4).to(device).requires_grad_(trainable)
+
+    def forward(self, x):
+        x = x.to(self.lin.weight.device)
+        return self.lin(x) + torch.randn_like(x)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an MPS device")
+def test_a_probe_leaves_the_mps_random_stream_as_it_was():
+    """AUDIT B-18: the probe forked the CPU's and the listed CUDA devices' generators only, so a probe forward that drew
+    random numbers on MPS moved training's random stream there (training losses differed from the second step on)."""
+    model = _NoisyOn("mps")
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), probe=lambda m: m(torch.ones(2, 4)))
+    torch.manual_seed(3)
+    state = torch.mps.get_rng_state()
+    session._probe()
+    assert torch.equal(torch.mps.get_rng_state(), state)
+    session.close()
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an MPS device")
+def test_a_probe_leaves_the_random_stream_of_a_device_holding_only_frozen_modules_as_it_was():
+    """AUDIT B-18: the devices whose generators the probe forks came from the trainable parameters only, so a device
+    holding only frozen modules (read for CUDA; reproduced here with MPS) was not forked."""
+    model = nn.Sequential(nn.Linear(4, 4), _NoisyOn("mps", trainable=False))
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), probe=lambda m: m(torch.ones(2, 4)))
+    torch.manual_seed(3)
+    state = torch.mps.get_rng_state()
+    session._probe()
+    assert torch.equal(torch.mps.get_rng_state(), state)
+    session.close()

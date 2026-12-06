@@ -631,3 +631,19 @@ def test_a_tensor_peft_saves_under_its_own_name_is_named_when_left_out(monkeypat
     left = {k: v for k, v in whole.items() if k != saved}
     tensors = load_manifest({"model": left}, model, model_state=left)["tensors"]
     assert tensors["missing"] == {"count": 1, "names": [in_model]}
+
+
+
+def test_a_sparse_tensor_in_a_two_adapter_checkpoint_leaves_the_comparison_made(monkeypatch):
+    """AUDIT B-18: the storage check read every tensor's `data_ptr()` outside its guard, and a sparse tensor has none,
+    so a two-adapter checkpoint holding one turned a comparison already made into `why: "error"`."""
+    transformers, peft = _libraries(monkeypatch)
+    model = _lora_model(transformers, peft)
+    model.add_adapter("second", peft.LoraConfig(r=4, lora_alpha=8, target_modules=TARGETS, lora_dropout=0.0))
+    saved = {k: v.clone() for k, v in peft.get_peft_model_state_dict(model).items()}
+    first = next(iter(saved))
+    saved[first] = saved[first].to_sparse()
+    from tensorquill.data import load_manifest
+
+    tensors = load_manifest({"model": saved}, model, model_state=saved)["tensors"]
+    assert tensors.get("why") != "error" and tensors["adapter"] == "default", tensors

@@ -487,3 +487,21 @@ def test_on_mps_three_and_four_still_make_exactly_five():
         session.record_grad_norm(torch.tensor(4.0, device="mps"))
         optimizer.step()
     assert sink.records[0]["clip_grad_norm"] == 5.0
+
+
+
+@pytest.mark.parametrize("norms", [[1e-25], [3e-30, 4e-30], [1e-40], [1e-25, 1.0]])
+def test_a_float32_norm_too_small_to_square_in_float32_is_recorded_not_as_zero(norms):
+    """AUDIT B-18: a float32 norm's square underflowed below about 1e-23 (there was a split for large values and none
+    for small), so 1e-25 as a float32 tensor was recorded as exactly 0: a vanishing gradient read as a zero one."""
+    model = nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+    sink = MemorySink()
+    with tensorquill.init(model, sink=sink, every=1, heartbeat_seconds=None) as session:
+        model(torch.ones(1, 2)).sum().backward()
+        given = [torch.tensor(norm, dtype=torch.float32) for norm in norms]
+        for norm in given:
+            session.record_grad_norm(norm)
+        optimizer.step()
+    expected = math.hypot(*(float(norm) for norm in given))
+    assert sink.records[0]["clip_grad_norm"] == pytest.approx(expected, rel=1e-6, abs=0)

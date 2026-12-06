@@ -182,3 +182,25 @@ def test_accelerate_clip_records_an_l2_norm_only(call, recorded, frozen):
         assert [r.get("clip_grad_norm") for r in records] == pytest.approx(returned, rel=1e-6)
     else:
         assert all("clip_grad_norm" not in r for r in records)
+
+
+def test_close_leaves_a_clip_grad_norm_another_library_installed_after_init():
+    """AUDIT B-18: `close()` put `torch.nn.utils.clip_grad_norm_` back to the function it found at `init` without
+    checking that the name still held TensorQuill's wrapper, so a patch another library made after `init` was taken
+    out."""
+    import torch.nn.utils as nn_utils
+    import torch.nn.utils.clip_grad as clip_module
+
+    before = nn_utils.clip_grad_norm_, clip_module.clip_grad_norm_
+    try:
+        session = tensorquill.init(nn.Linear(2, 2), sink=tensorquill.MemorySink())
+        wrapped = nn_utils.clip_grad_norm_
+
+        def theirs(*args, **kwargs):
+            return wrapped(*args, **kwargs)
+
+        nn_utils.clip_grad_norm_ = clip_module.clip_grad_norm_ = theirs
+        session.close()
+        assert nn_utils.clip_grad_norm_ is theirs and clip_module.clip_grad_norm_ is theirs
+    finally:
+        nn_utils.clip_grad_norm_, clip_module.clip_grad_norm_ = before

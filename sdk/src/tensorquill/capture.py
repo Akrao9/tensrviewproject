@@ -1806,8 +1806,11 @@ def _add_square(acc: torch.Tensor, value: torch.Tensor | float) -> None:
         # PyTorch 2.6 does not have on MPS, and no log.
         v = value.to(acc)
         big = v.abs() > _SQUARE_SPLIT
-        m = torch.where(big, v * _SQUARE_SHRINK, v)
-        e = big.to(acc) * _SQUARE_SHIFT
+        # Below 2**-60 the mirror: scaled by 2**100 (exact), with exponent -100, so a tiny norm's square does not
+        # underflow to 0 (AUDIT B-18).
+        small = v.abs() < _SQUARE_TINY
+        m = torch.where(big, v * _SQUARE_SHRINK, torch.where(small, v * _SQUARE_GROW, v))
+        e = big.to(acc) * _SQUARE_SHIFT - small.to(acc) * _SQUARE_GROW_SHIFT
         m2 = m * m
     else:
         mantissa_host, exponent_host = math.frexp(value)
@@ -1826,6 +1829,8 @@ def _add_square(acc: torch.Tensor, value: torch.Tensor | float) -> None:
 
 _SQUARE_SPLIT, _SQUARE_SHIFT = 2.0**60, 66.0
 _SQUARE_SHRINK = 2.0 ** -_SQUARE_SHIFT
+_SQUARE_TINY, _SQUARE_GROW_SHIFT = 2.0**-60, 100.0
+_SQUARE_GROW = 2.0**_SQUARE_GROW_SHIFT
 
 
 def _norm_of_squares(s: float, e: float) -> float:
@@ -1937,8 +1942,11 @@ def _unwatch_clipping(session: "Session") -> None:
             # `_clip_original` stays set: code that kept a reference to the wrapper (for
             # example `from torch.nn.utils import clip_grad_norm_` while a session was
             # open) still calls it after the last session closes.
-            nn_utils.clip_grad_norm_ = _clip_original  # type: ignore[assignment]
-            clip_module.clip_grad_norm_ = _clip_original  # type: ignore[assignment]
+            # Each name only while it holds the wrapper: a patch another library made since stays (AUDIT B-18).
+            if nn_utils.clip_grad_norm_ is _clip_grad_norm_wrapper:
+                nn_utils.clip_grad_norm_ = _clip_original  # type: ignore[assignment]
+            if clip_module.clip_grad_norm_ is _clip_grad_norm_wrapper:
+                clip_module.clip_grad_norm_ = _clip_original  # type: ignore[assignment]
 
 
 @dataclass(frozen=True)
@@ -5985,7 +5993,8 @@ class Session:
     def _probe(self) -> dict[str, Any]:
         # Runs after this step's statistics are in the ring; the capture hooks fire during
         # the probe's forward pass too, so their buffers are cleared again afterwards.
-        devices = sorted({p.device for p in self._params}, key=str) or [self.device]
+        # Every parameter's and buffer's device, frozen ones too, for the generators the probe forks (AUDIT B-18).
+        devices = sorted({t.device for t in (*self._model.parameters(), *self._model.buffers())}, key=str) or [self.device]
         hooked = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
         versions = [b._version for b in hooked]  # put back after the zeroing below, as `_commit` does (AUDIT A-15)
         try:

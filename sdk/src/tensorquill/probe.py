@@ -1084,6 +1084,8 @@ def run_probe(
             _note_buffers(state, model)  # as they are when the forward starts
         with contextlib.ExitStack() as stack:
             stack.enter_context(torch.random.fork_rng(devices=cuda))
+            if any(d.type == "mps" for d in devices):  # fork_rng forks one device type a call (AUDIT B-18)
+                stack.enter_context(torch.random.fork_rng(devices=["mps"], device_type="mps"))
             numpy = stack.enter_context(_fork_host_rng())
             if state.compare:
                 state.compare_seeded = _seed_generators(cuda, numpy)

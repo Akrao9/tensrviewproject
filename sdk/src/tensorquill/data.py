@@ -1207,10 +1207,10 @@ def _storage_adapter(model: Any, match: Any, adapters: list[str], active: str) -
     mapping = getattr(match, "mapping", None)
     if not isinstance(mapping, Mapping) or len(adapters) < 2:
         return None
-    pointers = {t.data_ptr() for t in mapping.values() if isinstance(t, torch.Tensor) and t.numel() > 0}
-    if not pointers:
-        return None
-    try:
+    try:  # a sparse tensor has no data pointer (AUDIT B-18)
+        pointers = {t.data_ptr() for t in mapping.values() if isinstance(t, torch.Tensor) and t.numel() > 0}
+        if not pointers:
+            return None
         rows = torch.nn.Module.named_parameters(_peft_model(model), remove_duplicate=False)
         owners = {p.data_ptr(): name for name, p in rows if p.numel() > 0}
     except Exception:  # noqa: BLE001  a model that cannot be walked says nothing
