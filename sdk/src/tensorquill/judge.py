@@ -88,16 +88,6 @@ INSTALL_HINT = "pip install tensorquill-server"
 # The number `tensorquill-server protocol` must print for `serve` to start the binary. It is `PROTOCOL` in
 # server/src/main.rs, and the two go up together whenever what one side reads, takes or prints changes in a way
 # the other would get wrong. Only the same number is taken: a larger one is a newer binary.
-# 3 (Nov 19, 2026): attempts ordered by first appearance, the capture-stopped state, lane W3's detector rules.
-# 4 (Nov 21, 2026): `detect --follow`, for `--watch` with the Rust detectors.
-# 5 (Nov 24, 2026): protocol 5's row layout (typed `layers` and `moe_stats` columns, the probe split in
-# three, row version 2), which `detect` read.
-# 6 (Nov 30, 2026, the one-engine work): the Rust detectors and `detect` are gone from the server; the
-# detectors run in Python only, and a server's reports come from the judge through its intake. Until then the
-# number lived in the SDK's server_detect.py, which went with the Rust detectors.
-# 7 (Nov 30, 2026): two more incident kinds, `routing_entropy_collapse` and `replica_activation_mismatch`. The
-# server's class table (`INCIDENT_CLASSES` in server/src/watchdog.rs) holds 35 kinds, and its run state counts a
-# kind it does not know as an incident: a binary of 6 would class neither kind.
 # 8 since Dec 5, 2026: the upload proof (batch metadata version 3, the record's hash and place, the ledger, seven
 # verdict counts in the acknowledgement). A sender of this package sends metadata version 3, which a binary of 7
 # refuses.

@@ -2,8 +2,7 @@
 owner's answers to the lanes' decisions (Nov 24, 2026).
 
 1. The protocol: `judge.PROTOCOL` and `PROTOCOL` in `server/src/main.rs` are both 8 since the upload proof
-   (Dec 5, 2026; 7 and 6 from Nov 30, 5 from wave AL, D13), each side keeps its line saying what 5 changed, and this tree's binary
-   prints the number. The pages give the number too.
+   (Dec 5, 2026), and this tree's binary prints the number. The pages give the number too.
 2. One row-version list in the server: `ingest::SUPPORTED_ROW_VERSIONS` is what ingest stores (0, 1 and 2);
    live, a batch of metadata version 1 may hold 0 and 1 of them only (`ingest::ROW_VERSIONS`, the owner's
    decision of Nov 25, 2026).
@@ -65,26 +64,6 @@ def test_the_sdk_and_the_server_source_speak_protocol_8():
     assert judge.PROTOCOL == 8
     [number] = re.findall(r"^const PROTOCOL: u32 = (\d+);$", server_source("main.rs"), re.M)
     assert int(number) == 8
-    # The SDK's line for 6 says what changed: the detectors left the server.
-    sdk = flat((SDK / "src" / "tensorquill" / "judge.py").read_text(encoding="utf-8").replace("\n# ", "\n"))
-    six = sdk[sdk.index("6 (Nov 30, 2026"):][:400]
-    assert "Rust detectors" in six and "Python" in six and "judge" in six, six
-    # And the line for 7: the two kinds the server's class table gained.
-    seven = sdk[sdk.index("7 (Nov 30, 2026"):][:400]
-    assert "routing_entropy_collapse" in seven and "replica_activation_mismatch" in seven and "35 kinds" in seven, seven
-    # And the line for 8: the upload proof.
-    eight = sdk[sdk.index("8 since Dec 5, 2026"):][:400]
-    assert "the upload proof" in eight and "batch metadata version 3" in eight and "seven" in eight, eight
-
-
-def test_each_side_says_what_protocol_5_changed():
-    """The SDK's history of the number has a line for 5 beside the lines for 3 and 4, naming what protocol 5's row
-    layout is. (The server's own history beside `PROTOCOL` in main.rs is the server's to keep, and is not pinned
-    here since the Rust detectors that line names left the server.)"""
-    sdk = flat((SDK / "src" / "tensorquill" / "judge.py").read_text(encoding="utf-8").replace("\n# ", "\n"))
-    line = sdk[sdk.index("5 (Nov 24, 2026):"):][:300]
-    for words in ("protocol 5's row layout", "`layers` and `moe_stats`", "the probe split in three", "row version 2"):
-        assert words in line, words
 
 
 @needs_binary
