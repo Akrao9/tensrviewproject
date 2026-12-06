@@ -63,18 +63,18 @@ class NamesByteZero(Refusing):
             with self.lock:
                 self.metadata.append(metadata)
             if not steps:
-                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": 0}).encode()))
+                writer.write(pa.py_buffer(json.dumps({"store_id": "store-test", "end_byte_offset": 0}).encode()))
                 continue
             with self.lock:
                 self.batches.append({"steps": steps, "start": metadata.get("start_byte_offset"), "end": end})
                 if self.refuse in steps:
-                    writer.write(pa.py_buffer(json.dumps({"end_byte_offset": 0, "refused": {
+                    writer.write(pa.py_buffer(json.dumps({"store_id": "store-test", "end_byte_offset": 0, "refused": {
                         "start_byte_offset": 0, "end_byte_offset": end, "column": "step"}}).encode()))
                     raise pa.ArrowInvalid(REFUSED)
                 self.stored += [s for s in steps if s not in self.stored]
                 self.held = end
             # Every row accounted for, as a server of the upload proof answers (close() is True only then, Dec 5, 2026).
-            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": end, "verdicts": {
+            writer.write(pa.py_buffer(json.dumps({"store_id": "store-test", "end_byte_offset": end, "verdicts": {
                 "stored": len(steps), "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0,
                 "dropped": 0}}).encode()))
 

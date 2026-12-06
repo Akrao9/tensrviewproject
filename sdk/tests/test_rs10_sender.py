@@ -41,6 +41,7 @@ class Refusing(pa_flight.FlightServerBase):
     def __init__(self, refuse: int, answer: str | None) -> None:
         super().__init__("grpc://127.0.0.1:0")
         self.refuse, self.answer = refuse, answer
+        self.store_id = f"store-{id(self):x}"  # each stand-in a store of its own
         self.lock = threading.Lock()
         self.stored: list[int] = []
         self.batches: list[dict] = []   # every batch with rows that arrived: its steps and byte range
@@ -67,7 +68,7 @@ class Refusing(pa_flight.FlightServerBase):
             steps = [row["step"] for row in chunk.data.to_pylist()] if chunk.data is not None else []
             end = metadata["end_byte_offset"]
             if not steps:
-                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": 0}).encode()))
+                writer.write(pa.py_buffer(json.dumps({"store_id": self.store_id, "end_byte_offset": 0}).encode()))
                 continue
             with self.lock:
                 begin = self.settled if start is None else start
@@ -76,7 +77,7 @@ class Refusing(pa_flight.FlightServerBase):
                     if self.answer is not None:
                         named = {"exact": (begin, end), "other": (begin + 1, end + 1),
                                  "start": (begin + 1, end), "end": (begin, end + 1)}[self.answer]
-                        writer.write(pa.py_buffer(json.dumps({"end_byte_offset": self.held, "refused": {
+                        writer.write(pa.py_buffer(json.dumps({"store_id": self.store_id, "end_byte_offset": self.held, "refused": {
                             "start_byte_offset": named[0], "end_byte_offset": named[1], "column": "step"}}).encode()))
                         if self.answer == "exact":
                             self.settled = end
@@ -84,7 +85,7 @@ class Refusing(pa_flight.FlightServerBase):
                 self.stored += [s for s in steps if s not in self.stored]
                 self.held = self.settled = start = end
             # Every row accounted for, as a server of the proof answers (close() is True only then, Dec 5, 2026).
-            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": end, "verdicts": {"stored": len(steps), "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0, "dropped": 0}}).encode()))
+            writer.write(pa.py_buffer(json.dumps({"store_id": self.store_id, "end_byte_offset": end, "verdicts": {"stored": len(steps), "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0, "dropped": 0}}).encode()))
 
     def seen(self, steps: range) -> int:
         """How many batches arrived that begin at the first of `steps`. A batch sent again after

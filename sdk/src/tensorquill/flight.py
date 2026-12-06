@@ -944,8 +944,8 @@ def offset_path(jsonl_path: str | Path) -> Path:
 # The offset file says how many bytes of the local file the server stored, and also which
 # server (its address, the run and the rank) and which file: a digest of the file's first bytes
 # and of the bytes just before the offset. An append-only file never changes those bytes, so a
-# sender resumes at the offset only when the server (its store, or for a server that names none its
-# address; see below), the run, the rank and both digests match;
+# sender resumes at the offset only when the server's store (see below), the run, the rank and both digests
+# match;
 # anything else (another server, a file deleted and written again, a file rewritten in place,
 # a file shorter than the offset, an offset file that names no server) sends the file again
 # from its start, which is safe because the server drops the steps it already has. The file's
@@ -958,7 +958,7 @@ def offset_path(jsonl_path: str | Path) -> Path:
 # message is an empty batch, and the answer to it names the store. The same store reached at
 # another address resumes; another store (wiped or replaced behind the same address), or an offset
 # saved before the server named its store, sends the file again from its start, said once per
-# sender. A server whose ack has no `store_id` (built before it) is bound to the address, as before.
+# sender.
 # W&B asks the server for its record of the run before it resumes a file stream
 # (`wandb/core/internal/runbranch/resume.go`, `processAllOffsets`); the empty first batch is how
 # this sender asks, with nothing but the ack the server already sends.
@@ -2760,17 +2760,15 @@ class FlightSender:
         """Where this stream may start as far as this side can tell: the saved offset when the
         offset file names this run and rank and the file's bytes match its digests, else 0 (the
         server drops what it already has), with `replayed` saying why. A saved offset above 0 is
-        used only once the server has named its store (`_bound`), so the address is checked here
-        only for an offset saved without a store ID. Raises `LocalFileUnreadable` when the file
-        cannot be read."""
+        used only once the server has named its store and it is the one the offset was saved for (`_bound`), so
+        the address is not checked. Raises `LocalFileUnreadable` when the file cannot be read."""
         binding = read_binding(self.offset_path)
         self._binding = binding
         offset = binding["offset"]
         try:
             head, tail = _windows(self.path, 0)
             reason = None
-            checked = ("run_id", "rank") if _store_of(binding) else ("endpoint", "run_id", "rank")
-            if offset and any(binding.get(key) != self._destination[key] for key in checked):
+            if offset and any(binding.get(key) != self._destination[key] for key in ("run_id", "rank")):
                 reason = "the offset file names another server, run or rank" if "endpoint" in binding else (
                     "the offset file names no server or file")
             elif offset:
@@ -2794,11 +2792,8 @@ class FlightSender:
 
     def _bound(self, store_id: str | None) -> str | None:
         """Why the saved offset that passed `_resume` must not be used with the store this stream's
-        server named in its first ack (`store_id`, None from a server that names none), or None."""
-        if store_id is None:  # a server built before the store ID: bound to its address, as before
-            if self._binding.get("endpoint") != self._destination["endpoint"]:
-                return "the offset file names another server, run or rank"
-            return None
+        server named in its first ack (`store_id`; None when the ack names none, which is not the same store), or
+        None."""
         saved = _store_of(self._binding)
         if saved is None:
             return "the offset was saved before the server named its store"

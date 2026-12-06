@@ -3,9 +3,8 @@
 L3: the saved offset is bound to the store the server names in its ack
 (`{"end_byte_offset": N, "store_id": "..."}`), not to the server's address. Before a stream reuses a
 saved offset, its first message is an empty batch, and the server's answer names the store. Most tests
-run against `StandIn`, an in-process stand-in whose ack carries a `store_id` or none (an older server).
-The acceptance test that the author asked for runs the real `tensorquill-server`. It skips, saying why,
-when that binary's ack carries no `store_id` (before lane AA3's server half).
+run against `StandIn`, an in-process stand-in whose ack carries a `store_id`. The acceptance test that the
+author asked for runs the real `tensorquill-server`.
 
 L20: a record whose nested value holds a bare `NaN` or `Infinity` was dropped by the sender. It is
 now sent as `JsonlSink` writes the same values, `"nan"`, `"inf"` or `"-inf"`.
@@ -67,10 +66,10 @@ class Shelf:
 
 class StandIn(pa_flight.FlightServerBase):
     """The server's `DoPut` contract in process: rows whose step is not above the last one kept are
-    dropped, and each batch is answered with its `end_byte_offset`, and with `store_id` when given.
+    dropped, and each batch is answered with its `end_byte_offset` and `store_id`.
     `refuse_rows` batches with rows are refused first, ending their streams."""
 
-    def __init__(self, shelf: Shelf, store_id: str | None, port: int = 0, refuse_rows: int = 0) -> None:
+    def __init__(self, shelf: Shelf, store_id: str, port: int = 0, refuse_rows: int = 0) -> None:
         super().__init__(f"grpc://127.0.0.1:{port}")
         self.shelf, self.store_id, self.refuse_rows = shelf, store_id, refuse_rows
         self._thread = threading.Thread(target=self.serve, daemon=True)
@@ -103,8 +102,7 @@ class StandIn(pa_flight.FlightServerBase):
             if rows:  # every row accounted for, as a server of the proof answers (close() is True only then, Dec 5)
                 ack["verdicts"] = {"stored": len(rows), "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0,
                                    "dropped": 0}
-            if self.store_id is not None:
-                ack["store_id"] = self.store_id
+            ack["store_id"] = self.store_id
             writer.write(pa.py_buffer(json.dumps(ack).encode()))
 
     def stop(self) -> None:
@@ -116,7 +114,7 @@ class StandIn(pa_flight.FlightServerBase):
 def servers():
     running: list[StandIn] = []
 
-    def start(shelf: Shelf, store_id: str | None, port: int = 0, **options) -> StandIn:
+    def start(shelf: Shelf, store_id: str, port: int = 0, **options) -> StandIn:
         server = StandIn(shelf, store_id, port, **options)
         running.append(server)
         return server
@@ -136,10 +134,6 @@ def fast(path: Path, endpoint: str, run_id: str = "run-a", **options) -> FlightS
 
 def write_steps(path: Path, steps: range) -> None:
     append(path, [record(step) for step in steps])
-
-
-def first_message(shelf: Shelf, since: int) -> dict:
-    return shelf.batches[since]
 
 
 # --- L3: the saved offset bound to the store ---------------------------------------------
@@ -195,12 +189,16 @@ def test_l3_offset_saved_without_a_store_id_is_sent_again_once_and_said_once(tmp
     path = tmp_path / "run-a.rank0.jsonl"
     write_steps(path, range(8))
     shelf = Shelf()
-    older = servers(shelf, None)  # a server built before the store ID
-    assert fast(path, older.endpoint).close() is True
+    first = servers(shelf, "store-N")
+    assert fast(path, first.endpoint).close() is True
+    # An offset file saved before the server named its store.
+    binding = read_binding(offset_path(path))
+    write_offset(offset_path(path), binding["offset"],
+                 {k: v for k, v in binding.items() if k not in ("version", "offset", "store_id")})
     assert "store_id" not in read_binding(offset_path(path))
-    port = older.port
-    older.stop()
-    # The same store behind the same address, now naming itself. Its first batch with rows is refused,
+    port = first.port
+    first.stop()
+    # The same store behind the same address. Its first batch with rows is refused,
     # so the replay is cut off once and the sender opens the stream again.
     newer = servers(shelf, "store-N", port, refuse_rows=1)
     capfd.readouterr()
@@ -217,45 +215,6 @@ def test_l3_offset_saved_without_a_store_id_is_sent_again_once_and_said_once(tmp
     assert again.close() is True and again.replayed is None
     assert shelf.received_rows == 18 and shelf.steps() == list(range(10))
     assert capfd.readouterr().err.count(SAVED_BEFORE_STORE_ID) == 0
-
-
-def test_l3_an_older_server_is_asked_first_and_stays_bound_to_its_address(tmp_path, servers):
-    path = tmp_path / "run-a.rank0.jsonl"
-    write_steps(path, range(6))
-    shelf = Shelf()
-    one, two = servers(shelf, None), servers(shelf, None)
-    assert fast(path, one.endpoint).close() is True
-    write_steps(path, range(6, 9))
-    asked = len(shelf.batches)
-    sender = fast(path, one.endpoint)
-    assert sender.close() is True and sender.replayed is None
-    assert first_message(shelf, asked) == {"end": 0, "rows": 0, "first": None}  # before the fix: rows first
-    assert shelf.received_rows == 9
-    # Another address of a server that names no store: the offset is not used there, as before.
-    other = fast(path, two.endpoint)
-    assert other.close() is True
-    assert other.replayed == "the offset file names another server, run or rank"
-    assert shelf.received_rows == 18 and shelf.steps() == list(range(9))
-    assert "store_id" not in read_binding(offset_path(path))
-
-
-def test_l3_a_saved_store_id_met_by_an_ack_without_one_is_bound_to_the_address(tmp_path, servers):
-    # Not pinned by the author: a server that no longer names its store (an older binary put back).
-    # The rule for an ack without `store_id` is taken literally: bound to the address, as before.
-    path = tmp_path / "run-a.rank0.jsonl"
-    write_steps(path, range(5))
-    shelf = Shelf()
-    server = servers(shelf, "store-A")
-    assert fast(path, server.endpoint).close() is True
-    port = server.port
-    server.stop()
-    older = servers(shelf, None, port)
-    write_steps(path, range(5, 7))
-    asked = len(shelf.batches)
-    sender = fast(path, older.endpoint)
-    assert sender.close() is True and sender.replayed is None
-    assert first_message(shelf, asked) == {"end": 0, "rows": 0, "first": None}
-    assert shelf.received_rows == 7 and shelf.steps() == list(range(7))
 
 
 def test_l3_a_saved_offset_the_server_never_answered_for_is_not_counted_as_confirmed(tmp_path, servers):
@@ -328,7 +287,7 @@ def test_l3_a_store_id_that_is_not_a_string_is_no_store_id(tmp_path, servers):
     named = servers(shelf, "store-A")
     sender = fast(path, named.endpoint)
     assert sender.close() is True
-    assert sender.replayed == "the offset file names another server, run or rank"  # 7 is no store ID
+    assert sender.replayed == SAVED_BEFORE_STORE_ID  # 7 is no store ID
     assert read_binding(offset_path(path))["store_id"] == "store-A"
 
 
@@ -453,7 +412,7 @@ def test_l20_a_probe_with_a_nan_reaches_the_server(tmp_path, servers):
         file.write(written + b"\n")
         file.write(bare.replace(b'"step":0', b'"step":1') + b"\n")
     shelf = Shelf()
-    server = servers(shelf, None)
+    server = servers(shelf, "store-A")
     sender = fast(path, server.endpoint)
     assert sender.close() is True
     assert shelf.steps() == [0, 1]  # before the fix: [0]

@@ -2,7 +2,8 @@
 kill it mid-stream. Usage: `python flight_fake_server.py <store_dir> <port>`.
 
 It follows the server's `DoPut` contract: rows whose step is not above the last one kept for
-`(run_id, rank, attempt)` are dropped, and each batch is answered with its `end_byte_offset`. Kept
+`(run_id, rank, attempt)` are dropped, and each batch is answered with its `end_byte_offset` and the store's ID
+(`<store_dir>/store_id`, made at the first start, as the server keeps `store.json`). Kept
 rows go to `<store_dir>/rows.jsonl` and one line per received batch to `batches.jsonl`, so
 the store outlives a restart. While `<store_dir>/full` exists every batch is refused.
 
@@ -18,6 +19,7 @@ import json
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import pyarrow as pa
@@ -86,6 +88,10 @@ class FakeServer(flight.FlightServerBase):
     def __init__(self, store: Path, port: int) -> None:
         super().__init__(f"grpc://127.0.0.1:{port}")
         self.store = store
+        named = store / "store_id"  # made once, so a restart on the same store names the same store
+        if not named.exists():
+            named.write_text(uuid.uuid4().hex)
+        self.store_id = named.read_text()
         self.watermark: dict[tuple[str, int, int], int] = {}
         rows = store / "rows.jsonl"
         if rows.exists():
@@ -119,7 +125,7 @@ class FakeServer(flight.FlightServerBase):
             if metadata.get("schema_version", 0) >= 3 and "start_byte_offset" in metadata:
                 with (self.store / "tiles.jsonl").open("a") as file:
                     file.write(json.dumps(tiling_problem(metadata, rows)) + "\n")  # null: the batch tiles
-            answer = {"end_byte_offset": metadata["end_byte_offset"]}
+            answer = {"end_byte_offset": metadata["end_byte_offset"], "store_id": self.store_id}
             if metadata.get("schema_version", 0) >= 3 and "start_byte_offset" in metadata:
                 # Every row accounted for, as a server of the proof does: a row it keeps is stored, one at or below
                 # its watermark a replay (this stand-in compares no hash).

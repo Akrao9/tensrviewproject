@@ -361,7 +361,7 @@ def _metadata_server(fail_first=False):
                 if failing and rows:
                     raise pflight.FlightUnavailableError("the stand-in ends this stream")
                 # Every row accounted for, as a server of the upload proof answers (close() is True only then, Dec 5).
-                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"], "verdicts": {
+                writer.write(pa.py_buffer(json.dumps({"store_id": "store-test", "end_byte_offset": metadata["end_byte_offset"], "verdicts": {
                     "stored": rows, "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0,
                     "dropped": 0}}).encode()))
 
