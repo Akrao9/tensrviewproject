@@ -2828,9 +2828,9 @@ pub enum Kind {
     /// `param_grad`, `param_weight`, `param_update`: a parameter's entry of `grad_norms`,
     /// `weight_norms` or `update_rms`.
     Param(&'static str, String),
-    /// `layer`: `<module>.<field>` of `layers` (protocol 5) or `layers_json` (protocol 4).
+    /// `layer`: `<module>.<field>` of `layers`.
     Layer(String, String),
-    /// `moe`: `<router>.<field>` of `moe_stats` or `moe_stats_json`.
+    /// `moe`: `<router>.<field>` of `moe_stats`.
     Moe(String, String),
     /// `scalar`: a logged scalar (section 5).
     Scalar(String),
@@ -2921,8 +2921,8 @@ impl Kind {
             Kind::Column(column) => &[column],
             Kind::Lr => &["lr"],
             Kind::Param(column, _) => &[column],
-            Kind::Layer(..) => &["layers", "layers_json"],
-            Kind::Moe(..) => &["moe_stats", "moe_stats_json"],
+            Kind::Layer(..) => &["layers"],
+            Kind::Moe(..) => &["moe_stats"],
             Kind::Scalar(_) => &["scalars", "extra_json"],
             Kind::Attention(..) => &["probe_json"],
             Kind::System(..) => &["system_json"],
@@ -2958,8 +2958,8 @@ impl Kind {
                 number(map.values().as_ref(), at)
             }
             Kind::Scalar(key) => return scalar_value(batch, row, key),
-            Kind::Layer(owner, field) => struct_entry(batch, row, "layers", "layers_json", owner, field),
-            Kind::Moe(owner, field) => struct_entry(batch, row, "moe_stats", "moe_stats_json", owner, field),
+            Kind::Layer(owner, field) => struct_entry(batch, row, "layers", owner, field),
+            Kind::Moe(owner, field) => struct_entry(batch, row, "moe_stats", owner, field),
             Kind::Attention(module, stat) => attention_value(text(column("probe_json")?, row)?, module, stat),
             Kind::System(part, field) => {
                 let document: serde_json::Value = serde_json::from_str(text(column("system_json")?, row)?).ok()?;
@@ -2996,15 +2996,13 @@ fn scalar_value(batch: &RecordBatch, row: usize, key: &str) -> Option<Json> {
     number(map.values().as_ref(), at).map(Json::Float)
 }
 
-/// `owner.field` of a map of structs (protocol 5) or of its JSON text column (protocol 4).
-fn struct_entry(batch: &RecordBatch, row: usize, typed: &str, json: &str, owner: &str, field: &str) -> Option<f64> {
-    if let Some(map) = batch.column_by_name(typed).and_then(|array| array.as_map_opt()) {
-        let at = map_entry(map, row, owner)?;
-        let values: &StructArray = map.values().as_struct_opt()?;
-        return number(values.column_by_name(field)?.as_ref(), at);
-    }
-    let document: serde_json::Value = serde_json::from_str(text(batch.column_by_name(json)?.as_ref(), row)?).ok()?;
-    json_number(document.get(owner)?.get(field)?)
+/// `owner.field` of a map of structs. A part of protocol 4's layout, whose `layers_json` and `moe_stats_json` hold
+/// the statistics as JSON text, gives no point.
+fn struct_entry(batch: &RecordBatch, row: usize, column: &str, owner: &str, field: &str) -> Option<f64> {
+    let map = batch.column_by_name(column)?.as_map_opt()?;
+    let at = map_entry(map, row, owner)?;
+    let values: &StructArray = map.values().as_struct_opt()?;
+    number(values.column_by_name(field)?.as_ref(), at)
 }
 
 /// An attention module's statistic of a probe's light part (`probe_json`), as `evidence._attention_values` reads

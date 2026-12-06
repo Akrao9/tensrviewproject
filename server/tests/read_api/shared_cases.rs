@@ -103,12 +103,11 @@ struct Row {
     clip_grad_norm: Option<f64>,
     scalars: Option<Vec<(String, f64)>>,
     seq: Option<i64>,
-    layers_json: Option<String>,
 }
 
 /// Rows of one attempt as one batch: protocol 5's names for the columns these tests read. `clip` says
-/// whether the batch has `clip_grad_norm` at all, `layers` whether it has `layers_json`.
-fn batch(attempt: i64, rows: &[Row], clip: bool, layers: bool) -> RecordBatch {
+/// whether the batch has `clip_grad_norm` at all.
+fn batch(attempt: i64, rows: &[Row], clip: bool) -> RecordBatch {
     let mut scalars = MapBuilder::new(None, StringBuilder::new(), Float64Builder::new());
     for row in rows {
         match &row.scalars {
@@ -151,12 +150,6 @@ fn batch(attempt: i64, rows: &[Row], clip: bool, layers: bool) -> RecordBatch {
     columns.push(Arc::new(Int64Array::from(
         rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
     )));
-    if layers {
-        fields.push(Field::new("layers_json", DataType::Utf8, true));
-        columns.push(Arc::new(StringArray::from(
-            rows.iter().map(|row| row.layers_json.clone()).collect::<Vec<_>>(),
-        )));
-    }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
@@ -183,7 +176,7 @@ impl Store {
         let first = rows.iter().map(|row| row.step).min().unwrap();
         let last = rows.iter().map(|row| row.step).max().unwrap();
         self.storage
-            .write_part(RUN, 0, attempt, &[batch(attempt, rows, clip, false)], first, last)
+            .write_part(RUN, 0, attempt, &[batch(attempt, rows, clip)], first, last)
             .await
             .unwrap();
     }
@@ -192,7 +185,7 @@ impl Store {
         let first = rows.iter().filter_map(|row| row.seq).min().unwrap();
         let last = rows.iter().filter_map(|row| row.seq).max().unwrap();
         self.storage
-            .write_scalars(RUN, 0, attempt, &[batch(attempt, rows, false, false)], first, last)
+            .write_scalars(RUN, 0, attempt, &[batch(attempt, rows, false)], first, last)
             .await
             .unwrap();
     }
@@ -323,38 +316,6 @@ async fn the_bounded_series_is_the_cases() {
         let got = json!({"points": got["points"], "downsampled": got["downsampled"], "of": got["of"], "buckets": got["buckets"]});
         assert_eq!(norm(&got), norm(&case["expect"]), "{name}");
     }
-}
-
-#[tokio::test]
-async fn a_protocol_4_layer_is_read_from_its_json_text() {
-    let store = store();
-    let rows: Vec<Row> = (0..3)
-        .map(|step| Row {
-            step,
-            layers_json: Some(format!(r#"{{"blocks.0": {{"rms": {step}.5}}, "b": {{"rms": "nan"}}}}"#)),
-            ..Row::default()
-        })
-        .collect();
-    store
-        .storage
-        .write_part(RUN, 0, 1, &[batch(1, &rows, false, true)], 0, 2)
-        .await
-        .unwrap();
-    let reader = store.reader();
-    let got = value(
-        &reader
-            .series(RUN, 0, &series_query("kind=layer&name=blocks.0.rms"), None)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(norm(&got["points"]), norm(&json!([[0, 0.5], [1, 1.5], [2, 2.5]])));
-    let got = value(
-        &reader
-            .series(RUN, 0, &series_query("kind=layer&name=b.rms"), None)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(got["points"], json!([[0, "nan"], [1, "nan"], [2, "nan"]]));
 }
 
 // --- section 3.2 ---------------------------------------------------------------------------------
