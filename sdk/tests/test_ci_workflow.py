@@ -805,9 +805,21 @@ def test_the_wheels_workflow_runs_on_a_change_to_the_sdk_too():
     """The SDK's half of the protocol (judge.PROTOCOL) and its pin on tensorquill-server are in sdk/src and
     sdk/pyproject.toml: a change there alone must run the pair job as well."""
     header = WHEELS.read_text(encoding="utf-8").split("\njobs:\n", 1)[0]
-    paths = '["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml"]'
+    paths = ('["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml",'
+             ' "rust-toolchain.toml"]')
     assert f"  push:\n    branches: [main]\n    paths: {paths}\n" in header
     assert f"  pull_request:\n    paths: {paths}\n" in header
+
+
+def test_the_wheels_workflow_runs_on_a_change_to_the_pinned_rust_toolchain():
+    """The wheels are built in server/, where rustup finds the root rust-toolchain.toml and builds with the toolchain
+    it pins, so a bump there alone must build and check them again (audit_gemini.md F-28)."""
+    header = WHEELS.read_text(encoding="utf-8").split("\njobs:\n", 1)[0]
+    paths = re.findall(r"^    paths: (\[.*\])$", header, re.M)
+    assert len(paths) == 2, paths
+    for listed in paths:
+        assert '"rust-toolchain.toml"' in listed, listed
+    assert (REPO / "rust-toolchain.toml").is_file()
 
 
 

@@ -17,9 +17,9 @@ name: Server wheels
 on:
   push:
     branches: [main]
-    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml"]
+    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml", "rust-toolchain.toml"]
   pull_request:
-    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml"]
+    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml", "rust-toolchain.toml"]
   workflow_dispatch:
     inputs:
       publish:
