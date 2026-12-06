@@ -13,6 +13,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -22,7 +23,7 @@ import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 
-from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, judged, serve_env, stored_rows
+from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, judged, processes, serve_env, stored_rows
 from _records import differences
 from test_judge_worker import _expected_cross, _write
 
@@ -48,7 +49,8 @@ class Server:
         env = serve_env(self.base, TENSORQUILL_JUDGE_TOKEN=self.token)
         self.process = subprocess.Popen(
             [str(BINARY), "--records", str(self.records), "--store", str(self.store), "--http-listen",
-             "127.0.0.1:0", "--flush-seconds", "0.2", "--watchdog-seconds", "0.2", "--catalog", "off"],
+             "127.0.0.1:0", "--flush-seconds", "0.2", "--watchdog-seconds", "0.2", "--catalog", "off",
+             f"--exit-with-parent={os.getpid()}"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
         for line in iter(self.process.stdout.readline, ""):
             if line.startswith("tensorquill-server http on "):
@@ -87,6 +89,47 @@ def server(tmp_path):
         yield made
     finally:
         made.stop()
+
+
+_STARTS_A_SERVER = """
+import sys, time
+from pathlib import Path
+import test_judge_cross_and_bad_parts as here
+made = here.Server(Path(sys.argv[1]))
+made.start()
+print(made.process.pid, flush=True)
+time.sleep(600)
+"""
+
+
+def test_the_server_this_file_starts_stops_when_the_process_that_started_it_is_killed(tmp_path):
+    """A pytest killed while it ran this file left its servers running for hours with parent 1 (AUDIT.md D, observed
+    Dec 5, 2026), since `stop` never ran. `Server.start` passes --exit-with-parent, as `serve` does, so a SIGKILL of
+    the process that started the server stops the server within seconds."""
+    tests = Path(__file__).resolve().parent
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tests.parent / "src"), str(tests)])}
+    child = subprocess.Popen([sys.executable, "-c", _STARTS_A_SERVER, str(tmp_path)], stdout=subprocess.PIPE,
+                             text=True, env=env, cwd=tests)
+    pid = 0
+    try:
+        pid = int(child.stdout.readline())
+        child.send_signal(signal.SIGKILL)
+        child.wait(30)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not any(found == pid and not state.startswith("Z") for found, _, state, _ in processes()):
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"the server {pid} outlived the process that started it")
+    finally:
+        child.kill()
+        child.wait(30)
+        child.stdout.close()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def _wait(done, what, timeout: float = 60.0) -> None:
