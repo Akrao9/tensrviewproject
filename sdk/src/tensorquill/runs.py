@@ -546,7 +546,7 @@ def _last_of(lines: list[bytes]) -> dict[str, Any] | None:
         try:
             found = _json_loads(line)
         except ValueError:
-            return None
+            continue
         if is_scalar_record(found):
             continue
         return found if isinstance(found, dict) else None

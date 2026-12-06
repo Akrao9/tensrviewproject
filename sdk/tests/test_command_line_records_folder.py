@@ -82,12 +82,12 @@ def test_the_run_whose_latest_attempt_started_last_is_newest_whatever_its_files_
     assert [run["run_id"] for run in records_folder_runs(folder / "tensorquill-out")] == ["two", "one"]
 
 
-def test_a_run_whose_last_line_gives_no_attempt_is_placed_by_its_files_time(folder):
+def test_a_run_none_of_whose_last_lines_gives_an_attempt_is_placed_by_its_files_time(folder):
+    """A bad last line alone no longer does this: since Dec 6, 2026 the record before it is read (AUDIT.md B-12)."""
     _run("whole")
     _run("torn")
     out = folder / "tensorquill-out"
-    with open(out / "torn.rank0.jsonl", "a") as file:
-        file.write('{"torn\n')  # a last line that is not a record
+    (out / "torn.rank0.jsonl").write_text('{"torn\n')  # no line of the file is a record
     os.utime(out / "torn.rank0.jsonl", (1e9, 1e9))  # written long before
     assert [run["run_id"] for run in records_folder_runs(out)] == ["whole", "torn"]
     os.utime(out / "torn.rank0.jsonl", (4e9, 4e9))  # written after the other run's last attempt started
