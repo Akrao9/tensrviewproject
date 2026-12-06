@@ -15,7 +15,6 @@ import tensorquill
 from tensorquill.data import batch_hash, checkpoint_manifest, files_manifest
 from tensorquill.data_checks import (
     detect_duplicate_batches,
-    detect_epoch_order_repeated,
     detect_resume_state,
 )
 
@@ -68,6 +67,12 @@ def test_no_stall(records):
 # --- epoch_order_repeated -----------------------------------------------------------------------
 
 
+def repeated(records: list[dict]) -> dict | None:
+    """The `epoch_order_repeated` incident `build_evidence` gives for `records`, or None."""
+    return next((i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "epoch_order_repeated"),
+                None)
+
+
 def epochs(orders: list[str], length: int = 5, **fields) -> list[dict]:
     """One record per batch; epoch e draws the batches of order `orders[e]`."""
     return [
@@ -77,15 +82,15 @@ def epochs(orders: list[str], length: int = 5, **fields) -> list[dict]:
 
 
 def test_an_epoch_in_the_previous_epochs_order_is_reported_at_its_first_step():
-    hit = detect_epoch_order_repeated(epochs(["a", "b", "b"]))
+    hit = repeated(epochs(["a", "b", "b"]))
     assert hit == {
-        "kind": "epoch_order_repeated", "step": 10, "epoch": 2, "previous_epoch": 1, "batches_compared": 3,
+        "kind": "epoch_order_repeated", "class": "invariant", "step": 10, "epoch": 2, "previous_epoch": 1, "batches_compared": 3,
         "shuffle": True, "sampler_epoch": 0, "previous_sampler_epoch": 0, "through_step": 12,
     }
 
 
 def test_a_two_batch_epoch_is_compared_over_both():
-    hit = detect_epoch_order_repeated(epochs(["a", "a"], length=2))
+    hit = repeated(epochs(["a", "a"], length=2))
     assert (hit["step"], hit["batches_compared"]) == (2, 2)
 
 
@@ -101,12 +106,12 @@ def test_a_two_batch_epoch_is_compared_over_both():
     [rec(s, data=drew("same", epoch=s // 4, shuffle=True)) for s in range(12)],
 ])
 def test_no_repeated_order(records):
-    assert detect_epoch_order_repeated(records) is None
+    assert repeated(records) is None
 
 
 def test_an_unknown_shuffle_is_compared_and_said():
     records = [{**r, "data": {k: v for k, v in r["data"].items() if k != "shuffle"}} for r in epochs(["a", "a"])]
-    assert detect_epoch_order_repeated(records)["shuffle"] is None
+    assert repeated(records)["shuffle"] is None
 
 
 # --- duplicate_batches --------------------------------------------------------------------------

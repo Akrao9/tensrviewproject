@@ -149,8 +149,8 @@ class DataStalled:
         self.run, self.first, self.reason, self.previous = run, first, reason, previous
         return self
 
-def detect_epoch_order_repeated(records: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The first pass whose first batches repeat the previous pass's order.
+class EpochOrder:
+    """`epoch_order_repeated`: the first pass whose first batches repeat the previous pass's order.
 
     Steps that drew batches with an `epoch` are read; a pass is compared with the one
     numbered just before it, position by position from its start, up to `ORDER_COMPARE`
@@ -158,14 +158,9 @@ def detect_epoch_order_repeated(records: list[dict[str, Any]]) -> dict[str, Any]
     positions matched with no mismatch, among them two different batches (so at least two; a
     loader that draws one batch over and over is `data_stalled`). A pass recorded with
     `shuffle` False is meant to keep its order and is not compared.
-    """
-    return EpochOrder().feed(_by_step(records)).result()
 
-
-class EpochOrder:
-    """`detect_epoch_order_repeated`'s state, fed records in step order: the pass being read and
-    the one before it (at most `ORDER_COMPARE` batch hashes each); the incident once found, after
-    which nothing more is read."""
+    The state, fed records in step order: the pass being read and the one before it (at most
+    `ORDER_COMPARE` batch hashes each); the incident once found, after which nothing more is read."""
 
     def __init__(self) -> None:
         self.epoch: int | None = None
