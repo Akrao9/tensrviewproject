@@ -2436,6 +2436,7 @@ dependencies = [
  "libc",
  "object_store",
  "parquet",
+ "percent-encoding",
  "rusqlite",
  "serde",
  "serde_json",

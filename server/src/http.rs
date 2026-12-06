@@ -2233,23 +2233,13 @@ fn check_origin(headers: &HeaderMap, names: &[String]) -> Result<(), ReadError> 
     ))
 }
 
-/// A path segment with its percent escapes decoded; none when they do not make UTF-8 text.
+/// A path segment with its percent escapes decoded (a `%` not followed by two hex digits is kept as it is, as
+/// `url` and `object_store` decode with the same crate); none when they do not make UTF-8 text.
 fn decode_segment(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%' && at + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(std::str::from_utf8(&bytes[at + 1..at + 3]).ok()?, 16) {
-                out.push(byte);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(bytes[at]);
-        at += 1;
-    }
-    String::from_utf8(out).ok()
+    percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .ok()
+        .map(|text| text.into_owned())
 }
 
 /// The most ranks behind and files listed and not read that `/v1/status`'s `records` names; the rest are
@@ -2777,5 +2767,8 @@ mod tests {
         assert_eq!(decode_segment("100%").as_deref(), Some("100%"));
         assert_eq!(decode_segment("%zz").as_deref(), Some("%zz"));
         assert_eq!(decode_segment("%ff"), None);
+        // A sign is not a hex digit: "%+f" is three characters, not the byte 0x0F (u8::from_str_radix took the sign).
+        assert_eq!(decode_segment("%+f").as_deref(), Some("%+f"));
+        assert_eq!(decode_segment("%-0").as_deref(), Some("%-0"));
     }
 }

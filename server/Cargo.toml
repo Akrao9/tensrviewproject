@@ -50,6 +50,8 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
 url = "2"
+# A read API path's percent escapes decoded (`http.rs`). Already in the lock through url and object_store.
+percent-encoding = "2.3.2"
 # SHA-256 of every record line on the folder route, of each ledger entry and of a records file's identity: aws-lc-rs's
 # digest, which object_store (src/client/crypto.rs) and rustls already call. Already in every build through tonic's
 # tls-aws-lc, with these features.
