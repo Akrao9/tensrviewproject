@@ -710,6 +710,27 @@ def test_an_exception_part_way_through_a_flush_stops_capture_and_later_steps_run
     assert steps and steps == list(range(len(steps))) and len(steps) < 12  # an unbroken run, then nothing
 
 
+def test_a_raise_releasing_the_held_step_stops_capture_and_no_step_raises(monkeypatch):
+    """AUDIT A-5: `_commit` handed the step kept back when the ring last filled (`_release_held`) to the writer
+    with no guard, so a transfer error there raised out of the user's `optimizer.step()` and capture went on.
+    It now stops capture with one warning, as a flush that raises does."""
+    def failing(self):
+        raise RuntimeError("device lost at the transfer")
+
+    monkeypatch.setattr(capture.Session, "_release_held", failing)
+    without, _ = _train_plain(None, steps=8)
+    sink = tensorquill.MemorySink()
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        with_tq, session = _train_plain(sink, steps=8, every=2)  # raises here before the fix
+    assert torch.equal(without, with_tq)
+    assert session._stopped and "device lost" in str(session.writer_error)
+    told = [str(w.message) for w in said if "TensorQuill" in str(w.message)]
+    assert len(told) == 1 and "device lost at the transfer" in told[0]
+    steps = [r["step"] for r in sink.records]
+    assert steps == list(range(len(steps))) and len(steps) < 8  # an unbroken run, then nothing
+
+
 # ==== Lane AR-7, item A: the stop's warning =======================================================
 # Lane AR-7, item A: the stop's warning says what the records file holds, for each cause of the stop.
 #

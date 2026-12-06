@@ -5652,7 +5652,14 @@ class Session:
         if self._probe_owed:
             self._run_owed_probe()  # the previous step's, before this one becomes the newest
         if self._held is not None:
-            self._hand_over(self._release_held)  # the step kept back when the ring last filled: this one ends it
+            try:
+                self._hand_over(self._release_held)  # the step kept back when the ring last filled: this one ends it
+            except Exception as error:  # noqa: BLE001
+                if _from_signal_handler(error):
+                    raise  # the job's own, not the hand-over's (`_flush`)
+                if self._queue_ended:
+                    return  # a hand-over a handler's close() interrupted (`_flush`)
+                self._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
             if self._stopped:  # the writer was a full queue behind (`_put`)
                 self._count_stopped(step)
                 return
