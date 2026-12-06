@@ -2530,9 +2530,14 @@ def _capture_stopped_text(incident: Mapping[str, Any]) -> str:
 def _optimizer_evidence(ownership: Mapping[str, Any] | None, stalled: list[str]) -> dict[str, Any]:
     if not ownership:
         return {"state": "unknown", "reason": "not recorded by this capture"}
+    if not isinstance(ownership, Mapping):
+        return {"state": "unknown", "reason": "not readable"}
     if ownership.get("state") != "known":
         return {"state": "unknown", "reason": ownership.get("reason", "not established")}
-    unheld = set(ownership.get("unheld", ()))
+    unheld = ownership.get("unheld", [])
+    if not isinstance(unheld, list):
+        return {"state": "unknown", "reason": "not readable"}
+    unheld = {name for name in unheld if isinstance(name, str)}
     not_held = [name for name in stalled if name in unheld]
     return {"state": "known", "not_held": not_held[:20], "not_held_count": len(not_held),
             "held_count": len(stalled) - len(not_held)}
@@ -2898,7 +2903,8 @@ class _StalledWeights:
         if not (held is True or (held and name in held)):
             return "other"
         ownership = record.get("optimizer_ownership")
-        if isinstance(ownership, Mapping) and ownership.get("state") == "known" and name in set(ownership.get("unheld", ())):
+        unheld = ownership.get("unheld") if isinstance(ownership, Mapping) and ownership.get("state") == "known" else None
+        if isinstance(unheld, list) and name in unheld:
             return "other"
         return "sixteen"
 

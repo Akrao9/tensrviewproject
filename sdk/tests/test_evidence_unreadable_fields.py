@@ -234,3 +234,33 @@ def test_bug12_pin_a_weights_unchanged_list_of_names_is_still_read():
         records.append({"run_id": "r", "rank": 0, "step": step, "grad_norm": 1.0, "grad_norms": {"w": 1.0},
                         "weight_norms": {"w": 1.0}, "weights_unchanged": ["w"] if step else []})
     assert ("stalled_weights", 3) in _kinds(evidence.build_evidence(records, detectors="python"))
+
+
+
+# ---- AUDIT.md A-12: a malformed `optimizer_ownership` beside a stall (Dec 6, 2026) ------------------
+#
+# The key travels in `extra_json`, so any JSON arrives. `.get` on text and `set()` on a null or a number raised out
+# of the stall rule, and a raise in a feed stops that rank's judge for good. The tests above feed bad ownership with
+# no stall, so they never reached it.
+
+
+@pytest.mark.parametrize("ownership, state", [("adamw", "unknown"), ({"state": "known", "unheld": None}, "unknown"),
+                                              ({"state": "known", "unheld": 3}, "unknown"),
+                                              ({"state": "known", "unheld": [1, ["w"]]}, "known")],
+                         ids=["text", "null", "number", "no-name-in-the-list"])
+@pytest.mark.parametrize("sixteen", [False, True], ids=["float32", "bf16"])
+def test_a12_malformed_ownership_beside_a_stall_reads_unknown_and_the_judge_goes_on(ownership, state, sixteen):
+    """A list of names is read for its strings only. A 16-bit stall whose ownership cannot be read is shown
+    below precision and is not an incident, as with ownership not recorded."""
+    def record(step):
+        row = {"run_id": "r", "rank": 0, "attempt": 1, "step": step, "grad_norm": 1.0, "grad_norms": {"w": 1.0},
+               "weights_unchanged": ["w"], "optimizer_ownership": ownership}
+        return {**row, "weights_unchanged_16bit": ["w"]} if sixteen else row
+
+    records = [record(step) for step in range(12)]
+    built = evidence.build_evidence(records, detectors="python")
+    stalls = [i for i in built["incidents"] if i["kind"] == "stalled_weights"]
+    assert [i["optimizer"]["state"] for i in stalls] == ([] if sixteen else [state])
+    judge = evidence.RankJudge()
+    assert judge.feed(records[:6]) == "ok" and judge.feed(records[6:]) == "ok"
+    assert _kinds(judge.evidence()) == _kinds(built)
