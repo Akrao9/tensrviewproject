@@ -12,6 +12,7 @@ import pytest
 
 import tensorquill
 from tensorquill import mcp_server
+from tensorquill import mcp_source
 
 from _reader_helpers import _capture
 
@@ -196,7 +197,7 @@ def test_cli22_evidence_is_never_kept_under_a_stamp_newer_than_the_records_it_wa
                 file.write(json.dumps(_row(5)) + "\n")
         return found
 
-    monkeypatch.setattr(mcp_server, "_stamp", stamping)
+    monkeypatch.setattr(mcp_source, "_stamp", stamping)
     source = mcp_server.Source(capture)
 
     def judged() -> tuple[int, int]:  # the records the detectors judged, and the records served beside them

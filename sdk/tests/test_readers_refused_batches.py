@@ -318,7 +318,7 @@ def test_every_tool_that_answers_with_these_counts_names_both_reasons_and_the_re
 def test_the_mcp_module_says_no_dropped_row_had_only_a_null_key():
     """The docstrings and comments too: every line of `mcp_server.py` that speaks of rows dropped
     for a null key names the schema version within its paragraph."""
-    text = Path(mcp_server.__file__).read_text(encoding="utf-8")
+    text = "\n".join(path.read_text(encoding="utf-8") for path in sorted(Path(mcp_server.__file__).parent.glob("mcp_*.py")))
     for paragraph in re.split(r'\n\s*\n|"""', text):
         if re.search(r"dropped[^.]*null key|null key[^.]*dropped", paragraph):
             assert "schema_version" in paragraph or "schema version" in paragraph, paragraph[:300]
