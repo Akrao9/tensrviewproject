@@ -409,7 +409,7 @@ async fn inside_one_part_a_late_step_is_confirmed_once_and_a_step_behind_a_store
     put.send(rows(&[0, 1, 2, 5, 3]), 100, 0).await; // 3 is late
     put.send(rows(&[3]), 110, 100).await; // the same discarded step again
     put.send(rows(&[4, 6]), 120, 110).await; // 4 is late behind 5, of an earlier batch
-    put.send(rows(&[7, 7]), 130, 120).await; // a step twice in one batch
+    put.send(rows(&[7, 7]), 130, 120).await; // a step twice in one batch (two lines: the second a conflict, not read here)
                                              // Each batch is answered only when the part is stored; wait for the four to be taken.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while counts(&entry_and_carry(&ingest).0).0 != Some(4) {

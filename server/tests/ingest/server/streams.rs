@@ -21,7 +21,10 @@ async fn resending_steps_writes_no_duplicate_rows() {
         Ok(1000),
         "nothing new to store, so it is confirmed at once"
     );
-    put.send(batch(0, 40..60), 1200).await; // overlaps what is stored
+    // Overlaps what is stored, sent from step 40's offset (each of the first fifty steps is twenty bytes), so the rows
+    // stored are sent at their places again.
+    put.at = 800;
+    put.send(batch(0, 40..60), 1200).await;
     assert_eq!(put.finish().await, vec![1200]);
 
     assert_eq!(stored_steps(dir.path())[&0], (0..60).collect::<Vec<_>>());
@@ -56,7 +59,9 @@ async fn a_resumed_attempt_keeps_the_steps_it_writes_again() {
         assert_eq!(part_names(dir.path()), expected);
 
         // The offset file was lost: the sender resends the file from byte 0, both attempts
-        // in one batch. Each row is checked against its own attempt, so nothing is new.
+        // in one batch. Each row is checked against its own attempt, so nothing is new. (One batch is another cut than
+        // the two the rows were stored in, so their places differ and the proof judges them conflicts, which this test
+        // does not read.)
         let mut put = open_attempts(&server).await;
         put.send(attempt_batch(&whole_file), 1600).await;
         assert_eq!(put.ack().await, Ok(1600));
@@ -140,6 +145,8 @@ async fn a_restarted_server_reads_its_watermark_from_the_parquet_footers() {
     }
     let server = start(dir.path(), manual(), None).await; // knows nothing in memory
     let mut put = open(&server, 3).await;
+    // Steps 100 to 119 are sent again in another cut, at other places than they were stored at: the proof judges them
+    // conflicts, which this test does not read (it holds that they are not stored twice).
     put.send(batch(3, 100..130), 1000).await;
     assert_eq!(put.finish().await, vec![1000]);
     let mut other = open(&server, 4).await; // another rank has its own watermark
@@ -157,6 +164,8 @@ async fn repeated_and_out_of_order_steps_inside_one_batch_are_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), manual(), None).await;
     let mut put = open(&server, 0).await;
+    // A step twice in one batch is two lines of the source: the second, at another place, is judged a conflict with
+    // the first, which this test does not read (until Dec 6, 2026, under version 1, it was compared by its values).
     put.send(batch(0, [0, 1, 1, 2, 0, 3]), 10).await;
     put.finish().await;
     assert_eq!(stored_steps(dir.path())[&0], [0, 1, 2, 3]);

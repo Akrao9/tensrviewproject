@@ -210,6 +210,8 @@ async fn a_row_not_newer_alone_reaches_the_status_before_the_periodic_write() {
     let before = progress_written(dir.path(), 2).await;
     assert!(before.get("rows_not_newer").is_none(), "{before}");
 
+    // Step 1 again, at another place than it was stored at: the proof judges it a conflict, which this test does not
+    // read (it holds the count of rows not newer).
     put.send(rows(&[1]), 400).await;
     assert_eq!(put.ack().await, 400);
     let after = until(dir.path(), "rows_not_newer", |entry| {

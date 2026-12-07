@@ -297,8 +297,15 @@ async fn a_folder_s_rows_that_fail_after_some_were_kept_bring_every_rank_back() 
     let a_rows = batch_of(run, 0, ATTEMPT, 5..8);
     let b_rows = batch_of(run, 0, newer, 0..3);
     let both = arrow::compute::concat_batches(&a_rows.schema(), [&a_rows, &b_rows]).unwrap();
+    // The six rows are the first six lines of the bytes the batch claims, ten bytes each, in the batch's order (not
+    // `by_step`'s, which would place the two attempts' steps over each other), and the rest is skipped.
+    let plain: Vec<usize> = (0..both.num_columns() - 5).collect();
+    let both = lane_aa3_support::proved(&both.project(&plain).unwrap(), 0, 60);
+    let mut meta: Value = serde_json::from_str(&fmeta(run, 0, &(0..8), 800)).unwrap();
+    meta["skipped"] = json!([[60, 800]]);
+    let meta = meta.to_string();
     let mut rows = ingest.folder_rows(run, 0).unwrap();
-    let first = rows.put(both.clone(), fmeta(run, 0, &(0..8), 800).as_bytes()).await;
+    let first = rows.put(both.clone(), meta.as_bytes()).await;
     assert!(first.is_err(), "the store did not fail");
     ingest.write_watchdog().await;
     assert_eq!(
@@ -309,7 +316,7 @@ async fn a_folder_s_rows_that_fail_after_some_were_kept_bring_every_rank_back() 
     std::fs::set_permissions(&attempt_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     drop(rows);
     let mut rows = ingest.folder_rows(run, 0).unwrap();
-    let _ = rows.put(both, fmeta(run, 0, &(0..8), 800).as_bytes()).await;
+    let _ = rows.put(both, meta.as_bytes()).await;
     let _ = rows.flush().await;
     ingest.write_watchdog().await;
     assert_eq!(

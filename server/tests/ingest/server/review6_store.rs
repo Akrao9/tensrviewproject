@@ -195,6 +195,8 @@ async fn replay_cost(store: &Arc<HideStore>, batches: &[std::ops::Range<i64>]) -
         let mut put = open(&server, 0).await;
         let before = store.counts();
         let began = Instant::now();
+        // From the first step's offset (each step is one byte), so each row is at the place it was stored.
+        put.at = steps.start;
         put.send(batch(0, steps.clone()), steps.end).await;
         let told = verdicts(&mut put).await;
         let after = store.counts();
