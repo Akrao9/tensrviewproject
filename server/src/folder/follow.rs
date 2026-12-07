@@ -110,7 +110,7 @@ use super::names::{RecordsName, MANIFEST_SUFFIX};
 use super::offset::{self, read_full, Fingerprint, Identity, Offsets, Resume, Saved, OFFSET_VERSION};
 use super::sink::{FolderSink, RankKey, RankRows, SinkError};
 use super::{is_racy, Progress, StampFn};
-use crate::convert::{convert_chunk, Chunk, BATCH_SCHEMA_VERSION};
+use crate::convert::{convert_chunk, Chunk};
 use crate::proof::{hex, sha256, PROOF_SCHEMA_VERSION};
 
 /// The end message's version on every batch of the folder's rows (section 9, Q15 a).
@@ -979,9 +979,12 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         Ok(())
     }
 
-    fn metadata(&self, start: u64, end: u64, steps: &[i64]) -> Value {
-        json!({
-            "schema_version": BATCH_SCHEMA_VERSION,
+    /// A batch's metadata, version 3 (the record proof, lane S2): its positions, `skipped`, `source_base`, the base the
+    /// positions have over the file's offsets, which the places are (`position`), and `source_id`, which a batch with
+    /// rows names (one with none may leave it out).
+    fn metadata(&self, start: u64, end: u64, steps: &[i64], source_id: Option<&str>, skipped: Value) -> Value {
+        let mut metadata = json!({
+            "schema_version": PROOF_SCHEMA_VERSION,
             "run_id": self.key.run_id,
             "rank": self.key.rank,
             "min_step": steps.iter().min(),
@@ -989,20 +992,12 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             "end_byte_offset": self.position(end),
             "start_byte_offset": self.position(start),
             "end_version": END_VERSION,
-        })
-    }
-
-    /// A version 3 batch's metadata (lane S2): `metadata`'s, with the record proof's `skipped`, `source_base`, the
-    /// base the positions have over the file's offsets, which the places are (`position`), and `source_id`, which a
-    /// batch with rows names (one with none may leave it out).
-    fn proof_metadata(&self, start: u64, end: u64, steps: &[i64], source_id: Option<&str>, skipped: Value) -> Value {
-        let mut metadata = self.metadata(start, end, steps);
-        metadata["schema_version"] = json!(PROOF_SCHEMA_VERSION);
+            "skipped": skipped,
+            "source_base": self.base,
+        });
         if let Some(source_id) = source_id {
             metadata["source_id"] = json!(source_id);
         }
-        metadata["skipped"] = skipped;
-        metadata["source_base"] = json!(self.base);
         metadata
     }
 
@@ -1512,7 +1507,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             chunk.converted.training_steps
         };
         let budget = self.budget(data.len()).await?;
-        let metadata = self.proof_metadata(start, end, &steps, Some(&source_id), skipped);
+        let metadata = self.metadata(start, end, &steps, Some(&source_id), skipped);
         if let Err(error) = self.put(batch, metadata).await {
             return Ok(Err(error));
         }
@@ -1588,7 +1583,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             "the line at byte {start} is left out: ingest refuses its rows ({why})"
         )));
         // A batch of no row that claims no byte (its start is its end): the line itself is in no batch.
-        let metadata = self.proof_metadata(end, end, &[], None, json!([]));
+        let metadata = self.metadata(end, end, &[], None, json!([]));
         let empty = RecordBatch::new_empty(crate::convert::schema());
         match self.put(empty, metadata).await {
             Ok(()) => {}
@@ -1781,7 +1776,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             chunk.converted.training_steps
         };
         let budget = self.budget(data.len()).await?;
-        let metadata = self.proof_metadata(start, end, &steps, Some(&source_id), skipped);
+        let metadata = self.metadata(start, end, &steps, Some(&source_id), skipped);
         match self.put(batch, metadata).await {
             Ok(()) => {}
             Err(SinkError::Refused(why)) => {
@@ -1892,7 +1887,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 }
                 let steps = training_steps(&batch);
                 self.base = self.sent_position + 1;
-                let metadata = self.proof_metadata(from, to, &steps, Some(source_id), member_skipped);
+                let metadata = self.metadata(from, to, &steps, Some(source_id), member_skipped);
                 match self.put(batch, metadata).await {
                     Ok(()) => claimed = true,
                     Err(SinkError::Refused(why)) => {
@@ -1914,7 +1909,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             // moves to, once an acknowledgement on these rows covers it.
             if !claimed {
                 self.base = self.sent_position + 1;
-                let metadata = self.proof_metadata(from, to, &[], None, json!([[from, to]]));
+                let metadata = self.metadata(from, to, &[], None, json!([[from, to]]));
                 match self
                     .put(RecordBatch::new_empty(crate::convert::schema()), metadata)
                     .await
@@ -2006,7 +2001,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         let start = self.read_to;
         self.flush_now().await?;
         let empty = RecordBatch::new_empty(crate::convert::schema());
-        let metadata = self.proof_metadata(start, end, &[], None, skipped);
+        let metadata = self.metadata(start, end, &[], None, skipped);
         if let Err(error) = self.put(empty, metadata).await {
             return Err(error.to_string());
         }

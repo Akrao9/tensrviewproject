@@ -19,10 +19,10 @@
 //! - **Moved** (`Converted::moved`): the keys whose value travels in `extra_json` because its column
 //!   refuses it by its size or by Arrow, as the sender's `moved` count names them.
 //!
-//! Every row is protocol 5's layout (`schema`), row `schema_version` 2 for a record version 0, 1 or 2; a batch
-//! carries metadata version `BATCH_SCHEMA_VERSION` (`ingest::SCHEMA_VERSIONS`). The JSON reader's rules are in
-//! `json`; the mapping is `row`'s; the text columns equal Python's as JSON values, each object's key
-//! order kept (section 2.4, Q2 (a)).
+//! Every row is protocol 5's layout (`schema`), row `schema_version` 2 for a record version 0, 1 or 2; the folder
+//! reader sends it in a batch of metadata version 3 with each row's place and hash (`folder::follow`). The JSON
+//! reader's rules are in `json`; the mapping is `row`'s; the text columns equal Python's as JSON values, each
+//! object's key order kept (section 2.4, Q2 (a)).
 
 mod columns;
 pub mod json;
@@ -34,8 +34,6 @@ use arrow::record_batch::RecordBatch;
 
 pub use json::{same_values, MAX_DEPTH, MAX_INT_DIGITS};
 
-/// The batch metadata version of every batch this converter makes: protocol 5's layout.
-pub const BATCH_SCHEMA_VERSION: i64 = 2;
 /// The sender's caps on one batch (`flight.BATCH_STEPS`, `flight.BATCH_BYTES`).
 pub const SENDER_MAX_LINES: usize = 50;
 pub const SENDER_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -85,9 +83,8 @@ pub struct LeftOut {
 /// What the sender makes of some lines: one record batch, and what it counts.
 #[derive(Debug)]
 pub struct Converted {
-    /// The rows, one a record sent, in the lines' order, of `schema`: what ingest takes from a batch of
-    /// metadata version `BATCH_SCHEMA_VERSION`. A batch of no row when every line was passed over, skipped
-    /// or left out.
+    /// The rows, one a record sent, in the lines' order, of `schema`. A batch of no row when every line was passed
+    /// over, skipped or left out.
     pub batch: RecordBatch,
     /// The step of each training row (a row whose `seq` is null), in row order: the batch's `min_step` and
     /// `max_step` are these, as `rows_to_send` returns them. A scalar-only row's step is not one.

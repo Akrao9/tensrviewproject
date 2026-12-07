@@ -8,8 +8,9 @@
 //!   2.4, Q2 (a)).
 //! - Every `lines_*` case: `convert::read_lines` reads the lines `flight.read_lines` reads, and the offset
 //!   after them; the file of both kinds of record is one batch whose scalar-only row is not a training step.
-//! - Each row made is one ingest takes: the batch, sent as a `DoPut` stream of metadata version 2, through
-//!   `ingest::decode_put`, the calls a stream's batch goes through before anything is placed or kept.
+//! - Each row made is one ingest takes: the batch, sent as a `DoPut` stream of metadata version 3, through
+//!   `ingest::decode_put`, the calls a stream's batch goes through before anything is placed or kept (the proof of
+//!   its rows' places is checked after them, when the batch is taken, so no place is given here).
 //! - More lines than the cases hold (`MORE` below): what today's `flight.py` made of each on Python 3.12.3,
 //!   Nov 28, 2026, computed through `make_cases.conversion_case` by a scratch script and written here, for
 //!   the risks the lane's estimate named (UTF-16 and UTF-32, surrogates, number text, duplicate keys,
@@ -225,7 +226,7 @@ fn check_conversion(case: &Value) -> Vec<String> {
 }
 
 /// The batch as a `DoPut` stream of run `run_id`, rank 0: the descriptor and the schema, then the batch
-/// with metadata version 2, through `ingest::decode_put`.
+/// with metadata version 3, through `ingest::decode_put`.
 fn through_ingest(batch: &RecordBatch, run_id: &str, end: i64) -> Result<Vec<DecodedBatch>, tonic::Status> {
     futures::executor::block_on(async {
         let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run_id.into(), "rank=0".into()]);
@@ -243,7 +244,9 @@ fn through_ingest(batch: &RecordBatch, run_id: &str, end: i64) -> Result<Vec<Dec
             .await
             .unwrap();
         let metadata = json!({
-            "schema_version": convert::BATCH_SCHEMA_VERSION, "run_id": run_id, "rank": 0, "end_byte_offset": end,
+            "schema_version": tensorquill_server::proof::PROOF_SCHEMA_VERSION, "run_id": run_id, "rank": 0,
+            "start_byte_offset": 0, "end_byte_offset": end, "skipped": [],
+            "source_id": tensorquill_server::proof::hex(&tensorquill_server::proof::sha256(run_id.as_bytes())),
         });
         for mut message in encoded.into_iter().skip(1) {
             message.app_metadata = serde_json::to_vec(&metadata).unwrap().into();
