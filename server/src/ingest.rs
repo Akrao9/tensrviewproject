@@ -846,11 +846,13 @@ impl Taken {
     }
 }
 
-/// What the batches told and not acknowledged yet kept (`RankBuffer::unacknowledged`): the highest end offset told,
-/// and the rows they kept, of each kind, and dropped for their keys, less what batches sent again have taken back.
+/// What the batches told and not acknowledged yet kept (`RankBuffer::unacknowledged`): the highest end offset told
+/// (an acknowledgement that reaches it lets this go), where the furthest of them begins (`begins_at`), and the rows
+/// they kept, of each kind, and dropped for their keys, less what batches sent again have taken back.
 #[derive(Default)]
 struct Unacknowledged {
     through: i64,
+    begins: Option<[i64; 2]>,
     kept_rows: u64,
     kept_scalars: u64,
     dropped: Dropped,
@@ -1546,6 +1548,7 @@ impl Ingest {
             if !question {
                 let told = buffer.unacknowledged.get_or_insert_with(Unacknowledged::default);
                 told.through = told.through.max(end_byte_offset);
+                told.begins = told.begins.max(Some(begins_at(&sent_batch, metadata)));
                 told.kept_rows += taken.kept_rows;
                 told.kept_scalars += taken.kept_scalars;
             }
@@ -1583,10 +1586,15 @@ impl Ingest {
         // highest end told and not acknowledged takes its rows not newer, and its rows dropped for their keys, out
         // of what those batches kept and dropped before, and counts only the rest (a sender that read again from
         // further back than they began). Its progress is told as before. Until Dec 2, 2026 the batches sent again
-        // counted every row they had kept as not newer.
+        // counted every row they had kept as not newer. A batch is sent again when it begins (`begins_at`) at or before
+        // where the furthest batch told and not acknowledged begins: until Dec 6, 2026 when it ended at or before the
+        // highest end told, and the folder reader's lines of one gzip member put alone, which all end at the member's
+        // end, were each taken as the line before sent again, so a later line not newer was netted against the rows an
+        // earlier one kept and not counted.
         if !question {
+            let begins = begins_at(&sent_batch, metadata);
             let told = buffer.unacknowledged.get_or_insert_with(Unacknowledged::default);
-            if end_byte_offset <= told.through {
+            if told.begins.is_some_and(|furthest| begins <= furthest) {
                 let again = not_newer.min(told.kept_rows);
                 (not_newer, told.kept_rows) = (not_newer - again, told.kept_rows - again);
                 let again = scalars_not_newer.min(told.kept_scalars);
@@ -1599,7 +1607,8 @@ impl Ingest {
                 }
                 dropped.retain(|(_, rows)| *rows > 0);
             } else {
-                told.through = end_byte_offset;
+                told.through = told.through.max(end_byte_offset);
+                told.begins = Some(begins);
             }
             told.kept_rows += kept_rows;
             told.kept_scalars += kept_scalars;
@@ -3846,24 +3855,30 @@ pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];
 /// The key under which rows of a version this server does not read are counted.
 pub const UNSUPPORTED_SCHEMA_VERSION: &str = "unsupported_schema_version";
 
-/// Where a refused batch begins, as the rank's count of refused batches reads it (`Watchdog::refused`): its
-/// `source_id`, or the empty key for one the proof cannot read (absent, or not 64 lowercase hex digits: never its
-/// text, which a sender chooses; since Dec 6, 2026), and the lowest place (start, line) of its rows, whatever their order, else the start it claims (or its
-/// end). Until Dec 6, 2026 its first row's place: the same rows sent again in another order were counted again.
-fn refused_at(batch: &RecordBatch, metadata: &BatchMetadata) -> (String, [i64; 2]) {
+/// Where a batch begins in its source: the lowest place (start, line) of its rows, whatever their order, else the start
+/// it claims (or its end). The line tells apart the folder reader's lines of one gzip member put alone, whose batches
+/// all claim the member's bytes (`members_line_by_line`).
+fn begins_at(batch: &RecordBatch, metadata: &BatchMetadata) -> [i64; 2] {
     let lowest = crate::proof::proof_columns(batch).ok().flatten().and_then(|columns| {
         (0..columns.len())
             .filter_map(|row| columns.place(row))
             .map(|place| [place.start, i64::from(place.line)])
             .min()
     });
-    let at = lowest.unwrap_or([metadata.start_byte_offset.unwrap_or(metadata.end_byte_offset), 0]);
+    lowest.unwrap_or([metadata.start_byte_offset.unwrap_or(metadata.end_byte_offset), 0])
+}
+
+/// Where a refused batch begins, as the rank's count of refused batches reads it (`Watchdog::refused`): its
+/// `source_id`, or the empty key for one the proof cannot read (absent, or not 64 lowercase hex digits: never its
+/// text, which a sender chooses; since Dec 6, 2026), and where it begins (`begins_at`). Until Dec 6, 2026 its first
+/// row's place: the same rows sent again in another order were counted again.
+fn refused_at(batch: &RecordBatch, metadata: &BatchMetadata) -> (String, [i64; 2]) {
     let source = metadata
         .source_id
         .clone()
         .filter(|source| crate::proof::is_source_id(source))
         .unwrap_or_default();
-    (source, at)
+    (source, begins_at(batch, metadata))
 }
 
 /// A batch none of whose rows can be stored: the key column it lacks or holds in another type (none
