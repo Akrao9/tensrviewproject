@@ -278,7 +278,7 @@ fn main() {
             put.len()
         );
     }
-    // A seed Arrow panics on, which the guard must turn into an error: the small run's batch with its
+    // A seed Arrow's reader refuses with an error (60.1.0 panicked on it): the small run's batch with its
     // body cut to half (the suite's `cut_body`).
     let small = &runs[0].1;
     let mut messages = put_messages(small);

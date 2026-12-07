@@ -1542,7 +1542,7 @@ class OverTheLimit(ConnectionError):
 
 class MalformedBatch(ConnectionError):
     """The server ended the stream because it could not decode a record batch this sender sent
-    (`INVALID_ARGUMENT` with `MALFORMED_BATCH`; wave AR, lane AR-4's guard). The sender's `last_error`
+    (`INVALID_ARGUMENT` with `MALFORMED_BATCH`: Arrow's reader refused the batch). The sender's `last_error`
     while it does, said once on stderr on a line of its own (lane AR-7). Not a refusal for good: the
     server could not read the rows, so the same bytes are sent again at the backoff, from the last
     confirmed offset, and the local file keeps every line."""

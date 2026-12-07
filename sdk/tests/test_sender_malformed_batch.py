@@ -1,7 +1,8 @@
 """Lane AR-4 of wave AR, the sender's side: what the production `FlightSender` does when the server
 ends its stream because a record batch was malformed (AQ5-R1, AQ5-R2).
 
-Since lane AR-4 the server guards Arrow's decode: a record batch its IPC reader panics on ends the
+A record batch the server's Arrow reader refuses (since Dec 6, 2026 with an error, Arrow 60.2.0; before
+that a panic a guard caught) ends the
 stream with `INVALID_ARGUMENT` and the message `MALFORMED` below (`server/src/ingest.rs`,
 `MALFORMED_BATCH`), and nothing on the acknowledgement channel names the bytes. It is not a refusal
 for good (RS10): the server cannot read the batch's rows, so it cannot say they are rows it will never

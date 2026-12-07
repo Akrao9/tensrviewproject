@@ -14,12 +14,12 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 # The server's version. Cargo.lock is not kept here: copy the server's (README.md), or a fresh resolve
 # takes a newer Arrow 60 release than the one the server runs.
-arrow-flight = "60.1.0"
+arrow-flight = "60.2.0"
 tensorquill-server = { path = "..", default-features = false }
 
 # For `examples/seeds.rs` only, which writes seed inputs; the targets do not use them.
 [dev-dependencies]
-arrow = "60.1.0"
+arrow = "60.2.0"
 futures = "0.3"
 serde_json = "1"
 

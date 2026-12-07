@@ -4,6 +4,8 @@ What a user of the SDK or the server sees change since protocol 5 (Nov 24, 2026)
 
 ## Server
 
+- Arrow, Arrow Flight and Parquet 60.2.0 (from 60.1.0), which also holds the fix for RUSTSEC-2026-0595. Every record batch Arrow's reader refuses ends its stream with the malformed-batch status the SDK's sender recognises, including validation failures (offsets, UTF-8, null counts) that used to come back with Arrow's own text. The server's guard around the decode is gone: Arrow answers with an error where it panicked.
+- A record batch whose buffers are longer than their values need is decoded and stored (Arrow 60.2.0); it used to be refused as malformed.
 - serde_json writes the read API's answers in place of the hand-written writer (number forms and two escapes change, values do not).
 - The folder route (`--records`) sends every batch with the upload proof (batch metadata version 3), including a line passed over and the gzip members put one line at a time after a refusal: each of their rows is placed and received in the attempt's ledger.
 - The server refuses a batch with protocol 4's JSON-text `layers_json` or `moe_stats_json` (`INVALID_ARGUMENT`, naming the column), so no part is judged without its layers. The catalog's schema number is 2 (a new file name; the old file is left unused). The folder reader checks a gzip member's header CRC-16, as the SDK's readers do.
