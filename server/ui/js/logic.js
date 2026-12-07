@@ -1,5 +1,15 @@
 // The page's logic that can be wrong, as pure functions: no DOM, no fetch, no clock read here (the time is passed in).
 // server/tests/page/logic.test.mjs holds them; the views only draw what these return.
+//
+// It gives every name the page's other modules and the tests import from it. The names of the modules under logic/ are
+// given from here, one module a concern, each listed after every module it imports; the names those modules share
+// among themselves only are not given here.
+
+export { ago, formatNumber, formatStep, joinWords, plural, stepText } from "./logic/words.js";
+
+import {
+  ago, capital, finite, formatNumber, formatStep, joinWords, plural, rankList, stepText, trimZeros,
+} from "./logic/words.js";
 
 export const CLASSES = ["invariant", "anomaly", "observation"];
 
@@ -117,55 +127,6 @@ export function retryDelay(failures, poll) {
   return Math.min(30000, poll * Math.pow(2, Math.max(0, failures - 1)));
 }
 
-// --- words and numbers ----------------------------------------------------------------------------------------
-
-export function formatStep(step) {
-  if (typeof step !== "number" || !Number.isFinite(step)) return "unknown";
-  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(Math.round(step) || 0);
-}
-
-export function stepText(first, last) {
-  if (last === undefined || last === null || last === first) return "step " + formatStep(first);
-  return "steps " + formatStep(first) + " to " + formatStep(last);
-}
-
-// A measured value in at most four significant digits; very large and very small ones in exponent form.
-export function formatNumber(value) {
-  if (typeof value !== "number") return String(value);
-  if (Number.isNaN(value)) return "NaN";
-  if (!Number.isFinite(value)) return value > 0 ? "inf" : "-inf";
-  if (value === 0) return "0";
-  if (Number.isInteger(value) && Math.abs(value) < 1e9) return formatStep(value);
-  const size = Math.abs(value);
-  if (size >= 1000 && size < 1e5) return formatStep(Math.round(value));
-  if (size >= 1e5 || size < 1e-3) {
-    const [mantissa, exponent] = value.toExponential(2).split("e");
-    return trimZeros(mantissa) + "e" + Number(exponent);
-  }
-  return trimZeros(value.toPrecision(4));
-}
-
-function trimZeros(text) {
-  return text.includes(".") ? text.replace(/0+$/, "").replace(/\.$/, "") : text;
-}
-
-export function plural(count, one, many) {
-  return formatStep(count) + " " + (count === 1 ? one : many);
-}
-
-// How long ago a time in milliseconds was, from now (both since the epoch).
-export function ago(ms, now) {
-  if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
-  const seconds = Math.max(0, Math.round((now - ms) / 1000));
-  if (seconds < 60) return seconds + " s ago";
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return minutes + " min ago";
-  const hours = Math.floor(minutes / 60);
-  if (hours < 48) return hours + " h ago";
-  const days = Math.floor(hours / 24);
-  return days + " days ago";
-}
-
 // Each kind's name in words, acronyms kept (a test holds it to KIND_CLASS, so a new kind cannot go unworded).
 export const KIND_WORDS = {
   moe_imbalance: "MoE imbalance",
@@ -253,11 +214,6 @@ export const CLASS_HEADINGS = {
   observation: "An observation",
   unknown: "An incident",
 };
-
-export function joinWords(words) {
-  if (words.length <= 1) return words.join("");
-  return words.slice(0, -1).join(", ") + " and " + words[words.length - 1];
-}
 
 export function countsByClass(incidents) {
   const counts = { invariant: 0, anomaly: 0, observation: 0, unknown: 0 };
@@ -490,10 +446,6 @@ function moduleStat(incident, fallbackStat) {
   return { module: first.module, stat, baseline: first.baseline };
 }
 
-function finite(value) {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
 // The one series that shows an incident, as the read API's `series` takes it ({kind, name}), with a label and a
 // rule to draw (a baseline or threshold the report gives); or {none} with why no series can be shown.
 export function seriesFor(incident) {
@@ -695,15 +647,6 @@ export function sortRuns(rows) {
     .map((entry) => entry.row);
 }
 
-// --- judging: one rule for every view ------------------------------------------------------------------------
-//
-// The page's lead is built from the ranks' reports and the run's status together (runStanding, verdictLines). A line of
-// the server's own (a run-state reason) is shown under it only when it adds something the lead does not say and does
-// not contradict what the page has just read (serverLines): "no_steps" and "ranks_unknown" are either said by the lead
-// (no judge, a rank with no report) or older than a report the page has read, and then the page says that the server
-// has not yet taken the report into its state, in those words, instead of printing the server's line. No sentence is
-// printed twice.
-
 // The run summary's ranks, each with its entry in the run's status (`entry`, or null): what hasCurrentReport reads.
 export function joinRanks(ranks, status) {
   const entries = new Map();
@@ -751,6 +694,15 @@ export function firstStepRank(ranks) {
   const numbers = (ranks || []).map((rank) => rank && rank.rank).filter((rank) => typeof rank === "number" && Number.isFinite(rank));
   return numbers.length ? Math.min(...numbers) : null;
 }
+
+// --- judging: one rule for every view ------------------------------------------------------------------------
+//
+// The page's lead is built from the ranks' reports and the run's status together (runStanding, verdictLines). A line of
+// the server's own (a run-state reason) is shown under it only when it adds something the lead does not say and does
+// not contradict what the page has just read (serverLines): "no_steps" and "ranks_unknown" are either said by the lead
+// (no judge, a rank with no report) or older than a report the page has read, and then the page says that the server
+// has not yet taken the report into its state, in those words, instead of printing the server's line. No sentence is
+// printed twice.
 
 export const NOT_YET_TAKEN = "The server has not yet taken the report into its state.";
 
@@ -865,11 +817,6 @@ export function verdictLines(options) {
   if (server && standing.behind) return { lead: detector, second: server, standing };
   if (server) return { lead: server, second: detector, standing };
   return { lead: detector, second: null, standing };
-}
-
-function rankList(ranks) {
-  const shown = ranks.slice(0, 5).map((rank) => String(rank));
-  return (ranks.length === 1 ? "rank " : "ranks ") + shown.join(", ") + (ranks.length > 5 ? " and " + plural(ranks.length - 5, "more", "more") : "");
 }
 
 // The server's own words when its run state is not "healthy": its first reason of that state that the page has not
@@ -1123,6 +1070,8 @@ export function incidentsNote(options) {
   return judged ? "" : "These are the server's own, from what it receives; no judge has looked at the records.";
 }
 
+// --- what was checked -----------------------------------------------------------------------------------------
+
 // The shapes of "What was checked": fired takes the worst class fired (an outline with none), clear the check, not
 // checked the hatch.
 export function checkedShapes(fired) {
@@ -1256,15 +1205,6 @@ export function ranksSentence(ranks) {
   if (named.length) sentence = sentence ? sentence + "; " + joinWords(named) : capital(joinWords(named));
   return sentence + ".";
 }
-
-// A sentence's first letter in capital, unless its first word is a name from the code (it holds an underscore or a dot).
-function capital(text) {
-  const word = String(text).split(/\s/)[0];
-  if (word.includes("_") || word.includes(".")) return text;
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
-// --- what was checked -----------------------------------------------------------------------------------------
 
 const VALUE_WORDS = {
   not_configured: "not configured",
@@ -1416,12 +1356,12 @@ function readingSeries(incident) {
   return { kind: found.kind, name: found.name, label: found.label, rule };
 }
 
-// --- a router's tokens per expert, drawn as a heatmap ---------------------------------------------------------
-
 // A cell's colour runs from an even share (the neutral middle) to 8 times less or more on a log scale; past that it
 // keeps the end colour.
 export const HEATMAP_CLIP = 3;
 const HEATMAP_STEPS = 6;
+
+// --- a router's tokens per expert, drawn as a heatmap ---------------------------------------------------------
 
 function expertNumbers(list) {
   return Array.isArray(list) ? list.filter((n) => Number.isInteger(n) && n >= 1) : [];
