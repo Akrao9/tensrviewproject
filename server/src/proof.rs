@@ -530,8 +530,10 @@ struct Columns {
 
 impl Columns {
     /// None when the rows cannot be compared: a column of one name with two types. (Until Dec 6, 2026 also rows of
-    /// two layouts, protocol 4's JSON-text columns against protocol 5's typed ones, which the server no longer takes:
-    /// such a pair has a value in a column only one side has, which [`Columns::one_sided`] finds.)
+    /// two layouts, protocol 4's JSON-text columns against protocol 5's typed ones, which the server no longer takes.
+    /// Such a pair is told by [`Columns::one_sided`] where a column only one side has holds a value, as protocol 4's
+    /// `layers_json` or protocol 5's `record_version` does on rows a sender wrote; a pair with both of those null is
+    /// compared on the columns the two share, a case not run.)
     fn of(stored: &RecordBatch, sent: &RecordBatch) -> Option<Columns> {
         let mut columns = Columns {
             shared: Vec::new(),
