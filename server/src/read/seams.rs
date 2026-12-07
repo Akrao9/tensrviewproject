@@ -3,7 +3,8 @@
 //! ([`Held`], lane FR-4's counters in `ingest.rs`); and what `GET /v1/runs` asks for ([`RunsQuery`]) and one page of a
 //! listing ([`Page`]).
 //!
-//! It uses `Json`, `ReadError` and `Query` of its siblings and `crate::ingest::Ingest`'s counters.
+//! It uses `Json`, `ReadError` and the page tokens of its siblings, the catalog's runs cursor, and
+//! `crate::ingest::Ingest`'s counters, named in full.
 
 use futures::future::BoxFuture;
 use futures::FutureExt;

@@ -4,7 +4,7 @@
 //! `judge_answer`).
 //!
 //! It uses `crate::judge`'s intake and token, the answers of its sibling `answer`, the connection of `connection`,
-//! and the path decoding of `routes`.
+//! the path decoding and error answer of `routes`, and the parent's `Api` and host checks.
 
 use std::collections::VecDeque;
 use std::sync::Arc;

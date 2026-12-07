@@ -2,7 +2,8 @@
 //! overdraft lane, the share a read takes of it ([`Grant`]), what a series holds to sort charged to the overdraft
 //! lane while it is held ([`SortCharge`]), and what the budget holds at one moment ([`BudgetSeen`]).
 //!
-//! It uses tokio's `Notify` and the standard library's locks, and nothing of the store or the routes.
+//! It uses tokio's `Notify` and `Instant`, the standard library's locks, `ReadError` for a read that waited too long,
+//! and the connection state (`Shared`) a grant holds on to; nothing of the store or the routes.
 
 use std::sync::Arc;
 use std::time::Duration;

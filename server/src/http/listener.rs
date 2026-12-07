@@ -3,8 +3,8 @@
 //! `REFUSALS_AT_ONCE` at a time (`refuse`, `refusal`, `raw_answer`). As axum keeps its `Listener` in
 //! `serve/listener.rs` beside `serve/mod.rs`.
 //!
-//! It uses tokio's listener and semaphore, the connection state of its sibling `connection`, and the framing headers
-//! of the parent.
+//! It uses tokio's listener and semaphore, the connection's stream (`TimedIo`), timeouts, framing headers and `Api` of
+//! the parent, and `/healthz`'s answer of its sibling `routes`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

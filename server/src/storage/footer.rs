@@ -4,7 +4,8 @@
 //! scans and series read parts through `ObjectFile` too. As parquet's `async_reader` keeps its object store reader
 //! (`store.rs`) and its footer fetches (`metadata.rs`) in modules of their own.
 //!
-//! It uses `object_store`'s ranged gets and parquet's metadata reader, and the parent's name tests.
+//! It uses `object_store`'s ranged gets, parquet's metadata reader, the name tests of its sibling `names`, and the
+//! parent's `Storage` and `SEQ`.
 
 use std::ops::Range;
 use std::sync::Arc;

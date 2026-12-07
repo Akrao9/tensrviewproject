@@ -2,7 +2,8 @@
 //! budget is made of, what a series holds to sort ([`SortHold`]), a part's shape as a page's estimate sizes it
 //! ([`PartShape`]), and what a page of rows or a series read and will hold ([`RowsPrepared`], [`SeriesPrepared`]).
 //!
-//! It uses the rank's view (`RankView`) of the parent and nothing of the store itself.
+//! It uses the rank's view (`RankView`) and `ReadError` through the parent, and `crate::storage`'s
+//! `FOOTER_PREFETCH_BYTES`; nothing of the store itself.
 
 use std::sync::Arc;
 

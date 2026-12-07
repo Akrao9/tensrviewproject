@@ -4,7 +4,8 @@
 //! ([`Connection`], axum's `ConnectInfo`). As hyper keeps a connection's state in `proto/h1/conn.rs` and tonic its
 //! stream in `transport/server/io_stream.rs`.
 //!
-//! It uses tokio's I/O traits, `libc` for the send queue on Unix, and the timeouts and judge state of the parent.
+//! It uses tokio's I/O traits, `libc` for the send queue on Unix, the timeouts of the parent and the listener of its
+//! sibling `listener`.
 
 use std::pin::Pin;
 use std::sync::Arc;

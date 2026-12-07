@@ -1,7 +1,7 @@
 //! The read API's errors (section 2.5): [`ReadError`], an HTTP status, a code and a sentence for the client, and
 //! how a catalog read's error is answered (`from_catalog`).
 //!
-//! It uses the catalog's error type and nothing of the store.
+//! It uses `Json` of its sibling `json` and the catalog's error type, named in full, and nothing of the store.
 
 use std::fmt;
 

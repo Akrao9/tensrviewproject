@@ -4,8 +4,8 @@
 //! an object whose name is taken (`Storage::probe_create_only`). As influxdb3_write keeps the persister, which writes
 //! the store's Parquet files and documents, apart from the paths it writes them under.
 //!
-//! It uses `object_store`'s conditional put, parquet's writer and reader, the parent's `Storage` and its siblings'
-//! name tests, and `libc`'s error numbers for the probe's sentence.
+//! It uses `object_store`'s conditional put, parquet's writer and reader, the parent's `Storage`, `new_store_id` and
+//! `SEQ`, `RECORD_SHA256` of its sibling `proofs`, and `libc`'s error numbers for the probe's sentence.
 
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;

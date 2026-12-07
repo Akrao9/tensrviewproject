@@ -3,8 +3,7 @@
 //! (`host_name`), an `Origin`'s host (`origin_name`), and the checks of a request's host and origin
 //! (`check_host`, `check_origin`).
 //!
-//! It uses the `http` crate's request parts and headers, the parent's `Api` for the names it allows, and the
-//! answers of its sibling `answer`.
+//! It uses the `http` crate's request parts and headers (through axum) and `ReadError`, and nothing of the store.
 
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap};
