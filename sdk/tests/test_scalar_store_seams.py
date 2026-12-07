@@ -424,12 +424,14 @@ def test_hugging_face_s_eval_on_start_baseline_reaches_the_store_as_a_scalar_onl
 
 
 def test_the_readme_s_row_version_table_and_the_server_s_count_of_unread_versions_agree():
-    """Under batch metadata `schema_version` 1 the server reads row versions 0 and 1 only, and drops and counts any
-    other under `unsupported_schema_version` with a line on its stderr (the owner, Nov 25), as the README's table says.
+    """The server stores row versions 0, 1 and 2, and drops and counts any other under `unsupported_schema_version`
+    with a line on its stderr (the owner, Nov 25), as the README's table says. (Until Dec 6, 2026 a batch of metadata
+    version 1 took row versions 0 and 1 only; the server takes metadata version 3 alone since.)
     (Until Dec 6, 2026 this test also held the README's passage on a protocol 4 sender's stored rows; the server
     refuses such a sender's batches since.)"""
     table = section("**Protocol 5's versions.**", "**An older server or an older SDK.**")
-    assert "the server stores 0, 1 and 2 (0 and 1 only in a batch of metadata version 1)" in table
+    assert "the server stores 0, 1 and 2" in table and "metadata version 1" not in table
+    assert "pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];" in server_source("ingest.rs")
     ingest = server_source("ingest.rs")
     assert 'UNSUPPORTED_SCHEMA_VERSION: &str = "unsupported_schema_version"' in ingest
     assert "dropped rows that cannot be stored" in ingest
