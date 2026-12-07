@@ -1,15 +1,16 @@
 //! Lane AL-2 of wave AL (`WAVE_AL_CONTRACT.md` sections 2.4, 3 and 5): the server takes protocol 5's
-//! layout beside protocol 4's.
+//! layout.
 //!
 //! - Batch metadata `schema_version` 1 and 2 are both taken; any other is refused, naming both.
 //! - Row `schema_version` 0, 1 and 2 are stored; any other is dropped and counted (RS10).
-//! - A protocol 4 sender works unchanged: its batches are stored as received, in parts of their own.
 //! - `Storage::read_part` reads every column (the owner's choice at the seam, Nov 24, 2026: a read loses nothing
 //!   by default), the probe's arrays included. (Until Nov 30, 2026 the server's detectors read parts through
 //!   `Storage::read_part_for_detect`, which left out `probe_maps` and `probe_histograms`; it went with them.)
-//! - A restart over a store of protocol 4 parts, of protocol 5 parts, or of both, takes the rank's next batch;
-//!   the step watermark is from the parts' names and footers, as before, and every part reads back by its own
-//!   columns.
+//! - A restart over a store of protocol 5 parts takes the rank's next batch; the step watermark is from the parts'
+//!   names and footers, as before.
+//!
+//! Until Dec 6, 2026 a protocol 4 sender's batches (`layers_json`, `moe_stats_json`) were stored as received, in
+//! parts of their own, and this file held it; the server refuses them since (`undecodable_batches.rs`).
 //! - `layers_model_order`: the `layers` map keeps the model's entry order on the part and in its read after a
 //!   restart.
 //!
@@ -106,23 +107,6 @@ fn schema_v5() -> Arc<Schema> {
     ]))
 }
 
-/// Protocol 4's layout, as `flight.py` writes it today: the same statistics as JSON text.
-fn schema_v4() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("schema_version", DataType::Int32, true),
-        Field::new("run_id", DataType::Utf8, true),
-        Field::new("rank", DataType::Int32, true),
-        Field::new("attempt", DataType::Int64, true),
-        Field::new("step", DataType::Int64, true),
-        Field::new("ts", DataType::Float64, true),
-        Field::new("grad_norm", DataType::Float64, true),
-        Field::new("layers_json", DataType::Utf8, true),
-        Field::new("moe_stats_json", DataType::Utf8, true),
-        Field::new("probe_json", DataType::Utf8, true),
-        Field::new("extra_json", DataType::Utf8, true),
-    ]))
-}
-
 /// The `layers` object of a record at `step`, as JSON text with its entries in `MODEL_ORDER`
 /// (`serde_json::Map` would sort them).
 fn layers_text(step: i64) -> String {
@@ -174,21 +158,6 @@ fn batch_v5(steps: std::ops::Range<i64>, version: i32) -> RecordBatch {
         })
         .collect();
     decode(schema_v5(), &rows)
-}
-
-/// Rows of protocol 4's layout at `steps`, of row version `version`.
-fn batch_v4(steps: std::ops::Range<i64>, version: i32) -> RecordBatch {
-    let rows: Vec<serde_json::Value> = steps
-        .map(|step| {
-            serde_json::json!({
-                "schema_version": version, "run_id": RUN, "rank": 0, "attempt": ATTEMPT, "step": step,
-                "ts": step as f64, "grad_norm": 1.0,
-                "layers_json": layers_text(step),
-                "moe_stats_json": null, "probe_json": null, "extra_json": null,
-            })
-        })
-        .collect();
-    decode(schema_v4(), &rows)
 }
 
 /// One open `DoPut` stream whose batches carry metadata of a chosen `schema_version`.
@@ -339,15 +308,6 @@ fn steps_of(batches: &[RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
-fn names(batch: &RecordBatch) -> Vec<String> {
-    batch
-        .schema()
-        .fields()
-        .iter()
-        .map(|field| field.name().clone())
-        .collect()
-}
-
 /// The server's refusal of a batch metadata version it does not read is the text both sides pin in
 /// `sdk/tests/fixtures/wave_al/refusal.json` (`this_server`), the plural form a later sender's
 /// `_older_server_reads` must recognise beside a protocol 4 server's singular (the owner's seam note,
@@ -380,7 +340,7 @@ async fn the_refusal_of_an_unread_metadata_version_is_the_shared_fixtures_text()
 async fn batch_metadata_versions_1_and_2_are_taken_and_any_other_is_refused_naming_both() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
-    assert_eq!(send_one(&server, batch_v4(0..5, 1), 1, 100).await.unwrap(), 100);
+    assert_eq!(send_one(&server, batch_v5(0..5, 1), 1, 100).await.unwrap(), 100);
     assert_eq!(send_one(&server, batch_v5(5..10, 2), 2, 200).await.unwrap(), 200);
     for version in [0, 4, 5, -1] {
         let refused = send_one(&server, batch_v5(10..15, 2), version, 300)
@@ -453,36 +413,12 @@ async fn a_protocol_5_batch_is_stored_as_received_with_its_typed_columns_in_entr
     assert_eq!(layer_keys(&stored), vec![order; 5]);
 }
 
-/// Section 5's first row and section 3: a protocol 4 sender (metadata 1, rows of version 1, JSON
-/// columns) works unchanged on a protocol 5 server, and its rows are stored as received, with no
-/// conversion. When the same rank's protocol 5 rows follow, each layout has parts of its own: a part
-/// has one schema. Fails on the base: the protocol 5 rows are refused.
-#[tokio::test]
-async fn a_protocol_4_sender_is_stored_as_received_and_each_layout_has_parts_of_its_own() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = start(dir.path()).await;
-    let old = batch_v4(0..5, 1);
-    assert_eq!(send_one(&server, old.clone(), 1, 100).await.unwrap(), 100);
-    assert_eq!(send_one(&server, batch_v5(5..10, 2), 2, 200).await.unwrap(), 200);
-    let parts = parts(dir.path());
-    assert_eq!(parts.len(), 2, "{parts:?}");
-    let first = read_whole(&parts[0]);
-    assert_eq!(first[0].schema().fields(), old.schema().fields());
-    assert_eq!(
-        first[0].columns(),
-        old.columns(),
-        "a protocol 4 batch is stored as received"
-    );
-    assert_eq!(steps_of(&read_whole(&parts[1])), (5..10).collect::<Vec<_>>());
-    assert!(names(&read_whole(&parts[1])[0]).contains(&"layers".to_string()));
-}
-
 /// Section 2.4: `Storage::read_part` reads every column of a protocol 5 part, `probe_json`, the typed
-/// `layers` and the probe's arrays included, and a protocol 4 part whole. (Until Nov 30, 2026 this test also
-/// held the detectors' read, `Storage::read_part_for_detect`, which left the probe's arrays out; it went with
-/// the server's detectors.)
+/// `layers` and the probe's arrays included. (Until Nov 30, 2026 this test also held the detectors' read,
+/// `Storage::read_part_for_detect`, which left the probe's arrays out; it went with the server's detectors. Until
+/// Dec 6, 2026 it read a protocol 4 part whole too.)
 #[tokio::test]
-async fn read_part_keeps_every_column_of_either_layout() {
+async fn read_part_keeps_every_column() {
     let dir = tempfile::tempdir().unwrap();
     let storage = storage(dir.path());
     let sent = batch_v5(0..5, 2);
@@ -493,87 +429,35 @@ async fn read_part_keeps_every_column_of_either_layout() {
     // The plain read, what a tool that sends stored parts again reads (`examples/live_streams.rs`):
     // every column.
     assert_eq!(storage.read_part(&written).await.unwrap(), vec![sent]);
-    let old = batch_v4(5..10, 1);
-    let written = storage
-        .write_part(RUN, 0, ATTEMPT, std::slice::from_ref(&old), 5, 9)
-        .await
-        .unwrap();
-    assert_eq!(storage.read_part(&written).await.unwrap(), vec![old]);
 }
 
-/// The layouts a store holds before the restart.
-#[derive(Clone, Copy, Debug)]
-enum Stored {
-    Protocol4,
-    Protocol5,
-    Both,
-}
-
-/// Section 5's third row, and `layers_model_order` across a restart: a server that starts again on a
-/// store of protocol 4 parts, of protocol 5 parts, or of both, takes the rank's next batch and drops the
-/// rows already stored (the watermark is from the parts' names and footers, as before); every part then
-/// reads back by its own columns, keeping the `layers` map's entry order. Fails on the base for a store with
-/// protocol 5 parts: they are refused before they are stored. (Until Nov 30, 2026 the restart also rebuilt the
-/// server's detectors from every part, and the report counted every stored row once.)
-async fn restart_over(layout: Stored) {
+/// Section 5's third row, and `layers_model_order` across a restart: a server that starts again on a store of
+/// protocol 5 parts takes the rank's next batch and drops the rows already stored (the watermark is from the parts'
+/// names and footers, as before); every part then reads back keeping the `layers` map's entry order. Fails on the
+/// base: protocol 5 parts are refused before they are stored. (Until Nov 30, 2026 the restart also rebuilt the
+/// server's detectors from every part, and the report counted every stored row once. Until Dec 6, 2026 it was also
+/// run over stores of protocol 4 parts and of both layouts.)
+#[tokio::test]
+async fn a_restart_over_a_store_of_protocol_5_parts_keeps_the_entry_order() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     {
         let server = start(root).await;
-        let (first, second): (RecordBatch, (RecordBatch, i64)) = match layout {
-            Stored::Protocol4 => (batch_v4(0..5, 1), (batch_v4(5..10, 1), 1)),
-            Stored::Protocol5 => (batch_v5(0..5, 2), (batch_v5(5..10, 2), 2)),
-            Stored::Both => (batch_v4(0..5, 1), (batch_v5(5..10, 2), 2)),
-        };
-        let version = if matches!(layout, Stored::Protocol5) { 2 } else { 1 };
-        assert_eq!(send_one(&server, first, version, 100).await.unwrap(), 100, "{layout:?}");
-        assert_eq!(
-            send_one(&server, second.0, second.1, 200).await.unwrap(),
-            200,
-            "{layout:?}"
-        );
+        assert_eq!(send_one(&server, batch_v5(0..5, 2), 2, 100).await.unwrap(), 100);
+        assert_eq!(send_one(&server, batch_v5(5..10, 2), 2, 200).await.unwrap(), 200);
         server.ingest.shutdown().await.unwrap();
     }
     // The restart: a new server on the same store, which holds nothing of the rank in memory.
     let server = start(root).await;
-    let next = match layout {
-        Stored::Protocol4 => batch_v4(8..12, 1),
-        _ => batch_v5(8..12, 2),
-    };
-    let version = if matches!(layout, Stored::Protocol4) { 1 } else { 2 };
-    assert_eq!(send_one(&server, next, version, 300).await.unwrap(), 300, "{layout:?}");
+    assert_eq!(send_one(&server, batch_v5(8..12, 2), 2, 300).await.unwrap(), 300);
     let stored = parts(root);
-    assert_eq!(stored.len(), 3, "{layout:?}: {stored:?}");
+    assert_eq!(stored.len(), 3, "{stored:?}");
     let steps: Vec<i64> = stored.iter().flat_map(|part| steps_of(&read_whole(part))).collect();
-    assert_eq!(
-        steps,
-        (0..12).collect::<Vec<_>>(),
-        "{layout:?}: steps 8 and 9 are not stored twice"
-    );
+    assert_eq!(steps, (0..12).collect::<Vec<_>>(), "steps 8 and 9 are not stored twice");
     let storage = storage(root);
     let order: Vec<String> = MODEL_ORDER.iter().map(|name| name.to_string()).collect();
     for part in &stored {
         let read = storage.read_part(&location(root, part)).await.unwrap();
-        if names(&read[0]).contains(&"layers".to_string()) {
-            assert!(
-                layer_keys(&read).iter().all(|keys| *keys == order),
-                "{layout:?}: {part:?}"
-            );
-        }
+        assert!(layer_keys(&read).iter().all(|keys| *keys == order), "{part:?}");
     }
-}
-
-#[tokio::test]
-async fn a_restart_over_a_store_of_protocol_4_parts_takes_the_next_batch() {
-    restart_over(Stored::Protocol4).await;
-}
-
-#[tokio::test]
-async fn a_restart_over_a_store_of_protocol_5_parts_keeps_the_entry_order() {
-    restart_over(Stored::Protocol5).await;
-}
-
-#[tokio::test]
-async fn a_restart_over_a_store_of_both_layouts_reads_every_part_by_its_columns() {
-    restart_over(Stored::Both).await;
 }

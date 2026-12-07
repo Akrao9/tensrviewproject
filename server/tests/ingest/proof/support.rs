@@ -377,49 +377,6 @@ pub(crate) fn summed(replies: &[Value]) -> [u64; 6] {
     sum
 }
 
-/// Protocol 4's layout (`layers_json` in place of protocol 5's typed columns) for `recs`, with the five proof
-/// columns when `rows` gives each its hash and place.
-pub(crate) fn protocol_4_rows(recs: &[Rec], rows: Option<&[Row]>) -> RecordBatch {
-    let mut fields = vec![
-        Field::new("schema_version", DataType::Int32, true),
-        Field::new("run_id", DataType::Utf8, true),
-        Field::new("rank", DataType::Int32, true),
-        Field::new("attempt", DataType::Int64, true),
-        Field::new("step", DataType::Int64, true),
-        Field::new("ts", DataType::Float64, true),
-        Field::new("grad_norm", DataType::Float64, true),
-        Field::new("layers_json", DataType::Utf8, true),
-    ];
-    let n = recs.len();
-    let mut columns: Vec<ArrayRef> = vec![
-        Arc::new(Int32Array::from(vec![1; n])),
-        Arc::new(StringArray::from(vec![RUN; n])),
-        Arc::new(Int32Array::from(vec![0; n])),
-        Arc::new(Int64Array::from(recs.iter().map(|rec| rec.attempt).collect::<Vec<_>>())),
-        Arc::new(Int64Array::from(recs.iter().map(|rec| rec.step).collect::<Vec<_>>())),
-        Arc::new(Float64Array::from(
-            recs.iter().map(|rec| rec.step as f64).collect::<Vec<_>>(),
-        )),
-        Arc::new(Float64Array::from(recs.iter().map(|rec| rec.loss).collect::<Vec<_>>())),
-        Arc::new(StringArray::from(vec!["{}"; n])),
-    ];
-    if let Some(rows) = rows {
-        let proved = batch(rows);
-        for name in [
-            "record_sha256",
-            "source_start",
-            "source_end",
-            "source_line",
-            "source_lines",
-        ] {
-            let at = proved.schema().index_of(name).unwrap();
-            fields.push(proved.schema().field(at).clone());
-            columns.push(proved.column(at).clone());
-        }
-    }
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
-}
-
 /// Lines `from..to` of `source` as the sender sends them: the rows the folder route's converter makes of them
 /// (`convert::convert_lines`, protocol 5's whole layout, what `flight.rows_to_send` makes), with each line's hash
 /// and place in the five proof columns (lane S3, Dec 5, 2026: a replay's values are compared, so a test that sends
@@ -448,11 +405,6 @@ pub(crate) fn converted(source: &Source, from: usize, to: usize) -> RecordBatch 
         columns.push(proved.column(at).clone());
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
-}
-
-/// A version 1 batch's metadata (protocol 4's sender).
-pub(crate) fn v1_metadata(end: i64) -> String {
-    json!({"schema_version": 1, "run_id": RUN, "rank": 0, "end_byte_offset": end}).to_string()
 }
 
 /// An empty batch with `metadata` (`FlightDataEncoder` sends nothing for a batch of no rows), of `schema(true)`.

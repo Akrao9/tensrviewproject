@@ -10,9 +10,10 @@
 //! the batch may hold (`ROW_VERSIONS`, the owner's decision of Nov 25, 2026): 0 and 1 under metadata
 //! 1, and 0, 1 and 2 under metadata 2; a row of another version is dropped and counted (below), so a
 //! protocol 4 sender that sends a protocol 5 capture's scalar-only record (row version 2, no `seq`)
-//! never has it stored as a training step. A layout is told by its columns (`layers` against
-//! `layers_json`), never by a version: each batch is stored as received, with no conversion, and a
-//! part has one schema, so a rank whose protocol 4 backlog meets protocol 5 rows has parts of both.
+//! never has it stored as a training step. Each batch is stored as received, with no conversion. A batch
+//! with protocol 4's JSON-text `layers_json` or `moe_stats_json` is refused with `INVALID_ARGUMENT` before any
+//! row of it is kept (since Dec 6, 2026: no reader reads them, so its rows would be judged without their layers
+//! and MoE statistics); protocol 5's typed `layers` and `moe_stats` are the columns stored.
 //!
 //! Every row names its `attempt`: the session that wrote it, as that session's start time in
 //! Unix milliseconds. Rows whose step is not above the last step kept for that
@@ -3968,6 +3969,24 @@ fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordB
             )),
         });
     }
+    // Protocol 4's JSON-text columns: no reader reads them since Dec 6, 2026 (the judge and the read API read protocol
+    // 5's typed `layers` and `moe_stats`), so a part of them would be judged without its layers and MoE statistics,
+    // and nothing would say so. Refused as a union is, before any row is kept.
+    if let Some(column) = schema
+        .fields()
+        .iter()
+        .find(|column| matches!(column.name().as_str(), "layers_json" | "moe_stats_json"))
+    {
+        let name = column.name();
+        return Err(Refused {
+            column: None,
+            status: Status::invalid_argument(format!(
+                "column `{name}` is protocol 4's JSON text, which this server does not store: it stores protocol 5's \
+                 typed `{}` column; the batch is refused",
+                name.trim_end_matches("_json")
+            )),
+        });
+    }
     let mut keep = vec![true; batch.num_rows()];
     let mut reasons: Vec<Option<&'static str>> = vec![None; batch.num_rows()];
     let mut dropped = Vec::new();
@@ -4055,7 +4074,7 @@ const SCALAR_RECORD_VERSION: i32 = 2;
 /// step in a part, of a version every Python reader refuses, so the part could not be read; it is
 /// dropped and counted under `seq`, the key it lacks, as a row with a null key is (RS10), and the
 /// rest of the batch is stored. Returns how many rows it marked. A batch without a `record_version`
-/// column (protocol 4's layout) has nothing to mark, and one whose `record_version` is of another
+/// column has nothing to mark, and one whose `record_version` is of another
 /// type than Int32 is left as it was: nothing of it says a row is a version 2 record. A `seq` of
 /// another type than Int64 refuses the batch later (`split_scalar_rows`).
 fn drop_scalar_records_without_seq(batch: &RecordBatch, keep: &mut [bool]) -> u64 {

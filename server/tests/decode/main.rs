@@ -1,5 +1,5 @@
 //! The decode of what a client or a user gives: generated and mutated input, record batches Arrow's reader
-//! cannot decode on the live stream, protocol 5's typed layout beside protocol 4's, row versions
+//! cannot decode on the live stream, protocol 5's typed layout, row versions
 //! under batch metadata version 1, JSON columns that hold integers too large for a float, and the
 //! `protocol` number. Each module's own doc says which rule or bug its tests hold.
 

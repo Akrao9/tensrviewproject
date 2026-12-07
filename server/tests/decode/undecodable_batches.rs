@@ -600,6 +600,78 @@ async fn a_union_column_is_refused_and_timed_flushes_go_on() {
     }
 }
 
+// --- protocol 4's JSON-text columns (Dec 6, 2026) --------------------------------------------------------------------
+
+/// A batch with protocol 4's `layers_json` or `moe_stats_json` is refused with `INVALID_ARGUMENT`, naming the column
+/// and protocol 5's typed column that this server stores, before any row of it is kept, as a union column is; the
+/// server goes on taking the rank's rows. Until Dec 6, 2026 such a batch was stored, and the judge, which reads
+/// protocol 5's layout only, judged its rows with no layers or MoE statistics and said nothing of it (the layer kinds
+/// read `not_configured`, an activation spike in the JSON text was not found).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protocol_4_json_column_is_refused_naming_it_and_nothing_of_its_batch_is_kept() {
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    for (column, typed) in [("layers_json", "layers"), ("moe_stats_json", "moe_stats")] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path(), stored_at_once()).await;
+        let run = "p4_json_column";
+        let rows = batch(&steps(run, 0..3));
+        let mut fields = rows.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(column, DataType::Utf8, true)));
+        let mut columns = rows.columns().to_vec();
+        columns.push(Arc::new(StringArray::from(vec!["{}"; rows.num_rows()])) as ArrayRef);
+        let with_json = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 2,
+                              "end_byte_offset": 30, "sender_attempt": 1})
+        .to_string();
+        let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), "rank=0".into()]);
+        let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
+            .with_flight_descriptor(Some(descriptor))
+            .build(futures::stream::iter([Ok(with_json)]))
+            .try_collect()
+            .await
+            .unwrap();
+        let channel = Channel::from_shared(server.address.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let (sender, outgoing) = mpsc::unbounded_channel();
+        for (index, mut message) in encoded.into_iter().enumerate() {
+            if index > 0 {
+                message.app_metadata = metadata.clone().into();
+            }
+            sender.send(Ok(message)).unwrap();
+        }
+        let acks = FlightClient::new(channel)
+            .do_put(UnboundedReceiverStream::new(outgoing))
+            .await
+            .unwrap();
+        let mut refused_put = Put { messages: sender, acks };
+        let refused = refused_put.reply(BOUND).await;
+        let Reply::Error(status) = &refused else {
+            panic!("{column}: wanted the batch refused; got {refused:?}")
+        };
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{column}: {status:?}");
+        assert!(
+            status.message().contains(&format!("column `{column}`"))
+                && status.message().contains(&format!("`{typed}`")),
+            "{column}: {status:?}"
+        );
+        assert!(
+            parts(dir.path(), run).is_empty(),
+            "{column}: nothing of the refused batch is stored"
+        );
+        // The same steps in protocol 5's layout are taken and stored.
+        let mut put = open(&server.address, run).await;
+        put.send(messages(run, &steps(run, 0..3), 30).await);
+        assert!(matches!(put.reply(BOUND).await, Reply::Ack(30)), "{column}");
+        put.finish().await;
+        assert_eq!(parts(dir.path(), run), vec![(0, 2)], "{column}");
+    }
+}
+
 // --- dictionary messages (AUDIT.md B-6, Dec 6, 2026) ----------------------------------------------------------------
 
 /// A dictionary batch message ends its stream with `INVALID_ARGUMENT`. The SDK sends none, and a dictionary, a delta

@@ -426,7 +426,8 @@ def test_the_older_server_message_the_readme_quotes_is_the_senders():
     for words in (f"`{REFUSAL['protocols_5_to_7_server']['text']}`", f"`{REFUSAL['protocol_4_server']['text']}`",
                   "stores nothing", "does not fall back to an older version",
                   "says once, on stderr and in `session._sink.sender.last_error`", "keeps every line",
-                  "A sender older than protocol 5 streams to a protocol 5 server as before"):
+                  "A sender older than protocol 5 sends protocol 4's JSON-text `layers_json` and `moe_stats_json` "
+                  "columns, and the server refuses a batch that has either"):
         assert words in passage, words
 
 

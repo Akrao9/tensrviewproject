@@ -36,11 +36,11 @@ were taken out; 5 from Nov 24, 2026, when the stored row's
 layout changed; 4 from Nov 21, 2026, when `detect --follow` was added; 3 before). `python -m
 tensorquill serve` refuses a binary with another number and says which to install.
 
-Streaming across protocols 4 and 5 works in one direction only. A sender older than protocol 5
-streams to a protocol 5 server as before, and its batches are stored as sent; but in a file that a
-protocol 5 capture wrote, its scalar-only records (values logged at an explicit `step=`) reach the
-server as rows it cannot store, which it drops and counts under `unsupported_schema_version` in the
-rank's entry of `watchdog.json`; they stay in the local `.jsonl`. A server older than protocol 5
+Streaming across protocols 4 and 5 works in neither direction. A sender older than protocol 5 sends
+protocol 4's JSON-text `layers_json` and `moe_stats_json` columns, and this server refuses a batch
+that has either with `INVALID_ARGUMENT`, naming the column and storing nothing of the batch (since
+Dec 6, 2026; until then it stored such batches as sent, and no reader read those two columns, so their
+rows were judged without layers or MoE statistics). A server older than protocol 5
 refuses a protocol 5 sender's stream and stores nothing; the sender says so and keeps its lines
 until the server is upgraded. A protocol 4 server started on a store that holds protocol 5 parts
 reads them without their layers, MoE statistics and scalar-only records: once a store holds

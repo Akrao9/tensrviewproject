@@ -1,17 +1,17 @@
 """Lane AL-2 of wave AL (`WAVE_AL_CONTRACT.md` sections 2.4, 3 and 5): the real server binary takes
-protocol 5's layout beside protocol 4's, and keeps the `layers` map's entry order across a restart.
+protocol 5's layout and keeps the `layers` map's entry order across a restart.
 
 - `layers_model_order` on a live server: the case's records in protocol 5's layout (typed `layers`,
   row version 2) under batch metadata 2 are stored with the model's entry order on the part; after a
   restart the server takes the next steps and drops the ones already stored, every part still holds
   that order, and the Python reader of the store reads every step once.
-- A protocol 4 sender (metadata 1, JSON columns) on the same server, followed by protocol 5's rows:
-  each layout is stored as received in parts of its own, and after a restart the Python reader reads
-  the parts of both layouts.
+- A batch with protocol 4's JSON-text `layers_json` or `moe_stats_json` is refused naming the column, and
+  nothing of it is stored (since Dec 6, 2026; until then it was stored, and the judge, which reads protocol 5's
+  layout only, judged its rows with no layers and said nothing of it). The same records in protocol 5's layout
+  are stored and judged.
 
-Both layouts are built here from the contract's column definitions (sections 1.2 and 2.4), not from
-`flight.py`, whose layout lane AL-1 changes: a protocol 4 sender is what senders send today. No test
-here depends on a layer being judged from a typed column (lane AL-3's reader).
+The layout is built here from the contract's column definitions (sections 1.2 and 2.4), not from
+`flight.py`.
 
 Needs pyarrow and the server binary (`TENSORQUILL_SERVER_BIN`, or one beside the interpreter); skipped
 without either, as on CI's plain jobs.
@@ -64,16 +64,6 @@ def schema_v5():
     ])
 
 
-def schema_v4():
-    """Protocol 4's layout: the statistics as JSON text."""
-    return pa.schema(_base_fields() + [
-        pa.field("layers_json", pa.string()),
-        pa.field("moe_stats_json", pa.string()),
-        pa.field("probe_json", pa.string()),
-        pa.field("extra_json", pa.string()),
-    ])
-
-
 def _identity(record: dict, step: int) -> dict:
     return {"run_id": record["run_id"], "rank": record["rank"], "attempt": record["attempt"], "step": step,
             "ts": float(step), "grad_norm": record["grad_norm"]}
@@ -91,28 +81,26 @@ def batch_v5(records: list[dict]):
     return pa.RecordBatch.from_pylist(rows, schema=schema_v5())
 
 
-def batch_v4(records: list[dict]):
-    rows = [{"schema_version": record["schema_version"], **_identity(record, record["step"]),
-             "layers_json": json.dumps(record["layers"]), "moe_stats_json": None, "probe_json": None,
-             "extra_json": None} for record in records]
-    return pa.RecordBatch.from_pylist(rows, schema=schema_v4())
 
+def put(server, run_id: str, batch, metadata_version: int, end: int):
+    """Sends `batch` on a stream of its own and returns the acknowledgement's JSON, or the error that ended the
+    stream (a refusal is `pa.ArrowInvalid`). The senders' token of a `serve` is presented (`bearer`)."""
+    from _judge_harness import bearer
 
-
-
-def put(server: Server, run_id: str, batch, metadata_version: int, end: int) -> dict:
-    """Sends `batch` on a stream of its own and returns the acknowledgement's JSON."""
     client = flight.FlightClient(server.endpoint)
     try:
         descriptor = flight.FlightDescriptor.for_path("runs", run_id, "rank=0")
-        writer, reader = client.do_put(descriptor, batch.schema)
+        writer, reader = client.do_put(descriptor, batch.schema, flight.FlightCallOptions(headers=bearer(server.endpoint)))
         steps = batch.column("step").to_pylist()
         metadata = {"schema_version": metadata_version, "run_id": run_id, "rank": 0, "min_step": min(steps),
                     "max_step": max(steps), "end_byte_offset": end}
-        writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
-        ack = reader.read()
-        writer.done_writing()
-        writer.close()
+        try:
+            writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
+            ack = reader.read()
+            writer.done_writing()
+            writer.close()
+        except pa.ArrowException as error:
+            return error
     finally:
         client.close()
     return json.loads(ack.to_pybytes())
@@ -182,30 +170,37 @@ def test_layers_model_order_holds_on_the_part_and_across_a_restart(tmp_path):
         assert all(keys == order for keys in layer_keys(part)), part
 
 
-def test_a_protocol_4_sender_and_protocol_5_rows_have_parts_of_their_own_and_a_restart_reads_both(tmp_path):
+def test_a_batch_with_protocol_4_s_json_columns_is_refused_and_the_same_records_in_protocol_5_s_are_judged(tmp_path):
+    from _judge_harness import judged, start_server
+    from tensorquill import evidence as ev
+
     records = ORDER_CASE["records"]
     run_id = records[0]["run_id"]
+    last = records[-1]["step"]
     store = tmp_path / "store"
-    server = Server(store)
+    server = start_server(store, "--flush-seconds", "0.2")
     try:
-        old = batch_v4(records[:10])
-        assert put(server, run_id, old, 1, 10)["end_byte_offset"] == 10
-        assert put(server, run_id, batch_v5(records[10:20]), 2, 20)["end_byte_offset"] == 20
-        stored_through(store, run_id, 19)
+        for column in ("layers_json", "moe_stats_json"):
+            # Protocol 4's layout: the statistics as JSON text (the case's layer spike is in `layers_json`).
+            schema = pa.schema(_base_fields() + [pa.field(column, pa.string())])
+            rows = [{"schema_version": 1, **_identity(record, record["step"]),
+                     column: json.dumps(record["layers"]) if column == "layers_json" else None} for record in records]
+            refused = put(server, run_id, pa.RecordBatch.from_pylist(rows, schema=schema), 1, len(records))
+            assert isinstance(refused, pa.ArrowInvalid), refused
+            typed = column.removesuffix("_json")
+            assert f"column `{column}`" in str(refused) and f"`{typed}`" in str(refused), refused
+            assert parts(store, run_id) == [], "nothing of a refused batch is stored"
+        assert put(server, run_id, batch_v5(records), 2, len(records))["end_byte_offset"] == len(records)
+        deadline = time.monotonic() + 30
+        while not judged(store, run_id, {0: last}) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert judged(store, run_id, {0: last})
     finally:
-        server.close()
+        server.terminate()
+    report = ev.read_server_report(store / "runs" / run_id / "rank=0")["report"]
+    want = ORDER_CASE["expect"]["python"]
+    assert [(i["kind"], i["step"]) for i in report["incidents"]] == [(i["kind"], i["step"]) for i in want["incidents"]]
+    assert {k: report["kind_checks"][k]["value"] for k in want["kind_checks"] if k in report["kind_checks"]} == \
+        {k: v for k, v in want["kind_checks"].items() if k in report["kind_checks"]}
     stored = parts(store, run_id)
-    assert len(stored) == 2
-    first = pq.read_table(stored[0], partitioning=None)
-    assert first.schema.equals(schema_v4(), check_metadata=False)
-    assert first.to_batches()[0].equals(old), "a protocol 4 batch is stored as received"
-    assert pq.read_schema(stored[1]).equals(schema_v5(), check_metadata=False)
-    server = Server(store)
-    try:
-        assert put(server, run_id, batch_v5(records[15:30]), 2, 30)["end_byte_offset"] == 30
-        stored_through(store, run_id, 29)
-    finally:
-        server.close()
-    assert read_by_python(store, run_id) == list(range(30))  # the parts of both layouts, each step once
-    steps = [s for part in parts(store, run_id) for s in pq.read_table(part, partitioning=None).column("step").to_pylist()]
-    assert steps == list(range(30))
+    assert len(stored) >= 1 and all(pq.read_schema(part).equals(schema_v5(), check_metadata=False) for part in stored)

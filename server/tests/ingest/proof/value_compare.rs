@@ -294,28 +294,6 @@ fn a_column_of_another_type_makes_rows_incomparable_whatever_differs_before_it()
     let _ = StringArray::from(vec![""]);
 }
 
-/// The rows of protocol 4's layout (JSON text in place of the typed columns) against themselves are the same, with
-/// and without the proof columns on one side; against protocol 5's layout they cannot be compared.
-#[test]
-fn protocol_4_s_layout_against_itself_is_the_same_and_against_protocol_5_s_incomparable() {
-    let source = Source::plain(
-        (0..4)
-            .map(|n| step(n, [0.5, f64::NAN, -0.0, f64::INFINITY][n as usize]))
-            .collect(),
-    );
-    let bare = protocol_4_rows(&source.recs, None);
-    let proved = protocol_4_rows(&source.recs, Some(&source.rows(0..4)));
-    assert_eq!(compared(&bare, &bare), vec![Compared::Same; 4]);
-    assert_eq!(compared(&proved, &bare), vec![Compared::Same; 4]);
-    assert_eq!(compared(&bare, &proved), vec![Compared::Same; 4]);
-    let typed = batch(&source.rows(0..4));
-    let held = round_trip(&bare).unwrap();
-    let these = round_trip(&typed).unwrap();
-    for row in 0..4 {
-        assert_eq!(compare_rows(&held, row, &these, row), Compared::Incomparable);
-    }
-}
-
 /// The same lines over a real stream, in batches that carry no hash (metadata version 2), so the server compares the
 /// rows itself: each case sent again (the pairs of different lines left out) is replayed, none a conflict, none
 /// unproven, and so are the scalar rows.

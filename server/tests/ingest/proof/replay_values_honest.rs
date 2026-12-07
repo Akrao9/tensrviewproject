@@ -1,8 +1,8 @@
 //! Lane S3 (Dec 5, 2026), what must not change now that the values of every replay are compared: an honest replay
 //! (the same lines sent again, as the sender makes their rows) reads `replayed`, with no conflict and nothing unproven,
 //! however it comes: a reconnect that sends a batch again, after a restart, against rows still in the buffer, for
-//! scalar rows, in one batch that meets both the buffer and a stored part, and in each row layout against itself.
-//! Rows of the other layout under the same hash cannot be compared: unproven, never a conflict. The lines are of
+//! scalar rows, and in one batch that meets both the buffer and a stored part. Rows under the same hash that cannot
+//! be compared (one side has a column holding a value that the other lacks) are unproven, never a conflict. The lines are of
 //! protocol 5's whole layout (layers, maps, lists, NaN, -0.0, JSON text), made rows by the folder route's converter as
 //! the sender makes them. Run on an Apple M1 Pro, Dec 5, 2026. Tests only.
 
@@ -180,65 +180,6 @@ async fn a_batch_that_meets_both_a_stored_part_and_the_buffer_reads_replayed() {
     let replies = finish(put).await;
     assert_eq!(summed(&replies), [5, 15, 0, 0, 0, 0], "{replies:?}");
     no_findings(dir.path());
-}
-
-/// Each layout against itself: protocol 4's rows (JSON text), hashed, sent again, are replayed against a part and
-/// against the buffer, as protocol 5's are above.
-#[tokio::test]
-async fn protocol_4_s_rows_sent_again_read_replayed() {
-    let source = Source::plain(
-        (0..5)
-            .map(|n| step(n, [0.5, f64::NAN, -0.0, 1e-320, 2.5][n as usize]))
-            .collect(),
-    );
-    let rows = protocol_4_rows(&source.recs, Some(&source.rows(0..5)));
-    for held in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = if held {
-            lane_aa3_support::start_with(dir.path(), held_config()).await
-        } else {
-            lane_aa3_support::start(dir.path()).await
-        };
-        let mut put = lane_aa3_support::open(&server.address, RUN, 0, rows.schema()).await;
-        put.send_meta(rows.clone(), &source.metadata(0, 5, &[])).await;
-        if held {
-            wait_held(&server).await;
-        } else {
-            assert_eq!(verdicts(&put.reply().await.unwrap()), [5, 0, 0, 0, 0, 0]);
-        }
-        put.send_meta(rows.clone(), &source.metadata(0, 5, &[])).await;
-        let replies = finish(put).await;
-        let expected = if held { [5, 5, 0, 0, 0, 0] } else { [0, 5, 0, 0, 0, 0] };
-        assert_eq!(summed(&replies), expected, "held {held}: {replies:?}");
-        no_findings(dir.path());
-    }
-}
-
-/// The same hashes and places in the other layout: the rows cannot be compared, so each is unproven and recorded so,
-/// never a conflict (until lane S3 they read replayed on the hashes alone). An honest resend meets this only when the
-/// file was first sent by a sender of the other layout carrying the proof's columns; the SDK of protocol 8 writes
-/// protocol 5's layout only, and so does the folder route.
-#[tokio::test]
-async fn the_same_hashes_in_the_other_layout_are_unproven_never_a_conflict() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = lane_aa3_support::start(dir.path()).await;
-    let source = Source::plain((0..5).map(|n| step(n, 0.5)).collect());
-    let mut put = open(&server, true).await;
-    source.send(&mut put, 0, 5).await;
-    assert_eq!(verdicts(&put.reply().await.unwrap()), [5, 0, 0, 0, 0, 0]);
-    let rows = protocol_4_rows(&source.recs, Some(&source.rows(0..5)));
-    let mut other = lane_aa3_support::open(&server.address, RUN, 0, rows.schema()).await;
-    other.send_meta(rows, &source.metadata(0, 5, &[])).await;
-    let reply = other.reply().await.unwrap();
-    assert_eq!(verdicts(&reply), [0, 0, 0, 0, 0, 5], "{reply}");
-    let found = findings(dir.path(), ATTEMPT);
-    assert_eq!(found.len(), 5, "{found:?}");
-    assert!(
-        found
-            .iter()
-            .all(|finding| finding["kind"] == "unproven" && finding["sent_sha256"] == finding["stored_sha256"]),
-        "{found:?}"
-    );
 }
 
 /// One file sent by a sender whose rows keep `grad_norm` in `extra_json`, then sent again by one that has a typed
