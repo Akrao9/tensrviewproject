@@ -9,27 +9,18 @@
 //! - The ledger's folder mode 644 when a server takes the rank up: the listing passes every entry over, the ledger
 //!   is taken as having none, and once the folder is 755 the server meets its own predecessor's entry 1, takes it
 //!   for another server's and acknowledges nothing more for the rank until it is restarted.
-//! - A refusal of a batch that names no start (metadata version 1 or 2) on a stream told nothing carries, as its
-//!   `end_byte_offset`, the offset last told another stream of the rank, though `confirm_refusal`'s doc says the
-//!   message's own offset is what this stream was told, else 0.
+//!
+//! Until Dec 6, 2026 it also held, ignored as a recorded limit, a refusal of a batch of metadata version 1 or 2 that
+//! named no start; the server no longer takes those versions. A refused stream told nothing is told 0 under version 3
+//! (`refusal_offsets.rs`).
 
 #![allow(dead_code)]
 
 use std::path::Path as FsPath;
-use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow_flight::encode::FlightDataEncoderBuilder;
-use arrow_flight::error::FlightError;
-use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
-use serde_json::{json, Value};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::transport::Channel;
+use arrow::array::Int64Array;
+use serde_json::json;
 
 use super::review5::client;
 use super::support::*;
@@ -183,130 +174,5 @@ async fn r6_ledger_folder_644_at_take_up() {
         );
         let replay = replay.unwrap().expect("judged");
         assert_eq!(replay["verdicts"]["replayed"], json!(15), "ledger {mode:o}: {replay}");
-    }
-}
-
-// --- refusals of a client that names no start (metadata version 1 and 2) ---------------------------------------
-
-const RRUN: &str = "run-proof";
-
-fn plain_schema(text: bool) -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("schema_version", DataType::Int32, false),
-        Field::new("run_id", DataType::Utf8, false),
-        Field::new("rank", DataType::Int32, false),
-        Field::new("attempt", DataType::Int64, false),
-        Field::new("step", if text { DataType::Utf8 } else { DataType::Int64 }, false),
-    ]))
-}
-
-fn plain_rows(steps: &[i64], text: bool) -> RecordBatch {
-    let n = steps.len();
-    let step: ArrayRef = if text {
-        Arc::new(StringArray::from(
-            steps.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        ))
-    } else {
-        Arc::new(Int64Array::from(steps.to_vec()))
-    };
-    RecordBatch::try_new(
-        plain_schema(text),
-        vec![
-            Arc::new(Int32Array::from(vec![1; n])) as ArrayRef,
-            Arc::new(StringArray::from(vec![RRUN; n])),
-            Arc::new(Int32Array::from(vec![0; n])),
-            Arc::new(Int64Array::from(vec![ATTEMPT; n])),
-            step,
-        ],
-    )
-    .unwrap()
-}
-
-async fn put(
-    address: &str,
-    batch: RecordBatch,
-    version: i32,
-    claim: Option<i64>,
-    end: i64,
-) -> (Vec<Value>, Option<tonic::Status>) {
-    let channel = Channel::from_shared(address.to_string())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut client = FlightClient::new(channel);
-    let (messages, outgoing) = mpsc::unbounded_channel::<Result<FlightData, FlightError>>();
-    let descriptor = FlightDescriptor::new_path(vec!["runs".into(), RRUN.into(), "rank=0".into()]);
-    let opening: Vec<FlightData> = FlightDataEncoderBuilder::new()
-        .with_flight_descriptor(Some(descriptor))
-        .with_schema(batch.schema())
-        .build(futures::stream::empty())
-        .try_collect()
-        .await
-        .unwrap();
-    for message in opening {
-        messages.send(Ok(message)).unwrap();
-    }
-    let mut metadata = json!({"schema_version": version, "run_id": RRUN, "rank": 0, "min_step": null, "max_step": null, "end_byte_offset": end});
-    if let Some(claim) = claim {
-        metadata["start_byte_offset"] = json!(claim);
-    }
-    let metadata = metadata.to_string();
-    for mut message in arrow_flight::utils::batches_to_flight_data(&batch.schema(), [&batch])
-        .unwrap()
-        .into_iter()
-        .skip(1)
-    {
-        message.app_metadata = metadata.clone().into();
-        messages.send(Ok(message)).unwrap();
-    }
-    drop(messages);
-    let mut acks: BoxStream<'static, Result<PutResult, FlightError>> =
-        match client.do_put(UnboundedReceiverStream::new(outgoing)).await {
-            Ok(acks) => acks,
-            Err(error) => futures::stream::once(async move { Err(error) }).boxed(),
-        };
-    let (mut replies, mut status) = (Vec::new(), None);
-    loop {
-        match tokio::time::timeout(Duration::from_secs(20), acks.next())
-            .await
-            .expect("no reply")
-        {
-            Some(Ok(result)) => replies.push(serde_json::from_slice(&result.app_metadata).unwrap()),
-            Some(Err(FlightError::Tonic(ended))) => {
-                status = Some(*ended);
-                break;
-            }
-            Some(Err(other)) => panic!("{other}"),
-            None => break,
-        }
-    }
-    (replies, status)
-}
-
-/// A stream of one file is told 300. A client of metadata version 1 or 2 that names no start, on a stream of its
-/// own (another file), sends a batch the server refuses for good. Its refusal's end_byte_offset, which such a
-/// client reads as an acknowledgement, is to be what this stream was told (nothing: 0), as confirm_refusal's doc
-/// says, never 300, another stream's offset.
-#[tokio::test]
-#[ignore = "a recorded limit, kept by decision: a batch that claims no start, on a stream told nothing, is named from the rank's last told offset, for senders from before start_byte_offset (confirm_refusal's doc)"]
-async fn r6_a_claimless_refusal_does_not_carry_another_stream_s_offset() {
-    for version in [1, 2] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = crate::lane_aa3_support::start(dir.path()).await;
-        let (replies, status) = put(&server.address, plain_rows(&[0, 1, 2], false), version, Some(0), 300).await;
-        assert!(status.is_none(), "{status:?} {replies:?}");
-        let (replies, status) = put(&server.address, plain_rows(&[3, 4], true), version, None, 120).await;
-        eprintln!("REVIEW6 claimless v{version} refusal: {replies:?} {status:?}");
-        let told = replies
-            .iter()
-            .find(|r| r.get("refused").is_some())
-            .expect("a refusal")
-            .clone();
-        assert_eq!(
-            told["end_byte_offset"].as_i64(),
-            Some(0),
-            "v{version}: the refused stream was told nothing, yet: {told}"
-        );
     }
 }

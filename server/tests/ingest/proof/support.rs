@@ -204,15 +204,6 @@ pub(crate) fn v3_metadata(start: i64, end: i64, source_id: &str, skipped: Value)
     .to_string()
 }
 
-/// A version 2 batch's metadata, as today's sender writes it.
-pub(crate) fn v2_metadata(start: i64, end: i64) -> String {
-    json!({
-        "schema_version": 2, "run_id": RUN, "rank": 0, "min_step": null, "max_step": null,
-        "start_byte_offset": start, "end_byte_offset": end,
-    })
-    .to_string()
-}
-
 /// `rows` as one batch of `schema(true)`.
 pub(crate) fn batch(rows: &[Row]) -> RecordBatch {
     let base = plain_columns(rows);
@@ -240,7 +231,8 @@ pub(crate) fn batch(rows: &[Row]) -> RecordBatch {
     RecordBatch::try_new(schema(true), columns).unwrap()
 }
 
-/// `recs` as one batch of `schema(false)`: what a version 2 sender sends.
+/// `recs` as one batch of `schema(false)`: rows without the proof columns (a part written behind the server's back, or
+/// a batch the server refuses for lacking them).
 pub(crate) fn plain_batch(recs: &[Rec]) -> RecordBatch {
     let rows: Vec<Row> = recs
         .iter()

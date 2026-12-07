@@ -21,12 +21,10 @@ fn five() -> Source {
 }
 
 /// The stored or sent form of five rows: protocol 5's columns alone, or with a column the other form lacks holding a
-/// value (`lr`, as a sender with a typed column the other keeps elsewhere sends it), so that the two cannot be compared;
-/// with or without the hash.
+/// value (`lr`, as a sender with a typed column the other keeps elsewhere sends it), so that the two cannot be compared.
 #[derive(Clone, Copy, Debug)]
 struct Form {
     comparable: bool,
-    hashed: bool,
 }
 
 /// `rows` with a column `lr` of 0.1 in every row.
@@ -43,68 +41,52 @@ fn with_lr(rows: RecordBatch) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
-/// Opens a stream for `form` and sends the five rows of `source` in it.
+/// Opens a stream for `form` and sends the five rows of `source` in it, with their hashes and places.
 async fn send_form(server: &lane_aa3_support::TestServer, source: &Source, form: Form) -> Put {
-    let rows = source.rows(0..5);
-    let (batch_of, metadata) = if form.hashed {
-        (batch(&rows), source.metadata(0, 5, &[]))
-    } else {
-        (plain_batch(&source.recs), v2_metadata(0, source.starts[5]))
-    };
+    let batch_of = batch(&source.rows(0..5));
     let batch_of = if form.comparable { batch_of } else { with_lr(batch_of) };
     let mut put = lane_aa3_support::open(&server.address, RUN, 0, batch_of.schema()).await;
-    put.send_meta(batch_of, &metadata).await;
+    put.send_meta(batch_of, &source.metadata(0, 5, &[])).await;
     put
 }
 
-/// One row, one verdict (decided Dec 5, 2026): for each cell of (sent hashed?, stored hashed?, rows comparable?), the
-/// same rows sent again are judged the same against a part and against the buffer. Since lane S3 (Dec 5, 2026) the
-/// rows are compared in every cell, hashed or not: replayed when they can be compared, unproven when they cannot.
-/// Until then both hashed was replayed on the hashes and places alone. (Until Dec 6, 2026 the rows that could not be
-/// compared were of protocol 4's layout, which the server no longer takes.)
+/// One row, one verdict (decided Dec 5, 2026): for each cell of (rows comparable?), the same rows sent again are judged
+/// the same against a part and against the buffer: replayed when they can be compared, unproven when they cannot.
+/// Since lane S3 (Dec 5, 2026) the rows are compared hashed or not; until then both hashed was replayed on the hashes
+/// and places alone. (Until Dec 6, 2026 the rows that could not be compared were of protocol 4's layout, which the
+/// server no longer takes. Until Dec 6, 2026 the table also had the cells of a side without hashes, sent or stored
+/// under metadata version 2, which the server no longer takes: every row sent and every row in the buffer has its
+/// hash now, and a part without hashes is held by `row_comparison.rs` and review2's `c1`.)
 #[tokio::test]
 async fn each_cell_of_the_verdict_table_is_the_same_against_a_part_and_against_the_buffer() {
     let source = five();
     let mut cells = Vec::new();
-    for sent_hash in [true, false] {
-        for stored_hash in [true, false] {
-            for same in [true, false] {
-                let stored = Form {
-                    comparable: true,
-                    hashed: stored_hash,
-                };
-                let sent = Form {
-                    comparable: same,
-                    hashed: sent_hash,
-                };
-                let expected = if same { [0, 5, 0, 0, 0, 0] } else { [0, 0, 0, 0, 0, 5] };
-                // Against a part.
-                let dir = tempfile::tempdir().unwrap();
-                let server = lane_aa3_support::start(dir.path()).await;
-                let mut first = send_form(&server, &source, stored).await;
-                first.reply().await.unwrap();
-                let mut again = send_form(&server, &source, sent).await;
-                let part = verdicts(&again.reply().await.unwrap());
-                // Against the buffer.
-                let dir = tempfile::tempdir().unwrap();
-                let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
-                let _first = send_form(&server, &source, stored).await;
-                wait_held(&server).await;
-                let again = send_form(&server, &source, sent).await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let buffer = summed(&finish(again).await);
-                cells.push(((sent_hash, stored_hash, same), part, buffer, expected));
-            }
-        }
+    for same in [true, false] {
+        let stored = Form { comparable: true };
+        let sent = Form { comparable: same };
+        let expected = if same { [0, 5, 0, 0, 0, 0] } else { [0, 0, 0, 0, 0, 5] };
+        // Against a part.
+        let dir = tempfile::tempdir().unwrap();
+        let server = lane_aa3_support::start(dir.path()).await;
+        let mut first = send_form(&server, &source, stored).await;
+        first.reply().await.unwrap();
+        let mut again = send_form(&server, &source, sent).await;
+        let part = verdicts(&again.reply().await.unwrap());
+        // Against the buffer.
+        let dir = tempfile::tempdir().unwrap();
+        let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+        let _first = send_form(&server, &source, stored).await;
+        wait_held(&server).await;
+        let again = send_form(&server, &source, sent).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let buffer = summed(&finish(again).await);
+        cells.push((same, part, buffer, expected));
     }
     let wrong: Vec<_> = cells
         .iter()
         .filter(|(_, part, buffer, expected)| part != expected || buffer != expected)
         .collect();
-    assert!(
-        wrong.is_empty(),
-        "(sent hashed, stored hashed, comparable), part, buffer, expected: {wrong:#?}"
-    );
+    assert!(wrong.is_empty(), "comparable, part, buffer, expected: {wrong:#?}");
 }
 
 /// Replays held against the buffer are charged to the quota (decided Dec 5, 2026): what the server holds never
@@ -123,14 +105,12 @@ async fn replays_held_against_the_buffer_are_charged_to_the_quota() {
     )
     .await;
     let source = five();
-    let mut put = open(&server, false).await;
-    put.send_meta(plain_batch(&source.recs), &v2_metadata(0, source.starts[5]))
-        .await;
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 5).await;
     wait_held(&server).await;
     let mut most = 0;
     for _ in 0..200 {
-        put.send_meta(plain_batch(&source.recs), &v2_metadata(0, source.starts[5]))
-            .await;
+        source.send(&mut put, 0, 5).await;
         most = most.max(server.ingest.buffered_bytes());
     }
     tokio::time::sleep(Duration::from_millis(500)).await;

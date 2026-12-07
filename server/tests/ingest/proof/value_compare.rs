@@ -3,7 +3,7 @@
 //! case is a records line made into a row of protocol 5's layout by the folder route's converter
 //! (`convert::convert_lines`, the sender's mapping made in Rust), stored as a part holds it (the whole batch through one
 //! Parquet round trip) and sent as `Ingest::judge` takes it (the rows picked, in another order, through another), then
-//! compared both ways; and the same over a real stream with batches that carry no hash, so that the server compares
+//! compared both ways; and the same over a real stream (each row with its hash and place), where the server compares
 //! the rows itself. Decided here: a NaN equals a NaN (the bits are compared, and every NaN a line gives is one NaN);
 //! -0.0 and 0.0 differ (they are different lines); a column one side lacks is the same as a null on the other.
 //! Run on an Apple M1 Pro, Dec 5, 2026. Tests only.
@@ -294,28 +294,31 @@ fn a_column_of_another_type_makes_rows_incomparable_whatever_differs_before_it()
     let _ = StringArray::from(vec![""]);
 }
 
-/// The same lines over a real stream, in batches that carry no hash (metadata version 2), so the server compares the
-/// rows itself: each case sent again (the pairs of different lines left out) is replayed, none a conflict, none
-/// unproven, and so are the scalar rows.
+/// The same lines over a real stream, each with its hash and place as the sender sends them (metadata version 3):
+/// each case sent again (the pairs of different lines left out) is replayed, none a conflict, none unproven, and so
+/// are the scalar rows. Since lane S3 the server compares a replay's values whether or not it carries a hash, so the
+/// rows here are compared as the unit tests above compare them. (Until Dec 6, 2026 the batches carried no hash, under
+/// metadata version 2, which the server no longer takes.)
 #[tokio::test]
-async fn the_cases_sent_again_without_hashes_over_a_stream_are_replayed() {
+async fn the_cases_sent_again_over_a_stream_are_replayed() {
     let dir = tempfile::tempdir().unwrap();
     let server = lane_aa3_support::start(dir.path()).await;
-    let lines: Vec<String> = cases()
+    let lines: Vec<Vec<u8>> = cases()
         .into_iter()
         .filter(|case| case.1 == case.2)
-        .map(|case| case.1)
+        .map(|case| format!("{}\n", case.1).into_bytes())
         .collect();
-    let batch = rows(&lines);
+    let n = lines.len();
+    let source = Source::from_lines((0..n as i64).map(|n| step(n, 0.5)).collect(), lines);
+    let batch = converted(&source, 0, n);
     let schema: Arc<arrow::datatypes::Schema> = batch.schema();
     let mut put = lane_aa3_support::open(&server.address, RUN, 0, schema).await;
-    let end: i64 = lines.iter().map(|line| line.len() as i64 + 1).sum();
-    put.send_meta(batch.clone(), &v2_metadata(0, end)).await;
+    put.send_meta(batch.clone(), &source.metadata(0, n, &[])).await;
     let first = put.reply().await.unwrap();
-    assert_eq!(verdicts(&first), [lines.len() as u64, 0, 0, 0, 0, 0], "{first}");
-    put.send_meta(batch, &v2_metadata(0, end)).await;
+    assert_eq!(verdicts(&first), [n as u64, 0, 0, 0, 0, 0], "{first}");
+    put.send_meta(batch, &source.metadata(0, n, &[])).await;
     let again = put.reply().await.unwrap();
-    assert_eq!(verdicts(&again), [0, lines.len() as u64, 0, 0, 0, 0], "{again}");
+    assert_eq!(verdicts(&again), [0, n as u64, 0, 0, 0, 0], "{again}");
     assert_eq!(
         findings(dir.path(), ATTEMPT),
         Vec::<serde_json::Value>::new(),

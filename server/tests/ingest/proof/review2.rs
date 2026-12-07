@@ -33,7 +33,7 @@ fn timed(seconds: u64) -> IngestConfig {
 }
 
 /// Writes rows as the object name of the attempt, behind the server's back.
-fn plant(root: &std::path::Path, name: &str, batch: &RecordBatch) {
+pub(super) fn plant(root: &std::path::Path, name: &str, batch: &RecordBatch) {
     let dir = attempt_dir(root, ATTEMPT);
     std::fs::create_dir_all(&dir).unwrap();
     let file = std::fs::File::create(dir.join(name)).unwrap();
@@ -180,7 +180,7 @@ async fn b4_two_streams_interleaved_record_the_other_stream_s_held_conflicts() {
 // C. The three Differs additions: a hashed replay held against the buffer, judged against an object with no hash.
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The part's name holds the same five rows written without the proof columns (an earlier version 2 put). The
+/// The part's name holds the same five rows written without the proof columns, behind the server's back. The
 /// buffered rows are compared row by row (replayed); the same lines sent again and held with them are not (their
 /// row is not kept when they carry a hash): unproven. The same row, two verdicts.
 #[tokio::test]
@@ -522,16 +522,17 @@ async fn f1_a_dropped_row_resent_200_times_adds_no_entry() {
     assert!(entries <= 2, "{entries}");
 }
 
-/// Rows stored by a version 2 sender (no hash), sent again by a version 3 sender whose rows have the proof columns
-/// and no record_version, which the stored rows hold: unproven, 200 times; one finding a row, no entry past the first.
+/// Rows stored with their record_version, sent again by a sender whose rows have the proof columns and no
+/// record_version: unproven, 200 times; one finding a row, no entry past the first. (Until Dec 6, 2026 the rows were
+/// stored by a sender of metadata version 2, with no hash, which the server no longer takes; the rows cannot be
+/// compared for the column one side lacks, hashed or not.)
 #[tokio::test]
 async fn f2_unproven_rows_resent_200_times_add_no_entry() {
     let dir = tempfile::tempdir().unwrap();
     let server = lane_aa3_support::start(dir.path()).await;
     let source = Source::plain((0..5).map(|n| step(n, 0.5)).collect());
-    let mut put = open(&server, false).await;
-    put.send_meta(plain_batch(&source.recs), &v2_metadata(0, source.starts[5]))
-        .await;
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 5).await;
     assert_eq!(verdicts(&put.reply().await.unwrap()), [5, 0, 0, 0, 0, 0]);
     drop(put);
     let full = batch(&source.rows(0..5));
@@ -792,18 +793,32 @@ async fn g2_after_a_restart_new_rows_of_an_attempt_with_an_unreadable_object_are
     );
 }
 
-fn wide_plain(steps: std::ops::Range<i64>, width: usize) -> RecordBatch {
+/// Records `steps`, each with a key `pad` of `width` bytes, as one file.
+fn wide(steps: std::ops::Range<i64>, width: usize) -> Source {
+    let pad = "x".repeat(width);
     let recs: Vec<Rec> = steps.map(|n| step(n, 0.5)).collect();
-    let plain = plain_batch(&recs);
-    let mut columns: Vec<ArrayRef> = plain.columns().to_vec();
-    let text = format!("{{\"pad\":\"{}\"}}", "x".repeat(width));
-    columns[9] = Arc::new(arrow::array::StringArray::from(vec![text.as_str(); recs.len()]));
-    RecordBatch::try_new(plain.schema(), columns).unwrap()
+    let lines = recs
+        .iter()
+        .map(|rec| {
+            format!(
+                "{{\"run_id\":\"{RUN}\",\"rank\":0,\"attempt\":{ATTEMPT},\"step\":{},\"loss\":0.5,\"pad\":\"{pad}\"}}\n",
+                rec.step
+            )
+            .into_bytes()
+        })
+        .collect();
+    Source::from_lines(recs, lines)
 }
 
 /// What waits in memory for a flush is bounded by the quota (decided Dec 5, 2026; at 1ec05f2e held replays were
 /// neither counted in the quota nor bounded, +328 MiB): 50 rows of 20 KB buffered (1 MB, quota 16 MiB), then
-/// the same version 2 batch sent again N times while the rows wait. Prints the binary's RSS before and after.
+/// the same batch sent again N times while the rows wait. Prints the binary's RSS before and after. (Until Dec 6,
+/// 2026 the batch was of metadata version 2, which the server no longer takes, with an end one byte further each
+/// time; a batch's places now tile its range, so each resend is the same lines at the same place. A replay held now
+/// carries its hash and place, so it holds far less than the unhashed rows that grew the server by 112 MiB with
+/// the charge taken out: on an Apple M1 Pro, Dec 6, 2026, the RSS grew 33 MiB with the charge and 32 MiB without it,
+/// so this measure no longer fails when held replays are not charged; round3's
+/// `replays_held_against_the_buffer_are_charged_to_the_quota` does.)
 #[tokio::test]
 async fn g3_replays_held_against_the_buffer_are_bounded_by_the_quota() {
     let dir = tempfile::tempdir().unwrap();
@@ -826,14 +841,16 @@ async fn g3_replays_held_against_the_buffer_are_bounded_by_the_quota() {
             "--no-fsync",
         ],
     );
-    let rows = wide_plain(0..50, 20_000);
+    let source = wide(0..50, 20_000);
+    let rows = converted(&source, 0, 50);
+    let metadata = source.metadata(0, 50, &[]);
     let mut put = lane_aa3_support::open(&bin.address, RUN, 0, rows.schema()).await;
-    put.send_meta(rows.clone(), &v2_metadata(0, 1000)).await;
+    put.send_meta(rows.clone(), &metadata).await;
     tokio::time::sleep(Duration::from_millis(1000)).await;
     let before = bin.rss_kib();
     let started = Instant::now();
-    for round in 0..rounds {
-        put.send_meta(rows.clone(), &v2_metadata(0, 1000 + round as i64)).await;
+    for _ in 0..rounds {
+        put.send_meta(rows.clone(), &metadata).await;
     }
     // A keep-alive answered only once every batch before it is taken (read in order).
     let mut last = 0;
@@ -847,7 +864,7 @@ async fn g3_replays_held_against_the_buffer_are_bounded_by_the_quota() {
     }
     let after = bin.rss_kib();
     eprintln!(
-        "held replays: {rounds} resends of 50 x 20 KB rows (version 2), quota 16 MiB: RSS {before} KiB -> {after} KiB ({:+} MiB) in {:?}",
+        "held replays: {rounds} resends of 50 x 20 KB rows, quota 16 MiB: RSS {before} KiB -> {after} KiB ({:+} MiB) in {:?}",
         (after as i64 - before as i64) / 1024,
         started.elapsed()
     );

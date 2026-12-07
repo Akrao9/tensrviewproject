@@ -287,25 +287,6 @@ async fn a_row_dropped_from_a_version_3_batch_is_counted_and_recorded() {
     assert_eq!(verdicts(&put.reply().await.unwrap()), [2, 0, 0, 0, 0, 0]);
 }
 
-/// A version 1 or 2 batch has no place: its rows dropped are counted under `dropped` too, and recorded in no
-/// finding (`watchdog.json` counts them as before).
-#[tokio::test]
-async fn a_row_dropped_from_a_version_2_batch_is_counted_without_a_finding() {
-    use arrow::array::ArrayRef;
-    let dir = tempfile::tempdir().unwrap();
-    let server = lane_aa3_support::start(dir.path()).await;
-    let source = five();
-    let whole = plain_batch(&source.recs);
-    let mut columns: Vec<ArrayRef> = whole.columns().to_vec();
-    columns[4] = std::sync::Arc::new(Int64Array::from(vec![Some(0), None, Some(2), Some(3), Some(4)]));
-    let with_null = arrow::record_batch::RecordBatch::try_new(whole.schema(), columns).unwrap();
-    let mut put = open(&server, false).await;
-    put.send_meta(with_null, &v2_metadata(0, source.starts[5])).await;
-    let reply = put.reply().await.unwrap();
-    assert_eq!((verdicts(&reply), dropped(&reply)), ([4, 0, 0, 0, 0, 0], 1), "{reply}");
-    assert!(findings(dir.path(), ATTEMPT).is_empty());
-}
-
 /// An empty version 3 batch that names no start: its start is the end of the stream's last batch taken, so the end
 /// batch of a stream that sent rows (`end_byte_offset` where its rows end) claims no bytes and is taken; one that
 /// names another end is refused; and on a stream that has sent nothing it is refused naming `start_byte_offset`
