@@ -1256,12 +1256,16 @@ async fn two_refused_lines_in_one_member_are_each_counted_and_left_out_as_in_the
 
 // --- Dec 6, 2026 (lane L2): version 3 only, a refused line's place in the refusal count and in the ledger ---------
 
+/// A put as `Logging` keeps it: its rows, start, end and `skipped`, and whether it was taken.
+type Put = (usize, u64, u64, Value, bool);
+type Puts = Arc<std::sync::Mutex<Vec<Put>>>;
+
 /// A sink over real ingest (`Negating`, which sends the given steps' `step` column as text, refused typed for its rows
 /// by ingest) that keeps every put's `(rows, start, end, skipped)` and whether it was taken.
 struct Logging {
     inner: Fr4Sink,
     steps: Vec<i64>,
-    puts: Arc<std::sync::Mutex<Vec<(usize, u64, u64, Value, bool)>>>,
+    puts: Puts,
     /// The one-row put of this step fails once with an error that is no refusal (a transport that broke), which
     /// gives the rows up (`rows_failed`).
     fail_once: Arc<std::sync::Mutex<Option<i64>>>,
@@ -1269,7 +1273,7 @@ struct Logging {
 
 struct LoggingRows {
     inner: NegatingRows,
-    puts: Arc<std::sync::Mutex<Vec<(usize, u64, u64, Value, bool)>>>,
+    puts: Puts,
     fail_once: Arc<std::sync::Mutex<Option<i64>>>,
 }
 
@@ -1356,7 +1360,7 @@ struct Refusals {
     saved: (u64, u64),
     steps: Vec<i64>,
     refused_batches: u64,
-    puts: Vec<(usize, u64, u64, Value, bool)>,
+    puts: Vec<Put>,
     /// The attempt's ledger: its findings, `receipt_lines` and `member_lines`, every entry's.
     findings: Vec<Value>,
     receipt_lines: Vec<Value>,
@@ -1366,7 +1370,14 @@ struct Refusals {
 /// `units` written to `<run>.rank0.jsonl.gz` as gzip members (`gzip`) or to `<run>.rank0.jsonl` as plain text, read
 /// to its end marker by a follower of `batch_lines` over real ingest that refuses the lines of `refuse`, and the
 /// one-row put of `fail_once` failing once with no refusal.
-async fn refusals(run: &str, gzip: bool, units: &[String], refuse: &[i64], fail_once: Option<i64>, batch_lines: usize) -> Refusals {
+async fn refusals(
+    run: &str,
+    gzip: bool,
+    units: &[String],
+    refuse: &[i64],
+    fail_once: Option<i64>,
+    batch_lines: usize,
+) -> Refusals {
     let dir = tempfile::tempdir().unwrap();
     let (records, store) = (dir.path().join("records"), dir.path().join("store"));
     std::fs::create_dir_all(&records).unwrap();
@@ -1489,20 +1500,26 @@ fn bounds(units: &[String]) -> Vec<(i64, i64)> {
 async fn adjacent_refused_lines_are_each_counted_once_and_named_in_the_ledger() {
     // (name, members as step ranges after a first member of steps 0 and 1, refused steps, refused_batches, the
     // refused lines as (member, line)).
-    type Case = (&'static str, Vec<std::ops::Range<i64>>, Vec<i64>, u64, Vec<(usize, i64)>);
+    type Case = (&'static str, Vec<(i64, i64)>, Vec<i64>, u64, Vec<(usize, i64)>);
     let cases: Vec<Case> = vec![
-        ("all", vec![2..5, 5..7], vec![2, 3, 4], 4, vec![(1, 0), (1, 1), (1, 2)]),
-        ("first", vec![2..6], vec![2], 2, vec![(1, 0)]),
-        ("last", vec![2..6, 6..8], vec![5], 2, vec![(1, 3)]),
-        ("lasttwo", vec![2..6, 6..8], vec![4, 5], 3, vec![(1, 2), (1, 3)]),
-        ("single", vec![2..3, 3..5], vec![2], 2, vec![(1, 0)]),
+        (
+            "all",
+            vec![(2, 5), (5, 7)],
+            vec![2, 3, 4],
+            4,
+            vec![(1, 0), (1, 1), (1, 2)],
+        ),
+        ("first", vec![(2, 6)], vec![2], 2, vec![(1, 0)]),
+        ("last", vec![(2, 6), (6, 8)], vec![5], 2, vec![(1, 3)]),
+        ("lasttwo", vec![(2, 6), (6, 8)], vec![4, 5], 3, vec![(1, 2), (1, 3)]),
+        ("single", vec![(2, 3), (3, 5)], vec![2], 2, vec![(1, 0)]),
     ];
     for (name, members, refuse, counted, lines_refused) in cases {
         let run = format!("adj-{name}");
         let mut units = vec![lines(&run, 0..2)];
-        units.extend(members.iter().map(|steps| lines(&run, steps.clone())));
+        units.extend(members.iter().map(|(from, to)| lines(&run, *from..*to)));
         let out = refusals(&run, true, &units, &refuse, None, 500).await;
-        let all: Vec<i64> = (0..members.last().unwrap().end).collect();
+        let all: Vec<i64> = (0..members.last().unwrap().1).collect();
         let want: Vec<i64> = all.iter().copied().filter(|step| !refuse.contains(step)).collect();
         assert_eq!(out.steps, want, "{name}");
         assert_eq!(out.saved, (out.size, refuse.len() as u64), "{name}");
@@ -1514,7 +1531,11 @@ async fn adjacent_refused_lines_are_each_counted_once_and_named_in_the_ledger() 
             .collect();
         want_places.sort();
         assert_eq!(refused_places(&out), want_places, "{name}");
-        assert!(out.puts.iter().all(|(_, _, end, _, _)| *end <= out.size), "{name}: {:?}", out.puts);
+        assert!(
+            out.puts.iter().all(|(_, _, end, _, _)| *end <= out.size),
+            "{name}: {:?}",
+            out.puts
+        );
     }
 }
 
@@ -1530,12 +1551,10 @@ async fn a_member_claimed_whole_after_some_of_its_lines_were_stored_keeps_their_
     let (from, to) = at[1];
     // The member's whole claim, taken: a batch of no row that skips it whole.
     assert!(
-        out.puts
-            .iter()
-            .any(|(rows, start, end, skipped, taken)| *rows == 0
-                && (*start, *end) == (from as u64, to as u64)
-                && *skipped == serde_json::json!([[from, to]])
-                && *taken),
+        out.puts.iter().any(|(rows, start, end, skipped, taken)| *rows == 0
+            && (*start, *end) == (from as u64, to as u64)
+            && *skipped == serde_json::json!([[from, to]])
+            && *taken),
         "{:?}",
         out.puts
     );
@@ -1543,7 +1562,9 @@ async fn a_member_claimed_whole_after_some_of_its_lines_were_stored_keeps_their_
     received.sort_by_key(|line| line[2].as_i64());
     assert_eq!(
         received,
-        (0..3).map(|line| serde_json::json!([from, to, line])).collect::<Vec<_>>()
+        (0..3)
+            .map(|line| serde_json::json!([from, to, line]))
+            .collect::<Vec<_>>()
     );
     assert_eq!(out.member_lines, vec![serde_json::json!([from, to, 4])]);
     assert_eq!(refused_places(&out), vec![[from, to, 3]]);
@@ -1595,7 +1616,11 @@ async fn a_refused_line_read_again_after_its_rows_were_given_up_is_counted_once(
     assert_eq!(out.refused_batches, 2, "{:?}", out.puts);
     let (from, to) = bounds(&units)[0];
     assert_eq!(refused_places(&out), vec![[from, to, 2]]);
-    assert!(out.puts.iter().all(|(_, _, end, _, _)| *end <= out.size), "{:?}", out.puts);
+    assert!(
+        out.puts.iter().all(|(_, _, end, _, _)| *end <= out.size),
+        "{:?}",
+        out.puts
+    );
 }
 
 /// A sink that refuses, typed, every put that holds a step above 1, and keeps every put's end.
@@ -1616,7 +1641,9 @@ impl RankRows for EndsRows {
         let steps = batch.column_by_name("step").unwrap();
         let steps = steps.as_any().downcast_ref::<Int64Array>().unwrap();
         if steps.values().iter().any(|step| *step > 1) {
-            return Err(SinkError::Refused("InvalidArgument: a row this sink does not take".to_string()));
+            return Err(SinkError::Refused(
+                "InvalidArgument: a row this sink does not take".to_string(),
+            ));
         }
         self.acknowledged = Some(end);
         Ok(())
@@ -1762,7 +1789,11 @@ async fn rows_that_cannot_be_opened_make_the_rank_wait_in_both_forms() {
         for _ in 0..5 {
             steps.push(f.pass().await.unwrap());
         }
-        assert_eq!(sink.tries.load(std::sync::atomic::Ordering::SeqCst), 1, "{file}: {steps:?}");
+        assert_eq!(
+            sink.tries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{file}: {steps:?}"
+        );
         assert!(steps.iter().all(|step| *step == Step::IngestWaits), "{file}: {steps:?}");
         assert_eq!(f.read_to(), 0, "{file}");
         let problem = progress.snapshot().ranks[0].problem.clone().unwrap_or_default();

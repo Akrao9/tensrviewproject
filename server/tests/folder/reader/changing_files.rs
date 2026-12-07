@@ -111,7 +111,10 @@ async fn a_truncated_or_replaced_file_is_read_again_from_its_start_on_the_same_s
     assert_eq!(reads.len(), 3, "{reads:?}");
     for read in &reads {
         assert_eq!(read[0].0, 0, "{reads:?}");
-        assert!(read.windows(2).all(|w| w[0].1 == w[1].0 && w[0].1 < w[1].1), "{reads:?}");
+        assert!(
+            read.windows(2).all(|w| w[0].1 == w[1].0 && w[0].1 < w[1].1),
+            "{reads:?}"
+        );
     }
     // The offset saved is of the file as it is now.
     let saved = offsets.read("fr-cut.rank0.jsonl").await.unwrap().unwrap();

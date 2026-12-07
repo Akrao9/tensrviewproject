@@ -959,7 +959,9 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
         self.started = false;
         if why == STOPPED {
-            self.note(Some(format!("{STOPPED}: what it sent and was not stored is sent again from the offset stored")));
+            self.note(Some(format!(
+                "{STOPPED}: what it sent and was not stored is sent again from the offset stored"
+            )));
             return;
         }
         self.say(
