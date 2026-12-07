@@ -15,6 +15,7 @@
 
 use super::test_support::{at, config, key, RUN};
 use super::*;
+use serde_json::json;
 
 /// The most bytes the status of a one-rank run may take, whatever world size or rank it names.
 const SMALL: usize = 64 * 1024;
@@ -322,6 +323,7 @@ mod shared_cases {
     //! Python's `run_state` to it. Tests only: the server's behaviour is unchanged.
 
     use crate::watchdog::*;
+    use serde_json::json;
 
     fn document() -> Value {
         let path =

@@ -7,6 +7,7 @@
 //! holds the fingerprints of the documents `eb5a71b` (the lane's base) wrote for the same input.
 
 use super::*;
+use serde_json::json;
 
 /// Seconds after `t0` at which every fleet below is judged: past the default silence floor (300 s),
 /// so the ranks not seen are called missing, and before the default critical time of a fresh rank.

@@ -9,6 +9,7 @@
 
 use super::test_support::{at, config, key, RUN};
 use super::*;
+use serde_json::json;
 
 /// Two ranks: rank 1 stores one batch at 1 s and then nothing; rank 0 steps until `until`.
 fn two_ranks(t0: Instant, until: u64) -> Watchdog {
