@@ -1087,13 +1087,13 @@ impl Ingest {
     /// in the rank's status (`refused_batches`, `refused_batch_keys`). Its stream ends with the
     /// status that names the column, and its sender, which keeps the rows, sends them again from its
     /// offset; a refused batch that begins (`refused_at`: its source and its first row's place) at or before the
-    /// furthest one the rank refused of that source is those bytes sent again and is not counted again
+    /// furthest one the rank refused for the same column of that source is those bytes sent again and is not counted again
     /// (`Watchdog::refused`), so the count is of batches, not of retries.
     async fn batch_refused(&self, key: &Key, column: &'static str, (source, at): (String, [i64; 2])) {
         // Refused before, of a run let go of: the same bytes sent again (a reader that started again from an offset
         // before them), which is nothing new, and brings nothing back (round 7 of lane FR-4). What the batch made
         // (the rank's buffer) is let go of at the next pass.
-        if self.refusal_remembered(key, &source, at) {
+        if self.refusal_remembered(key, column, &source, at) {
             locked(&self.residue).insert(key.0.clone());
             return;
         }
@@ -2787,14 +2787,14 @@ impl Ingest {
     }
 
     /// Whether `key` is a rank the watchdog does not hold of a settled run remembered (`let_go`) that had refused a
-    /// batch of `source` beginning at or past `at` (`LetGo::refused_before`). Memory alone.
-    fn refusal_remembered(&self, key: &Key, source: &str, at: [i64; 2]) -> bool {
+    /// batch of `source` for `column` beginning at or past `at` (`LetGo::refused_before`). Memory alone.
+    fn refusal_remembered(&self, key: &Key, column: &str, source: &str, at: [i64; 2]) -> bool {
         !self.watchdog.holds(key)
             && locked(&self.let_go).get(&key.0).is_some_and(|run| {
                 run.as_ref().is_some_and(|run| {
                     run.ranks
                         .get(&key.1)
-                        .is_some_and(|rank| rank.refused_before(source, at))
+                        .is_some_and(|rank| rank.refused_before(column, source, at))
                 })
             })
     }
@@ -3645,7 +3645,7 @@ impl LetGoRuns {
 
 /// The rows of one rank of a records folder (lane FR-2's folder reader), taken as one `DoPut` stream of
 /// the rank takes them: each batch (one the converter makes, `convert`, with the metadata the sender
-/// would give it, version 2) read and checked as a stream's batch is (`batch_metadata`: the version, the
+/// would give it, version 3 with each row's hash and place) read and checked as a stream's batch is (`batch_metadata`: the version, the
 /// run and rank, the world size), its attempts placed, its rows past the step and `seq` watermarks kept
 /// and dropped and counted as a stream's are (`accept`), stored in a part every `flush_steps` steps or
 /// `flush_interval` (the timed flush), and only then acknowledged. The rank's liveness and end are not

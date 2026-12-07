@@ -176,8 +176,9 @@
 //! a version 2 record (`record_version` 2) with no `seq` under `seq` (from wave AO). Batches refused
 //! whole, because a key column was missing or of another type, are counted beside them:
 //! `refused_batches`, the total, and `refused_batch_keys`, by the column; a refused batch that begins (its first
-//! row's place) at or before the furthest one refused of its source is the same bytes sent again and is not
-//! counted again, also after a restart or once its run was let go of and remembered (per source, that place is
+//! row's place) at or before the furthest one refused for the same column of its source is the same bytes sent again
+//! and is not counted again, also after a restart or once its run was let go of and remembered (by column and source,
+//! that place is
 //! carried in `restart` as `refused_at`, since Dec 6, 2026; until then only the rank's last refusal, its column and
 //! claimed end, was, and two different refused batches sent again in turn after a restart were each counted again:
 //! 2, 4, 6 after three restarts, in the review of Nov 29). A rank that dropped or refused none has none
@@ -525,15 +526,16 @@ pub struct Progress {
     dropped_rows: BTreeMap<String, u64>,
     /// Batches refused because a key column was missing or of another type (RS10), by the column.
     refused_batches: BTreeMap<String, u64>,
-    /// Per source (`source_id`), where the furthest batch of the rank refused for a column begins: the place (start,
-    /// line) of its first row. A refused batch that begins at or before it, of the same source, is those bytes sent
+    /// By the column refused, then per source (`source_id`), where the furthest batch of the rank refused for that column
+    /// begins: the place (start, line) of its first row. A refused batch that begins at or before it, of the same
+    /// column and source, is those bytes sent
     /// again (a sender, or a folder's reader, that starts again from an offset before it; the folder reader's put of
     /// a line alone after its batch was refused, from the same first line) and is not counted again, also after a
     /// restart or a letting go, which read it back from the status's `restart` carry (round 7 of lane FR-4;
     /// DETECTOR_RULES part 8, "a batch refused for good is counted once"). Until Dec 6, 2026 only the rank's last
     /// refusal was kept, by its column and end offset: a reader that sent two refused batches again in turn counted
     /// both again, and the folder reader's lines put alone each claimed the end of their gzip member.
-    refused_at: BTreeMap<String, [i64; 2]>,
+    refused_at: BTreeMap<String, BTreeMap<String, [i64; 2]>>,
     /// Rows received with their keys readable and not stored because their step was not above the
     /// highest step kept for their attempt (L30, wave AE): replays and late steps alike, a row sent
     /// again counted again.
@@ -1749,14 +1751,15 @@ impl Watchdog {
     /// A batch of the rank none of whose rows could be read was refused (RS10), for its key `column`.
     ///
     /// `at` is where the batch begins in its `source`, the place (start, line) of its first row: a batch that begins
-    /// at or before the furthest one refused of that source is the same bytes sent again, and is not counted
-    /// (`Progress::refused_at`). Returns whether it was.
+    /// at or before the furthest one refused for `column` of that source is the same bytes sent again, and is not
+    /// counted (`Progress::refused_at`). Returns whether it was.
     pub fn refused(&self, key: &Key, column: &str, source: &str, at: [i64; 2], now: Instant) -> bool {
         self.with(key, now, |p| {
-            if p.refused_at.get(source).is_some_and(|furthest| at <= *furthest) {
+            let furthest = p.refused_at.entry(column.to_string()).or_default();
+            if furthest.get(source).is_some_and(|furthest| at <= *furthest) {
                 return false;
             }
-            p.refused_at.insert(source.to_string(), at);
+            furthest.insert(source.to_string(), at);
             let held = p.refused_batches.entry(column.to_string()).or_default();
             *held = held.saturating_add(1);
             true
@@ -2276,8 +2279,8 @@ impl Watchdog {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LetGo {
     attempt: i64,
-    /// Per source, where the rank's furthest batch refused for a column begins (`Progress::refused_at`).
-    refused: BTreeMap<String, [i64; 2]>,
+    /// By column and source, where the rank's furthest batch refused for that column begins (`Progress::refused_at`).
+    refused: BTreeMap<String, BTreeMap<String, [i64; 2]>>,
     ended: Option<RankEnd>,
     beat: Option<(i64, i64)>,
     liveness_not_checked: Option<String>,
@@ -2310,10 +2313,13 @@ impl LetGo {
         }
     }
 
-    /// A refused batch of `source` that begins at `at`, at or before the furthest one the rank had refused: sent
-    /// again, nothing new.
-    pub fn refused_before(&self, source: &str, at: [i64; 2]) -> bool {
-        self.refused.get(source).is_some_and(|furthest| at <= *furthest)
+    /// A batch of `source` refused for `column` that begins at `at`, at or before the furthest one the rank had
+    /// refused for it: sent again, nothing new.
+    pub fn refused_before(&self, column: &str, source: &str, at: [i64; 2]) -> bool {
+        self.refused
+            .get(column)
+            .and_then(|sources| sources.get(source))
+            .is_some_and(|furthest| at <= *furthest)
     }
 
     /// The same end of the same attempt (`Some`), or no end where it had none (`None`).
@@ -2335,9 +2341,9 @@ impl LetGo {
 
 /// Each rank's [`LetGo`] in `status`, by rank; none when the status is not of a settled run (finished or
 /// abandoned): such a run is taken up again by a restarted server, and every look at it is news.
-/// Per source, where the rank's furthest batch refused for a column begins, from its `restart` carry
+/// By column and source, where the rank's furthest batch refused for that column begins, from its `restart` carry
 /// (`Progress::refused_at`); none where the carry has none it can read.
-fn refusals(carry: &Value) -> BTreeMap<String, [i64; 2]> {
+fn refusals(carry: &Value) -> BTreeMap<String, BTreeMap<String, [i64; 2]>> {
     serde_json::from_value(carry["refused_at"].clone()).unwrap_or_default()
 }
 
@@ -4174,8 +4180,9 @@ mod tests {
         assert!(!refused(&dog, "a", [200, 1]));
         assert!(refused(&dog, "a", [200, 4]));
         assert!(refused(&dog, "b", [0, 0])); // another source
+        assert!(dog.refused(&key(0), "attempt", "a", [100, 0], t0)); // another column at a place counted for step
         let before = dog.statuses(t0, true)["run"].clone();
-        assert_eq!(before["ranks"][0]["refused_batches"], 4);
+        assert_eq!(before["ranks"][0]["refused_batches"], 5);
         let fresh = Watchdog::new(WatchdogConfig::default());
         assert_eq!(fresh.restore("run", &as_file(&before), t0), Ok(true));
         assert!(!refused(&fresh, "a", [200, 4]));
@@ -4184,9 +4191,11 @@ mod tests {
         let mut settled = before;
         settled["summary"] = json!("finished");
         let ranks = let_go_ranks(&settled).unwrap();
-        assert!(ranks[&0].refused_before("a", [200, 4]));
-        assert!(!ranks[&0].refused_before("a", [200, 5]));
-        assert!(!ranks[&0].refused_before("c", [0, 0]));
+        assert!(ranks[&0].refused_before("step", "a", [200, 4]));
+        assert!(!ranks[&0].refused_before("step", "a", [200, 5]));
+        assert!(!ranks[&0].refused_before("step", "c", [0, 0]));
+        assert!(ranks[&0].refused_before("attempt", "a", [100, 0]));
+        assert!(!ranks[&0].refused_before("source_lines", "a", [0, 0]));
     }
 
     #[test]
