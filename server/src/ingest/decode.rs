@@ -11,7 +11,8 @@ use arrow_flight::FlightData;
 use futures::{FutureExt, StreamExt};
 use tonic::Status;
 
-use super::{batch_metadata, decoded_rows, parse_descriptor, DecodedRows, Key, MALFORMED_BATCH};
+use super::rows::decoded_rows;
+use super::{batch_metadata, parse_descriptor, DecodedRows, Key, MALFORMED_BATCH};
 
 /// The status a stream ends with when a message of it cannot be decoded. A record batch Arrow's IPC reader
 /// refuses (`arrow-flight`'s "Error decoding ipc RecordBatch", or the decoder's own check of its header) is
