@@ -11,27 +11,12 @@ export {
   kindWords, PROVEN_LABELS, provenLabel, recordLabel,
 } from "./logic/kinds.js";
 export { parseRoute, routeHash } from "./logic/routes.js";
+export { storeLabel, themeButton } from "./logic/top-bar.js";
 
 import {
   ago, capital, finite, formatNumber, formatStep, joinWords, plural, rankList, stepText, trimZeros,
 } from "./logic/words.js";
 import { CLASSES, classOf, classWords, countsByClass, kindWords } from "./logic/kinds.js";
-
-// --- the top bar ---------------------------------------------------------------------------------------------
-
-// The theme button's words for the theme shown ("dark" or "light"): the button names that theme, its label adds what
-// a press does, and it reads pressed while dark is shown.
-export function themeButton(theme) {
-  const dark = theme === "dark";
-  const shown = "Theme: " + (dark ? "dark" : "light");
-  return { text: shown, label: shown + ". Use the " + (dark ? "light" : "dark") + " theme", pressed: dark ? "true" : "false" };
-}
-
-// The store's ID in the bar: its first 8 characters, the whole ID as the title; nothing when the status gave none.
-export function storeLabel(id) {
-  if (typeof id !== "string" || !id) return { text: "", title: null };
-  return { text: "store " + id.slice(0, 8), title: "Store " + id };
-}
 
 // How long the page waits before reading again after `failures` failed reads in a row: the poll's own wait, twice as
 // long after each next failure, at most 30 s.
