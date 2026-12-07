@@ -319,15 +319,15 @@ async fn an_end_is_written_in_the_status_file_and_kept_over_a_restart() {
     // A second rank with its stream open, so the run is not finished and a restarted server takes it up.
     let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), "rank=1".into()]);
     let one = {
-        let text = json!({"schema_version": 2, "run_id": run, "rank": 1, "min_step": 0, "max_step": 0,
-                          "end_byte_offset": 10, "sender_attempt": ATTEMPT})
-        .to_string();
+        let mut text = v3_keys(run, 1, &(0..1), 10);
+        text["sender_attempt"] = json!(ATTEMPT);
+        let text = text.to_string();
         let row = json!({"schema_version": 2, "run_id": run, "rank": 1, "attempt": ATTEMPT, "step": 0,
                          "ts": 0.0, "grad_norm": 1.0, "record_version": 1});
         let mut reader = arrow::json::ReaderBuilder::new(schema())
             .build(Cursor::new(format!("{row}\n")))
             .unwrap();
-        let rows = reader.next().unwrap().unwrap();
+        let rows = by_step(reader.next().unwrap().unwrap());
         let mut encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_flight_descriptor(Some(descriptor))
             .build(futures::stream::iter([Ok(rows)]))
@@ -711,9 +711,10 @@ async fn a_newer_attempt_s_rows_leave_the_older_end_through_ingest_and_over_a_st
     let (_, ended) = put(&server.address, all).await;
     assert!(ended.is_none());
     assert_eq!(entry(&server, run)["state"], "capture_stopped");
-    let text = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 1,
-                      "end_byte_offset": 20, "sender_attempt": newer, "end_version": 1})
-    .to_string();
+    let mut text = v3_keys(run, 0, &(0..2), 20);
+    text["sender_attempt"] = json!(newer);
+    text["end_version"] = json!(1);
+    let text = text.to_string();
     let stream = open_stream(
         &server.address,
         messages(run, batch_of(run, 0, newer, 0..2), &text, true),

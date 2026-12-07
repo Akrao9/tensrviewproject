@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -32,11 +33,13 @@ use arrow_flight::Action;
 use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use lane_aa3_support::proved;
 use object_store::local::LocalFileSystem;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use serde_json::{json, Value};
 use tensorquill_server::ingest::{read_beat_file, Held};
 use tensorquill_server::ingest::{Ingest, IngestConfig};
+use tensorquill_server::proof::{hex, sha256};
 use tensorquill_server::server::serve;
 use tensorquill_server::storage::Storage;
 use tensorquill_server::watchdog::{FolderBeat, RankEnd, RankReport, StreamClose, Watchdog, WatchdogConfig};
@@ -101,10 +104,48 @@ fn schema() -> Arc<Schema> {
     ]))
 }
 
-/// The rows of `steps` of rank 0, as one batch (no row for an empty range).
+/// `batch` with the five proof columns of batch metadata version 3 (the design of Dec 6, 2026, "The test rewrite"):
+/// each row is its step's line of the rank's source, the ten bytes `[10 * step, 10 * step + 10)` (these tests give each
+/// step ten bytes of offset), so that a row sent again in another cut is sent at the place it was first sent; its
+/// hash is the SHA-256 of the row as one JSON line (`lane_aa3_support::proved`).
+fn by_step(batch: RecordBatch) -> RecordBatch {
+    let steps = batch.column_by_name("step").unwrap();
+    let steps = steps.as_any().downcast_ref::<Int64Array>().unwrap();
+    let rows: Vec<RecordBatch> = (0..batch.num_rows())
+        .map(|row| proved(&batch.slice(row, 1), 10 * steps.value(row), 10 * steps.value(row) + 10))
+        .collect();
+    arrow::compute::concat_batches(&proved(&batch.slice(0, 0), 0, 0).schema(), &rows).unwrap()
+}
+
+/// The keys of the metadata of a version 3 batch of `steps` of `rank` ending at `end`: the bytes from the first
+/// step's line to `end`, the rows' lines and what follows them skipped. A batch of no rows claims no bytes (it starts
+/// at its end).
+fn v3_keys(run: &str, rank: i32, steps: &std::ops::Range<i64>, end: i64) -> Value {
+    let (min, max, start, rows_end) = if steps.is_empty() {
+        (Value::Null, Value::Null, end, end)
+    } else {
+        (
+            json!(steps.start),
+            json!(steps.end - 1),
+            10 * steps.start,
+            10 * steps.end,
+        )
+    };
+    let skipped = if rows_end < end {
+        json!([[rows_end, end]])
+    } else {
+        json!([])
+    };
+    json!({"schema_version": 3, "run_id": run, "rank": rank, "min_step": min, "max_step": max,
+           "start_byte_offset": start, "end_byte_offset": end, "skipped": skipped,
+           "source_id": hex(&sha256(format!("{run}/{rank}").as_bytes()))})
+}
+
+/// The rows of `steps` of rank 0, as one batch (no row for an empty range), with their places and hashes
+/// (`by_step`).
 fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     if steps.is_empty() {
-        return RecordBatch::new_empty(schema());
+        return by_step(RecordBatch::new_empty(schema()));
     }
     let text: String = steps
         .clone()
@@ -118,19 +159,14 @@ fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
         .with_batch_size((steps.end - steps.start) as usize)
         .build(Cursor::new(text))
         .unwrap();
-    reader.next().unwrap().unwrap()
+    by_step(reader.next().unwrap().unwrap())
 }
 
-/// A batch's metadata as the SDK's sender writes it (protocol 5): `end_version` when the sender declares
+/// A batch's metadata as the SDK's sender writes it (protocol 5, metadata version 3): `end_version` when the sender declares
 /// it, and `rank_end` on its end batch.
 fn metadata(run: &str, steps: &std::ops::Range<i64>, end: i64, declared: bool, rank_end: Option<&Value>) -> String {
-    let (min, max) = if steps.is_empty() {
-        (Value::Null, Value::Null)
-    } else {
-        (json!(steps.start), json!(steps.end - 1))
-    };
-    let mut metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": min, "max_step": max,
-                              "end_byte_offset": end, "sender_attempt": ATTEMPT});
+    let mut metadata = v3_keys(run, 0, steps, end);
+    metadata["sender_attempt"] = json!(ATTEMPT);
     if declared {
         metadata["end_version"] = json!(1);
     }
@@ -157,7 +193,7 @@ fn messages(run: &str, batch: RecordBatch, metadata: &str, first: bool) -> Vec<F
     encoded
 }
 
-/// The rows of `steps` of `rank` and `attempt`, as one batch.
+/// The rows of `steps` of `rank` and `attempt`, as one batch, with their places and hashes (`by_step`).
 fn batch_of(run: &str, rank: i32, attempt: i64, steps: std::ops::Range<i64>) -> RecordBatch {
     let text: String = steps
         .clone()
@@ -171,7 +207,7 @@ fn batch_of(run: &str, rank: i32, attempt: i64, steps: std::ops::Range<i64>) -> 
         .with_batch_size((steps.end - steps.start) as usize)
         .build(Cursor::new(text))
         .unwrap();
-    reader.next().unwrap().unwrap()
+    by_step(reader.next().unwrap().unwrap())
 }
 
 // --- a server in this process ---------------------------------------------------------------------
@@ -322,11 +358,9 @@ fn folder_entry(dog: &Watchdog, now: Instant) -> Value {
 
 // --- the same entries through `Ingest`, on the real clock ------------------------------------------
 
-/// The metadata of a batch the folder reader makes from a records file: the sender's, with no claim.
+/// The metadata of a batch the folder reader makes from a records file.
 fn folder_metadata(run: &str, steps: &std::ops::Range<i64>, end: i64) -> String {
-    json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": steps.start, "max_step": steps.end - 1,
-           "end_byte_offset": end})
-    .to_string()
+    v3_keys(run, 0, steps, end).to_string()
 }
 
 // --- round 2 of the lane's review ------------------------------------------------------------------------
@@ -418,13 +452,9 @@ fn meta_of(
     sender: i64,
     rank_end: Option<&Value>,
 ) -> String {
-    let (min, max) = if steps.is_empty() {
-        (Value::Null, Value::Null)
-    } else {
-        (json!(steps.start), json!(steps.end - 1))
-    };
-    let mut metadata = json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": min, "max_step": max,
-                              "end_byte_offset": end, "sender_attempt": sender, "end_version": 1});
+    let mut metadata = v3_keys(run, rank, steps, end);
+    metadata["sender_attempt"] = json!(sender);
+    metadata["end_version"] = json!(1);
     if let Some(rank_end) = rank_end {
         metadata["rank_end"] = rank_end.clone();
     }
@@ -490,15 +520,9 @@ const RESUMED: i64 = ATTEMPT + 3_600_000;
 
 // --- round 5 of the lane's review ------------------------------------------------------------------------
 
-/// A folder's batch metadata of `rank` (no claim), for rows or for none.
+/// A folder's batch metadata of `rank`, for rows or for none.
 fn fmeta(run: &str, rank: i32, steps: &std::ops::Range<i64>, end: i64) -> String {
-    let (min, max) = if steps.is_empty() {
-        (Value::Null, Value::Null)
-    } else {
-        (json!(steps.start), json!(steps.end - 1))
-    };
-    json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": min, "max_step": max, "end_byte_offset": end})
-        .to_string()
+    v3_keys(run, rank, steps, end).to_string()
 }
 
 /// Ranks 0..n of a run finished through a folder's entries (rows 0..5, a beat, the end marker), let go of.
@@ -536,6 +560,9 @@ fn batch_without_steps(run: &str, rank: i32) -> RecordBatch {
         .collect();
     rows.project(&kept).unwrap()
 }
+
+#[path = "../lane_aa3_support/mod.rs"]
+mod lane_aa3_support;
 
 mod beat_file;
 mod end_message;

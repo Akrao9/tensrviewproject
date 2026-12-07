@@ -417,9 +417,7 @@ async fn every_way_a_rank_of_a_run_let_go_of_comes_back_keeps_the_run_s_other_ra
         if how == "folder rows" {
             for rank in [0, 1] {
                 let mut rows = ingest.folder_rows(run, rank).unwrap();
-                let text = json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": 0, "max_step": 4,
-                                  "end_byte_offset": 50})
-                .to_string();
+                let text = v3_keys(run, rank, &(0..5), 50).to_string();
                 rows.put(batch_of(run, rank, ATTEMPT, 0..5), text.as_bytes())
                     .await
                     .unwrap();
@@ -445,9 +443,7 @@ async fn every_way_a_rank_of_a_run_let_go_of_comes_back_keeps_the_run_s_other_ra
             "stream" => {}
             _ => {
                 let mut rows = ingest.folder_rows(run, 0).unwrap();
-                let text = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 2,
-                                  "end_byte_offset": 80})
-                .to_string();
+                let text = v3_keys(run, 0, &(0..3), 80).to_string();
                 rows.put(batch_of(run, 0, RESUMED, 0..3), text.as_bytes())
                     .await
                     .unwrap();
@@ -529,9 +525,7 @@ async fn a_run_let_go_of_after_it_was_abandoned_comes_back_by_a_resume_or_by_the
         // Two folder ranks, each with one beat and its rows; then nothing: stale, lost, abandoned.
         for rank in [0, 1] {
             let mut rows = ingest.folder_rows(run, rank).unwrap();
-            let text = json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": 0, "max_step": 2,
-                              "end_byte_offset": 30})
-            .to_string();
+            let text = v3_keys(run, rank, &(0..3), 30).to_string();
             rows.put(batch_of(run, rank, ATTEMPT, 0..3), text.as_bytes())
                 .await
                 .unwrap();
@@ -778,15 +772,26 @@ async fn no_sequence_of_replays_with_nothing_new_changes_a_settled_run() {
 
 // --- scalar-only rows of a run let go of --------------------------------------------------------------
 
-/// A scalar-only row of `run`'s rank 0, attempt `ATTEMPT`, logged at `step` with `seq`.
-fn scalar_batch(run: &str, step: i64, seq: i64) -> RecordBatch {
+/// A scalar-only row of `run`'s rank 0, attempt `ATTEMPT`, logged at `step` with `seq`: the line that ends at `at`, the
+/// bytes `[at - 10, at)` of the source, with its hash (`by_step` places a step row by its step).
+fn scalar_batch(run: &str, step: i64, seq: i64, at: i64) -> RecordBatch {
     let row = json!({"schema_version": 2, "run_id": run, "rank": 0, "attempt": ATTEMPT, "step": step,
                      "ts": 1000.0 + seq as f64, "scalars": {"eval_loss": 2.0}, "seq": seq, "record_version": 2});
     let mut reader = arrow::json::ReaderBuilder::new(schema())
         .with_batch_size(1)
         .build(Cursor::new(format!("{row}\n")))
         .unwrap();
-    reader.next().unwrap().unwrap()
+    proved(&reader.next().unwrap().unwrap(), at - 10, at)
+}
+
+/// The metadata `metadata` (`v3_keys` of the step a scalar-only row is logged at) for that row alone as the line
+/// that ends at its end (`scalar_batch`).
+fn scalar_metadata(metadata: &str) -> String {
+    let mut metadata: Value = serde_json::from_str(metadata).unwrap();
+    let end = metadata["end_byte_offset"].as_i64().unwrap();
+    metadata["start_byte_offset"] = json!(end - 10);
+    metadata["skipped"] = json!([]);
+    metadata.to_string()
 }
 
 /// A scalar-only row never moves or erases a rank's step watermark: new scalar-only rows of the attempt a
@@ -801,10 +806,14 @@ async fn scalar_only_rows_of_a_run_let_go_of_keep_its_last_step() {
     let (folder, stream) = ("let-go-scalars-folder", "let-go-scalars-stream");
     let end = json!({"state": "closed", "outcome": "closed"});
     let streamed = |batch: RecordBatch, steps: std::ops::Range<i64>, end_at: i64| {
-        let mut all = messages(stream, batch, &metadata(stream, &steps, end_at, true, None), true);
+        let text = metadata(stream, &steps, end_at, true, None);
+        // A scalar-only row is the line that ends at the batch's end (`scalar_batch`).
+        let scalar = batch.column_by_name("seq").is_some_and(|seq| seq.null_count() == 0);
+        let text = if scalar { scalar_metadata(&text) } else { text };
+        let mut all = messages(stream, batch, &text, true);
         all.extend(messages(
             stream,
-            RecordBatch::new_empty(schema()),
+            by_step(RecordBatch::new_empty(schema())),
             &metadata(stream, &(0..0), end_at, true, Some(&end)),
             false,
         ));
@@ -843,13 +852,13 @@ async fn scalar_only_rows_of_a_run_let_go_of_keep_its_last_step() {
         let at = 50 + seq * 10;
         let mut rows = ingest.folder_rows(folder, 0).unwrap();
         rows.put(
-            scalar_batch(folder, 4, seq),
-            folder_metadata(folder, &(4..5), at).as_bytes(),
+            scalar_batch(folder, 4, seq, at),
+            scalar_metadata(&folder_metadata(folder, &(4..5), at)).as_bytes(),
         )
         .await
         .unwrap();
         assert_eq!(rows.close().await.unwrap(), Some(at));
-        let (acks, ended) = put(&server.address, streamed(scalar_batch(stream, 4, seq), 4..5, at)).await;
+        let (acks, ended) = put(&server.address, streamed(scalar_batch(stream, 4, seq, at), 4..5, at)).await;
         assert!(ended.is_none(), "{ended:?}");
         assert_eq!(acks.last(), Some(&at));
         for run in [folder, stream] {
@@ -912,8 +921,10 @@ async fn a_scalar_only_row_of_an_earlier_attempt_of_a_run_let_go_of_keeps_its_la
         .next()
         .unwrap()
         .unwrap();
+    // The line that ends at 90.
+    let late = proved(&late, 80, 90);
     let mut rows = ingest.folder_rows(run, 0).unwrap();
-    rows.put(late, folder_metadata(run, &(2..3), 90).as_bytes())
+    rows.put(late, scalar_metadata(&folder_metadata(run, &(2..3), 90)).as_bytes())
         .await
         .unwrap();
     assert_eq!(rows.close().await.unwrap(), Some(90));
