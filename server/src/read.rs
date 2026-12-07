@@ -36,91 +36,60 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
 use crate::storage::STORE_FILE;
 
-mod router_counts;
-pub use router_counts::{RouterPrepared, RouterQuery, ROUTER_CELLS, ROUTER_EXPERTS};
-
-mod json;
-
-pub use json::{Json, Pieces, PIECE};
-
+mod bodies;
+mod buckets;
+mod catalog_index;
+mod cells;
+mod digest;
+mod error;
 mod hold;
-
-use hold::RESERVE_FLOOR_BYTES;
-pub use hold::{RowsPrepared, SeriesPrepared, SortHold, KEEP_BYTES, POINT_BYTES, SMALL_PART, SORTED_POINT_BYTES};
-
+mod json;
+mod query;
+mod rank_view;
+mod router_counts;
+mod rows;
+mod runs;
+mod scalars;
+mod seams;
+mod series;
 mod stream;
 
-#[cfg(test)]
-use stream::Compactor;
+pub use bodies::{detail_json, incidents_json, rank_json, run_json};
+pub use buckets::downsample;
+pub use catalog_index::{ranks_token, CatalogIndex};
+pub use digest::{text_off_the_workers, DIGESTS_AT_ONCE, DIGESTS_AT_ONCE_BYTES};
+pub use error::ReadError;
+pub use hold::{RowsPrepared, SeriesPrepared, SortHold, KEEP_BYTES, POINT_BYTES, SMALL_PART, SORTED_POINT_BYTES};
+pub use json::{Json, Pieces, PIECE};
+pub use query::{parse_rank, possible_run_id, Query};
+pub use router_counts::{RouterPrepared, RouterQuery, ROUTER_CELLS, ROUTER_EXPERTS};
+pub use rows::RowsQuery;
+pub use seams::{Held, HeldRows, Index, NoIndex, Page, RunsQuery};
+pub use series::{Kind, SeriesQuery};
 pub use stream::{DocumentStream, STREAM_COST};
 
-mod digest;
-
-pub use digest::{text_off_the_workers, DIGESTS_AT_ONCE, DIGESTS_AT_ONCE_BYTES};
-
-mod error;
-
-pub use error::ReadError;
-
-mod query;
-
-pub use query::{parse_rank, possible_run_id, Query};
-
-mod seams;
-
+use cells::{integer, map_entry};
+use hold::RESERVE_FLOOR_BYTES;
+use rank_view::{RankObject, RankView};
+use rows::{decode, in_range, meets};
 use seams::held_json;
-pub use seams::{Held, HeldRows, Index, NoIndex, Page, RunsQuery};
-
-mod bodies;
-
-pub use bodies::{detail_json, incidents_json, rank_json, run_json};
-
-mod catalog_index;
-
-pub use catalog_index::{ranks_token, CatalogIndex};
-
-mod rank_view;
-#[cfg(test)]
-use rank_view::cutoffs;
-use rank_view::RankObject;
-use rank_view::RankView;
-
-mod runs;
-#[cfg(test)]
-use runs::listing_key;
-
-mod cells;
-use cells::integer;
-use cells::map_entry;
-
-mod rows;
-
-#[cfg(test)]
-use query::token_from;
-#[cfg(test)]
-use query::token_of;
-use rows::decode;
-use rows::in_range;
-use rows::meets;
-pub use rows::RowsQuery;
-
-mod scalars;
-
-mod buckets;
-
-pub use buckets::downsample;
-#[cfg(test)]
-use std::collections::BTreeMap;
-
-mod series;
 
 #[cfg(test)]
 use buckets::Bucketer;
 #[cfg(test)]
 use parquet::file::metadata::ParquetMetaDataReader;
 #[cfg(test)]
+use query::{token_from, token_of};
+#[cfg(test)]
+use rank_view::cutoffs;
+#[cfg(test)]
+use runs::listing_key;
+#[cfg(test)]
 use series::SeriesPlan;
-pub use series::{Kind, SeriesQuery};
+#[cfg(test)]
+use std::collections::BTreeMap;
+#[cfg(test)]
+use stream::Compactor;
 
 /// The read API's path version: `/v1`, and `read_api` in `/v1/status` (section 14: new numbers start at 1).
 pub const READ_API: u32 = 1;
