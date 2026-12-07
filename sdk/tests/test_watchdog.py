@@ -508,6 +508,7 @@ def test_watch_at_t0_handles_late_ranks_without_latching_or_mixing(tmp_path, mon
     import functools
     import sys
     from tensorquill import evidence as ev
+    from tensorquill import evidence_all_ranks
 
     # 1) CLI --watch starts before rank=0 flushes (only rank=1 exists), then rank=0 arrives and falls back to Python.
     run = tmp_path / "runs" / "r"
@@ -555,7 +556,7 @@ def test_watch_at_t0_handles_late_ranks_without_latching_or_mixing(tmp_path, mon
             _write_rank_part(run2, 0, range(4, 8))
         return real_read_report(folder, **kw)
 
-    monkeypatch.setattr(ev, "read_server_report", spawn_rank1_and_stale)
+    for module in (ev, evidence_all_ranks): monkeypatch.setattr(module, "read_server_report", spawn_rank1_and_stale)
     out2 = tmp_path / "cli2.evidence.json"
     real_watch(run2, out2, interval=0.0, polls=3, report_grace=0.0, default_rank=0)
     ev2 = json.loads(out2.read_text())
@@ -563,7 +564,7 @@ def test_watch_at_t0_handles_late_ranks_without_latching_or_mixing(tmp_path, mon
     assert [s["step"] for s in ev2["samples"]] == list(range(8))
 
     # 3) Direct watch(run, rank=None) without default_rank does NOT stay latched on rank=1 when rank=0 appears.
-    monkeypatch.setattr(ev, "read_server_report", real_read_report)
+    for module in (ev, evidence_all_ranks): monkeypatch.setattr(module, "read_server_report", real_read_report)
     run3 = tmp_path / "runs" / "r3"
     _write_rank_part(run3, 1, range(0, 4))
     _write_current_report(run3, 1, 3, 4)

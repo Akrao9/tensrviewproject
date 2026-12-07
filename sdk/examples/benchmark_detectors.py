@@ -480,7 +480,7 @@ def _rss_mb() -> float:
 def run_child(args: argparse.Namespace) -> None:
     """The measured part of one memory scenario. Prints one JSON line."""
     from tensorquill import evidence
-    from tensorquill import evidence_records, evidence_status
+    from tensorquill import evidence_all_ranks, evidence_records, evidence_status
     from tensorquill.flight import row_to_record  # noqa: F401  (imported before the baseline)
 
     import pyarrow.parquet  # noqa: F401
@@ -508,7 +508,8 @@ def run_child(args: argparse.Namespace) -> None:
                 rows_read[0] += len(rows)
                 return rows
 
-            evidence._read_part = evidence_records._read_part = evidence_status._read_part = counting
+            for module in (evidence, evidence_records, evidence_status, evidence_all_ranks):
+                module._read_part = counting
             started = time.perf_counter()
             kept = len(evidence.load_records(run_dir, rank=0, all_attempts=True))
             seconds = time.perf_counter() - started

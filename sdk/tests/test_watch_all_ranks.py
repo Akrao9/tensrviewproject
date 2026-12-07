@@ -38,6 +38,7 @@ import pytest
 pytest.importorskip("pyarrow.flight")
 
 from tensorquill import evidence as ev  # noqa: E402
+from tensorquill import evidence_all_ranks
 from tensorquill.evidence import incident_summary, read_server_report, watch  # noqa: E402
 from tensorquill.flight import FlightSender, send_file  # noqa: E402
 
@@ -695,7 +696,7 @@ def test_a_rank_between_a_part_and_its_report_is_no_news_but_is_not_left_stuck_o
             return {**result, "state": "behind", "reason": "a part has been stored and its report has not followed yet"}
         return result
 
-    monkeypatch.setattr(ev, "read_server_report", wrapped)
+    for module in (ev, evidence_all_ranks): monkeypatch.setattr(module, "read_server_report", wrapped)
     # Rank 1 is behind on its 2nd and 3rd looks, within its grace: nothing is written for that, and
     # nothing when it is current again with the same report.
     flicker["calls"] = {2, 3}
