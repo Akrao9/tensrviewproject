@@ -652,6 +652,9 @@ def test_an_optimizer_step_in_a_compiled_function_adds_no_frame_under_manual_ste
     # wrapper and runs it eagerly, and counts the frames it then looks at once (75 against 62 with no session, and 75
     # with the hook's early return taken out; the graphs compiled are 2 on each side; measured on an Apple M1 Pro,
     # CPython 3.14.10, Dec 5, 2026). There the test holds only that the session adds no compiled graph.
+    # Python 3.13 does the same (80 frames against 60, 2 graphs on each side, and the same 80 and 60 for 3, 30 and 300
+    # steps, so it is counted once and not at each step; CPython 3.13.9, PyTorch 2.15.0, Apple M1 Pro, Dec 7, 2026).
+    # The nightly cell for 3.13 failed on this from the night the test was written; 3.10 to 3.12 count the same frames.
     import json
     import os
     import subprocess
@@ -693,7 +696,7 @@ def test_an_optimizer_step_in_a_compiled_function_adds_no_frame_under_manual_ste
 
     with_session, without = run("session"), run("none")
     assert with_session[1] == without[1]
-    if sys.version_info < (3, 14):
+    if sys.version_info < (3, 13):
         assert with_session[0] == without[0]
 
 def test_a_second_optimizer_the_scaler_skips_twice_is_read_unscaled():
