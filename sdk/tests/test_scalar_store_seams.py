@@ -117,9 +117,10 @@ def test_the_server_s_scalar_only_rows_as_the_server_stores_them():
     for words in ("`runs/<run>/rank=<r>/attempt=<a>/scalars-<first seq>-<last seq>.parquet`", "created once and never replaced",
                   "never moves the step watermark", "`scalars_not_newer`", "the step part and then the scalars object"):
         assert words in bullet, words
-    storage, watchdog = server_source("storage.rs"), server_source("watchdog.rs")
-    assert 'pub const SCALARS_PREFIX: &str = "scalars-";' in storage and "PutMode::Create" in storage
-    assert "scalars_not_newer" in watchdog
+    # Code, not comments: the create-only write is in storage/create.rs since storage.rs was divided (Dec 7, 2026).
+    storage, create, watchdog = server_source("storage.rs"), server_source("storage/create.rs"), server_source("watchdog.rs")
+    assert 'pub const SCALARS_PREFIX: &str = "scalars-";' in storage and "mode: PutMode::Create," in create
+    assert "pub fn scalars_not_newer(" in watchdog
 
 
 def test_the_readers_section_names_what_the_readers_have():
