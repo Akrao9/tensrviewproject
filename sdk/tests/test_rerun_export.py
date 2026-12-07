@@ -10,6 +10,7 @@ import pytest
 import tensorquill
 from tensorquill import evidence
 from tensorquill import evidence as ev
+from tensorquill import evidence_rerun
 
 from _reader_helpers import _rerun_recorder, moe_records
 
@@ -37,7 +38,8 @@ def test_det14_the_expert_load_table_is_logged_from_the_first_step(tmp_path, mon
     pytest.importorskip("rerun")
     tabled: list[int] = []
     table = ev.expert_load_table
-    monkeypatch.setattr(ev, "expert_load_table", lambda e, step, layer: tabled.append(step) or table(e, step, layer))
+    for module in (ev, evidence_rerun):
+        monkeypatch.setattr(module, "expert_load_table", lambda e, step, layer: tabled.append(step) or table(e, step, layer))
     ev.export_rerun(_rerun_evidence(3), tmp_path / "three.rrd")
     assert tabled == [0, 1, 2]
     tabled.clear()
