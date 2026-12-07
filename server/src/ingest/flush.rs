@@ -106,16 +106,18 @@ impl Ingest {
             told = true;
             let mut reply = self.acknowledgement(offset);
             buffer.proofs.acknowledged(stream.ack.id, &mut reply);
+            // The rows received that the offset covers are acknowledged only when the answer was sent: a stream whose
+            // sender is gone has them sent again, and they are not counted again.
             if stream.ack.acknowledge(offset, put_result(&reply)) {
                 stream.ack.tally.told.fetch_max(offset, Ordering::SeqCst);
+                buffer
+                    .proofs
+                    .acknowledged_up_to(stream.ack.id, stream.source.as_deref(), offset);
             }
             if let Some(source) = &stream.source {
                 let told = buffer.told_by_source.entry(source.clone()).or_insert(offset);
                 *told = (*told).max(offset);
             }
-            buffer
-                .proofs
-                .acknowledged_up_to(stream.ack.id, stream.source.as_deref(), offset);
         }
         // The attempts touched are let go only once an acknowledgement named them, as before: a flush that tells no
         // stream anything (one that makes room in the middle of a batch) keeps them for the batch's own.

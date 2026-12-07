@@ -6,6 +6,7 @@
 
 use serde_json::json;
 use tensorquill_server::proof::{hex, sha256, Place};
+use tensorquill_server::watchdog::RankEnd;
 
 use super::support::*;
 use crate::lane_aa3_support;
@@ -548,4 +549,34 @@ async fn a_row_without_a_hash_is_counted_each_time_it_comes() {
             .unwrap();
     }
     assert_eq!(counts(&server), [2, 0, 0]);
+}
+
+/// A stream that ends before its rows are acknowledged, whose rows are then stored by another flush (the rank's end):
+/// no acknowledgement reached its sender, so the rows sent again are not counted. Until Dec 7, 2026 (this round) the
+/// flush let go of them though its answer could not be sent, and they read 3.
+#[tokio::test]
+async fn rows_stored_after_their_stream_ended_unacknowledged_are_not_counted_when_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let source = Source::plain((0..3).map(|n| step(n, 0.5)).collect());
+    let mut first = open(&server, true).await;
+    source.send(&mut first, 0, 3).await;
+    wait_held(&server).await;
+    drop(first);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while crate::support::rank_entry(&server.ingest, RUN)["stream"] == json!("open") {
+        assert!(std::time::Instant::now() < deadline, "the stream never ended");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let ingest = &server.ingest;
+    ingest.folder_liveness(RUN, 0, Some("no beat file")).await.unwrap();
+    ingest
+        .folder_end(RUN, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+        .await
+        .unwrap();
+    let mut again = open(&server, true).await;
+    source.send(&mut again, 0, 3).await;
+    again.reply().await.unwrap();
+    let entry = crate::support::rank_entry(ingest, RUN);
+    assert!(entry.get("rows_not_newer").is_none(), "{entry}");
 }

@@ -431,8 +431,10 @@ async fn inside_one_part_a_late_step_is_confirmed_once_and_a_step_behind_a_store
     assert_eq!(stored_steps(dir.path(), RUN, 0), vec![0, 1, 2, 5, 6, 7, 8]);
 }
 
-/// A batch sent again while its part is open (its stream broke before the part was stored) adds its
-/// rows to `rows_not_newer` and confirms no step twice.
+/// A batch sent again while its part is open (its stream broke before the part was stored) confirms no
+/// step twice, and its rows, received before and never acknowledged, are not counted again: the late row
+/// counts once. Until Dec 7, 2026 this read 5: the flush at the broken stream's end let its rows go as
+/// acknowledged though its answer could not be sent, and all four rows sent again were counted.
 #[tokio::test]
 async fn a_batch_sent_again_before_its_part_is_stored_confirms_nothing_twice() {
     let dir = tempfile::tempdir().unwrap();
@@ -448,7 +450,7 @@ async fn a_batch_sent_again_before_its_part_is_stored_confirms_nothing_twice() {
     let mut put = open(&address, schema(DataType::Int64)).await;
     put.send(rows(&[0, 1, 4, 2]), 100, 0).await;
     put.finish().await;
-    assert_eq!(counts(&entry_and_carry(&ingest).0), (Some(5), Some(1)));
+    assert_eq!(counts(&entry_and_carry(&ingest).0), (Some(1), Some(1)));
     assert_eq!(stored_steps(dir.path(), RUN, 0), vec![0, 1, 4]);
 }
 
