@@ -59,6 +59,7 @@ pub static FILES: &[File] = &[
     file!("js/logic/kinds.js", JS),
     file!("js/logic/routes.js", JS),
     file!("js/logic/top-bar.js", JS),
+    file!("js/logic/ranks.js", JS),
     file!("js/ribbon.js", JS),
     file!("js/chart.js", JS),
     file!("js/heatmap.js", JS),
