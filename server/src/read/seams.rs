@@ -14,6 +14,8 @@ use crate::catalog::read::RunsCursor;
 use super::error::ReadError;
 use super::json::Json;
 use super::query::{token_from, token_of, token_query};
+#[cfg(doc)]
+use super::CatalogIndex;
 
 // --- the two seams ------------------------------------------------------------------------------
 

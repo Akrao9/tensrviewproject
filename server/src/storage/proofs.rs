@@ -6,6 +6,8 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
 
+#[cfg(doc)]
+use super::Storage;
 use super::{is_part, is_scalars, leaf_index, Error, ObjectFamily, ObjectFile, SEQ};
 
 /// The attempt of the folder an object is in (`attempt=<a>/<name>`), 0 when its folder is no attempt's.
