@@ -6,6 +6,12 @@ Written Nov 22, 2026 against the harness wave's code commit `3490c42` (wave AI's
 
 **Section 10, written Dec 3, 2026 against `d14380b`, is the sheet for a session on one machine with two GPUs and then one machine with eight.** It takes again, checked against each script's `--help` and run in its CPU form where one exists, the lines of sections 0 and 3 to 5 that such a session needs, adds the scripts those sections did not name, and lists what has no script yet. Sections 0 to 9 are left as they were written.
 
+**Revised on Dec 7, 2026, against `8234dd42`: no command changed, and one re-check is now owed first.** Every `python` line of this sheet (25 scripts and commands) was compared again with its script's `--help`, and `serve`'s flags with the built binary's: every option is still there. What a GPU session meets that it did not at `d14380b`:
+
+- **The capture code was divided on Dec 7, 2026, and has not run on a GPU since.** The hooks and their statistics moved from `capture.py` to `capture_stats.py` and `capture_routers.py`, and the pinned-copy path to `capture_transfer.py`, each definition unchanged. No result below covers these modules: every one is for the commit it ran on. So on `8234dd42` or later run first, before anything scored, `compile-gate-toy` (cell 5; `recheck-compile-gate` in cell M1), which is the check for graph breaks, recompiles and CUDA-graph skips, and the two `pinned-flush` lines, which are the check of the moved copy path. If either fails, stop and report: nothing else on the sheet means anything until they pass.
+- **The server binary must be built from the same commit as the SDK** (sections 3 and 10, every `serve` line). Since Dec 6, 2026 the server takes batch metadata version 3 alone and refuses the older row layout, and a sender of this SDK is refused by an older binary and does not fall back. The protocol number is still 8, so `serve`'s check of it does not tell an older build of protocol 8 from this one: build it in cell M0 from the pinned commit, and do not reuse a binary or a wheel from an earlier session.
+- **Options that left the SDK on Dec 6, 2026** (`detectors=`, `JsonlSink`'s `level=` and `lock=`, three more `detect_*` functions) are used by no script named here.
+
 The "CPU" column says what was done on this Mac (macOS, CPU, PyTorch 2.15, offline): *dry-run* means the same script ran to its stated exit status with `--toy`, `--cpu` or a stand-in in place of the real model, router or NCCL; *refused* means the script stopped as it should without a GPU; *never run* means that branch of the script has executed nowhere. A CPU dry run shows that a harness starts, makes its checks and writes its files. Only the GPU run establishes the claim.
 
 The GPU proofs run on the revision that passes Linux CI, not on this one if a fix moves it. Write that revision at the top of the results.
@@ -661,6 +667,13 @@ Nothing below has a script that can run it today; no command is written for it.
 - **Run in bash with stand-ins:** the `run` wrapper (it passes `CUDA_VISIBLE_DEVICES` and `TORCH_LOGS` given before it to its command, and prints the exit status), cell M6's expected record and the `tar` line of cell M9, and cell M0's first `python -c` (on the CPU).
 - **Not checked:** anything of CUDA or NCCL; `CUDA_VISIBLE_DEVICES` as a GPU sees it; `torch.cuda.nccl.version()` (it raises on this CPU build), `nvidia-smi` and `nvidia-smi topo -m`; the `pip install` and `cargo build --release` lines.
 
+### How the lines were checked again (Dec 7, 2026, `8234dd42`, this Mac)
+
+- **`--help` only:** every `python` line of the sheet, its options compared with the script's help by a script (25 scripts and commands; `python -m tensorquill serve`'s flags against the debug binary's own help). None is missing.
+- **Run in their CPU form** (PyTorch 2.15, CPU): `recheck-compile-gate` with `--backend aot_eager --skip-overhead` (exit 0, 10 s: token entropy equal on all 24 steps, the collapse at step 16, `routers="auto"` counts every router, no graph break or recompile), `recheck-routing-entropy` with `--toy` (exit 0), `pinned-flush` with `--dry-run` (exit 0; as before it says nothing about the pinned path, which needs CUDA), and `recheck-router-guard` (88 passed with the binary built, none skipped).
+- **Not run again:** every other line's CPU form (the replica, FSDP, split, Megatron, Flight Recorder, trainer and Lightning lines were last run at `d14380b`; CI runs several example scripts with `--toy` on each commit).
+- **Not checked:** anything of CUDA or NCCL, as on Dec 3.
+
 ## What the report of the run carries
 
 - For the overhead claim, two things reported separately: the median overhead (section 2's primary criterion, the median of the three paired overheads, with each round, and the ratio of arm medians alongside), and the worst whole-step delay for capture off and on (`loader-delay`'s `worst_whole_step` and its step-100 rows; the gate's slowest step per arm and round). Neither replaces the other.
@@ -673,6 +686,7 @@ Nothing below has a script that can run it today; no command is written for it.
 
 - **Order:** the single-GPU set first (its smoke cells, then its scored cells on the pinned CI-green SHA); the two- and eight-GPU sets when that runtime exists.
 - **Ready to execute as written:** sections 0 to 6.
+- **Owed since Dec 7, 2026:** the compile gate and the pinned-flush lines on `8234dd42` or later, before any scored line (the capture code was divided; see the top of this sheet).
 - **First run on a GPU on Dec 2 and 3, 2026:** `overhead_harness.py`, `pinned_flush_check.py` and the routing-entropy case on CUDA; the second environment. **Written and never executed anywhere, so the first GPU run is also the harness's first run (section 0 smokes each):** nanochat; the real fault-injection campaign and the entry script's `environment()` on CUDA. (Lightning FSDP, the `Trainer` under DDP and NCCL's dump on timeout ran on two L40S at `ec089de`: the bug list's section 18.)
 - **Owed on one GPU, with no line here:** Spike recall of `grads=N`. Flush steps of `pinned_flush=True` against the blocking flush in `overhead_harness.py`. The GPU cost of the head probe (K4) and of `system=True` and `data_wait=True` (Group C). The `lr` tensor on CUDA. Real FlashAttention (SDK-16). Linux cost of syncing local parts to disk (a server measurement, not a GPU one).
 - **Not possible on one GPU:** the activation compare across ranks, SyncBatchNorm, `nn.DataParallel`, FSDP2, a model split across GPUs, Megatron under tensor parallel, anything over NCCL. The plan puts step 1's session on a two-GPU machine for these.
