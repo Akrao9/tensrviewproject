@@ -421,3 +421,15 @@ def test_hugging_face_s_eval_on_start_baseline_reaches_the_store_as_a_scalar_onl
     first = next(e for e in trainer.state.log_history if "eval_loss" in e and e["step"] == 0)
     assert baseline["scalars"]["eval/loss"] == pytest.approx(first["eval_loss"])
     assert evidence.scalar_series(run)["eval/loss"][0] == [0, pytest.approx(first["eval_loss"])]
+
+
+def test_the_readme_s_row_version_table_and_the_server_s_count_of_unread_versions_agree():
+    """Under batch metadata `schema_version` 1 the server reads row versions 0 and 1 only, and drops and counts any
+    other under `unsupported_schema_version` with a line on its stderr (the owner, Nov 25), as the README's table says.
+    (Until Dec 6, 2026 this test also held the README's passage on a protocol 4 sender's stored rows; the server
+    refuses such a sender's batches since.)"""
+    table = section("**Protocol 5's versions.**", "**An older server or an older SDK.**")
+    assert "the server stores 0, 1 and 2 (0 and 1 only in a batch of metadata version 1)" in table
+    ingest = server_source("ingest.rs")
+    assert 'UNSUPPORTED_SCHEMA_VERSION: &str = "unsupported_schema_version"' in ingest
+    assert "dropped rows that cannot be stored" in ingest
