@@ -1074,6 +1074,19 @@ impl FolderSink for Negating {
     }
 }
 
+/// The entries of a ledger folder, in their order.
+fn ledger_entries(folder: &Path) -> Vec<Value> {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .map(|name| serde_json::from_slice(&std::fs::read(name).unwrap()).unwrap())
+        .collect()
+}
+
 /// Two lines refused for one column inside one gzip member, through real ingest: the rank's `refused_batches` and
 /// the follower's lines left out, against the plain form of the same lines. The lines left out and the rows stored
 /// are the plain form's. `refused_batches` cannot be: it counts each batch refused, and the plain form's halving
@@ -1087,9 +1100,13 @@ async fn two_refused_lines_in_one_member_are_each_counted_and_left_out_as_in_the
         let (records, store) = (dir.path().join("records"), dir.path().join("store"));
         std::fs::create_dir_all(&records).unwrap();
         let path = records.join(file);
+        let (first, second) = (
+            member(lines("neg", 0..10).as_bytes()),
+            member(lines("neg", 10..14).as_bytes()),
+        );
         if file.ends_with(".gz") {
-            append(&path, &member(lines("neg", 0..10).as_bytes()));
-            append(&path, &member(lines("neg", 10..14).as_bytes()));
+            append(&path, &first);
+            append(&path, &second);
         } else {
             append(&path, lines("neg", 0..14).as_bytes());
         }
@@ -1123,6 +1140,38 @@ async fn two_refused_lines_in_one_member_are_each_counted_and_left_out_as_in_the
                 Step::Read(_) => continue,
                 _ => f.look_now().await,
             }
+        }
+        if file.ends_with(".gz") {
+            // Each line put alone is placed (version 3): its receipt is in the attempt's ledger, none is unplaced. The
+            // second member, every line taken, is received whole; the first is named with its 10 lines and every one
+            // of them received but the two refused, whose places are so the ledger's: line 3 and line 6 of it.
+            let (m1, m2) = (first.len() as i64, (first.len() + second.len()) as i64);
+            let entries = ledger_entries(&store.join("runs/neg/rank=0/attempt=1/ledger"));
+            let all = |key: &str| -> Vec<Value> {
+                entries
+                    .iter()
+                    .flat_map(|entry| match &entry[key] {
+                        Value::Object(by_source) => by_source
+                            .values()
+                            .flat_map(|v| v.as_array().cloned().unwrap_or_default())
+                            .collect(),
+                        Value::Array(items) => items.clone(),
+                        _ => Vec::new(),
+                    })
+                    .collect()
+            };
+            assert_eq!(all("unplaced"), Vec::<Value>::new());
+            assert_eq!(all("receipts"), vec![serde_json::json!([m1, m2])]);
+            assert_eq!(all("member_lines"), vec![serde_json::json!([0, m1, 10])]);
+            let mut received: Vec<i64> = all("receipt_lines")
+                .iter()
+                .map(|line| {
+                    assert_eq!((&line[0], &line[1]), (&serde_json::json!(0), &serde_json::json!(m1)));
+                    line[2].as_i64().unwrap()
+                })
+                .collect();
+            received.sort();
+            assert_eq!(received, [0, 1, 2, 4, 5, 7, 8, 9]);
         }
         let status = ingest.watchdog_statuses();
         let rank = status["neg"]["ranks"][0].clone();

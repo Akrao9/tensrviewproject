@@ -89,8 +89,9 @@
 //! fed the members' own bytes. A member not complete yet is no new line, as a last line with no newline is; a cut
 //! member passed over is one line skipped and counted (`gz::CUT_LINE`). A line of a member longer than
 //! `max_line_bytes` is left out and counted. A typed refusal of a batch of members' lines is not halved: its lines are
-//! put one at a time, each refused alone left out and counted, and the offset moves to the members' end on an empty
-//! batch stored at once. The first line's attempt is read from the first complete member.
+//! put one at a time, each in a batch that claims its member with the member's other lines skipped by index, each
+//! refused alone left out and counted, and the offset moves to the members' end once every member is claimed, stored at
+//! once. The first line's attempt is read from the first complete member.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -1784,9 +1785,19 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         match self.put(batch, metadata).await {
             Ok(()) => {}
             Err(SinkError::Refused(why)) => {
-                let lines: Vec<LinePlace> = given.iter().map(|index| places[*index]).collect();
                 return self
-                    .members_line_by_line(start, end, data, &lines, fingerprint, long, &why)
+                    .members_line_by_line(
+                        start,
+                        end,
+                        data,
+                        &places,
+                        &given,
+                        &empty,
+                        &source_id,
+                        fingerprint,
+                        long,
+                        &why,
+                    )
                     .await;
             }
             Err(_) => return Ok(Step::IngestWaits),
@@ -1804,10 +1815,18 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         Ok(Step::Read(end - start))
     }
 
-    /// A typed refusal of the lines of members `[start, end)`: each line put alone (its position inside the span, no
-    /// offset moved), one refused alone left out and counted, then the offset moved to the members' end on an empty
-    /// batch stored at once. Any other refusal on the way is ingest not taking rows: the rank waits, and the members
-    /// are read again from the offset stored (the step watermark drops what was taken).
+    /// A typed refusal of the lines of members `[start, end)`: each line is put alone, in a batch of metadata version 3
+    /// that claims its member, the member's other lines skipped by index (`[start, end, line]`). A line refused alone is
+    /// left out and counted. A member whose last put was refused, or none of whose lines is put (all left out, or past
+    /// the cap), and a member of no text, is claimed on a batch of no row that skips it whole. No line is claimed twice
+    /// as a row, and every member is claimed. Then the offset moves to the members' end, stored at once.
+    ///
+    /// Before each put the positions start above every position claimed before (`base`), so each batch has an end of
+    /// its own: an acknowledgement of a line covers no line put after it, and ingest counts each line refused once
+    /// (`refused_batches`, by its column and end). The cost: each put adds about the members' end to every later
+    /// position of the rank. Any other refusal, and a conversion that fails, gives the rows up (`rows_failed`): the rank
+    /// waits, and the members are read again from the offset stored on new rows, at positions above every one claimed,
+    /// so no acknowledgement of these puts can store the offset of the members read again.
     #[allow(clippy::too_many_arguments)]
     async fn members_line_by_line(
         &mut self,
@@ -1815,6 +1834,9 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         end: u64,
         data: Vec<u8>,
         places: &[LinePlace],
+        given: &[usize],
+        empty: &[(u64, u64)],
+        source_id: &str,
         fingerprint: Fingerprint,
         long: u64,
         why: &str,
@@ -1824,65 +1846,90 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
              are put one at a time"
         )));
         let (mut skipped, mut left_out) = (0u64, long);
-        // Each line's put ends at a position inside the members' span, never at or past its end (whose
-        // acknowledgement stores the offset), and at one of its own while the span has more bytes than lines:
-        // ingest counts a refused batch once for its column and end (`refused_batches`), so two lines refused
-        // alike with one end are counted once, which the lines past the span's last byte still are (under one
-        // compressed byte a line: 1,000 identical lines in a 238-byte span, by the review of Nov 29, 2026).
-        let span = (end - start).max(1);
-        for (index, line) in data.split_inclusive(|byte| *byte == b'\n').enumerate() {
-            let within = (index as u64 + 1).min(span - 1);
-            // A pass given up goes through `rows_failed`: an acknowledgement of these rows must not store the offset
-            // of the members read again after it.
-            let (chunk, _) = match self.convert(line.to_vec(), 1).await {
-                Ok(converted) => converted,
-                Err(error) => {
-                    self.rows_failed(&error);
-                    return Err(error);
+        // Each place's line, none for a line past the cap; and the units in the file's order, each with its places.
+        let mut text: Vec<Option<&[u8]>> = vec![None; places.len()];
+        for (line, index) in data.split_inclusive(|byte| *byte == b'\n').zip(given) {
+            text[*index] = Some(line);
+        }
+        let mut units: Vec<(u64, u64, std::ops::Range<usize>)> =
+            empty.iter().map(|(from, to)| (*from, *to, 0..0)).collect();
+        let mut at = 0;
+        while at < places.len() {
+            let unit = (places[at].start, places[at].end);
+            let next = at
+                + places[at..]
+                    .iter()
+                    .take_while(|place| (place.start, place.end) == unit)
+                    .count();
+            units.push((unit.0, unit.1, at..next));
+            at = next;
+        }
+        units.sort_unstable_by_key(|(from, _, _)| *from);
+        for (from, to, range) in units {
+            let member = &places[range.clone()];
+            let mut claimed = false;
+            for (index, line) in text[range].iter().enumerate() {
+                let Some(line) = line else { continue };
+                let (chunk, _) = match self.convert(line.to_vec(), 1).await {
+                    Ok(converted) => converted,
+                    Err(error) => {
+                        self.rows_failed(&error);
+                        return Err(error);
+                    }
+                };
+                let (batch, others, member_skipped) = with_proof(
+                    chunk.converted.batch,
+                    &chunk.converted.row_lines,
+                    member,
+                    &[index],
+                    &[],
+                    self.key.rank,
+                );
+                skipped += chunk.converted.lines_skipped;
+                left_out += chunk.converted.lines_left_out + others;
+                if batch.num_rows() == 0 {
+                    continue;
                 }
-            };
-            // Each line alone carries its place and hash, but in a batch of metadata version 2: its end is a
-            // position inside the members' span, which no place of a member's line can tile (lane S2).
-            let (batch, others, _) = with_proof(
-                chunk.converted.batch,
-                &chunk.converted.row_lines,
-                &places[index..=index],
-                &[0],
-                &[],
-                self.key.rank,
-            );
-            skipped += chunk.converted.lines_skipped;
-            left_out += chunk.converted.lines_left_out + others;
-            if batch.num_rows() == 0 {
-                continue;
+                let steps = training_steps(&batch);
+                self.base = self.sent_position + 1;
+                let metadata = self.proof_metadata(from, to, &steps, Some(source_id), member_skipped);
+                match self.put(batch, metadata).await {
+                    Ok(()) => claimed = true,
+                    Err(SinkError::Refused(why)) => {
+                        left_out += 1;
+                        claimed = false;
+                        self.say(
+                            "refused-line",
+                            format!(
+                                "a line of the gzip members at byte {start} whose rows ingest refuses ({why}) is left out"
+                            ),
+                        );
+                    }
+                    // The rows are given up (`put` went through `rows_failed`).
+                    Err(_) => return Ok(Step::IngestWaits),
+                }
             }
-            let steps = training_steps(&batch);
-            let mut metadata = self.metadata(start, start, &steps);
-            metadata["end_byte_offset"] = json!(self.position(start) + within);
-            match self.put(batch, metadata).await {
-                Ok(()) => {}
-                Err(SinkError::Refused(why)) => {
-                    left_out += 1;
-                    self.say(
-                        "refused-line",
-                        format!(
-                            "a line of the gzip members at byte {start} whose rows ingest refuses ({why}) is left out"
-                        ),
-                    );
+            // A member whose last put was refused, or that had none, is claimed whole on a batch of no row, so that
+            // these rows (new after a refusal) hold a claim of its end: the members' last end is what the offset
+            // moves to, once an acknowledgement on these rows covers it.
+            if !claimed {
+                self.base = self.sent_position + 1;
+                let metadata = self.proof_metadata(from, to, &[], None, json!([[from, to]]));
+                match self
+                    .put(RecordBatch::new_empty(crate::convert::schema()), metadata)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(SinkError::Refused(why)) => {
+                        self.rows_failed(&why);
+                        return Ok(Step::IngestWaits);
+                    }
+                    Err(_) => return Ok(Step::IngestWaits),
                 }
-                Err(_) => return Ok(Step::IngestWaits),
             }
         }
-        let metadata = self.metadata(start, end, &[]);
-        let empty = RecordBatch::new_empty(crate::convert::schema());
-        match self.put(empty, metadata).await {
-            Ok(()) => {}
-            Err(SinkError::Refused(why)) => {
-                self.rows_failed(&why);
-                return Ok(Step::IngestWaits);
-            }
-            Err(_) => return Ok(Step::IngestWaits),
-        }
+        // The last put claimed the members' end on these rows, at the highest position yet: only an acknowledgement
+        // after it is stored takes this entry, and the flush now is that.
         self.fingerprint = fingerprint;
         self.read_to = end;
         self.no_newline_until = end;
