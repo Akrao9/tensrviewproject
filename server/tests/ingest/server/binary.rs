@@ -60,9 +60,8 @@ async fn a_run_id_longer_than_a_folder_name_is_invalid_argument() {
             ],
         )
         .unwrap();
-        let metadata = format!(
-            "{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":5}}"
-        );
+        let metadata =
+            format!("{{\"run_id\":\"{run_id}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":5}}");
         put.send_with_metadata(rows, metadata).await;
         put
     }

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::ingest_support::{proved, v3_metadata};
+use crate::lane_aa3_support::{proved, v3_metadata};
 use crate::support::map_of;
 use arrow::array::{Array, MapArray, StringArray};
 use arrow::datatypes::{DataType, Field, Fields, Schema};

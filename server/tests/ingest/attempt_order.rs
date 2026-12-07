@@ -31,7 +31,7 @@ use arrow_flight::error::FlightError;
 use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use lane_aa3_support::{json_file, start, TestServer};
+use lane_aa3_support::{json_file, proved, start, v3_metadata, TestServer};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{json, Value};
 use tensorquill_server::storage::Storage;
@@ -120,16 +120,20 @@ fn batch(rows: &[Value]) -> RecordBatch {
     decode(schema(), rows)
 }
 
-// --- one DoPut stream, batch metadata 2, with or without `sender_attempt` --------------------------
+// --- one DoPut stream, batch metadata 3, with or without `sender_attempt` --------------------------
 
 struct Put {
     run: String,
     sender: Option<i64>,
+    /// Where the next batch starts in the source: the end of the one before it (0 first).
+    at: i64,
     messages: mpsc::UnboundedSender<Result<FlightData, FlightError>>,
     acks: BoxStream<'static, Result<PutResult, FlightError>>,
 }
 
+/// Opens a stream whose batches have `schema` and the five proof columns after it (`lane_aa3_support::proved`).
 async fn open(address: &str, run: &str, schema: Arc<Schema>, sender: Option<i64>) -> Put {
+    let schema = proved(&RecordBatch::new_empty(schema), 0, 0).schema();
     let channel = Channel::from_shared(address.to_string())
         .unwrap()
         .connect()
@@ -155,19 +159,23 @@ async fn open(address: &str, run: &str, schema: Arc<Schema>, sender: Option<i64>
     Put {
         run: run.to_string(),
         sender,
+        at: 0,
         messages,
         acks,
     }
 }
 
 impl Put {
+    /// Sends `batch` as the bytes `[at, end_byte_offset)` of the source (metadata version 3, each row with its place
+    /// and hash), and moves `at` to its end.
     async fn send(&mut self, batch: RecordBatch, end_byte_offset: i64) {
-        let mut metadata = json!({"schema_version": 2, "run_id": self.run, "rank": 0, "min_step": null,
-                                  "max_step": null, "end_byte_offset": end_byte_offset});
+        let mut metadata = v3_metadata(&self.run, 0, self.at, end_byte_offset, batch.num_rows());
         if let Some(sender) = self.sender {
             metadata["sender_attempt"] = json!(sender);
         }
         let metadata = metadata.to_string();
+        let batch = proved(&batch, self.at, end_byte_offset);
+        self.at = end_byte_offset;
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_max_flight_data_size(usize::MAX)
             .build(futures::stream::iter([Ok(batch)]))
@@ -664,8 +672,8 @@ async fn a_streams_claim_owns_the_rank(question: bool) {
     let mut put = open(&server.address, run, schema(), Some(2)).await;
     if question {
         // The store query: no rows, end offset 0 (`FlightDataEncoder` sends nothing for a batch of no rows).
-        let empty = RecordBatch::new_empty(schema());
-        let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": null, "max_step": null,
+        let empty = proved(&RecordBatch::new_empty(schema()), 0, 0);
+        let metadata = json!({"schema_version": 3, "run_id": run, "rank": 0, "min_step": null, "max_step": null,
                               "end_byte_offset": 0, "sender_attempt": 2})
         .to_string();
         for mut message in arrow_flight::utils::batches_to_flight_data(&empty.schema(), [&empty])

@@ -295,6 +295,7 @@ async fn an_offset_is_acknowledged_only_on_the_stream_that_sent_it() {
     // stream's batch dropped it, and the first was told only once it sent again). A resend of rows the server has
     // is acknowledged at once, as before.
     assert_eq!(first.ack().await, Ok(1000));
+    first.at = 0;
     first.send(batch(1, 0..10), 1000).await;
     assert_eq!(first.ack().await, Ok(1000));
     assert_eq!(first.finish().await, Vec::<i64>::new());
@@ -320,7 +321,7 @@ async fn beat_attempt(server: &TestServer, attempt: i64) -> Result<(), tonic::St
 
 fn sender_metadata(sender_attempt: i64, end: i64) -> String {
     format!(
-        "{{\"schema_version\":1,\"run_id\":\"{RUN}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end},\"sender_attempt\":{sender_attempt}}}"
+        "{{\"run_id\":\"{RUN}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end},\"sender_attempt\":{sender_attempt}}}"
     )
 }
 
@@ -524,6 +525,8 @@ async fn a_row_with_a_null_key_is_dropped_and_counted_and_the_rest_of_its_batch_
         ],
     )
     .unwrap();
+    // From the sender's offset, 300.
+    put.at = 300;
     put.send(mistyped, 400).await;
     // RS10's transport (DETECTOR_RULES_CONTRACT.md part 8): the refused bytes are named first.
     let refusal = tokio::time::timeout(Duration::from_secs(20), put.acks.next())
@@ -556,7 +559,7 @@ fn put_schema_of_mistyped_attempt() -> Arc<Schema> {
 /// One batch of `run_id` rank 0 in `nullable_key_schema()`, with its own `app_metadata`.
 async fn send_for(put: &mut Put, run_id: &str, batch: RecordBatch, end_byte_offset: i64) {
     let metadata = format!(
-        "{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end_byte_offset}}}"
+        "{{\"run_id\":\"{run_id}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end_byte_offset}}}"
     );
     put.send_with_metadata(batch, metadata).await;
 }

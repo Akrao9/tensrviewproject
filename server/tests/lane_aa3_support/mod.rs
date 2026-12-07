@@ -1,7 +1,7 @@
 //! What lane AA3's tests share (wave AA, Nov 20, 2026): a server in this process, a `DoPut` stream
-//! as the Python sender holds one, and the real binary. Not a test target of its own: each
-//! program that uses it (`decode`, `ingest`, `read_api`) takes it in its `main.rs` with
-//! `#[path = "../lane_aa3_support/mod.rs"] mod lane_aa3_support;`.
+//! as the Python sender holds one, a batch and its metadata as a sender of batch metadata version 3 sends them, and
+//! the real binary. Not a test target of its own: each program that uses it (`decode`, `end_and_beat`, `ingest`,
+//! `read_api`) takes it in its `main.rs` with `#[path = "../lane_aa3_support/mod.rs"] mod lane_aa3_support;`.
 
 #![allow(dead_code)] // each test file uses part of it
 
@@ -10,7 +10,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::datatypes::Schema;
+use arrow::array::{FixedSizeBinaryArray, Int32Array, Int64Array};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -18,7 +19,9 @@ use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::local::LocalFileSystem;
+use serde_json::{json, Value};
 use tensorquill_server::ingest::{Ingest, IngestConfig};
+use tensorquill_server::proof::{hex, sha256, PROOF_COLUMNS};
 use tensorquill_server::server::serve;
 use tensorquill_server::storage::Storage;
 use tokio::net::TcpListener;
@@ -97,10 +100,87 @@ pub async fn start_with(root: &Path, config: IngestConfig) -> TestServer {
     }
 }
 
+/// `batch` as a sender of batch metadata version 3 sends it (the design of Dec 6, 2026, "The test rewrite"), with
+/// the five proof columns, its rows the records of the bytes `[start, end)` of the source: lines of a plain file of
+/// equal length when the bytes divide evenly among the rows (row `i` the bytes `[start + i * w, start + (i + 1) * w)`,
+/// line 0 of 1), so that a row sent again from its own offset in another cut is sent at the place it was first sent;
+/// otherwise the lines of one made-up gzip-style member `[start, end)`, line `i` of the batch's rows. Both are places
+/// `tests/ingest/proof/support.rs`'s `Source` gives. Each row's hash is the SHA-256 of the row as one JSON line, as
+/// Arrow's JSON writer writes it. `batch` has no proof column of its own.
+pub fn proved(batch: &RecordBatch, start: i64, end: i64) -> RecordBatch {
+    let mut writer = arrow::json::LineDelimitedWriter::new(Vec::new());
+    writer.write(batch).unwrap();
+    writer.finish().unwrap();
+    let text = writer.into_inner();
+    let hashes: Vec<[u8; 32]> = text
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(sha256)
+        .collect();
+    let rows = batch.num_rows();
+    assert_eq!(hashes.len(), rows);
+    let lines = i32::try_from(rows).unwrap();
+    let width = (end - start) / rows.max(1) as i64;
+    let even = rows > 0 && width > 0 && width * rows as i64 == end - start;
+    let mut fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.extend([
+        Field::new(PROOF_COLUMNS[0], DataType::FixedSizeBinary(32), true),
+        Field::new(PROOF_COLUMNS[1], DataType::Int64, true),
+        Field::new(PROOF_COLUMNS[2], DataType::Int64, true),
+        Field::new(PROOF_COLUMNS[3], DataType::Int32, true),
+        Field::new(PROOF_COLUMNS[4], DataType::Int32, true),
+    ]);
+    let mut columns = batch.columns().to_vec();
+    columns.extend([
+        Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(hashes.iter().map(Some), 32).unwrap()) as _,
+        Arc::new(Int64Array::from_iter_values((0..rows as i64).map(|row| match even {
+            true => start + row * width,
+            false => start,
+        }))) as _,
+        Arc::new(Int64Array::from_iter_values((0..rows as i64).map(|row| match even {
+            true => start + (row + 1) * width,
+            false => end,
+        }))) as _,
+        Arc::new(Int32Array::from_iter_values((0..lines).map(|line| {
+            if even {
+                0
+            } else {
+                line
+            }
+        }))) as _,
+        Arc::new(Int32Array::from(vec![if even { 1 } else { lines }; rows])) as _,
+    ]);
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+/// The metadata of a version 3 batch of `rows` rows over `[start, end)` of rank `rank` of `run`: its source is the
+/// run and rank's own (`source_id`, the SHA-256 of `run/rank`), and a batch of no rows over bytes names them
+/// skipped.
+pub fn v3_metadata(run: &str, rank: i32, start: i64, end: i64, rows: usize) -> Value {
+    let skipped = if rows == 0 && start < end {
+        json!([[start, end]])
+    } else {
+        json!([])
+    };
+    json!({"schema_version": 3, "run_id": run, "rank": rank, "min_step": null, "max_step": null,
+           "start_byte_offset": start, "end_byte_offset": end,
+           "source_id": hex(&sha256(format!("{run}/{rank}").as_bytes())), "skipped": skipped})
+}
+
 /// One open `DoPut` stream.
 pub struct Put {
     run_id: String,
     rank: i32,
+    /// The schema the stream's batches are read with: the one it opened with, until `send` sends another.
+    schema: Arc<Schema>,
+    /// Where the next batch `send` sends starts in the source: the end of the one before it (0 first). A test that
+    /// sends bytes again sets it.
+    pub at: i64,
     messages: mpsc::UnboundedSender<Result<FlightData, FlightError>>,
     acks: BoxStream<'static, Result<PutResult, FlightError>>,
 }
@@ -117,7 +197,7 @@ pub async fn open(address: &str, run_id: &str, rank: i32, schema: Arc<Schema>) -
     let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run_id.into(), format!("rank={rank}")]);
     let opening: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_flight_descriptor(Some(descriptor))
-        .with_schema(schema)
+        .with_schema(schema.clone())
         .build(futures::stream::empty())
         .try_collect()
         .await
@@ -132,26 +212,33 @@ pub async fn open(address: &str, run_id: &str, rank: i32, schema: Arc<Schema>) -
     Put {
         run_id: run_id.to_string(),
         rank,
+        schema,
+        at: 0,
         messages,
         acks,
     }
 }
 
 impl Put {
-    /// Sends one batch with the `app_metadata` the contract names.
+    /// Sends `batch` (with no proof column) as the bytes `[at, end_byte_offset)` of the source, with its rows' places
+    /// and hashes (`proved`) and metadata of version 3 (`v3_metadata`), and moves `at` to its end. The five proof
+    /// columns make the batch's schema another than the one a stream opened with its rows' columns alone: the first
+    /// such batch is sent after its own schema message, which Flight's decoder takes in the middle of a stream as at
+    /// its start.
     pub async fn send(&mut self, batch: RecordBatch, end_byte_offset: i64) {
-        let metadata = format!(
-            "{{\"schema_version\":1,\"run_id\":\"{}\",\"rank\":{},\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end_byte_offset}}}",
-            self.run_id, self.rank
-        );
+        let batch = proved(&batch, self.at, end_byte_offset);
+        let metadata = v3_metadata(&self.run_id, self.rank, self.at, end_byte_offset, batch.num_rows()).to_string();
+        let same = batch.schema() == self.schema;
+        self.schema = batch.schema();
+        self.at = end_byte_offset;
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_max_flight_data_size(usize::MAX)
             .build(futures::stream::iter([Ok(batch)]))
             .try_collect()
             .await
             .unwrap();
-        // Each encoder starts with a schema message; the stream already has one.
-        for mut message in encoded.into_iter().skip(1) {
+        // Each encoder starts with a schema message; the stream has this one already unless the schema changed.
+        for mut message in encoded.into_iter().skip(usize::from(same)) {
             message.app_metadata = metadata.clone().into();
             let _ = self.messages.send(Ok(message));
         }

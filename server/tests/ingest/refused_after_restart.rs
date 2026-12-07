@@ -18,7 +18,7 @@ use arrow_flight::error::FlightError;
 use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use lane_aa3_support::{start, stored_steps, Binary};
+use lane_aa3_support::{proved, start, stored_steps, v3_metadata, Binary};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Channel;
@@ -75,7 +75,9 @@ struct Put {
     acks: BoxStream<'static, Result<PutResult, FlightError>>,
 }
 
+/// Opens a stream whose batches have `schema` and the five proof columns after it (`lane_aa3_support::proved`).
 async fn open(address: &str, schema: Arc<Schema>) -> Put {
+    let schema = proved(&RecordBatch::new_empty(schema), 0, 0).schema();
     let channel = Channel::from_shared(address.to_string())
         .unwrap()
         .connect()
@@ -101,18 +103,16 @@ async fn open(address: &str, schema: Arc<Schema>) -> Put {
     Put { messages, acks }
 }
 
-/// The metadata of a batch that ends at `end` and, when `start` is given, claims to begin there.
-fn metadata(end: i64, start: Option<i64>) -> String {
-    let claim = start.map_or_else(String::new, |start| format!(",\"start_byte_offset\":{start}"));
-    format!("{{\"schema_version\":1,\"run_id\":\"{RUN}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end}{claim}}}")
-}
-
 impl Put {
-    async fn send(&mut self, batch: RecordBatch, end: i64, start: Option<i64>) {
+    /// Sends `batch` as the bytes `[start, end)` of the source, which it claims to begin at: metadata version 3, each
+    /// row with its place and hash.
+    async fn send(&mut self, batch: RecordBatch, end: i64, start: i64) {
+        let metadata = v3_metadata(RUN, 0, start, end, batch.num_rows()).to_string();
+        let batch = proved(&batch, start, end);
         // Not `FlightDataEncoder`, which sends nothing for a batch of no rows (the query below).
         let encoded = arrow_flight::utils::batches_to_flight_data(&batch.schema(), [&batch]).unwrap();
         for mut message in encoded.into_iter().skip(1) {
-            message.app_metadata = metadata(end, start).into();
+            message.app_metadata = metadata.clone().into();
             let _ = self.messages.send(Ok(message));
         }
     }
@@ -143,7 +143,7 @@ impl Put {
     /// The sender's question for the store: no rows, end offset 0. Its answer is offset 0.
     async fn ask(&mut self, step: DataType) {
         let empty = RecordBatch::new_empty(schema(step));
-        self.send(empty, 0, None).await;
+        self.send(empty, 0, 0).await;
         let answer = self.reply().await.expect("the query's answer");
         assert_eq!(answer["end_byte_offset"], 0, "{answer}");
         assert!(answer.get("refused").is_none(), "{answer}");
@@ -154,13 +154,13 @@ impl Put {
 /// stream at the latest, for the binary, which stores a part every 10 seconds).
 async fn store_a(address: &str) {
     let mut put = open(address, schema(DataType::Int64)).await;
-    put.send(rows(&[0, 1, 2]), 300, Some(0)).await;
+    put.send(rows(&[0, 1, 2]), 300, 0).await;
     assert_eq!(put.finish().await.last(), Some(&300));
 }
 
 /// A returning sender's stream to a server: the question, then B (bytes 300 to 500, `step` as text)
 /// with the start it claims. Returns the refusal and the status that ended the stream.
-async fn refuse_b(address: &str, claim: Option<i64>) -> (serde_json::Value, tonic::Status) {
+async fn refuse_b(address: &str, claim: i64) -> (serde_json::Value, tonic::Status) {
     let mut put = open(address, schema(DataType::Utf8)).await;
     put.ask(DataType::Utf8).await;
     put.send(text_steps(&[3, 4]), 500, claim).await;
@@ -184,7 +184,7 @@ async fn after_a_restart_a_refusal_names_the_start_the_batch_claimed_and_acknowl
         first.ingest.stop(std::iter::empty()).await.unwrap();
     }
     let second = start(dir.path()).await;
-    let (refusal, _) = refuse_b(&second.address, Some(300)).await;
+    let (refusal, _) = refuse_b(&second.address, 300).await;
     assert_eq!(
         refusal["refused"],
         serde_json::json!({"start_byte_offset": 300, "end_byte_offset": 500, "column": "step"}),
@@ -192,7 +192,7 @@ async fn after_a_restart_a_refusal_names_the_start_the_batch_claimed_and_acknowl
     );
     assert_eq!(refusal["end_byte_offset"], 0, "{refusal}");
     // Counted once however many times it comes.
-    let (again, _) = refuse_b(&second.address, Some(300)).await;
+    let (again, _) = refuse_b(&second.address, 300).await;
     assert_eq!(again["refused"], refusal["refused"]);
     let status = second.ingest.watchdog_statuses();
     assert_eq!(status[RUN]["ranks"][0]["refused_batches"], 1, "{}", status[RUN]);
@@ -200,13 +200,14 @@ async fn after_a_restart_a_refusal_names_the_start_the_batch_claimed_and_acknowl
 }
 
 /// A claim the server cannot take, at or past the batch's end or below 0, is left out: the range is
-/// named as without it.
+/// named from 0. Under metadata version 3 such a batch's rows cannot tile its bytes, so it is refused by the proof's
+/// check before its `step` column is read (until Dec 6, 2026, under version 1, for its `step`); the naming is the same.
 #[tokio::test]
 async fn a_claim_that_is_not_below_the_end_or_is_negative_is_not_taken() {
     for claim in [500, 501, -1] {
         let dir = tempfile::tempdir().unwrap();
         let server = start(dir.path()).await;
-        let (refusal, _) = refuse_b(&server.address, Some(claim)).await;
+        let (refusal, _) = refuse_b(&server.address, claim).await;
         assert_eq!(refusal["refused"]["start_byte_offset"], 0, "claim {claim}: {refusal}");
         assert_eq!(refusal["end_byte_offset"], 0, "claim {claim}: {refusal}");
     }
@@ -222,13 +223,13 @@ async fn a_stream_told_nothing_is_named_from_its_own_claim_not_another_stream_s_
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
     store_a(&server.address).await;
-    for (claim, start, told) in [(Some(250), 250, 0), (Some(300), 300, 0)] {
+    for (claim, start, told) in [(250, 250, 0), (300, 300, 0)] {
         let (refusal, _) = refuse_b(&server.address, claim).await;
         assert_eq!(
             refusal["refused"]["start_byte_offset"], start,
-            "claim {claim:?}: {refusal}"
+            "claim {claim}: {refusal}"
         );
-        assert_eq!(refusal["end_byte_offset"], told, "claim {claim:?}: {refusal}");
+        assert_eq!(refusal["end_byte_offset"], told, "claim {claim}: {refusal}");
     }
 }
 
@@ -245,7 +246,7 @@ async fn a_query_beside_rows_of_a_stream_that_ended_in_an_error_is_answered_at_o
     // Steps 0 to 2 wait in the rank's buffer (a part every 1,000 rows, the timer an hour away); the
     // stream's next batch names another run, which ends the stream in an error before anything is stored.
     let mut put = open(&address, schema(DataType::Int64)).await;
-    put.send(rows(&[0, 1, 2]), 100, Some(0)).await;
+    put.send(rows(&[0, 1, 2]), 100, 0).await;
     let other = RecordBatch::try_new(
         schema(DataType::Int64),
         vec![
@@ -257,7 +258,7 @@ async fn a_query_beside_rows_of_a_stream_that_ended_in_an_error_is_answered_at_o
         ],
     )
     .unwrap();
-    put.send(other, 150, Some(100)).await;
+    put.send(other, 150, 100).await;
     let ended = put.reply().await.expect_err("a row of another run ends the stream");
     assert_eq!(ended.code(), Code::InvalidArgument, "{ended:?}");
     // The sender comes back: its query, then a batch the server refuses, claiming to begin at 100.
@@ -265,7 +266,7 @@ async fn a_query_beside_rows_of_a_stream_that_ended_in_an_error_is_answered_at_o
     tokio::time::timeout(Duration::from_secs(5), put.ask(DataType::Utf8))
         .await
         .expect("the query is answered at once");
-    put.send(text_steps(&[3, 4]), 200, Some(100)).await;
+    put.send(text_steps(&[3, 4]), 200, 100).await;
     let refusal = put.reply().await.expect("the refusal before the status");
     assert_eq!(
         refusal["refused"],
@@ -286,7 +287,7 @@ async fn after_the_binary_is_killed_a_refusal_names_the_start_the_batch_claimed(
     store_a(&first.url()).await;
     first.stop(); // SIGKILL
     let second = Binary::start(dir.path(), "127.0.0.1:0");
-    let (refusal, _) = refuse_b(&second.url(), Some(300)).await;
+    let (refusal, _) = refuse_b(&second.url(), 300).await;
     assert_eq!(
         refusal["refused"],
         serde_json::json!({"start_byte_offset": 300, "end_byte_offset": 500, "column": "step"}),
@@ -373,7 +374,7 @@ async fn the_seams_part_gives_12_and_12_and_the_stored_part_sent_again_confirms_
     let (address, ingest, stop) = start_with(dir.path(), 1).await;
     let sent = out_of_order();
     let mut put = open(&address, schema(DataType::Int64)).await;
-    put.send(rows(&sent), 6000, Some(0)).await;
+    put.send(rows(&sent), 6000, 0).await;
     assert_eq!(put.finish().await.last(), Some(&6000));
     let kept: Vec<i64> = (0..60).filter(|step| step % 5 != 2).collect();
     assert_eq!(stored_steps(dir.path(), RUN, 0), kept);
@@ -382,7 +383,7 @@ async fn the_seams_part_gives_12_and_12_and_the_stored_part_sent_again_confirms_
     assert_eq!(counts(&carry), (Some(12), Some(12)), "{carry}");
 
     let mut put = open(&address, schema(DataType::Int64)).await; // the stored part, sent again
-    put.send(rows(&sent), 6000, Some(0)).await;
+    put.send(rows(&sent), 6000, 0).await;
     put.finish().await;
     let (entry, _) = entry_and_carry(&ingest);
     assert_eq!(counts(&entry), (Some(72), Some(12)), "{entry}");
@@ -405,11 +406,11 @@ async fn inside_one_part_a_late_step_is_confirmed_once_and_a_step_behind_a_store
     let dir = tempfile::tempdir().unwrap();
     let (address, ingest, _stop) = start_with(dir.path(), 1000).await;
     let mut put = open(&address, schema(DataType::Int64)).await;
-    put.send(rows(&[0, 1, 2, 5, 3]), 100, Some(0)).await; // 3 is late
-    put.send(rows(&[3]), 110, Some(100)).await; // the same discarded step again
-    put.send(rows(&[4, 6]), 120, Some(110)).await; // 4 is late behind 5, of an earlier batch
-    put.send(rows(&[7, 7]), 130, Some(120)).await; // a step twice in one batch
-                                                   // Each batch is answered only when the part is stored; wait for the four to be taken.
+    put.send(rows(&[0, 1, 2, 5, 3]), 100, 0).await; // 3 is late
+    put.send(rows(&[3]), 110, 100).await; // the same discarded step again
+    put.send(rows(&[4, 6]), 120, 110).await; // 4 is late behind 5, of an earlier batch
+    put.send(rows(&[7, 7]), 130, 120).await; // a step twice in one batch
+                                             // Each batch is answered only when the part is stored; wait for the four to be taken.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while counts(&entry_and_carry(&ingest).0).0 != Some(4) {
         assert!(std::time::Instant::now() < deadline, "{}", entry_and_carry(&ingest).0);
@@ -424,7 +425,7 @@ async fn inside_one_part_a_late_step_is_confirmed_once_and_a_step_behind_a_store
     assert_eq!(counts(&entry_and_carry(&ingest).0), (Some(4), Some(2)));
 
     let mut put = open(&address, schema(DataType::Int64)).await;
-    put.send(rows(&[3, 8]), 140, Some(130)).await; // 3 is behind steps already stored
+    put.send(rows(&[3, 8]), 140, 130).await; // 3 is behind steps already stored
     put.finish().await;
     assert_eq!(counts(&entry_and_carry(&ingest).0), (Some(5), Some(2)));
     assert_eq!(stored_steps(dir.path(), RUN, 0), vec![0, 1, 2, 5, 6, 7, 8]);
@@ -437,7 +438,7 @@ async fn a_batch_sent_again_before_its_part_is_stored_confirms_nothing_twice() {
     let dir = tempfile::tempdir().unwrap();
     let (address, ingest, _stop) = start_with(dir.path(), 1000).await;
     let mut put = open(&address, schema(DataType::Int64)).await;
-    put.send(rows(&[0, 1, 4, 2]), 100, Some(0)).await;
+    put.send(rows(&[0, 1, 4, 2]), 100, 0).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while counts(&entry_and_carry(&ingest).0).0 != Some(1) {
         assert!(std::time::Instant::now() < deadline);
@@ -445,7 +446,7 @@ async fn a_batch_sent_again_before_its_part_is_stored_confirms_nothing_twice() {
     }
     drop(put); // the stream breaks; the rows stay buffered and the offset is not acknowledged
     let mut put = open(&address, schema(DataType::Int64)).await;
-    put.send(rows(&[0, 1, 4, 2]), 100, Some(0)).await;
+    put.send(rows(&[0, 1, 4, 2]), 100, 0).await;
     put.finish().await;
     assert_eq!(counts(&entry_and_carry(&ingest).0), (Some(5), Some(1)));
     assert_eq!(stored_steps(dir.path(), RUN, 0), vec![0, 1, 4]);
@@ -457,7 +458,7 @@ async fn with_no_row_discarded_neither_key_is_written() {
     let dir = tempfile::tempdir().unwrap();
     let (address, ingest, _stop) = start_with(dir.path(), 1).await;
     let mut put = open(&address, schema(DataType::Int64)).await;
-    put.send(rows(&[0, 1, 2]), 100, Some(0)).await;
+    put.send(rows(&[0, 1, 2]), 100, 0).await;
     put.finish().await;
     let (entry, carry) = entry_and_carry(&ingest);
     assert_eq!(counts(&entry), (None, None), "{entry}");

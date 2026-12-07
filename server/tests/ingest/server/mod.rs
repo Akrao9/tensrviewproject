@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::lane_aa3_support::{proved, v3_metadata};
 use arrow::array::{Array, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -115,7 +116,11 @@ fn batch(rank: i32, steps: impl IntoIterator<Item = i64>) -> RecordBatch {
 
 /// One open `DoPut` stream, as the Python sender holds it.
 struct Put {
+    run_id: String,
     rank: i32,
+    /// Where the next batch starts in the source: the end of the one before it (0 first). A test that sends bytes
+    /// again sets it.
+    at: i64,
     messages: mpsc::UnboundedSender<Result<FlightData, FlightError>>,
     acks: BoxStream<'static, Result<PutResult, FlightError>>,
 }
@@ -128,7 +133,10 @@ async fn open_at(address: &str, run_id: &str, rank: i32, token: Option<&str>) ->
     open_with(address, run_id, rank, token, schema()).await
 }
 
+/// Opens a stream whose batches have `schema` and the five proof columns of batch metadata version 3 after it
+/// (`lane_aa3_support::proved`), which `Put::send_with_metadata` gives each batch.
 async fn open_with(address: &str, run_id: &str, rank: i32, token: Option<&str>, schema: Arc<Schema>) -> Put {
+    let schema = proved(&RecordBatch::new_empty(schema), 0, 0).schema();
     let channel = Channel::from_shared(address.to_string())
         .unwrap()
         .connect()
@@ -155,7 +163,13 @@ async fn open_with(address: &str, run_id: &str, rank: i32, token: Option<&str>, 
         Ok(acks) => acks,
         Err(error) => futures::stream::once(async move { Err(error) }).boxed(),
     };
-    Put { rank, messages, acks }
+    Put {
+        run_id: run_id.to_string(),
+        rank,
+        at: 0,
+        messages,
+        acks,
+    }
 }
 
 async fn open(server: &TestServer, rank: i32) -> Put {
@@ -166,13 +180,44 @@ impl Put {
     /// Sends one batch with the `app_metadata` the contract names.
     async fn send(&mut self, batch: RecordBatch, end_byte_offset: i64) {
         let metadata = format!(
-            "{{\"schema_version\":1,\"run_id\":\"{RUN}\",\"rank\":{},\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end_byte_offset}}}",
+            "{{\"run_id\":\"{RUN}\",\"rank\":{},\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end_byte_offset}}}",
             self.rank
         );
         self.send_with_metadata(batch, metadata).await;
     }
 
+    /// Sends `batch` with `metadata` as a sender of batch metadata version 3 sends it: metadata that names an end and
+    /// no version of its own is given version 3's keys (`lane_aa3_support::v3_metadata`: the batch is the bytes `[at,
+    /// end)` of the run and rank's source) and the batch its rows' places and hashes (`lane_aa3_support::proved`),
+    /// and `at` moves to the end; other metadata (a test of what the server refuses) is sent as written, beside the
+    /// batch with its proof columns.
     async fn send_with_metadata(&mut self, batch: RecordBatch, metadata: String) {
+        let parsed: Option<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(&metadata).ok();
+        let end = parsed
+            .as_ref()
+            .filter(|keys| !keys.contains_key("schema_version"))
+            .and_then(|keys| keys.get("end_byte_offset")?.as_i64());
+        let (batch, metadata) = match (end, parsed) {
+            (Some(end), Some(mut keys)) => {
+                let run_id = keys
+                    .get("run_id")
+                    .and_then(|run| run.as_str())
+                    .unwrap_or(&self.run_id)
+                    .to_string();
+                let start = keys
+                    .get("start_byte_offset")
+                    .and_then(|start| start.as_i64())
+                    .unwrap_or(self.at);
+                let v3 = v3_metadata(&run_id, self.rank, start, end, batch.num_rows());
+                for key in ["schema_version", "start_byte_offset", "source_id", "skipped"] {
+                    keys.entry(key).or_insert_with(|| v3[key].clone());
+                }
+                let batch = proved(&batch, start, end);
+                self.at = end;
+                (batch, serde_json::Value::Object(keys).to_string())
+            }
+            _ => (proved(&batch, self.at, self.at), metadata),
+        };
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_max_flight_data_size(usize::MAX)
             .build(futures::stream::iter([Ok(batch)]))
@@ -369,9 +414,10 @@ async fn until_within(what: &str, bound: Duration, mut ready: impl FnMut() -> bo
     }
 }
 
+/// A batch's metadata naming the run's world (`Put::send_with_metadata` makes it version 3).
 fn world_metadata(rank: i32, world_size: i32, end: i64) -> String {
     format!(
-        "{{\"schema_version\":1,\"run_id\":\"{RUN}\",\"rank\":{rank},\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end},\"world_size\":{world_size}}}"
+        "{{\"run_id\":\"{RUN}\",\"rank\":{rank},\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end},\"world_size\":{world_size}}}"
     )
 }
 

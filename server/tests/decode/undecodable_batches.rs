@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::ingest_support::{proved, v3_metadata};
+use crate::lane_aa3_support::{proved, v3_metadata};
 use crate::support::{batch, ipc, ipc_cut_short, schema, steps};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;

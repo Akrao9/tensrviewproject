@@ -26,6 +26,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::lane_aa3_support::{proved, v3_metadata};
 use crate::support::schema;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -36,6 +37,7 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::local::LocalFileSystem;
 use serde_json::{json, Value};
 use tensorquill_server::ingest::{Ingest, IngestConfig};
+use tensorquill_server::proof::{hex, sha256};
 use tensorquill_server::server::serve;
 use tensorquill_server::storage::Storage;
 use tokio::net::TcpListener;
@@ -85,11 +87,16 @@ fn batch(run: &str, rank: i64) -> RecordBatch {
     reader.next().unwrap().unwrap()
 }
 
-/// The messages of a stream of `rank` holding steps 0 to 2, ending at byte 10, naming `world_size`
-/// when it is given, as the SDK's sender sends them: the descriptor and schema, then the batch.
+/// The messages of a stream of `rank` holding steps 0 to 2, the bytes `[0, 10)` of its source, naming `world_size`
+/// when it is given, as the SDK's sender sends them (metadata version 3, each row with its place and hash): the
+/// descriptor and schema, then the batch.
 async fn stream(run: &str, rank: i64, world_size: Option<i64>) -> Vec<FlightData> {
-    let mut metadata = json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": 0,
-                              "max_step": 2, "end_byte_offset": 10, "sender_attempt": 1});
+    let mut metadata = v3_metadata(run, 0, 0, 10, 3);
+    metadata["rank"] = json!(rank);
+    metadata["source_id"] = json!(hex(&sha256(format!("{run}/{rank}").as_bytes())));
+    metadata["min_step"] = json!(0);
+    metadata["max_step"] = json!(2);
+    metadata["sender_attempt"] = json!(1);
     if let Some(world_size) = world_size {
         metadata["world_size"] = json!(world_size);
     }
@@ -97,9 +104,10 @@ async fn stream(run: &str, rank: i64, world_size: Option<i64>) -> Vec<FlightData
     let mut messages: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_flight_descriptor(Some(descriptor))
         .with_max_flight_data_size(usize::MAX)
-        .build(futures::stream::iter([Ok(batch(
-            run,
-            rank.clamp(0, i64::from(i32::MAX)),
+        .build(futures::stream::iter([Ok(proved(
+            &batch(run, rank.clamp(0, i64::from(i32::MAX))),
+            0,
+            10,
         ))]))
         .try_collect()
         .await

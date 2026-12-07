@@ -8,12 +8,12 @@ use serde_json::json;
 use super::*;
 
 fn keepalive(k: i64) -> String {
-    format!("{{\"schema_version\":2,\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":0,\"keepalive\":{k}}}")
+    format!("{{\"schema_version\":3,\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":0,\"keepalive\":{k}}}")
 }
 
 /// An empty batch with `metadata` (`FlightDataEncoder` sends nothing for a batch of no rows).
 fn send_empty(put: &Put, metadata: String) {
-    let empty = RecordBatch::new_empty(schema());
+    let empty = proved(&RecordBatch::new_empty(schema()), 0, 0);
     for mut message in arrow_flight::utils::batches_to_flight_data(&empty.schema(), [&empty])
         .unwrap()
         .into_iter()

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::lane_aa3_support::{proved, v3_metadata};
 use crate::support::schema;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -260,6 +261,8 @@ fn retry_config() -> IngestConfig {
 struct Put {
     run: String,
     rank: i32,
+    /// Where the next batch starts in the source: the end of the one before it (0 first).
+    at: i64,
     messages: mpsc::UnboundedSender<Result<FlightData, FlightError>>,
     acks: BoxStream<'static, Result<PutResult, FlightError>>,
 }
@@ -275,7 +278,7 @@ async fn open(address: &str, run: &str, rank: i32) -> Put {
     let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), format!("rank={rank}")]);
     let opening: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_flight_descriptor(Some(descriptor))
-        .with_schema(schema())
+        .with_schema(proved(&RecordBatch::new_empty(schema()), 0, 0).schema())
         .build(futures::stream::empty())
         .try_collect()
         .await
@@ -290,19 +293,22 @@ async fn open(address: &str, run: &str, rank: i32) -> Put {
     Put {
         run: run.to_string(),
         rank,
+        at: 0,
         messages,
         acks,
     }
 }
 
 impl Put {
+    /// Sends `rows` as the bytes `[at, end_byte_offset)` of the source (metadata version 3, each row with its place
+    /// and hash), and moves `at` to its end.
     async fn send(&mut self, rows: &[Value], end_byte_offset: i64) {
-        let metadata = json!({"schema_version": 2, "run_id": self.run, "rank": self.rank, "min_step": null,
-                              "max_step": null, "end_byte_offset": end_byte_offset})
-        .to_string();
+        let metadata = v3_metadata(&self.run, self.rank, self.at, end_byte_offset, rows.len()).to_string();
+        let batch = proved(&batch(rows), self.at, end_byte_offset);
+        self.at = end_byte_offset;
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_max_flight_data_size(usize::MAX)
-            .build(futures::stream::iter([Ok(batch(rows))]))
+            .build(futures::stream::iter([Ok(batch)]))
             .try_collect()
             .await
             .unwrap();
@@ -624,6 +630,8 @@ async fn ao02_a_batch_cut_by_a_failed_scalars_write_leaves_the_rank_at_its_last_
     let refused = put.reply().await.expect_err("the scalars object is not stored");
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
     let mut put = open(&server.address, run, 0).await;
+    // The bytes after `first`.
+    put.at = 1;
     put.send(&cut, 5).await;
     let refused = put
         .reply()

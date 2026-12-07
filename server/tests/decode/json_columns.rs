@@ -16,7 +16,6 @@ use crate::lane_aa3_support;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::ingest_support::{proved, v3_metadata};
 use arrow::array::{Array, ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -110,22 +109,16 @@ fn stored(root: &Path, column: &str) -> Vec<Option<String>> {
     out
 }
 
-/// Sends `batch` as the bytes `[start, end)` of the source, as a sender of metadata version 3 sends it.
-async fn send(put: &mut lane_aa3_support::Put, batch: RecordBatch, start: i64, end: i64) {
-    let metadata = v3_metadata(RUN, 0, start, end, batch.num_rows());
-    put.send_meta(proved(&batch, start, end), &metadata.to_string()).await;
-}
-
 #[tokio::test]
 async fn d2_oversized_integers_in_the_json_columns_are_stored_as_sent_also_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     {
         let server = start(root).await;
-        let mut put = open(&server.address, RUN, 0, proved(&batch(0..0), 0, 0).schema()).await;
-        send(&mut put, batch(0..6), 0, 100).await;
+        let mut put = open(&server.address, RUN, 0, schema()).await;
+        put.send(batch(0..6), 100).await;
         assert_eq!(put.ack().await, 100);
-        send(&mut put, batch(6..8), 100, 200).await;
+        put.send(batch(6..8), 200).await;
         assert_eq!(put.ack().await, 200);
         put.finish().await;
         server.ingest.shutdown().await.unwrap();
@@ -139,8 +132,8 @@ async fn d2_oversized_integers_in_the_json_columns_are_stored_as_sent_also_after
 
     // A restart: the next rows are taken and stored as sent as well.
     let server = start(root).await;
-    let mut put = open(&server.address, RUN, 0, proved(&batch(0..0), 0, 0).schema()).await;
-    send(&mut put, batch(8..10), 200, 300).await;
+    let mut put = open(&server.address, RUN, 0, schema()).await;
+    put.send(batch(8..10), 300).await;
     assert_eq!(put.ack().await, 300);
     put.finish().await;
     server.ingest.shutdown().await.unwrap();

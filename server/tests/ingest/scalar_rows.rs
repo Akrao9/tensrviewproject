@@ -39,7 +39,7 @@ use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use lane_aa3_support::start;
+use lane_aa3_support::{proved, start, v3_metadata};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as StorePath;
 use object_store::{
@@ -129,7 +129,7 @@ fn scalar_record(run: &str, step: i64, seq: i64) -> Value {
            "seq": seq, "ts": 100.0 + seq as f64, "scalars": {"eval/loss": 1.0 + seq as f64}})
 }
 
-// --- one DoPut stream with batch metadata 2 --------------------------------------------------------
+// --- one DoPut stream with batch metadata 3 --------------------------------------------------------
 
 struct Put {
     run: String,
@@ -137,7 +137,9 @@ struct Put {
     acks: BoxStream<'static, Result<PutResult, FlightError>>,
 }
 
+/// Opens a stream whose batches have `schema` and the five proof columns after it (`lane_aa3_support::proved`).
 async fn open(address: &str, run: &str, schema: Arc<Schema>) -> Put {
+    let schema = proved(&RecordBatch::new_empty(schema), 0, 0).schema();
     let channel = Channel::from_shared(address.to_string())
         .unwrap()
         .connect()
@@ -168,11 +170,13 @@ async fn open(address: &str, run: &str, schema: Arc<Schema>) -> Put {
 }
 
 impl Put {
-    async fn send(&mut self, batch: RecordBatch, metadata_version: i64, end_byte_offset: i64) {
-        let metadata = format!(
-            "{{\"schema_version\":{metadata_version},\"run_id\":\"{}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end_byte_offset}}}",
-            self.run
-        );
+    /// Sends `batch` as a sender of metadata version 3 sends it, its rows the lines just before `end_byte_offset`, one
+    /// byte a line (each row with its place and hash), so that a row sent again is at the place it was first sent.
+    async fn send(&mut self, batch: RecordBatch, end_byte_offset: i64) {
+        let start = end_byte_offset - batch.num_rows() as i64;
+        assert!(start >= 0, "{} rows end at {end_byte_offset}", batch.num_rows());
+        let metadata = v3_metadata(&self.run, 0, start, end_byte_offset, batch.num_rows()).to_string();
+        let batch = proved(&batch, start, end_byte_offset);
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_max_flight_data_size(usize::MAX)
             .build(futures::stream::iter([Ok(batch)]))
@@ -207,21 +211,11 @@ impl Put {
     }
 }
 
-/// Sends `batch` on a stream of its own, metadata version 2, and returns its acknowledgement or the
-/// status that ended the stream.
+/// Sends `batch` on a stream of its own (`Put::send`), and returns its acknowledgement or the status that ended
+/// the stream.
 async fn send_one(address: &str, run: &str, batch: RecordBatch, end: i64) -> Result<i64, tonic::Status> {
-    send_versioned(address, run, batch, 2, end).await
-}
-
-async fn send_versioned(
-    address: &str,
-    run: &str,
-    batch: RecordBatch,
-    version: i64,
-    end: i64,
-) -> Result<i64, tonic::Status> {
     let mut put = open(address, run, batch.schema()).await;
-    put.send(batch, version, end).await;
+    put.send(batch, end).await;
     let reply = put.reply().await;
     if reply.is_ok() {
         put.finish().await;
@@ -535,19 +529,11 @@ async fn a_batch_without_a_seq_column_is_handled_as_before() {
         decode(without.clone(), &rows)
     };
     let first = rows(&[0, 1, 2, 1000], 1);
-    assert_eq!(
-        send_versioned(&server.address, run, first.clone(), 1, 4).await.unwrap(),
-        4
-    );
-    assert_eq!(
-        send_versioned(&server.address, run, rows(&[3, 4], 1), 1, 6)
-            .await
-            .unwrap(),
-        6
-    );
+    assert_eq!(send_one(&server.address, run, first.clone(), 4).await.unwrap(), 4);
+    assert_eq!(send_one(&server.address, run, rows(&[3, 4], 1), 6).await.unwrap(), 6);
     assert_eq!(files(root, run, "part-"), ["part-00000000-00001000.parquet"]);
     let stored = read_file(&attempt_dir(root, run).join("part-00000000-00001000.parquet"));
-    assert_eq!(stored, [first], "stored as received");
+    assert_eq!(stored, [proved(&first, 0, 4)], "stored as received");
     assert!(files(root, run, "scalars-").is_empty());
     let entry = rank_entry(&server.ingest, run);
     assert_eq!(entry["last_step"], 1000, "{entry}");
@@ -567,7 +553,7 @@ async fn a_batch_whose_seq_is_all_null_is_step_rows_stored_as_received() {
     let sent = batch(&(0..3).map(|step| step_record(run, step)).collect::<Vec<_>>());
     assert_eq!(send_one(&server.address, run, sent.clone(), 3).await.unwrap(), 3);
     let stored = read_file(&attempt_dir(root, run).join("part-00000000-00000002.parquet"));
-    assert_eq!(stored, [sent]);
+    assert_eq!(stored, [proved(&sent, 0, 3)]);
     assert!(files(root, run, "scalars-").is_empty());
     server.ingest.shutdown().await.unwrap();
 }
@@ -946,7 +932,7 @@ async fn scalar_rows_of_another_schema_begin_an_object_of_their_own() {
     let store = FaultStore::new(root);
     let server = start_with(store, 100, Duration::from_secs(3600)).await;
     let mut put = open(&server.address, run, schema()).await;
-    put.send(batch(&[step_record(run, 0), scalar_record(run, 0, 0)]), 2, 2)
+    put.send(batch(&[step_record(run, 0), scalar_record(run, 0, 0)]), 2)
         .await;
     let mut fields: Vec<Field> = schema().fields().iter().map(|field| field.as_ref().clone()).collect();
     fields.push(Field::new("lr", DataType::Float64, true));
@@ -954,7 +940,7 @@ async fn scalar_rows_of_another_schema_begin_an_object_of_their_own() {
     let mut row = row(&scalar_record(run, 0, 1));
     row["lr"] = json!(0.1);
     let mut wide = open(&server.address, run, wider.clone()).await;
-    wide.send(decode(wider, &[row]), 2, 3).await;
+    wide.send(decode(wider, &[row]), 3).await;
     assert_eq!(wide.reply().await.unwrap(), 3);
     assert_eq!(
         files(root, run, "scalars-"),
@@ -1101,13 +1087,13 @@ async fn a_rank_that_only_replayed_reads_as_one_with_no_batch() {
     let server = start(root).await;
     server.ingest.restore_watchdog().await.unwrap();
     let mut put = open(&server.address, run, schema()).await;
-    put.send(steps(run, 4..=5), 2, 5).await;
+    put.send(steps(run, 4..=5), 5).await;
     assert_eq!(put.reply().await.unwrap(), 5);
     assert_eq!(
         last_step_of(&server.ingest, run),
         (json!("starting"), json!(5), json!(2))
     );
-    put.send(steps(run, 6..=6), 2, 6).await;
+    put.send(steps(run, 6..=6), 6).await;
     assert_eq!(put.reply().await.unwrap(), 6);
     assert_eq!(last_step_of(&server.ingest, run).0, json!("active"));
     assert_eq!(last_step_of(&server.ingest, run).1, json!(6));

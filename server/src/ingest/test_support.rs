@@ -46,9 +46,12 @@ pub(super) fn schema() -> Arc<Schema> {
 }
 
 /// `batch` as a sender of batch metadata version 3 sends it (the design of Dec 6, 2026, "The test rewrite"), with
-/// the five proof columns: its rows are the lines of one made-up gzip-style member `[start, end)` of the source,
-/// line `i` of the batch's rows, and each row's hash is the SHA-256 of the row as one JSON line, as Arrow's JSON
-/// writer writes it. `batch` has no proof column of its own.
+/// the five proof columns, its rows the records of the bytes `[start, end)` of the source: lines of a plain file of
+/// equal length when the bytes divide evenly among the rows (row `i` the bytes `[start + i * w, start + (i + 1) * w)`,
+/// line 0 of 1), so that a row sent again from its own offset in another cut is sent at the place it was first sent;
+/// otherwise the lines of one made-up gzip-style member `[start, end)`, line `i` of the batch's rows. Both are places
+/// `tests/ingest/proof/support.rs`'s `Source` gives. Each row's hash is the SHA-256 of the row as one JSON line, as
+/// Arrow's JSON writer writes it. `batch` has no proof column of its own.
 pub(super) fn proved(batch: &RecordBatch, start: i64, end: i64) -> RecordBatch {
     let mut writer = arrow::json::LineDelimitedWriter::new(Vec::new());
     writer.write(batch).unwrap();
@@ -62,6 +65,8 @@ pub(super) fn proved(batch: &RecordBatch, start: i64, end: i64) -> RecordBatch {
     let rows = batch.num_rows();
     assert_eq!(hashes.len(), rows);
     let lines = i32::try_from(rows).unwrap();
+    let width = (end - start) / rows.max(1) as i64;
+    let even = rows > 0 && width > 0 && width * rows as i64 == end - start;
     let mut fields: Vec<Field> = batch
         .schema()
         .fields()
@@ -78,10 +83,22 @@ pub(super) fn proved(batch: &RecordBatch, start: i64, end: i64) -> RecordBatch {
     let mut columns = batch.columns().to_vec();
     columns.extend([
         Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(hashes.iter().map(Some), 32).unwrap()) as _,
-        Arc::new(Int64Array::from(vec![start; rows])) as _,
-        Arc::new(Int64Array::from(vec![end; rows])) as _,
-        Arc::new(Int32Array::from((0..lines).collect::<Vec<_>>())) as _,
-        Arc::new(Int32Array::from(vec![lines; rows])) as _,
+        Arc::new(Int64Array::from_iter_values((0..rows as i64).map(|row| match even {
+            true => start + row * width,
+            false => start,
+        }))) as _,
+        Arc::new(Int64Array::from_iter_values((0..rows as i64).map(|row| match even {
+            true => start + (row + 1) * width,
+            false => end,
+        }))) as _,
+        Arc::new(Int32Array::from_iter_values((0..lines).map(|line| {
+            if even {
+                0
+            } else {
+                line
+            }
+        }))) as _,
+        Arc::new(Int32Array::from(vec![if even { 1 } else { lines }; rows])) as _,
     ]);
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }

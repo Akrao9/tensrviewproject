@@ -26,6 +26,7 @@ async fn a_stored_object_that_cannot_be_fetched_is_unavailable_and_tried_again()
     assert_eq!(put.ack().await, Ok(5));
     // The store down: the replay's stored twin cannot be fetched.
     store.knobs.fail_gets.store(true, Ordering::SeqCst);
+    put.at = 0;
     put.send(batch(0, 0..5), 5).await;
     assert_eq!(put.ack().await, Err(Code::Unavailable));
     // Back up: the same lines are judged, replayed by their rows.
@@ -68,14 +69,14 @@ async fn the_message_read_ahead_is_charged_to_the_quota_and_a_keepalive_of_anoth
     assert_eq!(server.ingest.messages_received(), 2);
     // Another stream of the rank: its keep-alive is answered at once.
     let mut other = open(&server, 0).await;
-    let empty = RecordBatch::new_empty(schema());
+    let empty = proved(&RecordBatch::new_empty(schema()), 0, 0);
     for mut message in arrow_flight::utils::batches_to_flight_data(&empty.schema(), [&empty])
         .unwrap()
         .into_iter()
         .skip(1)
     {
         message.app_metadata =
-            format!("{{\"schema_version\":2,\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":0,\"keepalive\":3}}")
+            format!("{{\"schema_version\":3,\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":0,\"keepalive\":3}}")
                 .into();
         other.messages.send(Ok(message)).unwrap();
     }

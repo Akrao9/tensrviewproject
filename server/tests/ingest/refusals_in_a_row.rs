@@ -21,7 +21,7 @@ use arrow_flight::error::FlightError;
 use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use lane_aa3_support::{start, stored_steps};
+use lane_aa3_support::{proved, start, stored_steps, v3_metadata};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -67,6 +67,8 @@ fn rows(steps: &[i64], text: bool) -> RecordBatch {
 /// One stream that sends one batch, claiming `claim` as its start and `end` as its end, and the
 /// server's replies until the stream ends: the messages, then the status if it ended in one.
 async fn put(address: &str, batch: RecordBatch, claim: i64, end: i64) -> (Vec<Value>, Option<tonic::Status>) {
+    // Metadata version 3: the batch is the bytes `[claim, end)` of the source, each row with its place and hash.
+    let batch = proved(&batch, claim, end);
     let channel = Channel::from_shared(address.to_string())
         .unwrap()
         .connect()
@@ -85,9 +87,7 @@ async fn put(address: &str, batch: RecordBatch, claim: i64, end: i64) -> (Vec<Va
     for message in opening {
         messages.send(Ok(message)).unwrap();
     }
-    let metadata = format!(
-        "{{\"schema_version\":1,\"run_id\":\"{RUN}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end},\"start_byte_offset\":{claim}}}"
-    );
+    let metadata = v3_metadata(RUN, 0, claim, end, batch.num_rows()).to_string();
     for mut message in arrow_flight::utils::batches_to_flight_data(&batch.schema(), [&batch])
         .unwrap()
         .into_iter()

@@ -381,26 +381,26 @@ async fn streams_of_one_connection_under_a_full_budget_end_acknowledged_or_refus
         sending.push(tokio::spawn(async move {
             let mut client = FlightClient::new(channel);
             let descriptor = FlightDescriptor::new_path(vec!["runs".into(), RUN.into(), format!("rank={rank}")]);
-            let metadata = format!(
-                "{{\"schema_version\":1,\"run_id\":\"{RUN}\",\"rank\":{rank},\"min_step\":null,\"max_step\":null,\"end_byte_offset\":30}}"
-            );
+            let metadata = v3_metadata(RUN, rank, 0, 30, 30).to_string();
             let mut messages: Vec<FlightData> = FlightDataEncoderBuilder::new()
                 .with_flight_descriptor(Some(descriptor))
                 .with_max_flight_data_size(usize::MAX)
-                .build(futures::stream::iter([Ok(batch_with(rank, 0..30, &wide))]))
+                .build(futures::stream::iter([Ok(proved(
+                    &batch_with(rank, 0..30, &wide),
+                    0,
+                    30,
+                ))]))
                 .try_collect()
                 .await
                 .unwrap();
             for message in messages.iter_mut().skip(1) {
                 message.app_metadata = metadata.clone().into();
             }
-            let ended: Result<Vec<PutResult>, FlightError> = match client
-                .do_put(futures::stream::iter(messages.into_iter().map(Ok)))
-                .await
-            {
-                Ok(acks) => acks.try_collect().await,
-                Err(error) => Err(error),
-            };
+            let ended: Result<Vec<PutResult>, FlightError> =
+                match client.do_put(futures::stream::iter(messages.into_iter().map(Ok))).await {
+                    Ok(acks) => acks.try_collect().await,
+                    Err(error) => Err(error),
+                };
             match ended {
                 Ok(acks) => Ok(acks.len()),
                 Err(FlightError::Tonic(status)) => Err(status.code()),

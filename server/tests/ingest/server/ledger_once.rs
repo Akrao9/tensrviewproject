@@ -55,6 +55,7 @@ async fn a_part_created_again_after_a_lost_reply_is_listed_in_the_ledger_once() 
     assert_eq!(put.ack().await, Ok(5));
     assert_eq!(listed(&store).await, vec!["part-00000000-00000004.parquet".to_string()]);
     // And once more, from byte 0: replayed, listed no second time.
+    put.at = 0;
     put.send(batch(0, 0..5), 5).await;
     assert_eq!(put.ack().await, Ok(5));
     put.send(batch(0, 5..8), 8).await;

@@ -81,6 +81,8 @@ async fn a_listing_that_leaves_out_the_newest_part_the_ledger_names_does_not_low
         .insert("part-00000005-00000009.parquet".to_string());
     let server = start_on(store.clone(), one_by_one(), None).await;
     let mut put = open(&server, 0).await;
+    // From the sender's offset of step 5.
+    put.at = 5;
     put.send(batch(0, 5..8), 8).await;
     let told = reply(&mut put).await;
     assert_eq!(told["verdicts"]["stored"], json!(0), "{told}");
@@ -100,6 +102,7 @@ async fn a_hidden_file_is_asked_for_at_most_once_for_the_attempt() {
     for round in 0..2 {
         let heads = store.knobs.heads.load(Ordering::SeqCst);
         let mut put = open(&server, 0).await;
+        put.at = 100;
         put.send(batch(0, 100..150), 150).await;
         let told = reply(&mut put).await;
         assert_eq!(told["verdicts"]["replayed"], json!(50), "{told}");
@@ -132,6 +135,7 @@ async fn two_thousand_parts_fifty_hidden_one_replay_batch() {
     let heads = store.knobs.heads.load(Ordering::SeqCst);
     let began = Instant::now();
     let mut put = open(&server, 0).await;
+    put.at = 1_000;
     put.send(batch(0, 1_000..1_050), 1_050).await;
     let told = reply(&mut put).await;
     let asked = store.knobs.heads.load(Ordering::SeqCst) - heads;

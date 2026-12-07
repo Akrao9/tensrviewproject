@@ -112,7 +112,7 @@ async fn a_refused_stream_is_told_its_status_while_more_batches_are_in_flight() 
 #[tokio::test]
 async fn a_full_quota_writes_the_ranks_own_buffer_before_refusing() {
     let dir = tempfile::tempdir().unwrap();
-    let one: usize = batch(0, 0..50)
+    let one: usize = proved(&batch(0, 0..50), 0, 1)
         .columns()
         .iter()
         .map(|c| c.to_data().get_slice_memory_size().unwrap())
@@ -335,7 +335,7 @@ async fn a_restart_costs_one_listing_and_one_footer_read_per_rank() {
         for rank in 0..64 {
             let mut put = open(&server, rank).await;
             for first in [0, 50, 100] {
-                put.send(batch(rank, first..first + 50), 1000).await;
+                put.send(batch(rank, first..first + 50), first + 50).await;
                 put.ack().await.unwrap();
             }
         }
@@ -500,7 +500,7 @@ async fn simulated_latency_report() {
 
 fn manifest_metadata(end: i64, manifest: &serde_json::Value) -> String {
     serde_json::json!({
-        "schema_version": 1, "run_id": RUN, "rank": 0, "min_step": null, "max_step": null,
+        "run_id": RUN, "rank": 0, "min_step": null, "max_step": null,
         "end_byte_offset": end, "run_manifest": manifest,
     })
     .to_string()
@@ -571,9 +571,8 @@ async fn a_sender_older_than_the_manifest_and_one_newer_than_this_server_both_st
 
     // Newer: a key this server has never heard of. An older server meets `run_manifest` this way.
     let mut put = open(&server, 0).await;
-    let newer = format!(
-        "{{\"schema_version\":1,\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":10,\"a_key_from_a_later_sender\":{{\"x\":1}}}}"
-    );
+    let newer =
+        format!("{{\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":10,\"a_key_from_a_later_sender\":{{\"x\":1}}}}");
     put.send_with_metadata(batch(0, 5..10), newer).await;
     assert_eq!(put.finish().await, vec![10]);
     assert_eq!(stored_steps(dir.path())[&0], (0..10).collect::<Vec<_>>());
@@ -668,9 +667,11 @@ async fn rows_not_newer_are_counted_once_per_end_offset() {
     // first sending did not keep count.
     store.knobs.fail_puts.store(1, Ordering::SeqCst);
     let mut put = open(&server, 0).await;
+    put.at = 500;
     put.send(batch(0, 50..100), 1000).await;
     assert_eq!(put.ack().await, Err(Code::Unavailable));
     let mut put = open(&server, 0).await;
+    put.at = 400;
     put.send(batch(0, 40..100), 1000).await;
     assert_eq!(put.ack().await, Ok(1000));
     assert_eq!(not_newer(), 60);

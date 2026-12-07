@@ -50,6 +50,7 @@ async fn the_watchdog_sees_progress_a_hang_and_a_clean_finish() {
             .send_with_metadata(batch(0, step..step + 50), world_metadata(0, 3, 100 + step))
             .await;
         // A resend of rows already kept is not progress.
+        rank1.at = 0;
         rank1
             .send_with_metadata(batch(1, 0..50), world_metadata(1, 3, 100))
             .await;
@@ -566,9 +567,7 @@ fn batch_of(run_id: &str, rank: i32, steps: std::ops::Range<i64>) -> RecordBatch
 }
 
 fn metadata_of(run_id: &str, rank: i32, end: i64) -> String {
-    format!(
-        "{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":{rank},\"end_byte_offset\":{end},\"world_size\":1}}"
-    )
+    format!("{{\"run_id\":\"{run_id}\",\"rank\":{rank},\"end_byte_offset\":{end},\"world_size\":1}}")
 }
 
 /// One rank of `run_id` sends `steps` and closes its stream; the offsets it was told.
