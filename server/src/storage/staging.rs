@@ -5,7 +5,8 @@
 //! It uses the store's file names and name tests from the parent and its siblings, and the standard library's
 //! file system calls; it never goes through `object_store`.
 
-use super::{is_probe, ATTEMPTS_FILE, INCIDENTS_FILE, MANIFEST_FILE, SCALARS_PREFIX, STATUS_FILE, STORE_FILE};
+use super::create::is_probe;
+use super::{ATTEMPTS_FILE, INCIDENTS_FILE, MANIFEST_FILE, SCALARS_PREFIX, STATUS_FILE, STORE_FILE};
 
 /// The most names of staging files said in the start line ([`StagingSwept::line`]); the count says the rest.
 const STAGING_NAMES_SAID: usize = 3;
