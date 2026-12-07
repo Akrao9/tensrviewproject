@@ -133,12 +133,10 @@ use crate::storage::{name_seqs, name_steps, Created, ObjectFamily, Outcome, Part
 /// What a batch's metadata says of its proof (`batch_proof`).
 #[derive(Clone, Debug, Default)]
 pub(super) struct BatchProof {
-    /// Metadata version 3: the rows carry their hash and place.
-    pub(super) proved: bool,
     pub(super) source_id: Option<Arc<str>>,
-    /// `[start, end)` of the batch in its source: `start_byte_offset` as the metadata gives it, or the end of the
-    /// last batch the stream sent (a version 1 or 2 sender from before wave AE names none); none when neither is
-    /// known.
+    /// `[start, end)` of the batch in its source: `start_byte_offset` as the metadata gives it, or, for an empty batch
+    /// that names none, the end of the last batch its stream sent; none only for the store question, which is not
+    /// checked.
     pub(super) start: Option<i64>,
     pub(super) end: i64,
 }
@@ -158,23 +156,18 @@ pub(super) struct ProofRefused {
 /// column or key. Only a batch that claims no bytes (no rows, nothing skipped, and a start equal to its end) is not
 /// checked for its tiling: an empty batch over a range nothing tiles is refused like any other (decided Dec 5, 2026).
 /// An empty batch that names no start starts at `accepted`, the end of its stream's last batch taken, and with none
-/// is refused naming `start_byte_offset`. A batch of version 1 or 2 is not checked: its proof columns, if it has some, are read where they can
-/// be and passed over where they cannot.
+/// is refused naming `start_byte_offset`. Version 3 is the only one `batch_metadata` lets through (since Dec 6, 2026;
+/// until then a batch of version 1 or 2 was not checked here).
 pub(super) fn batch_proof(
     batch: &RecordBatch,
     metadata: &BatchMetadata,
     accepted: Option<i64>,
 ) -> Result<BatchProof, ProofRefused> {
     let mut checked = BatchProof {
-        proved: false,
         source_id: None,
         start: metadata.start_byte_offset,
         end: metadata.end_byte_offset,
     };
-    if metadata.schema_version < proof::PROOF_SCHEMA_VERSION {
-        return Ok(checked);
-    }
-    checked.proved = true;
     let refuse = |column: &'static str, said: String, rows: bool| ProofRefused {
         refused: Refused {
             column: Some(column),
@@ -205,6 +198,7 @@ pub(super) fn batch_proof(
         None if rows == 0 && skipped.is_empty() => accepted,
         start => start,
     };
+    checked.start = start;
     if rows == 0 && skipped.is_empty() && start == Some(end) {
         return Ok(checked);
     }
@@ -297,7 +291,6 @@ pub(super) struct HeldJudgement {
     stored: Option<[u8; 32]>,
     place: Option<Place>,
     source: Option<Arc<str>>,
-    proved: bool,
     unplaced: Option<[i64; 2]>,
     /// The row sent, copied (one row, not a slice that would keep its batch's message), when it or the buffered row
     /// has no hash: to compare it with another object's row, so that its verdict is the same whichever way round the
@@ -1201,7 +1194,7 @@ impl Ingest {
             source: checked.source_id.clone(),
         });
         match (&checked.source_id, proof::proof_columns(batch).ok().flatten()) {
-            (Some(source), Some(columns)) if checked.proved => {
+            (Some(source), Some(columns)) => {
                 // The kept rows' places: one walk of the place columns, ranges joined where they meet.
                 let mut run: Option<[i64; 2]> = None;
                 for row in 0..columns.len() {
@@ -1248,7 +1241,7 @@ impl Ingest {
         proofs: &mut Proofs,
     ) -> Result<(), Status> {
         proofs.count(LOOSE, Verdict::Dropped, dropped.len() as u64);
-        if !checked.proved || dropped.is_empty() {
+        if dropped.is_empty() {
             return Ok(());
         }
         let columns = proof::proof_columns(sent).ok().flatten();
@@ -1380,7 +1373,6 @@ impl Ingest {
                     stored: stored_hash,
                     place,
                     source: checked.source_id.clone(),
-                    proved: checked.proved,
                     unplaced,
                     row: None,
                     charged: 0,
@@ -1560,7 +1552,7 @@ impl Ingest {
         for judged in judged {
             if judged.verdict == Verdict::Replayed {
                 match (&checked.source_id, judged.place) {
-                    (Some(source), Some(place)) if checked.proved => {
+                    (Some(source), Some(place)) => {
                         staged.push((attempt, Staged::Receipt(source.clone(), place)));
                     }
                     _ => {
@@ -1602,7 +1594,7 @@ impl Ingest {
         attempt: i64,
         proofs: &mut Proofs,
     ) -> Result<Result<(), String>, Status> {
-        let (Some(source), true) = (&checked.source_id, checked.proved) else {
+        let Some(source) = &checked.source_id else {
             return Ok(Ok(()));
         };
         let Some(columns) = proof::proof_columns(sent).ok().flatten() else {
@@ -2011,7 +2003,7 @@ impl Ingest {
 /// range for a batch without places.
 fn replay_receipt(held: &mut AttemptProof, judged: &HeldJudgement) {
     match (&judged.source, judged.place) {
-        (Some(source), Some(place)) if judged.proved => add_receipt(held, source, place),
+        (Some(source), Some(place)) => add_receipt(held, source, place),
         _ => {
             if let Some(range) = judged.unplaced {
                 if !proof::inside(&held.ledger.state().unplaced, range[0], range[1])

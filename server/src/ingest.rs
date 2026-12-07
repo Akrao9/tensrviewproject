@@ -727,12 +727,6 @@ struct RankBuffer {
     /// which replaces the earlier one, and no second, overlapping part with other bounds can
     /// be left beside it. The sender keeps the refused rows and sends them again.
     sealed: bool,
-    /// The last offset this server told any stream of the rank. Read for one purpose only: a refused batch that
-    /// claims no start (a sender from before wave AE, or one that sends metadata version 1 or 2 without
-    /// `start_byte_offset`) on a stream told nothing is named from it, as before lane S2's round 5, since the server
-    /// has nothing of that stream's own; such a sender confirms a refusal only when the range is its own batch's, so a
-    /// wrong guess moves nothing (`confirm_refusal`). Every other refusal is named from the stream's own position.
-    last_told: Option<i64>,
     /// The highest offset told a stream of the rank whose batches name the source `source_id` (lane S2, round 5),
     /// one entry per source sent to the rank (a plain file and its `.jsonl.gz` copy are two sources: the SDK hashes the
     /// first line of the one and the first gzip member of the other). Read only to hold a refusal back: a refused batch that ends at or below
@@ -1142,21 +1136,18 @@ impl Ingest {
     /// and its next stream's first batch claims to begin there) and RS10's restart rule; a claim is not checked against
     /// what other streams were told. A claim that is not below E is not taken (S is 0).
     ///
-    /// Two exceptions read what other streams of the rank were told:
-    ///
-    /// - One holds a sender back and never moves it: when another stream sending the same source (`source_id`) was
+    /// One exception reads what other streams of the rank were told, and it holds a sender back and never moves it: when
+    /// another stream sending the same source (`source_id`) was
     ///   told an offset at or past E, S is E, an empty range, which confirms nothing (`flight.refusal_outcome`): a
     ///   sender with no offset file that sends the file again from byte 0 is not told that bytes the server holds were
     ///   refused (wave AD's trial). A plain file and its `.jsonl.gz` copy do not share a `source_id` (the SDK hashes
     ///   the first line of the one and the first gzip member of the other), so `told_by_source` covers streams of one
     ///   file in one form: a sender's old stream and its reconnect, or a live sender and a `send` of the same file or
     ///   of a byte-identical copy, whose offsets are offsets of the same bytes.
-    /// - A batch that claims no start at all (metadata version 1 or 2 without `start_byte_offset`: a sender from
-    ///   before wave AE, or a raw client of those versions) on a stream told nothing is named from the last offset told
-    ///   any stream of the rank (`RankBuffer::last_told`, its one use), as S and as the message's own
-    ///   `end_byte_offset` both, which is another stream's offset: it stays so by decision (Dec 5, 2026), for senders
-    ///   from before `start_byte_offset`, which have nothing of their own to be named from and confirm only a range
-    ///   that is their own batch's.
+    ///
+    /// Until Dec 6, 2026 a batch of metadata version 1 or 2 could claim no start, and on a stream told nothing it was
+    /// named from the last offset told any stream of the rank; version 3, the only one taken now, names its start (an
+    /// empty batch that does not is refused unless its stream sent one before).
     ///
     /// A sender confirms the refusal only when S and E are the bytes it sent, so a wrong claim moves nothing. When the
     /// store cannot be written nothing is said, and the sender keeps its offset. `store_id` is there because a sender
@@ -1191,9 +1182,6 @@ impl Ingest {
                 .and_then(|source| buffer.told_by_source.get(source))
                 .is_some_and(|told| *told >= end_byte_offset);
             (0, if held_past { end_byte_offset } else { claimed })
-        } else if claimed < 0 {
-            let legacy = buffer.last_told.unwrap_or(0);
-            (legacy, legacy)
         } else {
             (0, 0)
         };
@@ -1428,7 +1416,7 @@ impl Ingest {
         }
         // The proof (lane S2): a version 3 batch's columns, source and tiling are checked before anything of it is
         // taken apart, placed or kept; a batch that does not tile its bytes is refused whole.
-        let mut checked = if question {
+        let checked = if question {
             proving::BatchProof::default()
         } else {
             let accepted = ack.tally.accepted.load(Ordering::SeqCst);
@@ -1444,12 +1432,6 @@ impl Ingest {
                 }
             }
         };
-        if checked.start.is_none() {
-            // A version 1 or 2 sender from before wave AE names no start: its batch begins where the stream's last
-            // accepted batch ended, when there is one.
-            let accepted = ack.tally.accepted.load(Ordering::SeqCst);
-            checked.start = (accepted >= 0).then_some(accepted);
-        }
         // The batch as sent, for the rows dropped from it (an Arc's clone: no row is copied).
         let sent_batch = batch.clone();
         let DecodedRows {
@@ -1506,7 +1488,7 @@ impl Ingest {
             let known = sender
                 .or(attempts.first().copied())
                 .or_else(|| self.watchdog.owner(key));
-            if known.is_none() && checked.proved && !dropped_rows.is_empty() {
+            if known.is_none() && !dropped_rows.is_empty() {
                 let released = proving::abandon(&mut buffer);
                 self.used.fetch_sub(released, Ordering::SeqCst);
                 return Err(Status::invalid_argument(
@@ -2127,7 +2109,6 @@ impl Ingest {
             if stream.ack.acknowledge(offset, put_result(&reply)) {
                 stream.ack.tally.told.fetch_max(offset, Ordering::SeqCst);
             }
-            buffer.last_told = Some(offset);
             if let Some(source) = &stream.source {
                 let told = buffer.told_by_source.entry(source.clone()).or_insert(offset);
                 *told = (*told).max(offset);
