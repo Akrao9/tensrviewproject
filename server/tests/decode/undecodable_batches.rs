@@ -464,9 +464,10 @@ async fn the_binary_refuses_a_batch_cut_short_without_a_panic_in_its_log() {
 }
 
 #[test]
-fn the_cut_short_stream_panics_arrow_s_own_reader() {
-    // What the tests below rest on: the input is AQ5-R1 for arrow 60.1.0's stream reader itself, and
-    // the whole stream (before the cut) is read without an error.
+fn the_cut_short_stream_is_an_error_of_arrow_s_own_reader() {
+    // What the tests above rest on: the input is AQ5-R1 for Arrow's stream reader itself, which
+    // `arrow-ipc` 60.1.0 panicked on and 60.2.0 refuses with an error, and the whole stream (before the
+    // cut) is read without an error.
     let rows = steps("ar4_detect", 0..4);
     let read = |bytes: Vec<u8>| {
         arrow::ipc::reader::StreamReader::try_new(Cursor::new(bytes), None)
@@ -474,12 +475,7 @@ fn the_cut_short_stream_panics_arrow_s_own_reader() {
             .collect::<Result<Vec<_>, _>>()
     };
     assert_eq!(read(ipc(&rows)).unwrap().len(), 1);
-    let panicked = std::panic::catch_unwind(|| read(ipc_cut_short(&rows))).unwrap_err();
-    let text = panicked
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| panicked.downcast_ref::<&str>().map(|text| text.to_string()))
-        .unwrap_or_default();
+    let text = read(ipc_cut_short(&rows)).unwrap_err().to_string();
     assert!(
         text.contains("the offset of the new Buffer cannot exceed the existing length"),
         "{text}"

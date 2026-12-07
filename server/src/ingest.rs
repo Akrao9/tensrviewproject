@@ -4230,17 +4230,25 @@ fn split_by_attempt(batch: RecordBatch) -> Result<Vec<(i64, RecordBatch)>, Statu
     Ok(runs)
 }
 
-/// The status a stream ends with when a message of it cannot be decoded.
+/// The status a stream ends with when a message of it cannot be decoded. A record batch Arrow's IPC reader
+/// refuses (`arrow-flight`'s "Error decoding ipc RecordBatch", or the decoder's own check of its header) is
+/// `MALFORMED_BATCH`, the text the SDK's sender knows (`flight.MALFORMED_BATCH`).
 fn stream_error(error: FlightError) -> Status {
     match error {
         FlightError::Tonic(status) => *status,
+        FlightError::Arrow(_) => Status::invalid_argument(MALFORMED_BATCH),
+        FlightError::DecodeError(text) if text.starts_with("Error decoding ipc RecordBatch") => {
+            Status::invalid_argument(MALFORMED_BATCH)
+        }
         other => Status::invalid_argument(other.to_string()),
     }
 }
 
-/// The status a stream ends with when Arrow's IPC reader panics on one of its messages (AQ5-R1, AQ5-R2):
-/// what the client is told, with nothing of the panic. The words before the first `": "` are what the
-/// server's line for the stream shows of an `INVALID_ARGUMENT` (`stream_closed`), so there are none.
+/// The status a stream ends with when Arrow's IPC reader cannot decode one of its record batches (AQ5-R1,
+/// AQ5-R2: a header that names bytes its body does not hold; `arrow-ipc` 60.2.0 returns an error for it where
+/// 60.1.0 panicked): what the client is told, with nothing of Arrow's own text. The words before the first
+/// `": "` are what the server's line for the stream shows of an `INVALID_ARGUMENT` (`stream_closed`), so there
+/// are none.
 const MALFORMED_BATCH: &str = "a malformed record batch, which the Arrow IPC reader cannot decode (its header names \
                                bytes or a layout its body does not hold); nothing of it is stored and the stream ends here";
 
@@ -4268,8 +4276,9 @@ impl Decoder {
     }
 
     /// `data` decoded, or the status the stream ends with: `INVALID_ARGUMENT` for a dictionary batch, the
-    /// decoder's own error as before (`stream_error`), `MALFORMED_BATCH` for a panic raised in Arrow, and
-    /// `INTERNAL` for any other panic, which the panic hook prints.
+    /// decoder's own error (`stream_error`: `MALFORMED_BATCH` for a record batch Arrow refuses),
+    /// `MALFORMED_BATCH` for a panic raised in Arrow, and `INTERNAL` for any other panic, which the panic
+    /// hook prints.
     fn decode(&mut self, data: FlightData) -> Result<DecodedFlightData, Status> {
         if self.feed.unbounded_send(Ok(data)).is_err() {
             return Err(Status::internal("the stream's decoder has ended"));

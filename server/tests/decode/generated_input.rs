@@ -31,7 +31,6 @@ use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::{FlightData, FlightDescriptor};
 use futures::TryStreamExt;
 use serde_json::{json, Value};
-use tensorquill_server::decode_guard;
 use tensorquill_server::ingest::decode_put;
 
 const ITERATIONS: u64 = 300;
@@ -524,13 +523,12 @@ fn mutated_column_values_never_panic_the_put_decode() {
     );
 }
 
-// --- the panics found by lane AQ-5, each held at a case that shows it -----------------------------
+// --- the record batches Arrow's reader refuses (AQ5-R1, AQ5-R2) ------------------------------------
 //
-// AQ5-R1 and AQ5-R2 are panics of `arrow-ipc` 60.1.0's reader (through `arrow-buffer`) on a record
-// batch message whose header names buffers its body does not hold. Until wave AR they were held here by
-// their message (`KNOWN_PANICS`), with two ignored tests for the wanted behaviour and two that checked
-// the cases still panicked. Since lane AR-4 the decode is guarded (`decode_guard`): the live stream
-// ends with `INVALID_ARGUMENT` naming a malformed record batch, and `detect` with its error exit.
+// Lane AQ-5 found that `arrow-ipc` 60.1.0's reader panicked (through `arrow-buffer`) on a record batch
+// message whose header names buffers its body does not hold. `arrow-ipc` 60.2.0 returns an error for it
+// (`Buffer::try_slice_with_length`, apache/arrow-rs 60.2.0), and `decode_put` refuses such a batch with the
+// malformed-batch status (`stream_error`), as the live stream does.
 
 /// A record batch message whose body is cut short of what its header names.
 fn cut_body() -> Vec<FlightData> {
@@ -541,43 +539,42 @@ fn cut_body() -> Vec<FlightData> {
     messages
 }
 
-/// Whether Arrow Flight's own decoder, unguarded by TensorQuill, panics on `messages`: the decoder over
-/// the messages as one stream, polled to its end, as `run_stream` polled it before wave AR. Run inside
-/// the guard only so the hook stays quiet for it.
-fn arrow_decoder_panics(messages: Vec<FlightData>) -> Option<String> {
-    let read = AssertUnwindSafe(|| {
-        futures::executor::block_on(async {
-            let mut decoder =
-                arrow_flight::decode::FlightDataDecoder::new(futures::stream::iter(messages.into_iter().map(Ok)));
-            while let Some(message) = futures::StreamExt::next(&mut decoder).await {
-                if message.is_err() {
-                    break;
+/// Arrow Flight's own decoder over `messages` as one stream, polled to its first error: the text of that
+/// error when it is the decoder's refusal of a record batch's bytes, else None.
+fn arrow_decoder_refuses_a_batch(messages: Vec<FlightData>) -> Option<String> {
+    futures::executor::block_on(async {
+        let mut decoder =
+            arrow_flight::decode::FlightDataDecoder::new(futures::stream::iter(messages.into_iter().map(Ok)));
+        while let Some(message) = futures::StreamExt::next(&mut decoder).await {
+            match message {
+                Ok(_) => {}
+                Err(arrow_flight::error::FlightError::DecodeError(text))
+                    if text.starts_with("Error decoding ipc RecordBatch") =>
+                {
+                    return Some(text)
                 }
+                Err(_) => return None,
             }
-        })
-    });
-    match decode_guard::guard(read) {
-        Ok(()) => None,
-        Err(decode_guard::Caught::Arrow(text)) => Some(text),
-        Err(decode_guard::Caught::Other(payload)) => Some(panic_text(payload.as_ref())),
-    }
+        }
+        None
+    })
 }
 
 #[test]
-fn mutated_put_streams_that_panic_arrow_s_decoder_give_the_malformed_batch_status() {
+fn mutated_put_streams_whose_batch_arrow_s_decoder_refuses_give_the_malformed_batch_status() {
     // AQ5-R1 and AQ5-R2 on the live path: every mutated `DoPut` stream of seed 14 on which Arrow
-    // Flight's own decoder panics is refused by `decode_put` (the guarded decode `run_stream` runs)
-    // with the malformed-batch status, counted by Arrow's message.
+    // Flight's own decoder refuses a record batch is refused by `decode_put` (the decode `run_stream`
+    // runs) with the malformed-batch status, counted by Arrow's message.
     let mut rng = Rng::new(14);
     let mut found = Vec::new();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     for iteration in 0..iterations() {
         let (messages, what) = mutated_put(&mut rng, iteration);
-        let Some(arrow_text) = arrow_decoder_panics(messages.clone()) else {
+        let Some(arrow_text) = arrow_decoder_refuses_a_batch(messages.clone()) else {
             continue;
         };
         *kinds
-            .entry(arrow_text.split(':').next().unwrap_or_default().to_string())
+            .entry(arrow_text.split(':').take(3).collect::<Vec<_>>().join(":"))
             .or_default() += 1;
         match decode_put(messages) {
             Err(status) if is_malformed(&status) => {}
@@ -588,11 +585,11 @@ fn mutated_put_streams_that_panic_arrow_s_decoder_give_the_malformed_batch_statu
         }
     }
     for (kind, count) in &kinds {
-        eprintln!("seed 14: {count} mutated DoPut streams panic arrow's decoder with {kind:?}");
+        eprintln!("seed 14: {count} mutated DoPut streams have a batch arrow's decoder refuses with {kind:?}");
     }
     assert!(
         !kinds.is_empty(),
-        "no mutated DoPut stream of seed 14 panics arrow's decoder any more"
+        "no mutated DoPut stream of seed 14 has a batch arrow's decoder refuses"
     );
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
