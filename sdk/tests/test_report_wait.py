@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
-from tensorquill import evidence_all_ranks, evidence_rank, evidence_records, evidence_status
+from tensorquill import evidence_all_ranks, evidence_rank, evidence_records, evidence_status, evidence_watch
 from test_mcp_server import report
 
 RUN = "r"
@@ -87,7 +87,8 @@ def test_one_ranks_file_written_inside_the_wait_is_rewritten_when_the_same_repor
             (rank / "incidents.json").write_text(good)
         return real(path)
 
-    for module in (ev, evidence_status, evidence_rank): monkeypatch.setattr(module, "read_watchdog", between_looks)
+    for module in (ev, evidence_status, evidence_rank, evidence_watch):
+        monkeypatch.setattr(module, "read_watchdog", between_looks)
     written: list[dict] = []
     out = ev.watch(rank, tmp_path / "rank0.json", interval=0.0, polls=4, report_grace=3600.0,
                    on_update=lambda evidence, path: written.append(evidence))
@@ -117,7 +118,7 @@ def test_a_rank_inside_its_wait_reads_as_its_last_current_report_when_another_ra
             return {**found, "state": "behind", "reason": "a part has been stored and its report has not followed yet"}
         return found
 
-    for module in (ev, evidence_all_ranks): monkeypatch.setattr(module, "read_server_report", flicker)
+    for module in (ev, evidence_all_ranks, evidence_watch): monkeypatch.setattr(module, "read_server_report", flicker)
     written: list[dict] = []
 
     def on_update(evidence, path):

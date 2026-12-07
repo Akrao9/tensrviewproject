@@ -412,7 +412,7 @@ def _write_stuck_fr_dumps(dumps: Path) -> bool:
 
 def test_watch_surfaces_watchdog_and_external_sources_during_report_grace(tmp_path, monkeypatch):
     from tensorquill import evidence as ev
-    from tensorquill import evidence_rank, evidence_status
+    from tensorquill import evidence_rank, evidence_status, evidence_watch
 
     now = time.time()
     run = tmp_path / "runs" / "r"
@@ -450,7 +450,8 @@ def test_watch_surfaces_watchdog_and_external_sources_during_report_grace(tmp_pa
                 (fr_dir / "dump_rank_0").write_bytes(b"new-dump")
         return real_read_watchdog(path)
 
-    for module in (ev, evidence_status, evidence_rank): monkeypatch.setattr(module, "read_watchdog", step_hooks)
+    for module in (ev, evidence_status, evidence_rank, evidence_watch):
+        monkeypatch.setattr(module, "read_watchdog", step_hooks)
 
     def on_update(evidence, _out):
         seen.append((evidence["detection"]["state"], [i["kind"] for i in evidence["incidents"]]))
@@ -483,7 +484,8 @@ def test_watch_surfaces_watchdog_and_external_sources_during_report_grace(tmp_pa
         assert any(item.get("check") == "flight_recorder" for item in latest.get("not_checked", []))
 
     # Same on the Python tail path: once stalled and emitted, later Flight Recorder dumps trigger a new emit.
-    for module in (ev, evidence_status, evidence_rank): monkeypatch.setattr(module, "read_watchdog", real_read_watchdog)
+    for module in (ev, evidence_status, evidence_rank, evidence_watch):
+        monkeypatch.setattr(module, "read_watchdog", real_read_watchdog)
     jsonl = tmp_path / "run.rank0.jsonl"
     jsonl.write_text("".join(json.dumps({"run_id": "r", "rank": 0, "step": s, "grad_norm": 1.0, "ts": now - 10 + s}) + "\n" for s in range(5)))
     py_fr = tmp_path / "py_fr"
@@ -508,7 +510,7 @@ def test_watch_at_t0_handles_late_ranks_without_latching_or_mixing(tmp_path, mon
     import functools
     import sys
     from tensorquill import evidence as ev
-    from tensorquill import evidence_all_ranks
+    from tensorquill import evidence_all_ranks, evidence_watch
 
     # 1) CLI --watch starts before rank=0 flushes (only rank=1 exists), then rank=0 arrives and falls back to Python.
     run = tmp_path / "runs" / "r"
@@ -525,7 +527,7 @@ def test_watch_at_t0_handles_late_ranks_without_latching_or_mixing(tmp_path, mon
             _write_rank_part(run, 0, range(3, 10))
         return real_stamp(**kw)
 
-    monkeypatch.setattr(ev, "_other_sources_stamp", advance_ranks)
+    for module in (ev, evidence_watch): monkeypatch.setattr(module, "_other_sources_stamp", advance_ranks)
     real_watch = ev.watch
     monkeypatch.setattr(ev, "watch", functools.partial(real_watch, polls=3))
     out = tmp_path / "cli.evidence.json"
@@ -538,7 +540,7 @@ def test_watch_at_t0_handles_late_ranks_without_latching_or_mixing(tmp_path, mon
 
     # Undo test patches before Subtests 2 & 3.
     monkeypatch.setattr(ev, "watch", real_watch)
-    monkeypatch.setattr(ev, "_other_sources_stamp", real_stamp)
+    for module in (ev, evidence_watch): monkeypatch.setattr(module, "_other_sources_stamp", real_stamp)
 
     # 2) rank=0 flushes first with a current report; rank=1 arrives on poll 2; poll 3 goes stale -> Tail reads rank=0 only.
     run2 = tmp_path / "runs" / "r2"
@@ -556,7 +558,8 @@ def test_watch_at_t0_handles_late_ranks_without_latching_or_mixing(tmp_path, mon
             _write_rank_part(run2, 0, range(4, 8))
         return real_read_report(folder, **kw)
 
-    for module in (ev, evidence_all_ranks): monkeypatch.setattr(module, "read_server_report", spawn_rank1_and_stale)
+    for module in (ev, evidence_all_ranks, evidence_watch):
+        monkeypatch.setattr(module, "read_server_report", spawn_rank1_and_stale)
     out2 = tmp_path / "cli2.evidence.json"
     real_watch(run2, out2, interval=0.0, polls=3, report_grace=0.0, default_rank=0)
     ev2 = json.loads(out2.read_text())
@@ -564,7 +567,8 @@ def test_watch_at_t0_handles_late_ranks_without_latching_or_mixing(tmp_path, mon
     assert [s["step"] for s in ev2["samples"]] == list(range(8))
 
     # 3) Direct watch(run, rank=None) without default_rank does NOT stay latched on rank=1 when rank=0 appears.
-    for module in (ev, evidence_all_ranks): monkeypatch.setattr(module, "read_server_report", real_read_report)
+    for module in (ev, evidence_all_ranks, evidence_watch):
+        monkeypatch.setattr(module, "read_server_report", real_read_report)
     run3 = tmp_path / "runs" / "r3"
     _write_rank_part(run3, 1, range(0, 4))
     _write_current_report(run3, 1, 3, 4)

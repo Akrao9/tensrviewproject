@@ -25,7 +25,7 @@ pytest.importorskip("pyarrow.flight")
 
 import tensorquill  # noqa: E402
 from tensorquill import evidence as ev  # noqa: E402
-from tensorquill import evidence_all_ranks, evidence_records, evidence_status
+from tensorquill import evidence_all_ranks, evidence_records, evidence_status, evidence_watch
 from tensorquill.evidence import incident_summary, read_server_report, watch  # noqa: E402
 from tensorquill.flight import FlightSender, send_file  # noqa: E402
 
@@ -315,7 +315,7 @@ def test_after_a_kill_the_report_stands_and_the_status_is_called_old(tmp_path, m
         stream.server.kill()
         # Every stored step was judged before the kill, so the report is still the store's.
         with monkeypatch.context() as at_the_kill:
-            for module in (ev, evidence_status, evidence_all_ranks):
+            for module in (ev, evidence_status, evidence_all_ranks, evidence_watch):
                 at_the_kill.setattr(module, "time", _ClockAt(killed_at))
             evidence, summary = look(stream, tmp_path)
         assert (evidence["detection"]["source"], evidence["detection"]["state"]) == ("server", "current")

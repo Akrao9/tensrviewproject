@@ -18,9 +18,10 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
+from tensorquill import evidence_watch
 from tensorquill import judge as jd
 
-FILE = ev.__file__
+FILE = evidence_watch.__file__
 
 
 def _loop_lines(function) -> range:
