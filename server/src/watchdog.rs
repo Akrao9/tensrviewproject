@@ -1208,6 +1208,7 @@ impl Progress {
     /// `carry`. See the module notes for the rules. `None` when a field is missing or not a
     /// plausible number.
     fn restored(
+        run_id: &str,
         entry: &Value,
         carry: &Value,
         world_size: Option<i32>,
@@ -1311,7 +1312,7 @@ impl Progress {
             // Absent from a status written before Nov 20, 2026: none refused.
             refused_batches: counts(&carry["refused_batches"]),
             // Absent from a status written before Dec 6, 2026: no refusal known.
-            refused_at: refusals(carry),
+            refused_at: refusals(carry, run_id),
             // Absent from a status written before wave AE, or that counted none: none.
             rows_not_newer: carry["rows_not_newer"].as_u64().unwrap_or(0),
             late_steps_confirmed: carry["late_steps_confirmed"].as_u64().unwrap_or(0),
@@ -1503,7 +1504,7 @@ impl Watchdog {
             let rank = i32::try_from(rank).ok().filter(|rank| *rank >= 0).ok_or_else(bad)?;
             let carry = carries.get(&i64::from(rank)).copied();
             let progress = carry
-                .and_then(|carry| Progress::restored(entry, carry, world_size, now, &self.config))
+                .and_then(|carry| Progress::restored(run_id, entry, carry, world_size, now, &self.config))
                 .ok_or_else(bad)?;
             restored.push(((run_id.to_string(), rank), progress));
         }
@@ -2173,7 +2174,7 @@ impl Watchdog {
             let Some(carry) = carries.get(&i64::from(rank)) else {
                 continue;
             };
-            let Some(mut progress) = Progress::restored(entry, carry, world_size, now, &self.config) else {
+            let Some(mut progress) = Progress::restored(&key.0, entry, carry, world_size, now, &self.config) else {
                 continue;
             };
             if !resume {
@@ -2357,19 +2358,46 @@ impl LetGo {
 }
 
 /// By column and source, where the rank's furthest batch refused for that column begins, from its `restart` carry
-/// (`Progress::refused_at`); none where the carry has none it can read. At most [`REFUSALS_KEPT`] places, the first in
-/// the carry's order: a carry written before the bound may hold more, and the rest are counted again if refused again.
-fn refusals(carry: &Value) -> BTreeMap<String, BTreeMap<String, [i64; 2]>> {
-    let mut read: BTreeMap<String, BTreeMap<String, [i64; 2]>> =
-        serde_json::from_value(carry["refused_at"].clone()).unwrap_or_default();
+/// (`Progress::refused_at`). At most [`REFUSALS_KEPT`] places, the first in the carry's order: a carry written before
+/// the bound may hold more, and the rest are counted again if refused again. A place that cannot be read (a column
+/// that is not an object of sources, a place that is not two integers) is passed over and the rest kept, with one line
+/// on standard error for the rank naming what was passed over (since Dec 6, 2026: until then one such value dropped
+/// every place, and the rank counted again, silently, the refusals it had remembered). `run_id` names the run in it.
+fn refusals(carry: &Value, run_id: &str) -> BTreeMap<String, BTreeMap<String, [i64; 2]>> {
+    let mut read: BTreeMap<String, BTreeMap<String, [i64; 2]>> = BTreeMap::new();
+    let mut unread: Vec<String> = Vec::new();
+    let short = |text: &str| text.chars().take(64).collect::<String>();
     let mut kept = 0;
-    for sources in read.values_mut() {
-        sources.retain(|_, _| {
-            kept += 1;
-            kept <= REFUSALS_KEPT
-        });
+    match &carry["refused_at"] {
+        Value::Null => {}
+        Value::Object(columns) => {
+            for (column, sources) in columns {
+                let Some(sources) = sources.as_object() else {
+                    unread.push(short(column));
+                    continue;
+                };
+                for (source, at) in sources {
+                    match serde_json::from_value::<[i64; 2]>(at.clone()) {
+                        Ok(_) if kept >= REFUSALS_KEPT => {}
+                        Ok(at) => {
+                            kept += 1;
+                            read.entry(column.clone()).or_default().insert(source.clone(), at);
+                        }
+                        Err(_) => unread.push(format!("{} of {:?}", short(column), short(source))),
+                    }
+                }
+            }
+        }
+        _ => unread.push("the whole of it".to_string()),
     }
-    read.retain(|_, sources| !sources.is_empty());
+    if !unread.is_empty() {
+        crate::say_err!(
+            "tensorquill-server: the restart carry of {run_id} rank {} holds refused_at places that cannot be read, \
+             passed over: {}; a batch refused there again is counted again",
+            carry["rank"],
+            unread.join(", ")
+        );
+    }
     read
 }
 
@@ -2397,7 +2425,7 @@ pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
             .and_then(|pair| Some((pair.first()?.as_i64()?, pair.get(1)?.as_i64()?)));
         ranks.entry(rank).or_insert(LetGo {
             attempt: entry["attempt"].as_i64().unwrap_or(0),
-            refused: refusals(carry),
+            refused: refusals(carry, status["run_id"].as_str().unwrap_or_default()),
             ended: entry.get("ended").and_then(|end| RankEnd::read(end, true)),
             beat,
             liveness_not_checked: carry["liveness_not_checked"].as_str().map(liveness_reason),

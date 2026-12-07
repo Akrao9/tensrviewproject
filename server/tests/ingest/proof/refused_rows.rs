@@ -116,3 +116,83 @@ async fn refusals_of_made_up_or_many_sources_leave_a_bounded_carry() {
         .sum();
     assert_eq!(kept, tensorquill_server::watchdog::REFUSALS_KEPT, "{carried}");
 }
+
+/// The binary over the store `root`, writing `watchdog.json` every 50 ms, its standard error kept; and its address.
+fn binary(root: &std::path::Path, state: &std::path::Path) -> (std::process::Child, String) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", state)
+        .env("XDG_CACHE_HOME", state.join("cache"))
+        .args(["--listen", "127.0.0.1:0", "--watchdog-seconds", "0.05", "--store"])
+        .arg(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let address = line.trim().strip_prefix("tensorquill-server listening on ").unwrap();
+    let address = format!("http://{address}");
+    (child, address)
+}
+
+/// `batch` sent with `metadata` to the server at `address`, on a stream of its own, to the status that ends it.
+async fn refused_by(address: &str, batch: RecordBatch, metadata: &str) {
+    let mut put: Put = lane_aa3_support::open(address, RUN, 0, batch.schema()).await;
+    put.send_meta(batch, metadata).await;
+    while put.reply().await.is_ok() {}
+}
+
+/// An unreadable place in the restart carry's `refused_at` is passed over and the rest kept, with one line on
+/// standard error naming what was passed over (from the review of Dec 6, 2026: one unreadable value dropped the whole
+/// map, so the rank counted again, silently, every refusal it had remembered). Through the binary, which restores the
+/// store's statuses at start.
+#[tokio::test]
+async fn an_unreadable_place_in_the_restart_carry_is_passed_over_and_the_rest_kept_and_said() {
+    use std::io::Read;
+    let (dir, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let source = five();
+    let status_file = dir.path().join("runs").join(RUN).join("watchdog.json");
+    let written = |want: Value| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status: Value = std::fs::read(&status_file)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or(Value::Null);
+            if status["ranks"][0]["refused_batches"] == want {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "refused_batches never {want}: {status}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let (mut first, address) = binary(dir.path(), state.path());
+    refused_by(&address, text_steps(&source, &[0, 1]), &source.metadata(0, 2, &[])).await;
+    let mut status = written(json!(1));
+    let _ = first.kill();
+    let _ = first.wait();
+    let carried = &mut status["restart"][0]["refused_at"];
+    carried["step"]["made-up"] = json!("not a place");
+    carried["attempt"] = json!(5);
+    std::fs::write(&status_file, serde_json::to_vec(&status).unwrap()).unwrap();
+    let (mut child, address) = binary(dir.path(), state.path());
+    // The same refused bytes again: remembered, so not counted again; then a batch past them, which is.
+    refused_by(&address, text_steps(&source, &[0, 1]), &source.metadata(0, 2, &[])).await;
+    refused_by(&address, text_steps(&source, &[2, 3]), &source.metadata(2, 4, &[])).await;
+    let status = written(json!(2));
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    assert_eq!(status["ranks"][0]["refused_batch_keys"], json!({"step": 2}), "{status}");
+    let said: Vec<&str> = stderr.lines().filter(|line| line.contains("refused_at")).collect();
+    assert_eq!(said.len(), 1, "{stderr}");
+    assert!(said[0].contains("made-up") && said[0].contains("attempt"), "{stderr}");
+}
