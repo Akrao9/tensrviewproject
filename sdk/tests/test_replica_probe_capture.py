@@ -17,7 +17,7 @@ import torch
 from torch import nn
 
 import tensorquill
-from tensorquill import capture as capture_mod
+from tensorquill import capture as capture_mod, capture_options
 from tensorquill.distributed import dtype_name, fold64_finish, fold64_sum
 
 
@@ -301,7 +301,7 @@ def test_numpy_draws_in_the_forward_are_seeded_when_numpy_is_imported_and_traini
 
 
 def test_a_sharded_model_runs_no_probe_and_the_first_record_says_why(world1, monkeypatch) -> None:
-    monkeypatch.setattr(capture_mod, "_sharded", lambda model: "FSDP2, fully_shard")
+    monkeypatch.setattr(capture_options, "_sharded", lambda model: "FSDP2, fully_shard")
     torch.manual_seed(0)
     model = Net()
     entered = []
