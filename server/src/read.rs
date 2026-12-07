@@ -48,8 +48,7 @@ use crate::catalog::read::{
     FirstIncident, RankIncident, RankSummary, RanksPage, ReportSummary, RunDetail, RunSummary, RunsCursor,
 };
 use crate::storage::{
-    attempt_of, name_seqs, name_steps, AttemptOrder, FooterSuffixFetch, ObjectFile, ATTEMPTS_FILE,
-    FOOTER_PREFETCH_BYTES, SCALARS_PREFIX, STORE_FILE,
+    name_seqs, name_steps, FooterSuffixFetch, ObjectFile, FOOTER_PREFETCH_BYTES, SCALARS_PREFIX, STORE_FILE,
 };
 use crate::watchdog::MAX_RANKS;
 
@@ -110,6 +109,12 @@ mod catalog_index;
 
 pub use catalog_index::{ranks_token, CatalogIndex};
 
+mod rank_view;
+#[cfg(test)]
+use rank_view::cutoffs;
+use rank_view::RankObject;
+use rank_view::RankView;
+
 /// The read API's path version: `/v1`, and `read_api` in `/v1/status` (section 14: new numbers start at 1).
 pub const READ_API: u32 = 1;
 
@@ -136,104 +141,6 @@ const SCAN_BATCH_ROWS: usize = 256;
 pub const MAX_RUN_ID_BYTES: usize = 255;
 
 // --- the store ----------------------------------------------------------------------------------
-
-/// One stored object of a rank whose name gives its range: a part (`first` and `last` its steps) or a
-/// `scalars-*` object (its `seq`).
-#[derive(Clone, Debug)]
-struct RankObject {
-    attempt: i64,
-    first: i64,
-    last: i64,
-    location: Path,
-    size: u64,
-}
-
-/// A rank's objects from one listing of its folder, and its attempts in order with their cutoffs.
-///
-/// An object is a part when its name is `part-<first>-<last>.parquet` with both steps numbers, and a
-/// scalar-only object when it is `scalars-<first>-<last>.parquet`; any other name is passed over (a
-/// copy, a file another tool left). `storage.rs` takes any `part-*.parquet` as a part
-/// (`is_part`) and reads one whose name gives no steps; this side does not.
-struct RankView {
-    parts: Vec<RankObject>,
-    scalars: Vec<RankObject>,
-    order: Vec<i64>,
-    /// Each attempt's first and last stored training step, from its parts' names.
-    steps: HashMap<i64, (i64, i64)>,
-    cutoffs: HashMap<i64, Option<i64>>,
-}
-
-impl RankView {
-    fn positions(&self) -> HashMap<i64, usize> {
-        self.order
-            .iter()
-            .enumerate()
-            .map(|(at, attempt)| (*attempt, at))
-            .collect()
-    }
-
-    /// `stored_through` (section 4): the newest attempt with parts, and its highest stored step.
-    fn stored_through(&self) -> Json {
-        self.order
-            .iter()
-            .rev()
-            .find_map(|attempt| self.steps.get(attempt).map(|(_, last)| (*attempt, *last)))
-            .map_or(Json::Null, |(attempt, step)| {
-                Json::obj().with("attempt", attempt).with("step", step)
-            })
-    }
-
-    /// The scan's view at a boundary (section 3.2): each attempt, in order, that starts at or below it.
-    fn view(&self, boundary: i64) -> Json {
-        Json::Arr(
-            self.order
-                .iter()
-                .filter_map(|attempt| {
-                    let (first, _) = self.steps.get(attempt)?;
-                    (*first <= boundary).then(|| Json::Arr(vec![Json::Int(*attempt), Json::Int(*first)]))
-                })
-                .collect(),
-        )
-    }
-
-    /// The view of `attempts=all` after a row of `attempt`: the attempts up to it, in order, each with
-    /// its first step. None when the attempt is no longer in the order.
-    fn view_all(&self, attempt: i64) -> Option<Json> {
-        let at = self.order.iter().position(|a| *a == attempt)?;
-        Some(Json::Arr(
-            self.order[..=at]
-                .iter()
-                .map(|a| Json::Arr(vec![Json::Int(*a), self.steps.get(a).map(|(first, _)| *first).into()]))
-                .collect(),
-        ))
-    }
-
-    /// The highest last step of the parts of `attempt` (all attempts for none): the catalog's
-    /// `stored_last_step` of a report.
-    fn stored_last_step(&self, attempt: Option<i64>) -> Option<i64> {
-        self.parts
-            .iter()
-            .filter(|part| attempt.is_none_or(|attempt| part.attempt == attempt))
-            .map(|part| part.last)
-            .max()
-    }
-}
-
-/// The cutoffs of `resolve_attempts` (`evidence.py`; the server's `detect.rs` had a `resolve` that gave the same until
-/// Nov 30, 2026) over a rank's whole order, each attempt with its first
-/// training step or none: an attempt with no training row (only scalar-only rows) cuts nothing and
-/// still takes the cutoff of the attempts after it, as `resolve_attempts` in `evidence.py` gives it.
-fn cutoffs(order: &[(i64, Option<i64>)]) -> HashMap<i64, Option<i64>> {
-    let mut out = HashMap::new();
-    let mut cut: Option<i64> = None;
-    for (attempt, first) in order.iter().rev() {
-        out.insert(*attempt, cut);
-        if let Some(first) = first {
-            cut = Some(cut.map_or(*first, |cut| cut.min(*first)));
-        }
-    }
-    out
-}
 
 /// Each rank's entry of a status's `ranks`, by rank.
 fn status_ranks(status: Option<&Json>) -> BTreeMap<i32, &Json> {
@@ -577,101 +484,6 @@ impl StoreReader {
         Ok(found
             .into_iter()
             .filter_map(|(rank, report)| Some((rank, report?)))
-            .collect())
-    }
-
-    /// A rank's objects from one listing of its folder, its attempt order and its cutoffs. Nothing is
-    /// read but `attempts.json`.
-    async fn rank_view(&self, run_id: &str, rank: i32) -> Result<RankView, ReadError> {
-        let dir = self.rank_dir(run_id, rank);
-        let objects = self.list_all(&dir).await?;
-        let mut parts = Vec::new();
-        let mut scalars = Vec::new();
-        let mut attempts_file = false;
-        for object in &objects {
-            let Some(name) = object.location.filename() else {
-                continue;
-            };
-            let attempt = attempt_of(&dir, &object.location);
-            let entry = |(first, last): (i64, i64)| RankObject {
-                attempt,
-                first,
-                last,
-                location: object.location.clone(),
-                size: object.size,
-            };
-            if name == ATTEMPTS_FILE {
-                attempts_file |= object
-                    .location
-                    .prefix_match(&dir)
-                    .is_some_and(|below| below.count() == 1);
-            } else if name.starts_with("part-") {
-                parts.extend(name_steps(&object.location).map(entry));
-            } else if name.starts_with(SCALARS_PREFIX) {
-                scalars.extend(name_seqs(&object.location).map(entry));
-            }
-        }
-        let mut with_rows: Vec<i64> = parts.iter().chain(&scalars).map(|object| object.attempt).collect();
-        with_rows.sort_unstable();
-        with_rows.dedup();
-        let listed = if attempts_file {
-            self.get(&dir.clone().join(ATTEMPTS_FILE))
-                .await?
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .and_then(|document| AttemptOrder::from_json(&document))
-        } else {
-            None
-        };
-        let order = match listed {
-            Some(mut order) => {
-                order.place_unlisted(&with_rows);
-                order.attempts()
-            }
-            None => AttemptOrder::legacy(&with_rows, None).attempts(),
-        };
-        let mut steps: HashMap<i64, (i64, i64)> = HashMap::new();
-        for part in &parts {
-            let known = steps.entry(part.attempt).or_insert((part.first, part.last));
-            *known = (known.0.min(part.first), known.1.max(part.last));
-        }
-        let firsts: Vec<(i64, Option<i64>)> = order
-            .iter()
-            .map(|attempt| (*attempt, steps.get(attempt).map(|(first, _)| *first)))
-            .collect();
-        Ok(RankView {
-            cutoffs: cutoffs(&firsts),
-            parts,
-            scalars,
-            order,
-            steps,
-        })
-    }
-
-    /// The bytes of a part or scalars object that was listed; one that is gone is a store error.
-    async fn object_bytes(&self, object: &RankObject) -> Result<Bytes, ReadError> {
-        self.get(&object.location)
-            .await?
-            .ok_or_else(|| ReadError::store(format!("{} was listed and is gone", object.location)))
-    }
-
-    /// The top-level column names of a part, from its footer alone.
-    async fn part_columns(&self, object: &RankObject) -> Result<Vec<String>, ReadError> {
-        let metadata = ParquetMetaDataReader::new()
-            .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
-            .load_via_suffix_and_finish(FooterSuffixFetch {
-                store: self.store.as_ref(),
-                path: &object.location,
-                size: object.size,
-            })
-            .await
-            .map_err(|error| ReadError::unreadable(&object.location, error))?;
-        Ok(metadata
-            .file_metadata()
-            .schema_descr()
-            .root_schema()
-            .get_fields()
-            .iter()
-            .map(|field| field.name().to_string())
             .collect())
     }
 
