@@ -46,10 +46,11 @@ until the server is upgraded. A protocol 4 server started on a store that holds 
 reads them without their layers, MoE statistics and scalar-only records: once a store holds
 protocol 5 parts, keep the server and the package at protocol 5 or later.
 
-Across protocols 5 to 8 streaming works in one direction (since Dec 5, 2026): a sender of protocols 5 to 7 (batch metadata
-version 2; protocol 4 and before send 1) streams to this server and its batches are stored as sent, with no hash or place, so a
-replay of its rows is compared row by row; a server of protocol 7 or before refuses a protocol 8 sender's
-batch metadata version 3 and stores nothing, and the sender does not fall back to an older version.
+Across protocols streaming works only between equals (since Dec 6, 2026): this server takes batch metadata version 3
+alone, so a sender of protocols 5 to 7 (version 2; protocol 4 and before send 1) is refused with `INVALID_ARGUMENT`
+("schema_version 2 is not supported; this server reads version 3") and nothing of it is stored; a server of protocol 7
+or before refuses a protocol 8 sender's version 3 and stores nothing, and the sender does not fall back to an older
+version. From Dec 5 to Dec 6, 2026 this server also took versions 1 and 2, unchecked.
 
 **No detectors in the server.** Since Nov 30, 2026 (protocol 6) the detectors run in Python only, in
 the judge that `python -m tensorquill serve` runs beside this server: it reads the stored parts,
@@ -103,11 +104,10 @@ zero-padded so that a listing's order is the entries' order. Each entry is creat
 are), never rewritten or deleted, and written before the acknowledgement of the rows it records. An entry holds
 the files stored (`files`: each part or scalars object's name, kind, first and last step or `seq`, rows, bytes,
 and whether it has the hash column), the byte ranges of each source file received (`receipts`, by `source_id`,
-with `receipt_lines` and `member_lines` for a gzip member taken in part), the ranges of senders that send no
-places (`unplaced`), the `findings`, and its `writer` (the server process's token, the store's ID and the
+with `receipt_lines` and `member_lines` for a gzip member taken in part), the `findings`, and its `writer` (the server process's token, the store's ID and the
 handle that wrote it). Most entries are a **delta**, holding only what it adds; a **checkpoint** (entry 1, and then
-at least one in 256 entries, or sooner when the deltas since the last one outgrow it) holds the receipts and
-unplaced ranges whole, `totals` (files by family, findings by kind) and `prev`, the previous checkpoint, with the
+at least one in 256 entries, or sooner when the deltas since the last one outgrow it) holds the receipts
+whole, `totals` (files by family, findings by kind) and `prev`, the previous checkpoint, with the
 files and findings since that one. A batch that records nothing new writes no entry.
 
 A **finding** is a record the store does not hold as it was sent: `conflict` (its key stored with another hash,
@@ -133,8 +133,8 @@ Dec 6, 2026 stored is one such case, and every line of it sent again reads `unpr
 Its cost on a local store is one synced ledger entry for each part stored: measured on an Apple M-series SSD on
 Dec 5, 2026, 100,000 rows sent in 500-row batches on loopback were stored at 21 to 28 thousand rows a second with
 sync, against 41 to 47 thousand before the ledger, about 11 ms an entry. What a rank holds in memory for the proof,
-beside its buffered rows: per attempt seen, its ledger's state (the files of at most 256 entries, and the receipts,
-unplaced ranges and findings whole) and the names and ranges of the attempt's stored objects once listed; the
+beside its buffered rows: per attempt seen, its ledger's state (the files of at most 256 entries, and the receipts
+and findings whole) and the names and ranges of the attempt's stored objects once listed; the
 proofs of at most two stored objects read (key, hash and place, about 120 bytes a row: about 60 KB for a part of 500
 rows, an estimate); the decoded rows of one object only while one batch's comparisons run, so a part is read whole
 once for each batch that replays its rows; and, per row judged against rows not yet stored, its key, hashes and

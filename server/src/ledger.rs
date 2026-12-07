@@ -10,7 +10,7 @@
 //! ```json
 //! {"ledger":1,"n":7,"kind":"delta","folds":1,"writer":{"server":"<32 hex>","store_id":"<32 hex>"},"at_ms":0,
 //!  "files":[{"key":"part-00000000-00000049.parquet","kind":"part","first":0,"last":49,"rows":50,"bytes":9000,"hashed":true}],
-//!  "receipts":{"<source_id>":[[0,4096]]},"unplaced":[[0,512]],
+//!  "receipts":{"<source_id>":[[0,4096]]},
 //!  "findings":[{"kind":"conflict","source_id":"...","place":[0,80,0],"attempt":1,"step":3,
 //!               "sent_sha256":"...","stored_sha256":"...","file":"part-00000000-00000049.parquet"}]}
 //! ```
@@ -19,7 +19,7 @@
 //! `{"part":{"files":f,"rows":r,"bytes":b,"first":i,"last":j},"scalars":{...}}` over every file listed.
 //!
 //! A **delta** holds only what it adds. A **checkpoint** holds receipts (with `receipt_lines` and `member_lines`, a
-//! gzip member taken in part) and unplaced ranges whole (ranges joined where they adjoin or overlap) and the totals
+//! gzip member taken in part) whole (ranges joined where they adjoin or overlap) and the totals
 //! (files by family, findings by kind), but only the **files listed and the findings recorded since the previous
 //! checkpoint** (those of the deltas between, and its own; findings so since Dec 5, 2026): every file is read on
 //! demand by walking `prev` ([`Ledger::all_files`]), and an older finding stays in the checkpoint that recorded it. Until the review of Dec 5, 2026 a checkpoint held every file, so one-part appends wrote
@@ -60,7 +60,7 @@
 //!
 //! **Files taken from the store.** An attempt with parts or scalars objects and no entry opens with those objects in
 //! [`LedgerState::adopt`]; the first entry written is a checkpoint that lists them, marked `adopted` (`hashed` where
-//! the object has the `record_sha256` column). An adopted file makes no receipt and no unplaced range: a gap is only
+//! the object has the `record_sha256` column). An adopted file makes no receipt: a gap is only
 //! a key not stored whose place lies inside a receipt, so it cannot make one (the coordinator's word of Dec 5, 2026,
 //! in place of the contract's "source ranges unplaced"). A part stored after the last entry and in no entry (a crash
 //! between the two) is listed by [`Ledger::orphans`], also marked adopted; one whose first entry was lost is taken as
@@ -170,7 +170,7 @@ pub struct FileEntry {
     pub hashed: bool,
     /// Taken from the store without having been written through an entry: a part or scalars object of a store from
     /// before the ledger, or one whose entry was lost to a crash ([`Ledger::orphans`]). Left out of the entry when
-    /// false. An adopted file makes no receipt and no unplaced range.
+    /// false. An adopted file makes no receipt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
 }
@@ -282,8 +282,7 @@ pub struct Finding {
     pub reason: Option<String>,
 }
 
-/// What one append adds: files committed, receipts (source ranges `[start, end)` by source ID), unplaced ranges (an
-/// old sender's byte ranges, with no source ID) and findings. Adding what the state already holds changes nothing:
+/// What one append adds: files committed, receipts (source ranges `[start, end)` by source ID) and findings. Adding what the state already holds changes nothing:
 /// a file of a key already listed is kept as first listed, a range is joined, a finding already held is not held
 /// twice.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -296,7 +295,6 @@ pub struct Additions {
     /// The line counts of gzip members taken in part, `[start, end, lines]` by source; one covered by a receipt of its
     /// whole member is dropped.
     pub member_lines: BTreeMap<String, Vec<[i64; 3]>>,
-    pub unplaced: Vec<[i64; 2]>,
     pub findings: Vec<Finding>,
 }
 
@@ -337,7 +335,6 @@ pub struct LedgerState {
     /// The line count of each gzip member taken in part, `[start, end, lines]` by source, fixed by the first batch that
     /// named it; gone once a receipt of the whole member covers it.
     pub member_lines: BTreeMap<String, Vec<[i64; 3]>>,
-    pub unplaced: Vec<[i64; 2]>,
     /// The findings of the newest checkpoint (those added since the checkpoint before it) and of the deltas after it,
     /// in the order they were added: **not every finding** once there is more than one checkpoint (since Dec 5, 2026;
     /// [`Totals::findings`] counts them all). A ledger written before then holds
@@ -382,8 +379,6 @@ struct Entry {
     receipt_lines: BTreeMap<String, Vec<[i64; 3]>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     member_lines: BTreeMap<String, Vec<[i64; 3]>>,
-    #[serde(default)]
-    unplaced: Vec<[i64; 2]>,
     #[serde(default)]
     findings: Vec<Finding>,
 }
@@ -877,8 +872,6 @@ impl Ledger {
         for ranges in receipts.values_mut() {
             join(ranges);
         }
-        let mut unplaced = additions.unplaced.clone();
-        join(&mut unplaced);
         // Line receipts: those this entry adds, none the state holds or a range of the state or of this entry covers.
         let mut receipt_lines = additions.receipt_lines.clone();
         for (source, lines) in receipt_lines.iter_mut() {
@@ -943,7 +936,6 @@ impl Ledger {
             receipts,
             receipt_lines,
             member_lines,
-            unplaced,
             findings,
         };
         let delta_bytes = serde_json::to_vec(&delta)?;
@@ -951,7 +943,6 @@ impl Ledger {
             && delta.receipts.is_empty()
             && delta.receipt_lines.is_empty()
             && delta.member_lines.is_empty()
-            && delta.unplaced.is_empty()
             && delta.findings.is_empty();
         let due = self.state.checkpoint == 0
             || !self.state.adopt.is_empty()
@@ -996,9 +987,6 @@ impl Ledger {
                 .extend_from_slice(lines);
         }
         settle_all_lines(&mut receipt_lines, &receipts);
-        let mut unplaced = self.state.unplaced.clone();
-        unplaced.extend_from_slice(&delta.unplaced);
-        join(&mut unplaced);
         let mut member_lines = self.state.member_lines.clone();
         for (source, members) in &delta.member_lines {
             member_lines
@@ -1023,7 +1011,6 @@ impl Ledger {
             receipts,
             receipt_lines,
             member_lines,
-            unplaced,
             findings,
             ..delta
         };
@@ -1039,7 +1026,6 @@ impl Ledger {
                 self.state.receipts = entry.receipts;
                 self.state.receipt_lines = entry.receipt_lines;
                 self.state.member_lines = entry.member_lines;
-                self.state.unplaced = entry.unplaced;
                 self.seen.extend(entry.findings.iter().map(digest));
                 self.state.findings = entry.findings;
                 self.findings_since = self.state.findings.len();
@@ -1080,10 +1066,6 @@ impl Ledger {
                 }
                 if !self.state.member_lines.is_empty() {
                     settle_all_lines(&mut self.state.member_lines, &self.state.receipts);
-                }
-                if !entry.unplaced.is_empty() {
-                    self.state.unplaced.extend_from_slice(&entry.unplaced);
-                    join(&mut self.state.unplaced);
                 }
                 for finding in entry.findings {
                     if self.seen.insert(digest(&finding)) {

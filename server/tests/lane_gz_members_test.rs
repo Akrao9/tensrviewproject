@@ -1199,7 +1199,7 @@ async fn two_refused_lines_in_one_member_are_each_counted_and_left_out_as_in_the
             }
         }
         if file.ends_with(".gz") {
-            // Each line put alone is placed (version 3): its receipt is in the attempt's ledger, none is unplaced. The
+            // Each line put alone is placed (version 3): its receipt is in the attempt's ledger. The
             // second member, every line taken, is received whole; the first is named with its 10 lines and every one
             // of them received but the two refused, whose places are so the ledger's: line 3 and line 6 of it.
             let (m1, m2) = (first.len() as i64, (first.len() + second.len()) as i64);
@@ -1217,7 +1217,6 @@ async fn two_refused_lines_in_one_member_are_each_counted_and_left_out_as_in_the
                     })
                     .collect()
             };
-            assert_eq!(all("unplaced"), Vec::<Value>::new());
             assert_eq!(all("receipts"), vec![serde_json::json!([m1, m2])]);
             assert_eq!(all("member_lines"), vec![serde_json::json!([0, m1, 10])]);
             let mut received: Vec<i64> = all("receipt_lines")

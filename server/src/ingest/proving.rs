@@ -7,8 +7,7 @@
 //!   They are counted `stored`, and their receipts become the attempt's, only once their part or scalars object is
 //!   created (`New`, or `Same`: an earlier put of the same rows). A create that meets other rows under the name
 //!   (`Differs`) judges each row against the object found there: the same hash, place and values, replayed; another,
-//!   a conflict; a key the object does not hold, late (not stored). A batch of metadata version 1 or 2 has no
-//!   places: its `[start, end)` is kept as unplaced.
+//!   a conflict; a key the object does not hold, late (not stored).
 //! - **The fault model** (decided Dec 5, 2026, round 6 of lane S2): the files the attempt's ledger names are the truth
 //!   about what is stored. A listing may leave out objects that exist (LocalFileSystem passes over what it cannot
 //!   stat; a store may shorten a listing), so a listing is used only to find what the ledger does not name (orphans,
@@ -31,7 +30,7 @@
 //! - **The ledger** of each attempt is opened at the attempt's first use (`Ledger::open`, one handle per attempt in
 //!   the rank's buffer, behind its lock, never opened again after a lost race), and `orphans`, whose files the next
 //!   entry lists. A flush appends, per attempt, the files it created (`New` only, and a `Same` that no entry lists, by
-//!   `orphans`), the receipts, the unplaced ranges and the findings, and only then acknowledges. Nothing new to record
+//!   `orphans`), the receipts and the findings, and only then acknowledges. Nothing new to record
 //!   writes no entry.
 //! - **The counts** of an acknowledgement are of the batches its offset covers: each batch counts under its own
 //!   number while `accept` takes it, and its counts join the acknowledgement's only once it is taken whole; a batch
@@ -81,7 +80,7 @@
 //! acknowledged before they succeed, so nothing is acknowledged on the strength of it.
 //!
 //! **What a rank holds in memory for the proof**, beside its buffered rows: per attempt seen, its ledger's state (the
-//! files of at most 256 entries, the receipts, unplaced ranges and findings whole) and the names and ranges of the
+//! files of at most 256 entries, the receipts and findings whole) and the names and ranges of the
 //! attempt's objects once listed; the proofs of at most two stored objects read (key, hash and place: 96 bytes a row by `size_of` on an Apple M1
 //! Pro, Dec 2026, and about 24 more in its index by key: about 60 KB for a part of 500 rows, an estimate; held in
 //! `Proofs::recent` across attempts); the decoded rows of one
@@ -134,11 +133,10 @@ use crate::storage::{name_seqs, name_steps, Created, ObjectFamily, Outcome, Part
 #[derive(Clone, Debug, Default)]
 pub(super) struct BatchProof {
     pub(super) source_id: Option<Arc<str>>,
-    /// `[start, end)` of the batch in its source: `start_byte_offset` as the metadata gives it, or, for an empty batch
+    /// Where the batch begins in its source: `start_byte_offset` as the metadata gives it, or, for an empty batch
     /// that names none, the end of the last batch its stream sent; none only for the store question, which is not
     /// checked.
     pub(super) start: Option<i64>,
-    pub(super) end: i64,
 }
 
 /// A refusal of a batch for its proof: the refusal, and whether it is of the rows themselves (marked so that a
@@ -166,7 +164,6 @@ pub(super) fn batch_proof(
     let mut checked = BatchProof {
         source_id: None,
         start: metadata.start_byte_offset,
-        end: metadata.end_byte_offset,
     };
     let refuse = |column: &'static str, said: String, rows: bool| ProofRefused {
         refused: Refused {
@@ -291,7 +288,6 @@ pub(super) struct HeldJudgement {
     stored: Option<[u8; 32]>,
     place: Option<Place>,
     source: Option<Arc<str>>,
-    unplaced: Option<[i64; 2]>,
     /// The row sent, copied (one row, not a slice that would keep its batch's message), when it or the buffered row
     /// has no hash: to compare it with another object's row, so that its verdict is the same whichever way round the
     /// comparison runs (decided Dec 5, 2026).
@@ -312,13 +308,12 @@ impl HeldJudgement {
     }
 }
 
-/// What waits with a part or scalars object in the buffer: its batches, its rows' receipts and unplaced ranges, and
+/// What waits with a part or scalars object in the buffer: its batches, its rows' receipts, and
 /// the rows judged against it (`HeldJudgement`). Settled by `Ingest::object_created`.
 #[derive(Default)]
 pub(super) struct Buffered {
     batches: Vec<BatchInfo>,
     receipts: Vec<(Arc<str>, Receipt)>,
-    unplaced: Vec<[i64; 2]>,
     held: Vec<HeldJudgement>,
 }
 
@@ -398,7 +393,6 @@ pub(super) struct AttemptProof {
 enum Staged {
     Finding(Finding),
     Receipt(Arc<str>, Place),
-    Unplaced([i64; 2]),
     /// A gzip member's line count, fixed by the first batch that names it (`check_members`).
     Member(Arc<str>, i64, i64, i32),
     /// An object fetched and found unreadable.
@@ -469,13 +463,6 @@ impl Proofs {
             match found {
                 Staged::Finding(finding) => record(held, Some(finding)),
                 Staged::Receipt(source, place) => add_receipt(held, &source, place),
-                Staged::Unplaced(range) => {
-                    if !proof::inside(&held.ledger.state().unplaced, range[0], range[1])
-                        && !proof::inside(&held.pending.unplaced, range[0], range[1])
-                    {
-                        add_range(&mut held.pending.unplaced, range);
-                    }
-                }
                 Staged::Member(source, start, end, lines) => {
                     let member = (source.clone(), start, end);
                     if let std::collections::hash_map::Entry::Vacant(vacant) = held.members.entry(member) {
@@ -680,7 +667,6 @@ fn nothing(additions: &Additions) -> bool {
         && additions.receipts.values().all(Vec::is_empty)
         && additions.receipt_lines.values().all(Vec::is_empty)
         && additions.member_lines.values().all(Vec::is_empty)
-        && additions.unplaced.is_empty()
         && additions.findings.is_empty()
 }
 
@@ -1179,7 +1165,7 @@ impl Ingest {
     }
 
     /// Takes the kept rows `batch` of one attempt, the batch being taken's, into `buffered`: its rows to be counted
-    /// `stored` and its receipts (or the batch's unplaced range) to be recorded, once their object is created.
+    /// `stored` and its receipts to be recorded, once their object is created.
     pub(super) fn note_kept(
         proofs: &mut Proofs,
         buffered: &mut Buffered,
@@ -1193,37 +1179,30 @@ impl Ingest {
             rows: batch.num_rows() as u64,
             source: checked.source_id.clone(),
         });
-        match (&checked.source_id, proof::proof_columns(batch).ok().flatten()) {
-            (Some(source), Some(columns)) => {
-                // The kept rows' places: one walk of the place columns, ranges joined where they meet.
-                let mut run: Option<[i64; 2]> = None;
-                for row in 0..columns.len() {
-                    let Some(place) = columns.place(row) else { continue };
-                    if place.lines > 1 {
-                        buffered.receipts.push((source.clone(), Receipt::Line(place)));
-                        continue;
+        if let (Some(source), Some(columns)) = (&checked.source_id, proof::proof_columns(batch).ok().flatten()) {
+            // The kept rows' places: one walk of the place columns, ranges joined where they meet.
+            let mut run: Option<[i64; 2]> = None;
+            for row in 0..columns.len() {
+                let Some(place) = columns.place(row) else { continue };
+                if place.lines > 1 {
+                    buffered.receipts.push((source.clone(), Receipt::Line(place)));
+                    continue;
+                }
+                run = match run {
+                    Some(mut range) if place.start <= range[1] && place.end >= range[0] => {
+                        range[0] = range[0].min(place.start);
+                        range[1] = range[1].max(place.end);
+                        Some(range)
                     }
-                    run = match run {
-                        Some(mut range) if place.start <= range[1] && place.end >= range[0] => {
-                            range[0] = range[0].min(place.start);
-                            range[1] = range[1].max(place.end);
-                            Some(range)
-                        }
-                        Some(range) => {
-                            buffered.receipts.push((source.clone(), Receipt::Range(range)));
-                            Some([place.start, place.end])
-                        }
-                        None => Some([place.start, place.end]),
-                    };
-                }
-                if let Some(range) = run {
-                    buffered.receipts.push((source.clone(), Receipt::Range(range)));
-                }
+                    Some(range) => {
+                        buffered.receipts.push((source.clone(), Receipt::Range(range)));
+                        Some([place.start, place.end])
+                    }
+                    None => Some([place.start, place.end]),
+                };
             }
-            _ => {
-                if let Some(start) = checked.start.filter(|start| *start < checked.end) {
-                    buffered.unplaced.push([start, checked.end]);
-                }
+            if let Some(range) = run {
+                buffered.receipts.push((source.clone(), Receipt::Range(range)));
             }
         }
     }
@@ -1341,10 +1320,6 @@ impl Ingest {
         let mut against_buffer: Vec<(usize, usize, usize, usize)> = Vec::new();
         let mut judged: Vec<Judged> = Vec::with_capacity(rows.len());
         let mut compare: Vec<(usize, Arc<Held>, usize)> = Vec::new();
-        let unplaced = checked
-            .start
-            .filter(|start| *start < checked.end)
-            .map(|start| [start, checked.end]);
         for &row in rows {
             let value = sent_keys.value(row);
             let sent_hash = columns.as_ref().and_then(|columns| columns.hash(row));
@@ -1373,7 +1348,6 @@ impl Ingest {
                     stored: stored_hash,
                     place,
                     source: checked.source_id.clone(),
-                    unplaced,
                     row: None,
                     charged: 0,
                 });
@@ -1550,17 +1524,8 @@ impl Ingest {
             drop(read);
         }
         for judged in judged {
-            if judged.verdict == Verdict::Replayed {
-                match (&checked.source_id, judged.place) {
-                    (Some(source), Some(place)) => {
-                        staged.push((attempt, Staged::Receipt(source.clone(), place)));
-                    }
-                    _ => {
-                        if let Some(range) = unplaced {
-                            staged.push((attempt, Staged::Unplaced(range)));
-                        }
-                    }
-                }
+            if let (Verdict::Replayed, Some(source), Some(place)) = (judged.verdict, &checked.source_id, judged.place) {
+                staged.push((attempt, Staged::Receipt(source.clone(), place)));
             }
             let finding = finding_of(
                 judged.verdict,
@@ -1884,9 +1849,6 @@ impl Ingest {
                 Receipt::Line(place) => add_receipt(held, source, *place),
             }
         }
-        for range in &buffered.unplaced {
-            add_range(&mut held.pending.unplaced, *range);
-        }
         let mut verdicts: Vec<(u64, Verdict, u64)> = buffered
             .batches
             .iter()
@@ -1999,20 +1961,10 @@ impl Ingest {
     }
 }
 
-/// The receipt a replay held against the buffer makes once its row is stored: its place, or its batch's unplaced
-/// range for a batch without places.
+/// The receipt a replay held against the buffer makes once its row is stored: its place.
 fn replay_receipt(held: &mut AttemptProof, judged: &HeldJudgement) {
-    match (&judged.source, judged.place) {
-        (Some(source), Some(place)) => add_receipt(held, source, place),
-        _ => {
-            if let Some(range) = judged.unplaced {
-                if !proof::inside(&held.ledger.state().unplaced, range[0], range[1])
-                    && !proof::inside(&held.pending.unplaced, range[0], range[1])
-                {
-                    add_range(&mut held.pending.unplaced, range);
-                }
-            }
-        }
+    if let (Some(source), Some(place)) = (&judged.source, judged.place) {
+        add_receipt(held, source, place);
     }
 }
 
@@ -2105,7 +2057,7 @@ mod tests {
         let mut additions = Additions::default();
         additions.receipts.insert("a".into(), Vec::new());
         assert!(nothing(&additions));
-        additions.unplaced.push([0, 1]);
+        additions.receipts.insert("b".into(), vec![[0, 1]]);
         assert!(!nothing(&additions));
     }
 
