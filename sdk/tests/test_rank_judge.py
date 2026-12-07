@@ -47,7 +47,7 @@ import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import (
     evidence_activations, evidence_common, evidence_gradients, evidence_moe, evidence_records, evidence_steps,
-    evidence_trends,
+    evidence_trends, evidence_weights,
 )
 from tensorquill import flight
 from test_lane_ad11_costs import _record, _text
@@ -601,7 +601,7 @@ def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_befo
 
         for module in (
             ev, evidence_common, evidence_records, evidence_moe, evidence_steps, evidence_gradients,
-            evidence_activations, evidence_trends,
+            evidence_activations, evidence_trends, evidence_weights,
         ):
             monkeypatch.setattr(module, "sorted", sorting, raising=False)
         fed: dict[str, int] = {}
@@ -1367,7 +1367,7 @@ def _taken_in(monkeypatch, series) -> tuple[int, int]:
 
     for module in (
         ev, evidence_common, evidence_records, evidence_moe, evidence_steps, evidence_gradients, evidence_activations,
-        evidence_trends,
+        evidence_trends, evidence_weights,
     ):
         monkeypatch.setattr(module, "sorted", sorting, raising=False)
     try:
@@ -1542,8 +1542,9 @@ def test_the_work_and_the_state_of_the_stall_rule_do_not_grow_with_the_checks_fe
         judge.feed([_stalling(s, waiting) for s in range(history, history + 100)])
         handed = [0]
         real = ev._optimizer_evidence
-        monkeypatch.setattr(ev, "_optimizer_evidence", lambda ownership, names: handed.__setitem__(
-            0, handed[0] + len(names)) or real(ownership, names))
+        for module in (ev, evidence_weights):
+            monkeypatch.setattr(module, "_optimizer_evidence", lambda ownership, names: handed.__setitem__(
+                0, handed[0] + len(names)) or real(ownership, names))
         judge.evidence()
         monkeypatch.undo()
         rule = judge.stalled
