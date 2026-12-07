@@ -45,6 +45,7 @@ import pytest
 
 import tensorquill
 from tensorquill import evidence as ev
+from tensorquill import evidence_common
 from tensorquill import flight
 from test_lane_ad11_costs import _record, _text
 
@@ -595,7 +596,7 @@ def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_befo
             counted["sorted"] += len(items)
             return sorted(items, **k)
 
-        monkeypatch.setattr(ev, "sorted", sorting, raising=False)
+        for module in (ev, evidence_common): monkeypatch.setattr(module, "sorted", sorting, raising=False)
         fed: dict[str, int] = {}
         _count_feeds(monkeypatch, judge, fed)
         judge.feed([_probed(s) for s in range(history, history + 100)])
@@ -1357,7 +1358,7 @@ def _taken_in(monkeypatch, series) -> tuple[int, int]:
         counted[1] += len(items)
         return sorted(items, **k)
 
-    monkeypatch.setattr(ev, "sorted", sorting, raising=False)
+    for module in (ev, evidence_common): monkeypatch.setattr(module, "sorted", sorting, raising=False)
     try:
         series.trend()
     finally:
