@@ -24,7 +24,7 @@ import pytest
 
 from conftest import ProofSource
 from tensorquill import evidence as ev
-from tensorquill import evidence_common
+from tensorquill import evidence_common, evidence_replica
 from tensorquill import flight
 
 BAD = "{bad json"
@@ -1514,7 +1514,7 @@ def test_a_healthy_run_s_spreads_cost_the_rank_s_feed_nothing(monkeypatch):
         calls[0] += 1
         return real(value)
 
-    for module in (ev, evidence_common): monkeypatch.setattr(module, "_spread_values", counted)
+    for module in (ev, evidence_common, evidence_replica): monkeypatch.setattr(module, "_spread_values", counted)
     names = [f"p{i}" for i in range(200)]
     records = [{"run_id": "m", "rank": 0, "attempt": 1, "step": s, "replica_spread": {n: [0.0, 0.0, 0.0] for n in names}}
                for s in range(50)]

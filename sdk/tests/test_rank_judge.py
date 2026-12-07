@@ -47,7 +47,7 @@ import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import (
     evidence_activations, evidence_checks, evidence_common, evidence_gradients, evidence_liveness, evidence_moe,
-    evidence_records, evidence_status, evidence_steps, evidence_trends, evidence_weights,
+    evidence_records, evidence_replica, evidence_status, evidence_steps, evidence_trends, evidence_weights,
 )
 from tensorquill import flight
 from test_lane_ad11_costs import _record, _text
@@ -602,7 +602,7 @@ def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_befo
         for module in (
             ev, evidence_common, evidence_records, evidence_moe, evidence_steps, evidence_gradients,
             evidence_activations, evidence_trends, evidence_weights, evidence_liveness, evidence_checks,
-            evidence_status,
+            evidence_status, evidence_replica,
         ):
             monkeypatch.setattr(module, "sorted", sorting, raising=False)
         fed: dict[str, int] = {}
@@ -1368,7 +1368,7 @@ def _taken_in(monkeypatch, series) -> tuple[int, int]:
 
     for module in (
         ev, evidence_common, evidence_records, evidence_moe, evidence_steps, evidence_gradients, evidence_activations,
-        evidence_trends, evidence_weights, evidence_liveness, evidence_checks, evidence_status,
+        evidence_trends, evidence_weights, evidence_liveness, evidence_checks, evidence_status, evidence_replica,
     ):
         monkeypatch.setattr(module, "sorted", sorting, raising=False)
     try:

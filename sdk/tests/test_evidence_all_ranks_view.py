@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
-from tensorquill import evidence_records, evidence_status
+from tensorquill import evidence_records, evidence_replica, evidence_status
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -98,7 +98,7 @@ def _refuse_parts(monkeypatch) -> None:
     def refuse(*_args, **_kwargs):
         raise AssertionError("the store's all-ranks view opened a part")
     for module in (ev, evidence_records, evidence_status): monkeypatch.setattr(module, "_read_part", refuse)
-    monkeypatch.setattr(ev, "_replica_judged", refuse)
+    for module in (ev, evidence_replica): monkeypatch.setattr(module, "_replica_judged", refuse)
 
 
 @pytest.fixture
