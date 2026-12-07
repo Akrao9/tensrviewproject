@@ -1,0 +1,979 @@
+"""The MoE routing rules: an overloaded expert (`moe_imbalance`, `_jump_overloaded`), starved experts, a
+router's token entropy collapsing (`routing_entropy_collapse`), the routers' top-k and sizes, how the counts reached
+the capture (`moe_source`), routers refused or not read (`routers_refused`, `routers_not_read_entry`), the
+per-step MoE samples (`_MoeSamples`) and a router flagged in the state it started in (`_RouterStarts`).
+
+Split from `evidence.py` on Dec 6, 2026, its code moved unchanged; `evidence.py` imports every name here again, so
+`tensorquill.evidence.<name>` still finds it. Of the evidence modules it imports `evidence_common`. It must not
+import `evidence`, nor a module after it in the order `evidence.py`'s docstring gives.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from collections import deque
+from typing import Any, Iterable, Mapping
+
+from .evidence_system import _median, _number as _finite
+from .evidence_common import (
+    DIVERSITY_DROP, ENTROPY_COLLAPSE_RATIO, ENTROPY_GAP, ENTROPY_MIN_HISTORY, ENTROPY_ROUTERS, ENTROPY_STEPS_SHOWN,
+    ENTROPY_SUSTAIN, ENTROPY_WINDOW, OVERLOAD_JUMP, OVERLOAD_MIN_HISTORY, OVERLOAD_THRESHOLD, OVERLOAD_WINDOW,
+    STARVE_MIN_EXPECTED, _UNCARRIED, _recorded_diversity, _router_counts, _router_total, layer_entries, robust_score,
+)
+
+
+def effective_overload_threshold(
+    n_experts: int,
+    routed_tokens: int,
+    base_threshold: float = OVERLOAD_THRESHOLD,
+) -> float:
+    """Calibrate the overload share threshold for router size and sample count.
+
+    Keeps `base_threshold` (0.35) for large routers and token counts (such as the 128-expert
+    bake-off and 8-expert toy run), while raising the bar when `1 / n_experts` is already
+    near or above `base_threshold` (e.g. 2- or 3-expert routers) or when `routed_tokens` is
+    small enough that multinomial noise is large.
+    """
+    if n_experts <= 1 or routed_tokens <= 0:
+        return 1.0
+    mean_share = 1.0 / n_experts
+    se_share = math.sqrt(mean_share * (1.0 - mean_share) / routed_tokens)
+    return max(base_threshold, 1.5 * mean_share, mean_share + 3.0 * se_share)
+
+
+def _dead_experts_significant(
+    n_experts: int,
+    routed_tokens: int,
+    overloaded: list[int],
+    dead_count: int = 0,
+    diversity: float = 1.0,
+) -> bool:
+    if n_experts <= 1 or routed_tokens <= 0 or dead_count <= 0:
+        return False
+    if overloaded:
+        return True
+    expected_empty = n_experts * ((1.0 - 1.0 / n_experts) ** routed_tokens)
+    if expected_empty >= 0.01:
+        return False
+    return (dead_count / n_experts) >= 0.25 or diversity < 0.5
+
+
+def _mark_starved(samples: list[dict[str, Any]], window: int, ratio: float) -> None:
+    """Set `sample["starved"]` from each router's trailing window of `window` samples."""
+    _StarvedMarks(window, ratio).feed(samples)
+
+
+class _StarvedMarks:
+    """`_mark_starved`'s state: each router's trailing window, so that the samples of later records
+    can be marked as they come (`feed`, in step order), as `_GradSpikes` is fed (lane AD11). A sample
+    is marked when it is fed and never again: the window ends at it."""
+
+    __slots__ = ("window", "ratio", "layers")
+
+    def __init__(self, window: int, ratio: float) -> None:
+        self.window, self.ratio = window, ratio
+        # Each router's samples in the window, the sums of their counts, and their tokens.
+        self.layers: dict[Any, tuple[list[dict[str, Any]], list[int], int]] = {}
+
+    def feed(self, samples: Iterable[dict[str, Any]]) -> None:
+        window, ratio, layers = self.window, self.ratio, self.layers
+        for sample in samples:  # in step order
+            sample["starved"] = []
+            if sample.get("missing") or sample["routed_tokens"] <= 0:
+                continue
+            recent, sums, tokens = layers.get(sample["layer"], ([], [], 0))
+            counts = sample["counts"]
+            if len(sums) != len(counts):
+                recent, sums, tokens = [], [0] * len(counts), 0
+            recent.append(sample)
+            sums = [a + b for a, b in zip(sums, counts)]
+            tokens += sample["routed_tokens"]
+            if len(recent) > window:
+                old = recent.pop(0)
+                sums = [a - b for a, b in zip(sums, old["counts"])]
+                tokens -= old["routed_tokens"]
+            layers[sample["layer"]] = (recent, sums, tokens)
+            even = 1.0 / len(counts)
+            if len(recent) < window or tokens * even < STARVE_MIN_EXPECTED:
+                continue
+            dead = set(sample["dead"])
+            sample["starved"] = [
+                expert
+                for expert, total in enumerate(sums, 1)
+                if total / tokens < ratio * even and expert not in dead
+            ]
+            sample["starved_shares"] = {
+                str(expert): sums[expert - 1] / tokens for expert in sample["starved"]
+            }
+
+
+def detect_starved_experts(samples: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return every starved expert with the first step it was flagged, or None."""
+    state = _StarvedFirsts()
+    state.feed(samples)
+    return state.result()
+
+
+class _StarvedFirsts:
+    """`detect_starved_experts`'s state: the first step each expert was flagged, fed samples in
+    step order (lane AD11)."""
+
+    __slots__ = ("first",)
+
+    def __init__(self) -> None:
+        self.first: dict[tuple[int, int], dict[str, Any]] = {}
+
+    def feed(self, samples: Iterable[Mapping[str, Any]]) -> None:
+        first = self.first
+        for sample in samples:
+            for expert in sample.get("starved", ()):
+                key = (sample["layer"], expert)
+                if key not in first:
+                    first[key] = {
+                        "layer": sample["layer"],
+                        "router": sample.get("router"),
+                        "expert": expert,
+                        "step": sample["step"],
+                        "window_share": sample["starved_shares"][str(expert)],
+                    }
+
+    def result(self) -> dict[str, Any] | None:
+        if not self.first:
+            return None
+        experts = sorted(copy.deepcopy(list(self.first.values())), key=lambda e: (e["window_share"], e["layer"], e["expert"]))
+        return {"kind": "starved_experts", "step": min(e["step"] for e in experts), "experts": experts}
+
+
+ENTROPY_CHECK = "token_entropy"  # the `not_checked` entry of `routing_entropy_collapse`
+
+
+ENTROPY_ABOVE = 1e-6  # a share above 1 by more than float32 rounding is no entropy over the router's experts
+
+
+def _entropy_idle(entry: Any) -> str | None:
+    """What a router's `token_entropy` entry says when it is the capture's mark of a step with no token read from its
+    logits (`{"mean": None, "tokens": 0, "called": ..., "held": ...}`): None when it is not one, else "held" (its
+    forwards were held as possible evaluations and none counted), "called" (counted, on no token) or "never"."""
+    if isinstance(entry, Mapping) and entry.get("mean") is None and type(entry.get("tokens")) is int \
+            and entry["tokens"] == 0:
+        return "held" if entry.get("held") is True else "called" if entry.get("called") is True else "never"
+    return None
+
+
+def _entropy_mean(entry: Any) -> float | None:
+    """A router's `token_entropy` entry as the rule reads it: its `mean` when that is a finite number at or above 0
+    (a bool is no number) and `tokens` an integer above 0, else None. A mean above ln(n_experts) is refused where
+    the size is known (`_RoutingEntropy`)."""
+    if not isinstance(entry, Mapping):
+        return None
+    tokens = entry.get("tokens")
+    if type(tokens) is not int or tokens <= 0:
+        return None
+    mean = _finite(entry.get("mean"))
+    return mean if mean is not None and mean >= 0 else None
+
+
+class _EntropySeries:
+    """One router's token entropy share: its baseline (the shares of its records not flagged, the last
+    ENTROPY_WINDOW of them) and its run of flagged records (the place among every recorded step of its last judged
+    record, the run's length and its first record's numbers)."""
+
+    __slots__ = ("baseline", "last", "length", "onset")
+
+    def __init__(self) -> None:
+        self.baseline: deque[float] = deque(maxlen=ENTROPY_WINDOW)
+        self.last, self.length = -2, 0
+        self.onset: dict[str, Any] = {}
+
+
+def _steps_words(count: int, at: Mapping[str, Any]) -> str:
+    """`step 15`, `steps 3, 7 and 8`, or `steps 14, 15, 16, 17, 18, ... and 24`: the first steps not judged and
+    the last, of `count`."""
+    shown = [str(step) for step in at["first"]]
+    if count > len(shown):
+        shown.append(("... and " if count > len(shown) + 1 else "") + str(at["last"]))
+    if len(shown) == 1:
+        return f"step {shown[0]}"
+    if not shown[-1].startswith("..."):
+        return f"steps {', '.join(shown[:-1])} and {shown[-1]}"
+    return f"steps {', '.join(shown[:-1])}, {shown[-1]}"
+
+
+# How the capture's refusal of a router whose output reads as probabilities begins (`Session._entropy_entries`).
+ENTROPY_PROBABILITIES_WORDS = "its output reads as probabilities"
+
+
+def _entropy_refusals(records: Iterable[Mapping[str, Any]]) -> set[tuple[Any, str]]:
+    """(attempt, router) of every refusal as probabilities the records hold (`token_entropy_refused`): the router's
+    entries of that attempt were never logits' entropy, those before the refusal included. A router refused for
+    another reason keeps the entries it had (its logits were read until then), as its counts do."""
+    found: set[tuple[Any, str]] = set()
+    for record in records:
+        said = record.get("token_entropy_refused")
+        if isinstance(said, Mapping):
+            found.update((record.get("attempt", 0), str(name)) for name, why in said.items()
+                         if str(why).startswith(ENTROPY_PROBABILITIES_WORDS))
+    return found
+
+
+class _RoutingEntropy:
+    """`routing_entropy_collapse`'s state, fed the records that count in step order.
+
+    Each router's share on a record is its `token_entropy` mean over ln(n_experts), n_experts being the
+    router's size in the run (`_router_sizes`, a whole-run fact, the same for every record). It is judged against
+    the router's baseline, the median of its last ENTROPY_WINDOW records that were not flagged, once
+    ENTROPY_MIN_HISTORY of them exist; before that the record goes into the baseline. A record is flagged when its
+    share is at most ENTROPY_COLLAPSE_RATIO times a baseline above 0, and stays out of the baseline. The incident
+    is raised once ENTROPY_SUSTAIN records in a row are flagged, dated at the first of them, and confirmed at the
+    last: "in a row" counts that router's own judged records, whatever other routers did, so one of its records
+    judged and not flagged breaks the run, and so does a stretch of more than ENTROPY_GAP recorded steps on which it
+    was not judged (absent, read from no token, an entry that is not a mean entropy) between two flagged records.
+    A new attempt starts every router's baseline and run again, as the stall streaks do. One incident, at the first record that confirms any run: its first router, and up to
+    ENTROPY_ROUTERS routers confirmed there (`routers_total` counts them all).
+
+    n_experts is the largest size the run's `moe` counts give the router, so a router whose size changed mid-run
+    is judged on its largest throughout. An entry is judged only when its mean is a finite number from 0 to
+    ln(n_experts) (a share up to 1 + ENTROPY_ABOVE, for float32 rounding) over a whole number of tokens.
+
+    What could not be judged is the `token_entropy` entry of `not_checked` (`entry`): each router the capture
+    refused (`token_entropy_refused`, once, with why); each router that carried token entropy and whose number of
+    experts no record gives (no `moe` entry for it, so no share), or gives as fewer than two; each router with
+    records whose entry could not be judged (a NaN mean, which a row of all `-inf` or holding `+inf` gives, an
+    infinite or negative one, one above ln(n_experts), a token count that is not a whole number above 0), with
+    how many such steps; and each router asked for that the capture marked on every record as read from no token
+    (`{"mean": None, "tokens": 0, "called": ...}`): never called, or called on no token. Such a mark on a record
+    is otherwise as if the router were absent there. A router judged on some steps and not on others is named too,
+    and `steps_not_judged` gives, for each router with any, how many recorded steps from its first appearance it was
+    not judged on. `routers_read` counts the routers that had a share judged: above 0 the kind stays `checked`
+    (`_PARTIAL_CHECKS`), at 0 it reads `unavailable`, never `not_configured`."""
+
+    def __init__(self, router_sizes: Mapping[str, int], dropped: Iterable[tuple[Any, str]] = ()) -> None:
+        self.sizes = dict(router_sizes)
+        # (attempt, router) the capture refused in that attempt as probabilities (`_entropy_refusals`), a whole-run
+        # fact: its entries of that attempt are not judged, those before the refusal too (they were never logits). `RankJudge` gives the set read from every record, and starts over when a refusal arrives for a
+        # router already seen (`_refused`).
+        self.dropped: set[tuple[Any, str]] = set(dropped)
+        # Each router's steps not judged from its first appearance: the first ENTROPY_STEPS_SHOWN and the last.
+        self.missed_at: dict[str, list[Any]] = {}
+        self.series: dict[str, _EntropySeries] = {}
+        self.seen = 0  # every recorded step fed so far
+        self.first: dict[str, int] = {}  # each router's place among the recorded steps when it first appeared
+        self.judged_by: dict[str, int] = {}  # each router's judged records
+        self.attempt: Any = _UNCARRIED
+        self.found: dict[str, Any] | None = None
+        self.refused: dict[str, tuple[int, str]] = {}  # `token_entropy_refused`: the first step and why, by router
+        self.read: set[str] = set()  # routers with a share judged
+        self.unsized: dict[str, int] = {}  # a router of no known size: the first step it carried token entropy
+        self.small: dict[str, int] = {}  # a router of fewer than two experts: the first step it carried token entropy
+        self.idle: dict[str, list[Any]] = {}  # a router marked as read from no token: [first step, ever called]
+        self.unjudged: dict[str, list[int]] = {}  # a router's entries not judged: [how many, first step]
+        # Records on which some router's share was judged: what `token_entropy` counts in `kind_checks`, so the kind
+        # reads `checked` only where the rule judged something; an entry it cannot read counts for nothing.
+        self.judged = 0
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_RoutingEntropy":
+        for record in records:
+            place = self.seen
+            self.seen += 1
+            judged = self._take(record, place)
+            step = int(record["step"])
+            for name in self.first:  # every router seen so far that this record did not judge
+                if name not in judged:
+                    at = self.missed_at.setdefault(name, [[], step])
+                    if len(at[0]) < ENTROPY_STEPS_SHOWN:
+                        at[0].append(step)
+                    at[1] = step
+        return self
+
+    def _take(self, record: Mapping[str, Any], place: int) -> set[str]:
+        """One recorded step: the routers whose share it judged."""
+        judged: set[str] = set()
+        attempt = record.get("attempt", 0)
+        said = record.get("token_entropy_refused")
+        if isinstance(said, Mapping):
+            for name, reason in said.items():
+                self.refused.setdefault(str(name), (int(record["step"]), str(reason)))
+            self.dropped.update(_entropy_refusals([record]))  # its entries of this attempt are no logits' entropy
+        entropy = record.get("token_entropy")
+        if not isinstance(entropy, Mapping) or not entropy:
+            return judged
+        readable: dict[str, Any] = {}
+        for name, entry in entropy.items():
+            self.first.setdefault(str(name), place)
+            called = _entropy_idle(entry)
+            if called is None:
+                readable[str(name)] = entry
+                continue
+            self.idle.setdefault(str(name), [int(record["step"]), set()])[1].add(called)
+        if not readable:
+            return judged
+        if attempt != self.attempt:
+            if self.attempt is not _UNCARRIED:
+                self.series.clear()  # a new attempt: every baseline and run starts again
+            self.attempt = attempt
+        step = int(record["step"])
+        confirmed: list[dict[str, Any]] = []
+        judged_here = False
+        for name, entry in readable.items():
+            if (attempt, name) in self.dropped:
+                continue  # refused in this attempt (as probabilities, say): never judged
+            size = self.sizes.get(name)
+            if size is None or size < 2:
+                (self.unsized if size is None else self.small).setdefault(name, step)
+                continue
+            mean = _entropy_mean(entry)
+            share = None if mean is None else mean / math.log(size)
+            if share is None or share > 1 + ENTROPY_ABOVE:
+                counted = self.unjudged.setdefault(name, [0, step])
+                counted[0] += 1
+                continue
+            self.read.add(name)
+            judged.add(name)
+            self.judged_by[name] = self.judged_by.get(name, 0) + 1
+            judged_here = True
+            series = self.series.setdefault(name, _EntropySeries())
+            gap = place - series.last - 1  # recorded steps since its last judged record, on which it was not
+            series.last = place
+            if len(series.baseline) < ENTROPY_MIN_HISTORY:
+                series.baseline.append(share)
+                continue
+            base = _median(list(series.baseline))
+            if not (base > 0 and share <= ENTROPY_COLLAPSE_RATIO * base):
+                series.length = 0
+                series.baseline.append(share)
+                continue
+            if series.length and gap > ENTROPY_GAP:
+                series.length = 0
+            if not series.length:
+                series.onset = {"step": step, "share": share, "baseline": base, "earlier": list(series.baseline)}
+            series.length += 1
+            if series.length == ENTROPY_SUSTAIN:
+                onset = series.onset
+                confirmed.append({
+                    "router": name, "share": onset["share"], "baseline": onset["baseline"],
+                    "ratio": onset["share"] / onset["baseline"], "n_experts": size,
+                    "baseline_records": len(onset["earlier"]), **robust_score(onset["share"], onset["earlier"]),
+                })
+        self.judged += judged_here
+        if confirmed and self.found is None:
+            first = confirmed[0]
+            self.found = {
+                "kind": "routing_entropy_collapse",
+                "step": self.series[first["router"]].onset["step"],
+                "confirmed_step": step,
+                **first,
+                "consecutive": ENTROPY_SUSTAIN,
+                "routers": confirmed[:ENTROPY_ROUTERS],
+                "routers_total": len(confirmed),
+            }
+        return judged
+
+    def result(self) -> dict[str, Any] | None:
+        return copy.deepcopy(self.found)
+
+    def entry(self) -> dict[str, Any] | None:
+        """The `token_entropy` entry of `not_checked`, or None when every router that carried token entropy, and
+        every one asked for, was judged on every record."""
+        why: dict[str, tuple[int, str]] = {name: (step, f"router {name} is not read: {reason}")
+                                           for name, (step, reason) in self.refused.items()}
+        for name, step in self.unsized.items():
+            why.setdefault(name, (step, f"router {name} carried token entropy but no record gives its number of "
+                                        "experts (no moe entry), so its share could not be worked out"))
+        for name, step in self.small.items():
+            why.setdefault(name, (step, f"router {name} carried token entropy but the run's moe counts give it fewer "
+                                        "than two experts, where an entropy says nothing"))
+        for name, (count, step) in self.unjudged.items():
+            why.setdefault(name, (step, f"router {name}: {count} record{'s' if count != 1 else ''} carried a token "
+                                        "entropy that was not a mean entropy over its experts (a finite number from 0 "
+                                        "to ln n_experts, over a whole number of tokens), so "
+                                        f"{'those steps were' if count != 1 else 'that step was'} not judged"))
+        for name, (step, seen) in self.idle.items():
+            if name in self.read or name in why:
+                continue
+            why[name] = (step, f"router {name} was asked for and " + (
+                "called, but its forwards were held as possible evaluations (eval mode or no gradients) and none was "
+                "counted, on every step recorded" if "held" in seen else
+                "called on no token on any step recorded" if "called" in seen else
+                "never called in a training step recorded") + ", so its token entropy was not read")
+        missed = {name: self.seen - first - self.judged_by.get(name, 0) for name, first in self.first.items()}
+        missed = {name: count for name, count in sorted(missed.items()) if count > 0}
+        at = {name: {"first": list(self.missed_at[name][0]), "last": self.missed_at[name][1]} for name in missed}
+        for name, (step, words) in list(why.items()):
+            if name in missed:
+                # Every step not judged from its first, whatever the cause (absent included), with their count: the
+                # cause's own count above may be smaller, so the two are said apart.
+                count = missed[name]
+                why[name] = (step, f"{words} (not judged, for any cause, on {count} recorded step"
+                                   f"{'s' if count != 1 else ''} from its first: {_steps_words(count, at[name])})")
+        for name, count in missed.items():
+            if name not in why:
+                total = self.seen - self.first[name]
+                why[name] = (-1, f"router {name} was not judged on {count} of the {total} recorded steps from its "
+                                 f"first (absent there, or read from no token), at {_steps_words(count, at[name])}")
+        if not why:
+            return None
+        names = sorted(why)
+        steps = [step for step, _ in why.values() if step >= 0]
+        return {
+            "check": ENTROPY_CHECK,
+            "kinds": ["routing_entropy_collapse"],
+            "routers": names,
+            "routers_read": len(self.read),
+            "reason": "; ".join(why[name][1] for name in names),
+            **({"step": min(steps)} if steps else {}),
+            **({"steps_not_judged": missed, "steps_not_judged_at": at} if missed else {}),
+        }
+
+
+def _top_k_entries(record: Mapping[str, Any]) -> Iterable[tuple[Any, int]]:
+    """A record's `moe_top_k` entries the column carries: an integer that is not a bool and fits int32
+    (WAVE_AJ_CONTRACT.md, section 1). Any other entry, and a value that is not an object, is absent."""
+    given = record.get("moe_top_k")
+    if not isinstance(given, Mapping):
+        return ()
+    return [(name, k) for name, k in given.items() if isinstance(k, int) and not isinstance(k, bool) and -(2**31) <= k < 2**31]
+
+
+def _router_top_k(records: list[dict[str, Any]], routers: list[str]) -> dict[str, int]:
+    """Each router's experts per token at the end of the run: the last `moe_top_k` recorded for it,
+    else 1 (the evidence's `top_k`). Each step is judged with the value in force at
+    that step (`_MoeSamples`), as Rust judges it (BUG-13).
+    An entry the `moe_top_k` column cannot carry (anything but an integer that is not a bool and fits
+    int32, WAVE_AJ_CONTRACT.md, section 1) is absent on its record, as Rust never sees it (wave AJ:
+    before, `int(k)` raised on text and read 2.0 as 2)."""
+    return _top_k_at_end(_LastTopK().feed(records).found, routers)
+
+
+class _LastTopK:
+    """`_router_top_k`'s state: the last `moe_top_k` recorded for each router, fed records in step order."""
+
+    __slots__ = ("found",)
+
+    def __init__(self) -> None:
+        self.found: dict[str, int] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LastTopK":
+        found = self.found
+        for record in records:
+            for name, k in _top_k_entries(record):
+                found[name] = k
+        return self
+
+
+def _top_k_at_end(found: Mapping[str, int], routers: list[str]) -> dict[str, int]:
+    """`_router_top_k` from its state's `found`."""
+    return {name: found.get(name, 1) for name in routers}
+
+
+def _jump_overloaded(
+    counts: list[int], k: int, diversity: float, window: list[tuple[list[int], int, float]]
+) -> list[int]:
+    """In a router whose diversity just dropped, the experts that took the extra tokens."""
+    if len(window) < OVERLOAD_MIN_HISTORY:
+        return []
+    if diversity >= DIVERSITY_DROP * _median([d for _, _, d in window]):
+        return []
+    tokens = sum(counts) / k
+    base_tokens = sum(total for _, total, _ in window) / k
+    if tokens <= 0 or base_tokens <= 0:
+        return []
+    overloaded = []
+    for expert, count in enumerate(counts, 1):
+        base = sum(c[expert - 1] for c, _, _ in window if expert - 1 < len(c)) / base_tokens
+        if count / tokens - base >= OVERLOAD_JUMP:
+            overloaded.append(expert)
+    return overloaded
+
+
+# `moe_source` (part 7): how each router's counts reached the capture (`form`) and where in the model
+# they were taken (`point`). A reader says "dispatched" only when `point` says so.
+MOE_SOURCE_WORDS = {
+    "requested": "the assignments the router asked for",
+    "dispatched": "the dispatched assignments",
+    "unknown": "the assignments the model gave; whether a capacity limit was applied before this point is not known",
+}
+
+
+def moe_source(records: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]] | None:
+    """Each router's `moe_source` as the capture said it, once (the first record that names the
+    router), or None when no record carries the key (a capture from before it)."""
+    return _MoeSource().feed(records).result()
+
+
+class _MoeSource:
+    """`moe_source`'s state, fed records in step order."""
+
+    __slots__ = ("found",)
+
+    def __init__(self) -> None:
+        self.found: dict[str, dict[str, Any]] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_MoeSource":
+        found = self.found
+        for record in records:
+            said = record.get("moe_source")
+            if not isinstance(said, Mapping):
+                continue
+            for router, source in said.items():
+                if isinstance(source, Mapping) and str(router) not in found:
+                    found[str(router)] = {key: source[key] for key in ("form", "point") if key in source}
+        return self
+
+    def result(self) -> dict[str, dict[str, Any]] | None:
+        return copy.deepcopy(self.found) or None
+
+
+def moe_source_words(evidence: Mapping[str, Any]) -> dict[str, str]:
+    """What a reader says each router's counts are, from the evidence's `moe_source`: by `point`,
+    and "the assignments the model gave" with "not known" for any point but `requested` and
+    `dispatched`. Empty when the evidence has no `moe_source`: a reader makes no claim."""
+    found = evidence.get("moe_source")
+    if not isinstance(found, Mapping):
+        return {}
+    return {str(router): MOE_SOURCE_WORDS.get(source.get("point"), MOE_SOURCE_WORDS["unknown"])  # type: ignore[arg-type]
+            for router, source in found.items() if isinstance(source, Mapping)}
+
+
+def _router_sizes(records: list[dict[str, Any]]) -> dict[str, int]:
+    """Each router's largest size, in the order routers first appear with counts the column carries:
+    a router whose entry is unreadable on a record (`_router_counts`) takes no layer number there."""
+    sizes: dict[str, int] = {}
+    for record in records:
+        moe = record.get("moe")
+        if not isinstance(moe, Mapping):
+            continue
+        for name, value in moe.items():
+            counts = _router_counts(value)
+            if counts is None:
+                continue
+            size = len(counts)
+            if name not in sizes or size > sizes[name]:
+                sizes[name] = size
+    return sizes
+
+
+MOE_KINDS = ("moe_imbalance", "starved_experts")
+
+
+def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
+    """The `router` entry of `not_checked`, from the state of `moe_refused` read so far: routers
+    the capture refused to count.
+
+    A router whose output cannot be read as expert indices is not counted (capture.py's
+    router guard: the first integer tensor's shape, or what an `indices=` function returned
+    or raised) and leaves no entry in `moe`, so the MoE rules never see it. The capture says
+    so once, under `moe_refused` on the first record it wrote after the refusal. Without this
+    entry a run whose only router was refused would read "no MoE incident", which is not "MoE
+    checked".
+
+    The capture writes the whole reason after "router NAME is not counted: ": why, and the
+    two ways to have it counted for how that router was named, which only the capture knows.
+    It is printed as written, so this entry and the session's warning say the same. Records
+    from before that carry the why alone and read as before.
+    """
+    first = said.first
+    if not first:
+        return None
+    names = sorted(first)
+    return {
+        "check": "router",
+        "kinds": list(MOE_KINDS),
+        "routers": names,
+        "reason": "; ".join(f"router {name} is not counted: {first[name][1]}" for name in names),
+        "step": min(step for step, _ in first.values()),
+        # Each router's own step (Dec 4, 2026): `step` is the first of them, and a reader of one router takes its own.
+        "steps": {name: first[name][0] for name in names},
+    }
+
+
+
+class _Said:
+    """The first step and reason each name was said under a record's `field` (a map of name to why),
+    fed records in step order: the state of the `not_checked` entries `router`, `update_size`,
+    `gradients` and `layers`. `read` says whether a record carried a layer, for `layers` only."""
+
+    __slots__ = ("field", "first", "read")
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+        self.first: dict[str, tuple[int, str]] = {}
+        self.read = False
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Said":
+        first, field, layers = self.first, self.field, self.field == "layers_not_read"
+        for record in records:
+            if layers and not self.read:
+                # A record holds a layer only through an entry that is an object (row S5, the owner's
+                # approved change, Nov 24): one whose only entries are not objects read no layer, as Rust reads it.
+                self.read = bool(layer_entries(record))
+            said = record.get(field)
+            if not isinstance(said, Mapping):
+                continue
+            for name, why in said.items():
+                first.setdefault(str(name), (int(record["step"]), str(why)))
+        return self
+
+MOE_ROUTING_CHECK = "moe_routing"
+
+NEGATIVE_COUNTS_SHOWN = 8  # the counts a negative-count refusal quotes
+
+
+def routers_refused(records: Iterable[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The judge's rule for a router whose expert counts hold a negative number (`_NegativeCounts`), for every reader of
+    a router's counts outside `RankJudge` (the MCP server's series and its check of an evidence file against the
+    records, the run comparison), so that they read a router where the judge does and nowhere else. `records` are a
+    rank's records that count (`load_records`); the refusal runs in step order. Gives the records in the order given,
+    each refused router's `moe`, `moe_stats` and `moe_top_k` entries taken out from the record whose counts held the
+    negative number on (a record changed is a copy, naming the router under `moe_refused` as the judge's does), and
+    `{router: {"step", "reason"}}` for each router refused, the reason as `not_checked`'s `router` entry gives it."""
+    listed = list(records)
+    order = sorted(range(len(listed)), key=lambda i: int(listed[i]["step"]))
+    state = _NegativeCounts()
+    out = list(listed)
+    for place, record in zip(order, state.feed([listed[i] for i in order])):
+        out[place] = record
+    return out, {name: {"step": step, "reason": f"router {name} is not counted: {why}"}
+                 for name, (step, why) in state.refused.items()}
+
+
+class _NegativeCounts:
+    """Routers whose expert counts held a negative number, refused from that record on (Dec 4, 2026; before, `[5, -3]`
+    was judged as a sample of 2 tokens and `[5, -5]` read as a router with no tokens). A count of tokens is 0 or more,
+    so such counts are not counts: the router is refused by name, as the capture refuses a router it cannot read
+    (`moe_refused`), never written or judged as zeros. `feed` takes the records that count, in step order, and gives
+    them back with each refused router's `moe`, `moe_stats` and `moe_top_k` entries taken out from the record whose
+    counts held the negative number on, as a router the capture refused leaves none; that record also gains the
+    router under `moe_refused` with why, which `refused_routers_entry` lists under `not_checked` (`check: "router"`),
+    so `moe_imbalance` and `starved_experts` read `unavailable` and the run `degraded`. A record that needs a change is
+    copied: the caller's records are never changed. An entry the column cannot carry (`_router_counts`) is no entry,
+    as before. The router keeps its place among the routers (a whole-run fact read from every record that counts)
+    and its earlier samples; its later samples are `missing`, as for a router the capture refused. The whole-run
+    helpers `input_counts` and `routers_not_read_not_checked` read the counts as given (the second keeps its cost of
+    one look a record at a router once read); `RankJudge` feeds their states the records this gives back."""
+
+    __slots__ = ("refused",)
+
+    def __init__(self) -> None:
+        self.refused: dict[str, tuple[int, str]] = {}  # each refused router: the step it was refused at, and why
+
+    def feed(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        refused = self.refused
+        out: list[dict[str, Any]] = []
+        for record in records:
+            moe = record.get("moe")
+            if not isinstance(moe, Mapping):
+                out.append(record)
+                continue
+            said: dict[str, str] = {}
+            for name, value in moe.items():
+                if str(name) in refused or not isinstance(value, list):
+                    continue
+                try:
+                    if min(value) >= 0:  # in one pass at C speed: most entries hold no negative number
+                        continue
+                except (TypeError, ValueError):  # empty, or not numbers: no counts the column carries
+                    continue
+                counts = _router_counts(value)
+                if counts is None:  # a bool or a float among them, or past Int64: no entry, as before
+                    continue
+                step = int(record["step"])
+                shown = ", ".join(str(c) for c in counts[:NEGATIVE_COUNTS_SHOWN]) + (
+                    ", ..." if len(counts) > NEGATIVE_COUNTS_SHOWN else "")
+                said[str(name)] = (f"its expert counts on step {step} hold a negative number ([{shown}]); a count of"
+                                   " tokens is 0 or more, so the router is not judged from that step on")
+                refused[str(name)] = (step, said[str(name)])
+            if not refused or not any(str(name) in refused for name in moe):
+                out.append(record)
+                continue
+            record = dict(record)
+            for key in ("moe", "moe_stats", "moe_top_k"):
+                entries = record.get(key)
+                if isinstance(entries, Mapping):
+                    record[key] = {name: value for name, value in entries.items() if str(name) not in refused}
+            if said:
+                earlier = record.get("moe_refused")
+                record["moe_refused"] = {**said, **(earlier if isinstance(earlier, Mapping) else {})}
+            out.append(record)
+        return out
+
+
+def routers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """The `moe_routing` entry of `not_checked` (WAVE_AF_CONTRACT.md, section 8): routers the records
+    name whose counts are 0 on every record, so their routing was not read (a capture that counted
+    no forward of a training step, as in eval mode under reentrant checkpointing, wrote zeros).
+
+    `{"check": "moe_routing", "kinds": [the two MoE kinds], "routers": [sorted], "reason"}`, or None
+    when every router named has a count above 0 on some record. A router with counts on some records
+    and zeros on others is read, as before. While some router of the records was read, the kinds
+    are judged on it and the entry only names the others (`kind_checks`); with none read they are
+    `unavailable`. The server writes the same entry (lane D).
+
+    A router is read on a record when the sum of its counts is above 0, as `_MoeSamples.feed`,
+    `input_counts` and Rust's `Moe::row` read it (wave AJ, A2: before, any one count above 0 was
+    enough, so `[5, -5]` read as read here and as not read in Rust). An entry the column cannot carry
+    (`_router_counts`) names no router on that record (A5)."""
+    # Each router named, and whether a sum above 0 was seen for it. A router once seen read is not
+    # looked at again: a whole run of a read router costs one dictionary lookup a record. The counts are read as given:
+    # a router whose counts held a negative number is refused by `RankJudge` (`_NegativeCounts`), before this state.
+    return routers_not_read_entry(_RoutersRead().feed(records).read)
+
+
+class _RoutersRead:
+    """`routers_not_read_not_checked`'s state: each router named, and whether a sum above 0 was seen."""
+
+    __slots__ = ("read",)
+
+    def __init__(self) -> None:
+        self.read: dict[str, bool] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_RoutersRead":
+        read = self.read
+        for record in records:
+            moe = record.get("moe")
+            if not isinstance(moe, Mapping):
+                continue
+            for name, value in moe.items():
+                name = str(name)
+                if read.get(name):
+                    continue
+                total = _router_total(value)
+                if total is None:
+                    continue
+                read[name] = total > 0
+        return self
+
+
+def routers_not_read_entry(read: Mapping[str, bool]) -> dict[str, Any] | None:
+    """`routers_not_read_not_checked`'s entry from its state's `read`."""
+    names = sorted(name for name, seen in read.items() if not seen)
+    if not names:
+        return None
+    return {
+        "check": MOE_ROUTING_CHECK,
+        "kinds": list(MOE_KINDS),
+        "routers": names,
+        "reason": "; ".join(f"router {name} recorded no tokens on any step: its routing was not read" for name in names),
+    }
+
+
+def _diversity_from_counts(counts: list[int], n_experts: int) -> float:
+    total = sum(counts)
+    if total <= 0 or n_experts <= 0:
+        return 0.0
+    shares = [c / total for c in counts if c > 0]
+    entropy = -math.fsum(s * math.log(s) for s in shares)
+    return math.exp(entropy) / n_experts
+
+
+def _moe_samples(
+    records: list[dict[str, Any]],
+    router_sizes: Mapping[str, int],
+    router_top_k: Mapping[str, int],
+    overload_threshold: float,
+) -> list[dict[str, Any]]:
+    """The per-step MoE samples as the Python rules judge them: one for every record and
+    router, with the experts found overloaded or dead there. `_mark_starved` adds the starved
+    `router_top_k` is each router's experts per token until a record gives one (`_MoeSamples`)."""
+    return _MoeSamples(router_sizes, router_top_k, overload_threshold).feed(records)
+
+
+class _MoeSamples:
+    """`_moe_samples`'s state: each router's history and the samples made so far, fed records in step
+    order (`feed`, any number of times), as `_GradSpikes` is (lane AD11). The router sizes, their
+    threshold are the run's and fixed for the state: a record that changes any of them changes every
+    sample, so a state is not fed past such a change (`_Incremental`).
+
+    Experts per token are judged step by step, as Rust's `Moe::row` judges them (BUG-13): a record's
+    `moe_top_k` applies to that record and the later ones, until another changes it. Before any,
+    a router's value is `router_top_k`'s (1 when it names none)."""
+
+    def __init__(self, router_sizes: Mapping[str, int], router_top_k: Mapping[str, int], overload_threshold: float) -> None:
+        self.router_sizes, self.overload_threshold = router_sizes, overload_threshold
+        self.router_top_k = dict(router_top_k)  # in force: changed by the records fed
+        self.history: dict[str, list[tuple[list[int], int, float]]] = {name: [] for name in router_sizes}
+        self.samples: list[dict[str, Any]] = []
+        self.keep = True  # False: the samples are made, judged and handed back, and not kept
+        # The samples with an overloaded or dead expert on a step that routed tokens (`compact._flagged`), and
+        # the last step of one: a report's `moe_flagged`, kept also when the samples are not.
+        self.flagged = 0
+        self.last_flagged: int | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        """Make the samples of `records`, keep them, and return them."""
+        router_sizes, router_top_k, overload_threshold = self.router_sizes, self.router_top_k, self.overload_threshold
+        routers = list(router_sizes)
+        history = self.history
+        new: list[dict[str, Any]] = []
+        for record in sorted(records, key=lambda r: r["step"]):
+            step = int(record["step"])
+            for name, k in _top_k_entries(record):
+                router_top_k[name] = k
+            moe = record.get("moe")
+            if not isinstance(moe, Mapping):
+                moe = {}
+            moe_stats = record.get("moe_stats")
+            if not isinstance(moe_stats, Mapping):  # a value that is not an object holds no statistics (section 1.5)
+                moe_stats = {}
+            for layer_idx, router_name in enumerate(routers, 1):
+                expected_experts = router_sizes[router_name]
+                # An entry the column cannot carry is no entry (wave AJ, A5: before, `int(c)` raised
+                # over a string's characters), as Rust never sees it.
+                given = _router_counts(moe.get(router_name)) if router_name in moe else None
+                if given is None:
+                    counts = [0] * expected_experts
+                    missing = True
+                else:
+                    counts = list(given)
+                    # A sum of 0 or less routed no token: a missing sample, as Rust's `Moe::row` reads
+                    # it (A2: a negative sum reached the judged branch's `rule` unset).
+                    missing = sum(counts) <= 0
+                n_experts = len(counts)
+                tokens = sum(counts)
+                if missing or tokens <= 0:
+                    diversity: float | None = None
+                    overloaded: list[int] = []
+                    dead: list[int] = []
+                else:
+                    shares = [c / tokens for c in counts]
+                    # The recorded diversity when it is a finite number, else the counts' (section
+                    # 1.5): a bool was read as 1.0 here and as absent by Rust.
+                    recorded = _recorded_diversity(moe_stats.get(router_name))
+                    diversity = recorded if recorded is not None else _diversity_from_counts(counts, n_experts)
+                    k = router_top_k.get(router_name, 1)
+                    window = history[router_name]
+                    if k >= 3:
+                        overloaded = _jump_overloaded(counts, k, diversity, window)
+                        rule: dict[str, Any] = {
+                            "rule": "diversity_drop", "drop": DIVERSITY_DROP, "jump": OVERLOAD_JUMP
+                        }
+                    else:
+                        threshold = effective_overload_threshold(n_experts, tokens, overload_threshold)
+                        overloaded = [i for i, share in enumerate(shares, 1) if share > threshold]
+                        rule = {"rule": "share", "threshold": threshold}
+                    zero_experts = [i for i, c in enumerate(counts, 1) if c == 0]
+                    dead = (
+                        zero_experts
+                        if _dead_experts_significant(
+                            n_experts, tokens, overloaded, len(zero_experts), diversity
+                        )
+                        else []
+                    )
+                    # During top-k warm-up we can attribute an independently detected dead-expert
+                    # collapse using share. With a baseline, only a change from that router's
+                    # own past can mark an expert overloaded.
+                    if k >= 3 and len(window) < OVERLOAD_MIN_HISTORY and dead:
+                        mean_share = 1.0 / n_experts
+                        se_share = math.sqrt(mean_share * (1.0 - mean_share) / tokens)
+                        collapse_threshold = max(2.0 * mean_share, mean_share + 3.0 * se_share)
+                        if collapse_threshold >= 1.0 / k:
+                            # A top-k expert's share cannot pass 1/k (each token picks it once at
+                            # most), so with n_experts <= 2k that bound names nothing (DET-11): use
+                            # the midpoint between an even share and the largest one there is.
+                            collapse_threshold = (mean_share + 1.0 / k) / 2.0
+                        overloaded = [
+                            i for i, share in enumerate(shares, 1) if share > collapse_threshold
+                        ]
+                        rule = {"rule": "collapse", "threshold": collapse_threshold}
+                    if k >= 3 and not (overloaded or dead):
+                        # Once a collapse is flagged, compare subsequent samples to the same
+                        # pre-collapse baseline. A recovered sample starts updating it again.
+                        window.append((counts, tokens, diversity))
+                        if len(window) > OVERLOAD_WINDOW:
+                            window.pop(0)
+                sample: dict[str, Any] = {
+                    "step": step,
+                    "layer": layer_idx,
+                    "router": router_name,
+                    "routed_tokens": tokens,
+                    "counts": counts,
+                    "diversity": diversity,
+                    "overloaded": overloaded,
+                    "dead": dead,
+                }
+                if missing:
+                    sample["missing"] = True
+                else:
+                    sample["overload_rule"] = rule
+                    if tokens > 0 and (overloaded or dead):
+                        self.flagged += 1
+                        self.last_flagged = step if self.last_flagged is None else max(self.last_flagged, step)
+                new.append(sample)
+        if self.keep:
+            self.samples.extend(new)
+        return new
+
+
+# Samples a router may stay flagged in the state it started in, from step 0, before it is
+# reported (DETECTOR_RULES_CONTRACT.md, part 3).
+MOE_START_GRACE = 10
+
+
+def _flagged_sample(sample: Mapping[str, Any]) -> bool:
+    return bool(sample.get("overloaded") or sample.get("dead"))
+
+
+def _name_starting_state(checks: dict[str, dict[str, Any]], starting: list[dict[str, Any]]) -> None:
+    """Name the routers still in their starting state (`starting`, as `_RouterStarts.starting`
+    finds them) on the `moe_imbalance` entry of `checks`, as `starting_state`, with
+    `enough_history` false: a short capture of a router flagged since step 0 reads as checked
+    without enough history, not as checked and clean (rules contract, part 3). Not on an entry
+    that is `unavailable`, as `parameters_not_judged` is not."""
+    check = checks.get("moe_imbalance")
+    if starting and isinstance(check, dict) and check.get("value") != "unavailable":
+        check["starting_state"] = starting
+        check["enough_history"] = False
+
+
+class _RouterStarts:
+    """`first_incident` of a run's samples, and the routers still in their starting state, fed in step order: for
+    each router, its first routed sample, how many it has had, the leading run of flagged samples
+    while its first is at step 0 (`_leading_start`), the MOE_START_GRACE-th of them, and the first
+    flagged sample after that run. `first` gives what `first_incident` gives on every sample fed so far, and
+    `starting` the routers flagged on every sample since step 0 and fewer than MOE_START_GRACE of them, so nothing is
+    reported for them yet (`{"router", "samples"}` each, in layer order: the `starting_state` of the `moe_imbalance`
+    entry of `kind_checks`); `build_evidence` reads them here, and `first_incident` stays for any evidence."""
+    def __init__(self) -> None:
+        # layer -> [first sample, routed samples, leading run, still leading, grace sample, later flagged]
+        self.routers: dict[Any, list[Any]] = {}
+
+    def feed(self, samples: Iterable[Mapping[str, Any]]) -> None:
+        routers = self.routers
+        for sample in samples:
+            if not (isinstance(sample, Mapping) and not sample.get("missing") and sample.get("routed_tokens", 0) > 0):
+                continue
+            state = routers.get(sample.get("layer"))
+            if state is None:
+                state = routers[sample.get("layer")] = [sample, 0, 0, sample["step"] == 0, None, None]
+            state[1] += 1
+            flagged = _flagged_sample(sample)
+            if state[3]:
+                if flagged:
+                    state[2] += 1
+                    if state[2] == MOE_START_GRACE:
+                        state[4] = sample
+                    continue
+                state[3] = False
+            if flagged and state[5] is None:
+                state[5] = sample
+
+    def _in_order(self) -> list[list[Any]]:
+        """The routers in their layer's order, as `_routed_by_router` gives them."""
+        return [state for _, state in sorted(
+            self.routers.items(), key=lambda item: (0, item[0], "") if isinstance(item[0], int) else (1, 0, repr(item[0])))]
+
+    def first(self) -> dict[str, Any] | None:
+        found: list[tuple[int, Any, dict[str, Any]]] = []
+        for first, _, leading, _, grace, later in self._in_order():
+            if leading >= MOE_START_GRACE:
+                reportable = int(grace["step"])
+                found.append((reportable, first["layer"], {**first, "since_start": True, "reportable_step": reportable}))
+            elif later is not None:
+                found.append((int(later["step"]), later["layer"], dict(later)))
+        if not found:
+            return None
+        return copy.deepcopy(min(found, key=lambda item: (item[0], item[1]))[2])
+
+    def starting(self) -> list[dict[str, Any]]:
+        return [{"router": first.get("router", f"layer-{first['layer']:02}"), "samples": count}
+                for first, count, leading, _, _, _ in self._in_order() if leading == count < MOE_START_GRACE]

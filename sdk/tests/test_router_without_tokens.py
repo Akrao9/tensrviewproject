@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
+from tensorquill import evidence_moe
 from tensorquill import mcp_server
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "wave_af" / "cases_ag.json").read_text())["cases"]
@@ -107,7 +108,8 @@ def test_the_python_detectors_make_the_entry_once(monkeypatch):
     `routers_not_read_entry`, which `routers_not_read_not_checked` also calls on records in hand."""
     calls = []
     real = ev.routers_not_read_entry
-    monkeypatch.setattr(ev, "routers_not_read_entry", lambda read: calls.append(1) or real(read))
+    for module in (ev, evidence_moe):
+        monkeypatch.setattr(module, "routers_not_read_entry", lambda read: calls.append(1) or real(read))
     ev.build_evidence(CASES["every_router_recorded_with_no_tokens"]["given"]["records"])
     assert calls == [1]
 
