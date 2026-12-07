@@ -1074,6 +1074,63 @@ impl FolderSink for Negating {
     }
 }
 
+/// The members of a refused span none of whose lines is taken at the end are claimed on a batch of no row that skips
+/// each whole, through real ingest: a member of no text, a member of one line past the cap, and the last member,
+/// whose last line is refused (its rows are then new ones, which must hold a claim of the members' end). Without that
+/// claim the offset stays short of the members' end, since the new rows hold no claim an acknowledgement could cover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_with_no_line_taken_last_are_claimed_and_the_offset_reaches_the_members_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("last.rank0.jsonl.gz");
+    let long = format!(
+        "{{\"schema_version\":1,\"run_id\":\"last\",\"rank\":0,\"attempt\":1,\"step\":50,\"ts\":1.5,\"pad\":\"{}\"}}\n",
+        "x".repeat(4096)
+    );
+    append(&path, &member(lines("last", 0..10).as_bytes()));
+    append(&path, &member(b""));
+    append(&path, &member(long.as_bytes()));
+    append(&path, &member(lines("last", 10..14).as_bytes()));
+    let ingest = ingest_on(&store);
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "last".into(),
+            rank: 0,
+        },
+        records_name("last.rank0.jsonl.gz").unwrap(),
+        records.clone(),
+        Arc::new(Negating {
+            inner: Fr4Sink::new(ingest.clone()),
+            steps: vec![13],
+        }),
+        Arc::new(OffsetStore::local(&store).unwrap()),
+        Shared::new(1, u32::MAX as usize, 4),
+        ReadConfig {
+            batch_lines: 500,
+            max_line_bytes: 1024,
+            ..read_config()
+        },
+        Progress::default(),
+        None,
+    );
+    for _ in 0..100 {
+        if f.pass().await.unwrap() == Step::CaughtUp {
+            break;
+        }
+    }
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(f.read_to(), size);
+    let saved = OffsetStore::local(&store)
+        .unwrap()
+        .read("last.rank0.jsonl.gz")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((saved.offset, saved.lines_left_out), (size, 2));
+    assert_eq!(steps_stored(&store, "last"), (0..13).collect::<Vec<i64>>());
+}
+
 /// The entries of a ledger folder, in their order.
 fn ledger_entries(folder: &Path) -> Vec<Value> {
     let mut names: Vec<PathBuf> = std::fs::read_dir(folder)

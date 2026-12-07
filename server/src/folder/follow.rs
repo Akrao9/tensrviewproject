@@ -20,7 +20,8 @@
 //!
 //! **Positions.** A rank's positions are the file's offsets plus a base that only grows, so a rank's rows are
 //! never acknowledged backwards when its file is read again; an acknowledgement of a position from before then
-//! moves no offset.
+//! moves no offset. The base moves above every position claimed so far when rows are given up, when the file is read
+//! again, and before each put of a gzip member's lines one at a time (see "The gzip form").
 //!
 //! **Lines.** A last line with no newline is never read; how far the bytes after the offset hold no newline is
 //! kept, so a later look searches only bytes that came since, and a look with nothing new reads nothing. A line
