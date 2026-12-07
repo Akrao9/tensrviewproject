@@ -596,7 +596,8 @@
    "section": 1,
    "status": "pin",
    "says": "A gradient norm that is not finite on a skipped step is what the skip is for. Nothing is raised for it.",
-   "detector": "detect_non_finite",
+   "detector": "build_evidence",
+   "kind": "non_finite",
    "records": [
     {
      "step": 3,
@@ -612,7 +613,8 @@
    "section": 1,
    "status": "pin",
    "says": "A layer statistic that is not finite is raised on a skipped step too: activations are still read.",
-   "detector": "detect_non_finite",
+   "detector": "build_evidence",
+   "kind": "non_finite",
    "records": [
     {
      "step": 3,
@@ -1524,7 +1526,8 @@
    "section": 1,
    "status": "pin",
    "says": "A layer statistic is not finite on a skip that only the caller reported. Raised for the layer, with no gradient named.",
-   "detector": "detect_non_finite",
+   "detector": "build_evidence",
+   "kind": "non_finite",
    "records": [
     {
      "step": 3,
@@ -1554,7 +1557,8 @@
    "section": 1,
    "status": "pin",
    "says": "A layer statistic is not finite on a skip that only the scaler reported. Raised for the layer, with no gradient named.",
-   "detector": "detect_non_finite",
+   "detector": "build_evidence",
+   "kind": "non_finite",
    "records": [
     {
      "step": 3,
@@ -1584,7 +1588,8 @@
    "section": 1,
    "status": "pin",
    "says": "A layer statistic is not finite on a skip that the caller and the scaler both reported. Raised for the layer, with no gradient named.",
-   "detector": "detect_non_finite",
+   "detector": "build_evidence",
+   "kind": "non_finite",
    "records": [
     {
      "step": 3,

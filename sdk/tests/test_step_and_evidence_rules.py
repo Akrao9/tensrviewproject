@@ -33,7 +33,7 @@ def _rows(rows: list[dict]) -> list[dict]:
 
 OVER_RECORDS = [(name, body) for name, body in BEHAVIOUR.items() if body["status"] == "new" and "records" in body["given"]]
 DETECTORS = {"stalled_weights": "detect_stalled_weights", "loss_scale_trouble": "detect_loss_scale_trouble",
-             "non_finite": "detect_non_finite", "grad_spike": "detect_grad_spikes"}
+             "grad_spike": "detect_grad_spikes"}  # the kinds that still have a batch-form function
 
 
 def test_every_case_over_records_is_built_and_none_keeps_today():
@@ -54,7 +54,8 @@ def test_each_new_case_over_records_is_what_the_evidence_gives(name, body):
         assert kind in kinds, f"{kind} is not raised"
     for kind in expected.get("incident_kinds_absent", ()):
         assert kind not in kinds, f"{kind} is raised"
-        assert getattr(ev, DETECTORS[kind])(rows) is None  # and the detector alone says the same
+        if kind in DETECTORS:
+            assert getattr(ev, DETECTORS[kind])(rows) is None  # and the detector alone says the same
     if "incident_carries" in expected:
         kind = expected["incident_kinds_present"][0]
         found = next(i for i in evidence["incidents"] if i["kind"] == kind)

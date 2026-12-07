@@ -9490,27 +9490,18 @@ class _SkippedUpdates:
                 **({"non_finite_gradients": kept} if kept is not None else {})}
 
 
-def detect_non_finite(records: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Return the first step where a layer statistic or gradient norm is NaN or Inf.
+class _NonFinite:
+    """The `non_finite` rule: the first step where a layer statistic or gradient norm is NaN or Inf.
 
     On a skipped update (`step_skipped`, whoever reported it), Inf or NaN gradients are what
     the skip is for, so only activations are checked there: a layer statistic that is not
     finite is raised with no gradient named. A gradient that is not finite on a skip the caller
     reported is kept in the evidence's `skipped_updates` instead (STEP_AND_EVIDENCE_CONTRACT.md,
-    section 1); the scaler's skips are counted in `detect_loss_scale_trouble`.
+    section 1); the scaler's skips are counted in `_LossScale`.
 
-    The records are judged in step order, records of one step in the order given (wave AJ, A6:
-    before, a direct call judged them in list order). `build_evidence` feeds `_NonFinite` records
-    already in order and does not come through here.
-    """
-    state = _NonFinite()
-    state.feed(sorted(records, key=lambda r: r["step"]))
-    return state.found
-
-
-class _NonFinite:
-    """`detect_non_finite`'s state: the first record found, fed records in their order (lane AD11).
-    Once one is found the records after it are not read."""
+    The state: the first record found, fed records in their order (lane AD11), which `RankJudge`
+    gives in step order, records of one step in the order given (wave AJ, A6). Once one is found
+    the records after it are not read."""
 
     __slots__ = ("found",)
 

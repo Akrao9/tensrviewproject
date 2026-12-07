@@ -8,8 +8,8 @@ rest of its map is judged as before:
   detectors read a null) and "nan", "inf" or "-inf" read as the non-finite numbers the sink writes;
 - a weight check needs at least one norm the column carries.
 
-A router counts as read when the sum of its counts is above 0. Called directly,
-`detect_non_finite` and `detect_replica_drift` judge their records in step order.
+A router counts as read when the sum of its counts is above 0. `build_evidence`'s non_finite rule and
+`detect_replica_drift`, called directly, judge their records in step order.
 
 Each case runs `build_evidence()` or the detector it is about; none needs the
 server binary. Until the Rust detectors were retired, the cases that can reach them also ran there,
@@ -230,21 +230,23 @@ def test_a_spread_map_with_no_held_entry_reads_as_no_spread():
     assert evidence.compare_replicas(held)["legacy"] == [{"rank": 0, "step": 0, "drift": False}]
 
 
-# --- A6: the two public detectors judge in step order --------------------------------------------
+# --- A6: non_finite and replica_drift judge in step order ----------------------------------------
 
-def test_detect_non_finite_called_directly_gives_the_earliest_step():
+def _non_finite(records):
+    return next(i for i in evidence.build_evidence(records)["incidents"] if i["kind"] == "non_finite")
+
+
+def test_non_finite_gives_the_earliest_step():
     records = [rec(10, grad_norm=math.nan), rec(5, grad_norm=math.inf)]
-    assert evidence.detect_non_finite(records)["step"] == 5
-    built = next(i for i in evidence.build_evidence(records)["incidents"] if i["kind"] == "non_finite")
-    assert built["step"] == 5
+    assert _non_finite(records)["step"] == 5
 
 
-def test_detect_non_finite_keeps_list_order_among_equal_steps():
+def test_non_finite_keeps_list_order_among_equal_steps():
     records = [rec(7, grad_norm=1.0, grad_norms={"a": math.nan}), rec(7, grad_norm=1.0, grad_norms={"b": math.nan}),
                rec(3, grad_norm=1.0)]
-    assert evidence.detect_non_finite(records)["gradients"] == ["a"]
+    assert _non_finite(records)["gradients"] == ["a"]
     records[0], records[1] = records[1], records[0]
-    assert evidence.detect_non_finite(records)["gradients"] == ["b"]
+    assert _non_finite(records)["gradients"] == ["b"]
 
 
 def test_detect_replica_drift_called_directly_gives_the_earliest_step():
@@ -261,9 +263,8 @@ def test_detect_replica_drift_keeps_list_order_among_equal_steps():
     assert list(evidence.detect_replica_drift([second, first, rec(9)])["parameters"]) == ["b"]
 
 
-def test_the_direct_calls_do_not_reorder_the_callers_list():
+def test_the_direct_call_does_not_reorder_the_callers_list():
     records = [rec(10, grad_norm=math.nan), rec(5, grad_norm=math.inf)]
-    evidence.detect_non_finite(records)
     evidence.detect_replica_drift(records)
     assert [r["step"] for r in records] == [10, 5]
 

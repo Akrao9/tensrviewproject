@@ -17,9 +17,11 @@ def steady(n=40, **last):
     out = [{"step": s, "grad_norm": 1.0 + 0.01 * (s % 3)} for s in range(n)]
     return out + [{"step": n, **last}] + [{"step": n + 1 + k, "grad_norm": 1.0} for k in range(5)]
 
-def pin(section, says, detector, records, fires, **more):
-    return {"section": section, "status": "pin", "says": says, "detector": detector, "records": records,
-            "expected": {"fires": fires, **more}}
+def pin(section, says, detector, records, fires, rule=None, **more):
+    """`detector` is the batch-form function the test calls, or `build_evidence`, whose first incident of
+    the kind `rule` is then what is judged."""
+    return {"section": section, "status": "pin", "says": says, "detector": detector, **({"kind": rule} if rule else {}),
+            "records": records, "expected": {"fires": fires, **more}}
 
 def new(section, says, given, expected, today=None):
     return {"section": section, "status": "new", "says": says, "given": given, "expected": expected,
@@ -58,10 +60,11 @@ cases = {
  "a_spike_with_nothing_said": pin(1, "The same norm on a step that says nothing of skipping, as every step did before the argument. Judged.",
     "detect_grad_spikes", steady(grad_norm=50.0), True, kind="grad_spike", step=40),
  "a_gradient_not_finite_on_a_skipped_step": pin(1, "A gradient norm that is not finite on a skipped step is what the skip is for. Nothing is raised for it.",
-    "detect_non_finite", [{"step": 3, "grad_norm": "nan", "step_skipped": True}], False),
+    "build_evidence", [{"step": 3, "grad_norm": "nan", "step_skipped": True}], False, rule="non_finite"),
  "an_activation_not_finite_on_a_skipped_step": pin(1, "A layer statistic that is not finite is raised on a skipped step too: activations are still read.",
-    "detect_non_finite", [{"step": 3, "grad_norm": "nan", "step_skipped": True,
-                           "layers": {"blk": {"mean": "nan", "std": 1.0, "abs_max": 1.0}}}], True, kind="non_finite", step=3),
+    "build_evidence", [{"step": 3, "grad_norm": "nan", "step_skipped": True,
+                        "layers": {"blk": {"mean": "nan", "std": 1.0, "abs_max": 1.0}}}], True, rule="non_finite",
+    kind="non_finite", step=3),
  "ten_skips_in_a_row_with_no_loss_scale": pin(1, "A capture written before `step_skipped_by`: ten skipped updates in a row, no loss scale, and nothing that says who reported them. They are read as a scaler's, and the streak is raised as before.",
     "detect_loss_scale_trouble", [{"step": s, "step_skipped": s >= 5} for s in range(15)], True,
     kind="loss_scale_trouble", step=14, reason="skips", consecutive_skips=10),
@@ -114,8 +117,8 @@ cases = {
     "detect_loss_scale_trouble", [{"step": 3, "step_skipped": True, "step_skipped_by": "caller", "grad_scale": 0.5}], True,
     kind="loss_scale_trouble", step=3, reason="scale"),
  **{f"an_activation_not_finite_on_a_skip_{who}_reported": pin(1, f"A layer statistic is not finite on a skip that {WHO[by]}. Raised for the layer, with no gradient named.",
-    "detect_non_finite", [{"step": 3, "grad_norm": "nan", "step_skipped": True, "step_skipped_by": by, "layers": NAN_LAYER}], True,
-    kind="non_finite", step=3, layers=["blk"], gradients=[]) for who, by in BY.items()},
+    "build_evidence", [{"step": 3, "grad_norm": "nan", "step_skipped": True, "step_skipped_by": by, "layers": NAN_LAYER}], True,
+    rule="non_finite", kind="non_finite", step=3, layers=["blk"], gradients=[]) for who, by in BY.items()},
  "a_gradient_not_finite_on_a_skip_the_caller_reported": new(1, "A parameter's gradient norm is not finite on a skip only the caller reported. No incident is raised from the gradient alone, and the evidence keeps it.",
     {"records": [{"step": 3, "grad_norm": "nan", "grad_norms": {"blk.weight": "nan"}, "step_skipped": True, "step_skipped_by": "caller"}]},
     {"incident_kinds_absent": ["non_finite"], "kind_values": {"non_finite": "checked"},

@@ -255,7 +255,7 @@ def test_clipped_spike_is_found_from_the_pre_clipping_norm_and_clip_inf_is_non_f
     hit = tensorquill.detect_grad_spikes(records)
     assert hit is not None and hit["step"] == 20 and hit["ratio"] == pytest.approx(10.0)
     records[22]["clip_grad_norm"] = "inf"
-    bad = tensorquill.detect_non_finite(records)
+    bad = next(i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "non_finite")
     assert bad["step"] == 22 and "<total before clipping>" in bad["gradients"]
 
 

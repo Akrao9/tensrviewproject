@@ -37,9 +37,17 @@ def test_the_file_holds_its_cases():
         assert body["section"] in (1, 2, 3, 4) and body["says"] and body["expected"]
 
 
+def _found(detector, records, kind=None):
+    """What a case's `detector` answers: a batch-form function's incident, or with `build_evidence` the
+    evidence's first incident of the case's `kind` (None for none)."""
+    if detector == "build_evidence":
+        return next((i for i in ev.build_evidence(records)["incidents"] if i["kind"] == kind), None)
+    return getattr(ev, detector)(records)
+
+
 @pytest.mark.parametrize("name,body", PINS, ids=[n for n, _ in PINS])
 def test_a_pin_is_what_the_python_detectors_do_today(name, body):
-    found = getattr(ev, body["detector"])(_numbers(body["records"]))
+    found = _found(body["detector"], _numbers(body["records"]), body.get("kind"))
     expected = dict(body["expected"])
     if not expected.pop("fires"):
         assert found is None
