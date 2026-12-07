@@ -36,7 +36,7 @@ from .evidence import (
     routing_colors,
 )
 from .compare import compare_runs
-from .evidence_system import detect_memory_imbalance, detect_system_incidents, latest_memory
+from .evidence_system import detect_memory_imbalance, latest_memory
 from .runs import list_runs
 from .sink import JsonlSink, MemorySink, Sink
 from .tracker import RunInfo, resolve_run
@@ -62,7 +62,6 @@ __all__ = [
     "detect_grad_spikes",
     "detect_update_spikes",
     "detect_memory_imbalance",
-    "detect_system_incidents",
     "scalar_context",
     "detect_replica_drift",
     "detect_stalled_weights",

@@ -10,7 +10,7 @@ import pytest
 
 import tensorquill
 from tensorquill import evidence_system as es
-from tensorquill.evidence_system import SYSTEM_KINDS, detect_memory_imbalance, detect_system_incidents, latest_memory
+from tensorquill.evidence_system import SYSTEM_KINDS, detect_memory_imbalance, latest_memory
 
 GIB = 1 << 30
 MIB = 1 << 20
@@ -124,7 +124,10 @@ def edges():
 
 
 def by_kind(records):
-    return {i["kind"]: i for i in detect_system_incidents(records)}
+    """The system incidents `build_evidence` finds, by kind, without the two keys it adds to every incident:
+    `class` and `scalars` (the logged values around the step), which these rules do not decide."""
+    return {i["kind"]: {k: v for k, v in i.items() if k not in ("class", "scalars")}
+            for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] in SYSTEM_KINDS}
 
 
 # --- the long run --------------------------------------------------------------------------
@@ -165,12 +168,12 @@ def test_build_evidence_lists_them_with_the_logged_loss_and_what_was_not_checked
 
 def test_nothing_without_readings_and_nothing_on_the_decoys_alone():
     plain = [record(s) for s in range(100)]
-    assert detect_system_incidents(plain) == [] and latest_memory(plain) is None
+    assert by_kind(plain) == {} and latest_memory(plain) is None
     evidence = tensorquill.build_evidence(plain)
     assert "memory" not in evidence and "not_checked" not in evidence
     # The run up to step 140: the jump, the noise, the slow step, the power cap and the ECC
     # errors present from the start, and no incident.
-    assert detect_system_incidents(system_run()[:100]) == []
+    assert by_kind(system_run()[:100]) == {}
 
 
 # --- one rule at a time --------------------------------------------------------------------
@@ -263,8 +266,7 @@ def test_input_starvation_starts_again_on_a_resume():
 
 
 def test_unavailable_readings_are_listed_once_per_check():
-    notes: list = []
-    detect_system_incidents(edges()["unavailable"], notes)
+    notes = tensorquill.build_evidence(edges()["unavailable"])["not_checked"]
     assert notes == [
         {"check": "cuda_memory", "kinds": ["memory_growth", "memory_pressure", "allocator_retries"],
          "reason": "the model is on cpu, not a CUDA device", "step": 9},

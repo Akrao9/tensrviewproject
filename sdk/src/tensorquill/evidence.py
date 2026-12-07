@@ -69,7 +69,6 @@ from .evidence_system import (
     SYSTEM_KINDS,
     describe_system,
     detect_memory_imbalance,
-    detect_system_incidents,
     latest_memory,
     SystemIncidents,
     _LatestMemory,

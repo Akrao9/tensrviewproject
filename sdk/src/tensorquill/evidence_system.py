@@ -91,15 +91,11 @@ def _in_order(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(records, key=lambda r: int(r["step"]))
 
 
-def detect_system_incidents(records: list[dict[str, Any]], not_checked: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """The incidents of `SYSTEM_KINDS` in that order, each the first that meets its rule.
-    Readings that could not be taken are appended to `not_checked`, once per check."""
-    return SystemIncidents().feed(_in_order(records)).result(not_checked)
-
-
 class SystemIncidents:
-    """`detect_system_incidents`'s state, fed records in step order: the incidents found, the
-    `not_checked` entries noted, and the attempt's readings in their windows."""
+    """The rules of `SYSTEM_KINDS`, fed records in step order (`RankJudge` feeds them): the incidents
+    found, the `not_checked` entries noted, and the attempt's readings in their windows. `result` gives
+    the incidents in the order of `SYSTEM_KINDS`, each the first that meets its rule, and appends the
+    readings that could not be taken to `not_checked`, once per check."""
 
     def __init__(self) -> None:
         self.found: dict[str, dict[str, Any]] = {}
