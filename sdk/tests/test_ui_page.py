@@ -112,7 +112,8 @@ def _has(body, path: str) -> bool:
 
 
 def _page_files(address: str) -> dict[str, bytes]:
-    """The page and every file it loads: the index's src and href, the style sheet's url(), the modules' imports."""
+    """The page and every file it loads: the index's src and href, the style sheet's url(), the modules' imports and
+    re-exports (`export { ... } from`, which logic.js uses for its modules since Dec 6, 2026, over several lines)."""
     status, headers, index = _raw(address, "/")
     assert status == 200 and headers["content-type"].startswith("text/html")
     found = {"/": index}
@@ -128,11 +129,12 @@ def _page_files(address: str) -> dict[str, bytes]:
         base = path.rsplit("/", 1)[0]
         text = body.decode("utf-8", "replace") if not path.endswith(".woff2") else ""
         if path.endswith(".js"):
-            for name in re.findall(r'^import .*? from "(\.{1,2}/[^"]+)";$', text, re.M):
+            for name in re.findall(r'^(?:import|export)\b[^;]*?\bfrom "(\.{1,2}/[^"]+)";$', text, re.M):
                 queue.append(_join(base, name))
         if path.endswith(".css"):
             for name in re.findall(r'url\("([^"#][^"]*)"\)', text):
                 queue.append(_join(base, name))
+    assert "/ui/js/logic/kinds.js" in found, sorted(found)  # the modules behind logic.js's re-exports are reached
     return found
 
 
