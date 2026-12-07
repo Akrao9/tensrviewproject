@@ -474,12 +474,14 @@ async fn r5_rows_of_another_rank_taken_leave_nothing_out() {
 // --- Round 5: a line is left out only on a typed refusal ---------------------------------------------------------
 
 /// Real ingest's refusals through FolderSink, with batches built by hand (no line the converter makes reaches a
-/// refusal of content today): a key column of another type and a negative step are typed (ingest marks them
-/// `tensorquill-refused: rows`), a batch metadata version ingest does not read is not.
+/// refusal of content today), each of metadata version 3 with its row's place and hash: a key column of another type
+/// and a negative step are typed (ingest marks them `tensorquill-refused: rows`), a batch metadata version ingest does
+/// not read is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_real_ingest_types_a_refusal_of_rows_and_only_that() {
-    use arrow::array::{Int32Array, StringArray};
+    use arrow::array::{FixedSizeBinaryArray, Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
+    use tensorquill_server::proof::PROOF_COLUMNS;
     let dir = tempfile::tempdir().unwrap();
     let ingest = ingest_live(&dir.path().join("store"));
     let sink = Fr4Sink::new(ingest.clone());
@@ -487,12 +489,18 @@ async fn r5_real_ingest_types_a_refusal_of_rows_and_only_that() {
         run_id: "fr-typed".into(),
         rank: 0,
     };
-    let batch = |step: Arc<dyn Array>| {
+    // One row, the line `[end - 10, end)` of the source.
+    let batch = |step: Arc<dyn Array>, end: i64| {
         let schema = Arc::new(Schema::new(vec![
             Field::new("schema_version", DataType::Int32, false),
             Field::new("run_id", DataType::Utf8, false),
             Field::new("rank", DataType::Int32, false),
             Field::new("step", step.data_type().clone(), true),
+            Field::new(PROOF_COLUMNS[0], DataType::FixedSizeBinary(32), true),
+            Field::new(PROOF_COLUMNS[1], DataType::Int64, true),
+            Field::new(PROOF_COLUMNS[2], DataType::Int64, true),
+            Field::new(PROOF_COLUMNS[3], DataType::Int32, true),
+            Field::new(PROOF_COLUMNS[4], DataType::Int32, true),
         ]));
         RecordBatch::try_new(
             schema,
@@ -501,17 +509,22 @@ async fn r5_real_ingest_types_a_refusal_of_rows_and_only_that() {
                 Arc::new(StringArray::from(vec!["fr-typed"])),
                 Arc::new(Int32Array::from(vec![0])),
                 step,
+                Arc::new(FixedSizeBinaryArray::try_from_iter([[end as u8; 32]].into_iter()).unwrap()),
+                Arc::new(Int64Array::from(vec![end - 10])),
+                Arc::new(Int64Array::from(vec![end])),
+                Arc::new(Int32Array::from(vec![0])),
+                Arc::new(Int32Array::from(vec![1])),
             ],
         )
         .unwrap()
     };
-    let metadata = |version: i64, end: u64| {
+    let metadata = |version: i64, end: i64| {
         json!({"schema_version": version, "run_id": "fr-typed", "rank": 0, "min_step": 0, "max_step": 0,
-               "end_byte_offset": end, "start_byte_offset": end - 10})
+               "end_byte_offset": end, "start_byte_offset": end - 10, "skipped": [], "source_id": "a".repeat(64)})
     };
     let mut rows = sink.rows(&key).await.unwrap();
     let wrong_type = rows
-        .put(batch(Arc::new(StringArray::from(vec!["7"]))), metadata(2, 10))
+        .put(batch(Arc::new(StringArray::from(vec!["7"])), 10), metadata(3, 10))
         .await;
     assert!(
         matches!(&wrong_type, Err(SinkError::Refused(why)) if why.contains("step")),
@@ -519,12 +532,12 @@ async fn r5_real_ingest_types_a_refusal_of_rows_and_only_that() {
     );
     let mut rows = sink.rows(&key).await.unwrap();
     let negative = rows
-        .put(batch(Arc::new(Int64Array::from(vec![-3]))), metadata(2, 20))
+        .put(batch(Arc::new(Int64Array::from(vec![-3])), 20), metadata(3, 20))
         .await;
     assert!(matches!(&negative, Err(SinkError::Refused(_))), "{negative:?}");
     let mut rows = sink.rows(&key).await.unwrap();
     let version = rows
-        .put(batch(Arc::new(Int64Array::from(vec![3]))), metadata(99, 30))
+        .put(batch(Arc::new(Int64Array::from(vec![3])), 30), metadata(99, 30))
         .await;
     assert!(
         matches!(&version, Err(error) if !matches!(error, SinkError::Refused(_))),
@@ -532,7 +545,7 @@ async fn r5_real_ingest_types_a_refusal_of_rows_and_only_that() {
     );
     let mut rows = sink.rows(&key).await.unwrap();
     assert!(rows
-        .put(batch(Arc::new(Int64Array::from(vec![3]))), metadata(2, 40))
+        .put(batch(Arc::new(Int64Array::from(vec![3])), 40), metadata(3, 40))
         .await
         .is_ok());
 }

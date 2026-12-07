@@ -1009,11 +1009,12 @@ struct FlightSender {
 }
 
 fn flight_sender(port: u16, run_id: &'static str) -> FlightSender {
-    use arrow::array::{Float64Array, Int32Array, StringArray};
+    use arrow::array::{FixedSizeBinaryArray, Float64Array, Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow_flight::encode::FlightDataEncoderBuilder;
     use arrow_flight::{FlightClient, FlightData, FlightDescriptor};
     use futures::{StreamExt, TryStreamExt};
+    use tensorquill_server::proof::{hex, sha256, PROOF_COLUMNS};
     let (acked, sent, stop) = (
         Arc::new(AtomicI64::new(-1)),
         Arc::new(AtomicI64::new(-1)),
@@ -1026,13 +1027,20 @@ fn flight_sender(port: u16, run_id: &'static str) -> FlightSender {
             .build()
             .unwrap();
         runtime.block_on(async move {
+            // Each step is one line of the source, `[step, step + 1)`, sent with its place and hash (metadata version 3).
             let schema = Arc::new(Schema::new(vec![
                 Field::new("schema_version", DataType::Int32, false),
                 Field::new("run_id", DataType::Utf8, false),
                 Field::new("rank", DataType::Int32, false),
                 Field::new("step", DataType::Int64, false),
                 Field::new("ts", DataType::Float64, true),
+                Field::new(PROOF_COLUMNS[0], DataType::FixedSizeBinary(32), true),
+                Field::new(PROOF_COLUMNS[1], DataType::Int64, true),
+                Field::new(PROOF_COLUMNS[2], DataType::Int64, true),
+                Field::new(PROOF_COLUMNS[3], DataType::Int32, true),
+                Field::new(PROOF_COLUMNS[4], DataType::Int32, true),
             ]));
+            let source_id = hex(&sha256(run_id.as_bytes()));
             loop {
                 if st.load(Ordering::SeqCst) && a.load(Ordering::SeqCst) >= s.load(Ordering::SeqCst) {
                     return;
@@ -1092,8 +1100,13 @@ fn flight_sender(port: u16, run_id: &'static str) -> FlightSender {
                                 Arc::new(Int32Array::from(vec![0])),
                                 Arc::new(Int64Array::from(vec![next])),
                                 Arc::new(Float64Array::from(vec![next as f64])),
+                                Arc::new(FixedSizeBinaryArray::try_from_iter([sha256(&next.to_le_bytes())].into_iter()).unwrap()),
+                                Arc::new(Int64Array::from(vec![next])),
+                                Arc::new(Int64Array::from(vec![next + 1])),
+                                Arc::new(Int32Array::from(vec![0])),
+                                Arc::new(Int32Array::from(vec![1])),
                             ]).unwrap();
-                            let metadata = format!("{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":0,\"min_step\":{next},\"max_step\":{next},\"end_byte_offset\":{}}}", next + 1);
+                            let metadata = format!("{{\"schema_version\":3,\"run_id\":\"{run_id}\",\"rank\":0,\"min_step\":{next},\"max_step\":{next},\"start_byte_offset\":{next},\"end_byte_offset\":{},\"skipped\":[],\"source_id\":\"{source_id}\"}}", next + 1);
                             let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
                                 .with_max_flight_data_size(usize::MAX)
                                 .build(futures::stream::iter([Ok(batch)]))
