@@ -4,6 +4,7 @@
 //! from what serves it: every decision is the parent's ([`Ingest`](super::Ingest)), which this module calls and which
 //! never calls back into it.
 
+use super::heartbeat::kept_stack;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,8 +21,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::{
-    integer_over, kept_stack, over_the_limit, AckSender, Heartbeat, Ingest, KeepaliveSlot, Key, StreamTally, NEXT_ACK,
-    STREAM_FAULT,
+    integer_over, over_the_limit, AckSender, Heartbeat, Ingest, KeepaliveSlot, Key, StreamTally, NEXT_ACK, STREAM_FAULT,
 };
 use crate::watchdog::StreamClose;
 

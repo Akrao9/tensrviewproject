@@ -127,6 +127,11 @@ use rows::{
 mod metadata;
 use metadata::{end_keys, keepalive_of};
 
+mod heartbeat;
+#[cfg(test)]
+pub(crate) use heartbeat::heartbeat_stop;
+use heartbeat::{default_phase, present};
+
 /// The batch metadata versions this server takes: 3 alone, the proof's (each record's hash and place beside its row,
 /// `source_id` and `skipped` in the metadata; lane S2, Dec 2026, `proof.rs`). Any other refuses the stream: 1 and 2,
 /// unchecked, were taken until Dec 6, 2026.
@@ -250,13 +255,6 @@ impl Default for IngestConfig {
     }
 }
 
-/// A heartbeat larger than this keeps its phase and work and loses its stack.
-const MAX_HEARTBEAT_STACK_BYTES: usize = 64 * 1024;
-
-fn kept_stack(stack: Option<serde_json::Value>, heartbeat_bytes: usize) -> Option<serde_json::Value> {
-    stack.filter(|stack| stack.is_object() && heartbeat_bytes <= MAX_HEARTBEAT_STACK_BYTES)
-}
-
 #[derive(Deserialize)]
 struct Heartbeat {
     run_id: String,
@@ -284,51 +282,6 @@ struct Heartbeat {
     /// Absent (an older sender) and null are kept apart: absent is None, null is `Some(Null)`.
     #[serde(default, deserialize_with = "present")]
     capture_stopped_step: Option<serde_json::Value>,
-}
-
-/// A key that is present, whatever its value, null included: `Option<Value>` alone reads null as
-/// absent.
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error> {
-    serde_json::Value::deserialize(deserializer).map(Some)
-}
-
-/// The step a heartbeat says capture stopped at ([`crate::watchdog::StoppedAt`]): None when the
-/// beat has no `capture_stopped_step` (a sender older than the key), a step for a whole number of
-/// at least 0, and null for null or any other value, as the SDK's sender sends anything that is not
-/// a step (a bool, a negative number, a float, a string): the key says the sender knows it, and the
-/// value names no step.
-fn stopped_at(value: Option<&serde_json::Value>) -> crate::watchdog::StoppedAt {
-    let value = value?;
-    Some(value.as_i64().filter(|step| *step >= 0))
-}
-
-impl Heartbeat {
-    /// The capture stop this beat says, as the server keeps it: the reason and the step it
-    /// stopped at. None when it says nothing stopped.
-    fn stop(&self) -> Option<(String, crate::watchdog::StoppedAt)> {
-        let reason = capture_reason(self.capture_stopped.as_ref())?;
-        Some((reason, stopped_at(self.capture_stopped_step.as_ref())))
-    }
-}
-
-/// The capture stop a heartbeat's body says ([`Heartbeat::stop`]), read as the `heartbeat` action
-/// reads it: for tests of the status, which take it from there.
-#[cfg(test)]
-pub(crate) fn heartbeat_stop(body: &[u8]) -> Option<(String, crate::watchdog::StoppedAt)> {
-    serde_json::from_slice::<Heartbeat>(body).ok()?.stop()
-}
-
-/// The reason a heartbeat's `capture_stopped` gives, none when it says nothing stopped.
-fn capture_reason(value: Option<&serde_json::Value>) -> Option<String> {
-    match value? {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(word) if !word.is_empty() => Some(word.chars().take(40).collect()),
-        _ => Some("unknown".to_string()),
-    }
-}
-
-fn default_phase() -> String {
-    crate::watchdog::TRAIN.to_string()
 }
 
 #[derive(Deserialize)]
@@ -2315,33 +2268,6 @@ impl Ingest {
         }
     }
 
-    /// The attempt a heartbeat names (see `Watchdog::attempt_seen`): false for a process of an
-    /// earlier attempt still beating, whose beat is then not taken.
-    pub fn attempt_seen(&self, run_id: &str, rank: i32, attempt: i64) -> bool {
-        self.watchdog
-            .attempt_seen(&(run_id.to_string(), rank), attempt, Instant::now())
-    }
-
-    /// A heartbeat from a rank's own process.
-    pub fn heartbeat(
-        &self,
-        run_id: &str,
-        rank: i32,
-        phase: &str,
-        interval_seconds: f64,
-        work: Option<i64>,
-        stack: Option<serde_json::Value>,
-    ) {
-        self.watchdog.heartbeat(
-            &(run_id.to_string(), rank),
-            phase,
-            interval_seconds,
-            work,
-            stack,
-            Instant::now(),
-        );
-    }
-
     /// Records how a stream ended (`close`): cleanly, with or without its end, or not (an error or a
     /// drop, or a declared end that did not come). A stream of an attempt that does not own the rank no
     /// longer counts, and its end changes nothing (contract 1).
@@ -2434,46 +2360,6 @@ impl Ingest {
         }
         order.on_disk = true;
         self.watchdog.set_order(key, order, Instant::now());
-        Ok(())
-    }
-
-    /// A heartbeat: its attempt placed (and the beat refused when that cannot be stored), then
-    /// taken unless its attempt does not own the rank, with its capture stop if it says one.
-    async fn beat(&self, beat: Heartbeat, stack: Option<serde_json::Value>) -> Result<(), Status> {
-        let key = (beat.run_id.clone(), beat.rank);
-        let how = beat.attempt.map_or(Comeback::Unknown, Comeback::Attempt);
-        // A rank of a run this server let go of: the run comes back first, every rank it named with it; and
-        // again, from what is remembered of it (pinned meanwhile), if a pass let it go while its attempt was
-        // placed (`told`; round 6 of lane FR-4).
-        let _pinned = self.pinned(&key.0);
-        self.told(&key, how, || ());
-        if let Some(attempt) = beat.attempt {
-            self.place(&key, Some(attempt), &[]).await?;
-        }
-        let taken = self.told(&key, how, || {
-            beat.attempt
-                .is_none_or(|attempt| self.attempt_seen(&beat.run_id, beat.rank, attempt))
-        });
-        if beat.attempt.is_some() {
-            self.reconcile_streams(&key);
-        }
-        if !taken {
-            return Ok(());
-        }
-        let phase: String = beat.phase.chars().take(40).collect();
-        self.told(&key, how, || {
-            if let Some((reason, step)) = beat.stop() {
-                self.watchdog.capture_stopped_at(&key, &reason, step, Instant::now());
-            }
-            self.heartbeat(
-                &beat.run_id,
-                beat.rank,
-                &phase,
-                beat.interval_seconds.unwrap_or(0.0),
-                beat.work,
-                stack,
-            );
-        });
         Ok(())
     }
 

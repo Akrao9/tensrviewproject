@@ -1,6 +1,7 @@
 //! The unit tests of `ingest.rs`, moved out of its inline `mod tests`; they use everything of the parent
 //! (`use super::*`).
 
+use super::heartbeat::{kept_stack, MAX_HEARTBEAT_STACK_BYTES};
 use super::*;
 
 #[test]
