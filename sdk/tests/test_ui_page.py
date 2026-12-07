@@ -37,9 +37,9 @@ def ui_file(name: str) -> str:
 
 
 def test_the_page_gives_each_kind_the_class_the_sdk_gives_it():
-    text = ui_file("js/logic.js")
+    text = ui_file("js/logic/kinds.js")
     block = re.search(r"export const KIND_CLASS = \{(.*?)\n\};", text, re.S)
-    assert block, "KIND_CLASS not found in logic.js"
+    assert block, "KIND_CLASS not found in logic/kinds.js"
     table = dict(re.findall(r"^\s*([a-z_]+): \"([a-z]+)\",$", block.group(1), re.M))
     assert table == evidence.INCIDENT_CLASSES
 

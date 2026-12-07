@@ -254,9 +254,9 @@ def test_the_mcp_server_gives_it_beside_the_class(tmp_path):
 
 
 def test_the_page_has_words_for_exactly_the_three_values():
-    path = ROOT / "server" / "ui" / "js" / "logic.js"
+    path = ROOT / "server" / "ui" / "js" / "logic" / "kinds.js"
     if not path.is_file():
         pytest.skip("server/ not in this checkout")
     block = re.search(r"export const PROVEN_LABELS = \{(.*?)\n\};", path.read_text(encoding="utf-8"), re.S)
-    assert block, "PROVEN_LABELS not found in logic.js"
+    assert block, "PROVEN_LABELS not found in logic/kinds.js"
     assert tuple(re.findall(r"^\s*([a-z_]+): \"", block.group(1), re.M)) == ks.PROVEN_VALUES
