@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::storage::AttemptOrder;
-use serde_json::json;
 
 #[test]
 fn a_stopped_ranks_stack_becomes_stuck_at_the_way_python_reads_it() {

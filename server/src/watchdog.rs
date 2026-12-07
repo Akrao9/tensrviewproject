@@ -260,6 +260,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+use serde_json::json;
 use serde_json::Value;
 
 use crate::lock::locked;
