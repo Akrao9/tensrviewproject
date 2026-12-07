@@ -15,6 +15,7 @@ import pytest
 from tensorquill import compare as cmp
 from tensorquill import evidence as ev
 from tensorquill import runs as runs_module
+from tensorquill import runs_scan
 
 from _reader_helpers import only_row
 
@@ -248,7 +249,7 @@ def test_l21_a_listing_again_scans_only_what_was_appended(tmp_path, monkeypatch)
         starts.append(start)
         return real(file, start, before, found)
 
-    monkeypatch.setattr(runs_module, "_scan_lines", watched)
+    monkeypatch.setattr(runs_scan, "_scan_lines", watched)
     assert only_row(tmp_path)["last_step"] == whole_read(path) == 20
     assert starts and min(starts) > 0
     # A file replaced by another of the same size or more is scanned from its start again.

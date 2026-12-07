@@ -17,6 +17,7 @@ from tensorquill import compare as cmp
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
 from tensorquill import runs as runs_module
+from tensorquill import runs_scan
 
 from _reader_helpers import only_row, write
 
@@ -149,7 +150,7 @@ def test_l21_a_scan_that_cannot_read_every_line_leaves_the_count_not_known(tmp_p
     while it is read), the middle is not read, so with no manifest the count is not known."""
     big_rank_file(tmp_path / f"{RUN}.rank0.jsonl", other_rank_at=2)
     runs_module._SCANNED.clear()
-    monkeypatch.setattr(runs_module, "_scan_lines", lambda file, start, before, found: start)
+    monkeypatch.setattr(runs_scan, "_scan_lines", lambda file, start, before, found: start)
     found = only_row(tmp_path)
     assert found["ranks"] == [0] and found["rank_count"] is None
     assert "middle" in found["rank_count_not_known"]
@@ -166,7 +167,7 @@ def test_l21_a_scan_reports_whether_it_read_every_line(tmp_path, monkeypatch):
     assert runs_module._attempts_in_file(path, before) == found
     runs_module._SCANNED.clear()
     assert runs_module._scan_file(tmp_path / "gone.rank0.jsonl", before) == ({}, False)
-    monkeypatch.setattr(runs_module, "_scan_lines", lambda file, start, before, found: start)
+    monkeypatch.setattr(runs_scan, "_scan_lines", lambda file, start, before, found: start)
     runs_module._SCANNED.clear()
     assert runs_module._scan_file(path, before)[1] is False
 
@@ -183,7 +184,7 @@ def test_l21_the_count_costs_no_read_beyond_the_scan(tmp_path, monkeypatch):
         starts.append(start)
         return real(file, start, before, found)
 
-    monkeypatch.setattr(runs_module, "_scan_lines", watched)
+    monkeypatch.setattr(runs_scan, "_scan_lines", watched)
     monkeypatch.setattr(runs_module, "_file_lines", lambda *a, **k: pytest.fail("the file was parsed whole"))
     only_row(tmp_path)
     assert starts == [0]
