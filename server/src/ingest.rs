@@ -1409,11 +1409,7 @@ impl Ingest {
             match proving::batch_proof(&batch, metadata, (accepted >= 0).then_some(accepted)) {
                 Ok(checked) => checked,
                 Err(proving::ProofRefused { refused, rows }) => {
-                    if rows {
-                        let source = metadata.source_id.as_deref();
-                        self.record_refused(key, &batch, source, sender, &refused.status, ack.idle_release)
-                            .await;
-                    }
+                    // A batch whose proof columns cannot be read has no place or hash to record (`record_refused`).
                     if let Some(column) = refused.column {
                         self.batch_refused(key, column, refused_at(&batch, metadata)).await;
                         self.confirm_refusal(key, column, end_byte_offset, metadata.source_id.as_deref(), ack)

@@ -196,3 +196,94 @@ async fn an_unreadable_place_in_the_restart_carry_is_passed_over_and_the_rest_ke
     assert_eq!(said.len(), 1, "{stderr}");
     assert!(said[0].contains("made-up") && said[0].contains("attempt"), "{stderr}");
 }
+
+/// `metadata` (a version 3 batch's) naming the sender's attempt, which a refused row is recorded under.
+fn with_attempt(metadata: &str) -> String {
+    let mut metadata: Value = serde_json::from_str(metadata).unwrap();
+    metadata["sender_attempt"] = json!(ATTEMPT);
+    metadata.to_string()
+}
+
+/// The findings `refused` of every ledger entry of the attempt, each as often as entries hold it.
+fn refused_findings(root: &std::path::Path) -> Vec<Value> {
+    ledger_entries(root, ATTEMPT)
+        .iter()
+        .flat_map(|entry| entry["findings"].as_array().cloned().unwrap_or_default())
+        .filter(|finding| finding["kind"] == "refused")
+        .collect()
+}
+
+/// A stream's batch of several rows refused for its rows (here its step column is text) has each row recorded in its
+/// attempt's ledger as a finding `refused`: its source, place, hash and the refusal's sentence, written before the
+/// refusal is answered. Until this test, only four folder tests failed when the stream's record_refused was taken out.
+#[tokio::test]
+async fn each_row_of_a_stream_s_refused_batch_is_recorded_as_a_finding_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    let status = refused(
+        &server,
+        text_steps(&source, &[0, 1, 2]),
+        &with_attempt(&source.metadata(0, 3, &[])),
+    )
+    .await;
+    let found = refused_findings(dir.path());
+    let want: Vec<Value> = (0..3)
+        .map(|line| {
+            let place = source.place(line);
+            json!({"kind": "refused", "source_id": source.source_id(), "place": [place.start, place.end, 0],
+                   "attempt": ATTEMPT, "sent_sha256": tensorquill_server::proof::hex(&source.hash(line)),
+                   "reason": status.message()})
+        })
+        .collect();
+    assert_eq!(found, want);
+}
+
+/// A batch whose proof columns cannot be read as their types is refused and records nothing: it has no place or hash
+/// to record (the doc of `record_refused` said such a refusal was recorded).
+#[tokio::test]
+async fn a_batch_whose_proof_columns_cannot_be_read_records_no_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    let rows = batch(&source.rows(0..3));
+    let starts = Arc::new(StringArray::from(vec!["0", "1", "2"]));
+    let status = refused(
+        &server,
+        replaced(&rows, "source_start", starts),
+        &with_attempt(&source.metadata(0, 3, &[])),
+    )
+    .await;
+    assert!(
+        status.message().contains("`source_start` is Utf8"),
+        "{}",
+        status.message()
+    );
+    // A batch stored after it writes the attempt's next entry: no finding comes with it.
+    let mut put = open(&server, true).await;
+    put.send_meta(batch(&source.rows(0..3)), &with_attempt(&source.metadata(0, 3, &[])))
+        .await;
+    put.reply().await.expect("an acknowledgement");
+    assert!(!ledger_entries(dir.path(), ATTEMPT).is_empty());
+    assert_eq!(refused_findings(dir.path()), Vec::<Value>::new());
+}
+
+/// A batch refused for a negative step (a refusal that names no column, so nothing is stored or acknowledged first)
+/// still has its rows recorded, with the attempt's next entry.
+#[tokio::test]
+async fn the_rows_of_a_batch_refused_for_a_negative_step_are_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    let rows = batch(&source.rows(0..2));
+    let negative = replaced(&rows, "step", Arc::new(arrow::array::Int64Array::from(vec![-7, 1])));
+    let status = refused(&server, negative, &with_attempt(&source.metadata(0, 2, &[]))).await;
+    assert!(status.message().contains("negative"), "{}", status.message());
+    let mut put = open(&server, true).await;
+    put.send_meta(batch(&source.rows(2..4)), &with_attempt(&source.metadata(2, 4, &[])))
+        .await;
+    put.reply().await.expect("an acknowledgement");
+    let found = refused_findings(dir.path());
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0]["step"], json!(-7), "{found:?}");
+}

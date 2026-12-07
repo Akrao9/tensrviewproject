@@ -1271,7 +1271,7 @@ impl Ingest {
     }
 
     /// Records the rows of `sent`, a batch refused for its rows (`said`: a key column missing or of another type, a
-    /// negative step, a proof column that cannot be read), in the ledger of its attempt: each row with a place as a
+    /// negative step, `seq` or attempt), in the ledger of its attempt: each row with a place as a
     /// finding `refused` naming its source, place and hash and the refusal's sentence (`reason`, which names the
     /// column), never its values. A dead letter by reference: Kafka Connect's errant record reporter (KIP-610) names a
     /// failed record's topic, partition and offset with the exception's class and message, and Logstash's dead-letter
@@ -1282,7 +1282,9 @@ impl Ingest {
     /// reader halves a refused batch of more, or puts its gzip members' lines alone, and leaves out the line refused
     /// alone). Filed under the sender's attempt, else the rank's; with neither known nothing is recorded, as no ledger
     /// is opened under an attempt only a refused row names (a dropped row's rule). A ledger that cannot be opened
-    /// records nothing: the refusal stands, and the next flush says the store's fault.
+    /// records nothing: the refusal stands, and the next flush says the store's fault. A batch whose proof columns cannot
+    /// be read (missing, or not of their types) is refused with nothing recorded, since Dec 6, 2026 by design: it has no
+    /// place or hash to record (until then the doc said it was recorded, and the call made for it returned here).
     pub(super) async fn record_refused(
         &self,
         key: &Key,
