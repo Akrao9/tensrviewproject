@@ -98,7 +98,8 @@
 //! counted toward `flush_steps`; per stream, the one message read ahead of a batch being taken, charged to the
 //! quota once read and read only when the quota has room for a message of that batch's size (`Ingest::run_stream`);
 //! and per row received and not acknowledged, kept or counted not newer or dropped, its source, place and hash
-//! (`Proofs`'s `unacknowledged`, not charged to the quota), let go of by the acknowledgement that reaches it.
+//! (`Proofs`'s `unacknowledged`, not charged to the quota), let go of by the acknowledgement that reaches it, at most
+//! [`UNACKNOWLEDGED_MAX`] rows a rank (about 712 KiB).
 //!
 //! Cost: a batch of new rows above the watermark reads nothing more from the store than before; it costs the
 //! tiling check (one sort of its units) and one walk of its kept rows' places to make their receipts and to put each
@@ -459,15 +460,66 @@ pub(super) struct Proofs {
     /// sent again, and not counted, when its place holds its hash here and the row there was counted, or was kept and
     /// the proof finds the row identical to its twin (`replayed`): see [`sent_again`]; and the stream that sent it. An
     /// acknowledgement to a stream lets go of the rows that end at or before the offset told of that stream and of its
-    /// last source (`Proofs::acknowledged_up_to`); a row sent again after it is counted again (`sdk/README.md`, "Rows that were not newer"). Rows of a stream that ends before it is acknowledged
-    /// stay until an acknowledgement of their source reaches them, at most what one stream had sent and not had
-    /// acknowledged. A panic's reset drops them, and a restart: rows sent again then are counted, over and never under.
+    /// last source (`Proofs::acknowledged_up_to`); a row sent again after it is counted again (`sdk/README.md`, "Rows
+    /// that were not newer"). A stream that ends with every batch it sent acknowledged has none left ([`forget`]); the
+    /// rows of one that ends before stay until an acknowledgement of their source reaches them, or the bound
+    /// ([`UNACKNOWLEDGED_MAX`]) forgets them. A panic's reset, a restart and a run let go of (its rank buffers dropped)
+    /// forget them all. Every row forgotten is one whose sending again is counted: over, never under.
     unacknowledged: Received,
 }
 
 /// Rows received, by source and place (`[start, end, line]`): each one's hash, whether it was kept, and the stream
 /// (`AckSender::id`) whose batch it came in (`Proofs`'s `unacknowledged`).
 type Received = HashMap<(Arc<str>, [i64; 3]), ([u8; 32], bool, u64)>;
+
+/// The most rows received and not acknowledged a rank holds (`Proofs`'s `unacknowledged`): 4,000, eight times the
+/// default `flush_steps` (500, `DEFAULT_FLUSH_STEPS`). Between two acknowledgements an honest rank holds at most a
+/// part's rows kept (step rows and the rows held against them count toward `flush_steps` together), the scalar-only
+/// rows and the rows counted not newer of the same window, and, after a failed flush or a reconnect, the rows of the
+/// stream that ended unacknowledged beside its reconnect's: four parts' worth at the defaults, held twice over. At the
+/// bound, the rows of the stream opened first (the lowest `AckSender::id`) are forgotten, then the next stream's, until
+/// at most half the bound remain, so a rank forgets once in every 2,000 rows received at most. An entry is 88 bytes
+/// (`size_of`, Apple M1 Pro, Dec 7, 2026: a source's `Arc<str>` and a place, 40; a hash, the kept flag and a stream,
+/// 48; the source's text is shared) and one control byte of the map's; 4,000 entries fill a table of 8,192 slots,
+/// 729,088 bytes, which the bound keeps it from passing. Not charged to the ingest quota.
+pub(super) const UNACKNOWLEDGED_MAX: usize = 8 * super::DEFAULT_FLUSH_STEPS;
+
+/// Puts a row among the rows received and not acknowledged, in place of what its place held when `replace`, else only
+/// when its place held nothing; at the bound, first forgets the rows of the streams opened first
+/// ([`UNACKNOWLEDGED_MAX`]).
+fn receive(received: &mut Received, key: (Arc<str>, [i64; 3]), row: ([u8; 32], bool, u64), replace: bool) {
+    if let Some(held) = received.get_mut(&key) {
+        if replace {
+            *held = row;
+        }
+        return;
+    }
+    if received.len() >= UNACKNOWLEDGED_MAX {
+        let mut by_stream: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+        for (_, _, stream) in received.values() {
+            *by_stream.entry(*stream).or_default() += 1;
+        }
+        let mut left = received.len();
+        let mut forgotten = HashSet::new();
+        for (stream, rows) in by_stream {
+            if left <= UNACKNOWLEDGED_MAX / 2 {
+                break;
+            }
+            left -= rows;
+            forgotten.insert(stream);
+        }
+        received.retain(|_, (_, _, stream)| !forgotten.contains(stream));
+    }
+    // The table is made anew, at twice its rows and at most the bound's, where it would grow: so it never passes the
+    // table the bound fills, also once the slots of rows let go of (by an acknowledgement, or above) have used up its
+    // room, which the standard map's growth would double past it.
+    if received.len() >= received.capacity() {
+        let rows = std::mem::take(received);
+        *received = HashMap::with_capacity((2 * rows.len()).clamp(16, UNACKNOWLEDGED_MAX));
+        received.extend(rows);
+    }
+    received.insert(key, row);
+}
 
 impl Proofs {
     /// A batch of the stream `stream` begins to be taken: its number, under which it counts.
@@ -489,7 +541,7 @@ impl Proofs {
         } = self;
         for (attempt, found) in std::mem::take(staged) {
             if let Staged::Counted(source, place, hash, stream) = found {
-                unacknowledged.entry((source, place)).or_insert((hash, false, stream));
+                receive(unacknowledged, (source, place), (hash, false, stream), false);
                 continue;
             }
             let Some(held) = attempts.get_mut(&attempt) else {
@@ -623,7 +675,10 @@ impl Proofs {
 /// The stream `stream` ended before what it sent was acknowledged: its counts not told are forgotten, and its rows
 /// waiting in the buffer, and the replays it holds against the buffer, will be stored and recorded (findings and all)
 /// but counted in no acknowledgement, since no offset of that stream will be told; its sender sends them again and has
-/// them judged then (so a record is never counted both stored and replayed). Other streams' counts are kept.
+/// them judged then (so a record is never counted both stored and replayed). Other streams' counts are kept. Its rows
+/// received and not acknowledged (`Proofs`'s `unacknowledged`) stay, for its sender's next stream: a stream that ended
+/// with everything it sent stored and acknowledged has none left, since every row of its batches ends at or before the
+/// offset last told it, which let them go (`Proofs::acknowledged_up_to`).
 pub(super) fn forget(buffer: &mut RankBuffer, stream: u64) {
     let proofs = &mut buffer.proofs;
     let current = proofs.current;
@@ -1275,9 +1330,12 @@ impl Ingest {
             for row in 0..columns.len() {
                 let Some(place) = columns.place(row) else { continue };
                 if let Some(hash) = columns.hash(row) {
-                    proofs
-                        .unacknowledged
-                        .insert((source.clone(), place.triple()), (hash, true, stream));
+                    receive(
+                        &mut proofs.unacknowledged,
+                        (source.clone(), place.triple()),
+                        (hash, true, stream),
+                        true,
+                    );
                 }
                 if place.lines > 1 {
                     buffered.receipts.push((source.clone(), Receipt::Line(place)));
@@ -2239,6 +2297,73 @@ fn proofs_count(counts: &mut Vec<(u64, Verdicts, bool)>, current: Option<u64>, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows received and not acknowledged stay at or under [`UNACKNOWLEDGED_MAX`] however many streams send rows
+    /// and end unacknowledged: at the bound the oldest streams' rows go first, the newest stay, and the map's table does
+    /// not grow past what the bound fills. A row forgotten is no longer sent again (it is counted when it comes), and
+    /// an entry is the size the bound's bytes are stated with.
+    #[test]
+    fn the_rows_received_and_not_acknowledged_are_bounded_oldest_streams_forgotten_first() {
+        assert_eq!(std::mem::size_of::<((Arc<str>, [i64; 3]), ([u8; 32], bool, u64))>(), 88);
+        let mut proofs = Proofs::default();
+        let source: Arc<str> = Arc::from("a".repeat(64).as_str());
+        let mut capacity = 0;
+        // 1,000 streams of 100 rows each, every one counted and never acknowledged: 100,000 rows.
+        for stream in 1..=1000u64 {
+            for line in 0..100 {
+                let place = [(stream as i64) * 1000 + line, (stream as i64) * 1000 + line + 1, 0];
+                proofs
+                    .staged
+                    .push((1, Staged::Counted(source.clone(), place, [stream as u8; 32], stream)));
+            }
+            proofs.commit();
+            assert!(
+                proofs.unacknowledged.len() <= UNACKNOWLEDGED_MAX,
+                "{}",
+                proofs.unacknowledged.len()
+            );
+            capacity = capacity.max(proofs.unacknowledged.capacity());
+        }
+        // A table of 8,192 slots holds 7,168 entries before it grows (7/8 of its slots, hashbrown's load factor).
+        assert!(capacity <= 7168, "the table grew past 8,192 slots: {capacity}");
+        let held: HashSet<u64> = proofs.unacknowledged.values().map(|(_, _, stream)| *stream).collect();
+        assert!(held.contains(&1000) && !held.contains(&1), "{held:?}");
+        let place = |stream: u64| Place {
+            start: (stream as i64) * 1000,
+            end: (stream as i64) * 1000 + 1,
+            line: 0,
+            lines: 1,
+        };
+        let again = |stream: u64| {
+            sent_again(
+                &proofs.unacknowledged,
+                Some(&source),
+                Some(place(stream)),
+                Some([stream as u8; 32]),
+                Verdict::Late,
+            )
+        };
+        assert!(!again(1), "a row forgotten is counted when it comes again");
+        assert!(again(1000), "a row of the newest stream is still known");
+        // Rows let go of by acknowledgements, 2,000 at a time, 1,000 times: the table stays as it was bounded.
+        let mut proofs = Proofs::default();
+        for cycle in 0..1000i64 {
+            for line in 0..2000 {
+                let place = [cycle * 10_000 + line, cycle * 10_000 + line + 1, 0];
+                proofs
+                    .staged
+                    .push((1, Staged::Counted(source.clone(), place, [1; 32], 7)));
+            }
+            proofs.commit();
+            proofs.acknowledged_up_to(7, None, cycle * 10_000 + 2000);
+            assert!(proofs.unacknowledged.is_empty());
+            assert!(
+                proofs.unacknowledged.capacity() <= 7168,
+                "{}",
+                proofs.unacknowledged.capacity()
+            );
+        }
+    }
 
     #[test]
     fn ranges_are_joined_where_they_meet_or_overlap() {

@@ -5,6 +5,7 @@
 //! version 3 alone), each of whose batches claims the whole member, and the cases of the review of Dec 7, 2026 (rv3).
 
 use serde_json::json;
+use tensorquill_server::ingest::IngestConfig;
 use tensorquill_server::proof::{hex, sha256, Place};
 use tensorquill_server::watchdog::RankEnd;
 
@@ -549,6 +550,62 @@ async fn a_row_without_a_hash_is_counted_each_time_it_comes() {
             .unwrap();
     }
     assert_eq!(counts(&server), [2, 0, 0]);
+}
+
+/// The rows received and not acknowledged are bounded a rank (`proving::UNACKNOWLEDGED_MAX`, 4,000): 4,500 rows kept
+/// by one stream and never acknowledged pass it, and the stream's rows held then are forgotten. Its first rows sent
+/// again are then counted, over and never under; its rows kept after the bound was met are still known, and not.
+#[tokio::test]
+async fn rows_forgotten_at_the_bound_are_counted_when_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let mut rows = server.ingest.folder_rows(RUN, 0).unwrap();
+    let source = Source::plain((0..4500).map(|n| step(n, 0.5)).collect());
+    for from in (0..4500).step_by(500) {
+        put(&mut rows, &source, from, from + 500, &[]).await;
+    }
+    assert_eq!(counts(&server), [0, 0, 0]);
+    put(&mut rows, &source, 4400, 4410, &[]).await;
+    assert_eq!(counts(&server), [0, 0, 0]);
+    put(&mut rows, &source, 0, 10, &[]).await;
+    assert_eq!(counts(&server), [10, 0, 0]);
+}
+
+/// A run let go of drops its ranks' buffers, and with them the rows received and not acknowledged: rows a stream kept
+/// and never had acknowledged (it ended first), sent again once the run was let go of, are counted, 3.
+#[tokio::test]
+async fn rows_of_a_run_let_go_of_are_counted_when_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = IngestConfig {
+        evict_after: std::time::Duration::ZERO,
+        ..held_config()
+    };
+    let server = lane_aa3_support::start_with(dir.path(), config).await;
+    let source = Source::plain((0..3).map(|n| step(n, 0.5)).collect());
+    let mut first = open(&server, true).await;
+    source.send(&mut first, 0, 3).await;
+    wait_held(&server).await;
+    drop(first);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while crate::support::rank_entry(&server.ingest, RUN)["stream"] == json!("open") {
+        assert!(std::time::Instant::now() < deadline, "the stream never ended");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let ingest = &server.ingest;
+    ingest.folder_liveness(RUN, 0, Some("no beat file")).await.unwrap();
+    ingest
+        .folder_end(RUN, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+        .await
+        .unwrap();
+    ingest.write_watchdog().await;
+    assert!(
+        !ingest.watchdog_statuses().contains_key(RUN),
+        "the run was not let go of"
+    );
+    let mut again = open(&server, true).await;
+    source.send(&mut again, 0, 3).await;
+    again.reply().await.unwrap();
+    assert_eq!(crate::support::rank_entry(ingest, RUN)["rows_not_newer"], json!(3));
 }
 
 /// A stream that ends before its rows are acknowledged, whose rows are then stored by another flush (the rank's end):
