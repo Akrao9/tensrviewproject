@@ -6,6 +6,7 @@ mod differs_and_races;
 mod folder_replay;
 mod matrix;
 mod refusal_offsets;
+mod refused_rows;
 mod replay_values;
 mod replay_values_faults;
 mod replay_values_honest;
