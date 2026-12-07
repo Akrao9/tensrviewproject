@@ -19,7 +19,8 @@ use super::error::ReadError;
 use super::hold::{SortHold, SMALL_PART, SORTED_POINT_BYTES};
 use super::json::Json;
 use super::rank_view::RankObject;
-use super::{blocking, Disorder, Point, SeriesKey, SeriesPlan, StoreReader, PARTS_AT_ONCE, SCAN_BATCH_ROWS};
+use super::series::{Disorder, Point, SeriesKey, SeriesPlan};
+use super::{blocking, StoreReader, PARTS_AT_ONCE, SCAN_BATCH_ROWS};
 
 /// The scalar-only points of a series in key order, each key's standing point once (section 5's rule).
 pub(super) trait ScalarFeed {

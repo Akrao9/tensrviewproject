@@ -8,10 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::json::Json;
+use super::series::{Disorder, SeriesKey};
+
 #[cfg(test)]
 use super::scalars::MapFeed;
 use super::scalars::ScalarFeed;
-use super::{Disorder, SeriesKey};
 
 /// The number a point is ordered by in the buckets: a Boolean as 0 or 1, a string (the SDK's "nan",
 /// "inf", "-inf", or any other) and anything else not a number as non-finite, as the contract test's
