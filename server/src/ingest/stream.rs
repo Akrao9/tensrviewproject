@@ -2,9 +2,9 @@
 //! which reads one message ahead of the batch it takes ([`Ingest::take_batch`], a keep-alive read ahead answered at once,
 //! `Ingest::keepalive_ahead`, `Ingest::answer_keepalive`), stores the run's manifest (`Ingest::store_manifest`), and at
 //! its end stops acknowledging on it (`Ingest::detach`), tells the watchdog how it ended (`Ingest::stream_ended`,
-//! `Ingest::reconcile_streams`) and writes its line on stderr (`Ingest::stream_closed`). Taking a batch's rows is the
-//! parent's `accept`; this module may use the parent's types and methods, the decoder ([`decode`](super::decode)) and
-//! the batch's metadata ([`metadata`](super::metadata)).
+//! `Ingest::reconcile_streams`) and writes its line on stderr (`Ingest::stream_closed`). Taking a batch's rows is
+//! [`accept`](super::accept)'s; this module may use the parent's types and methods, the decoder
+//! ([`decode`](super::decode)), the batch's metadata ([`metadata`](super::metadata)) and the proof's.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};

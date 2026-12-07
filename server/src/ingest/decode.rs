@@ -2,7 +2,7 @@
 //! which tells a record batch from a dictionary batch, the status a decode error ends a stream with ([`stream_error`]:
 //! `MALFORMED_BATCH`, which stays in the parent where the SDK's tests read it, for every record batch Arrow refuses),
 //! and [`decode_put`], a whole `DoPut` decoded to the batches the stream would take, for the fuzz target and tests. It
-//! may use the parent's metadata and row checks; nothing here holds a rank or touches the store.
+//! may use the parent's stream key and metadata check and the rows' ([`rows`](super::rows)); nothing here holds a rank or touches the store.
 
 use arrow::record_batch::RecordBatch;
 use arrow_flight::decode::{DecodedFlightData, DecodedPayload, FlightDataDecoder};

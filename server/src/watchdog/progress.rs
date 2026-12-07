@@ -3,7 +3,8 @@
 //! ([`Pauses`]), its end ([`RankEnd`], [`StreamClose`]), a folder's look at its beat file ([`FolderBeat`]), and the clock
 //! helpers its rules share. [`Progress`] and the beat clock it holds stay in the parent, whose table of every rank
 //! ([`Watchdog`]) reads and writes their fields. This module may use the parent's limits, defaults and configuration
-//! ([`WatchdogConfig`]); nothing here calls into the table.
+//! ([`WatchdogConfig`]) and the places of refused batches read from a carry ([`let_go`](super::let_go)); nothing here
+//! calls into the table.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};

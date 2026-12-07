@@ -1,7 +1,7 @@
 //! The status document of one run ([`run_status`]), built from the progress of its ranks at one instant, and what of a
 //! status a pass compares with what it wrote last ([`status_key`]). Pure: it takes the ranks and the clock it is given,
-//! so tests can give it any clock. It may use the parent's limits and configuration and the words and helpers of
-//! [`progress`](super::progress); the table of ranks ([`Watchdog`](super::Watchdog)) calls it and nothing here calls back.
+//! so tests can give it any clock. It may use the parent's limits and configuration, the words and helpers of
+//! [`progress`](super::progress) and the status's incidents ([`run_state`](super::run_state)); the table of ranks ([`Watchdog`](super::Watchdog)) calls it and nothing here calls back.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
