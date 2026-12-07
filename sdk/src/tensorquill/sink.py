@@ -696,13 +696,13 @@ class JsonlSink:
     still writing that line, the newline cuts it in two and its step is lost.
 
     A path named in the gzip form (`<name>.jsonl.gz`, `records_suffix`) is written as gzip members, one
-    for each `write` (more for one whose text passes `MEMBER_WRITE_BYTES`), each compressed at `level`
+    for each `write` (more for one whose text passes `MEMBER_WRITE_BYTES`), each compressed at `GZIP_LEVEL`
     in memory on the calling thread (the writer thread, for `init`'s sink) and appended by unbuffered
     writes, so a member is complete in the file when `write` returns. Nothing is repaired at opening:
     a member a killed job left cut short is passed over by every reader once a member follows it (the
     reading rule above `read_members`), so the file is only ever appended to here too."""
 
-    def __init__(self, path: str | Path, *, lock: bool = False, level: int = GZIP_LEVEL) -> None:
+    def __init__(self, path: str | Path, *, lock: bool = False) -> None:
         self.path = Path(path)
         self.locked = False
         self.other_writer: Path | None = None  # set when another writer holds `path` (`_take_lock`)
@@ -711,10 +711,6 @@ class JsonlSink:
         # streams nothing, as for `other_writer`.
         self.shared_with_another: bool = False
         self.compress = "gzip" if is_gzip_records(self.path) else None
-        if self.compress is not None and not (isinstance(level, int) and not isinstance(level, bool)
-                                              and 1 <= level <= 9):
-            raise ValueError(f"level must be an integer from 1 to 9, got {level!r}")
-        self.level = level
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.created = not self.path.exists()
         # Locked, the file is opened for reading too, so the torn-line checks read it through this
@@ -816,7 +812,7 @@ class JsonlSink:
         if self.compress is not None:
             text = b"".join(json.dumps(_finite(record), separators=(",", ":"), allow_nan=False).encode("utf-8")
                             + b"\n" for record in records)
-            for member in gzip_members(text, self.level):
+            for member in gzip_members(text):
                 view = memoryview(member)
                 while view:
                     written = self._file.write(view)

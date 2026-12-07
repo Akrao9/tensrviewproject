@@ -124,11 +124,6 @@ def test_a_write_past_the_member_size_is_split_at_line_ends(tmp_path, monkeypatc
     assert [json.loads(line)["step"] for line in got.data.splitlines()] == list(range(40))
 
 
-def test_a_bad_level_is_refused():
-    with pytest.raises(ValueError):
-        sink.JsonlSink("x.rank0.jsonl.gz", level=0)
-
-
 # --- Names: one stem for both forms -----------------------------------------------------------------------
 
 
