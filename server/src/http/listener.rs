@@ -16,7 +16,8 @@ use tokio::time::Instant;
 
 use crate::read::ReadError;
 
-use super::{health_answer, Api, TimedIo, Timeouts, FRAME_HEADERS};
+use super::routes::health_answer;
+use super::{Api, TimedIo, Timeouts, FRAME_HEADERS};
 
 /// Connections past the cap answered at once (`/healthz` as health is answered, any other request
 /// `503 busy`). When all are taken, a new one takes the place of the oldest that has sent nothing; past

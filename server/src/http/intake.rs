@@ -22,7 +22,8 @@ use crate::read::{parse_rank, Query, ReadError};
 
 use super::answer::{HeldBody, InFlight, SMALL_BODY};
 use super::connection::Shared;
-use super::{check_host, check_origin, decode_segment, error_response, Api};
+use super::routes::{decode_segment, error_response};
+use super::{check_host, check_origin, Api};
 
 /// The judge's intake as the API serves it: where what is given goes, the token, and the one body at a time.
 pub(super) struct Judge {
