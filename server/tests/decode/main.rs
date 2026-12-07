@@ -5,6 +5,11 @@
 #[path = "../lane_aa3_support/mod.rs"]
 mod lane_aa3_support;
 
+/// The batch and metadata of a version 3 sender (`proved`, `v3_metadata`), shared with the ingest tests.
+#[allow(dead_code)]
+#[path = "../ingest/support.rs"]
+mod ingest_support;
+
 mod generated_input;
 mod json_columns;
 mod protocol5_layout;

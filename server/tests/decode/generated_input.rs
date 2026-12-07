@@ -217,9 +217,12 @@ fn batch(rows: &[Value]) -> RecordBatch {
     batch
 }
 
-fn metadata(end: i64) -> Vec<u8> {
+/// A batch's metadata as the SDK's sender writes it (version 3) for the bytes `[start, end)`. The rows carry no proof
+/// columns: `decode_put` reads the metadata and not the rows' places, which ingest checks when it takes a batch.
+fn metadata(start: i64, end: i64) -> Vec<u8> {
+    let source_id = tensorquill_server::proof::hex(&tensorquill_server::proof::sha256(RUN.as_bytes()));
     format!(
-        "{{\"schema_version\":2,\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":{end},\"sender_attempt\":1,\"world_size\":1}}"
+        "{{\"schema_version\":3,\"run_id\":\"{RUN}\",\"rank\":0,\"start_byte_offset\":{start},\"end_byte_offset\":{end},\"source_id\":\"{source_id}\",\"skipped\":[],\"sender_attempt\":1,\"world_size\":1}}"
     )
     .into_bytes()
 }
@@ -244,7 +247,7 @@ fn put_messages(batches: &[RecordBatch]) -> Vec<FlightData> {
                 .await
                 .unwrap();
             for mut message in encoded.into_iter().skip(1) {
-                message.app_metadata = metadata(1000 * (at as i64 + 1)).into();
+                message.app_metadata = metadata(1000 * at as i64, 1000 * (at as i64 + 1)).into();
                 out.push(message);
             }
         }

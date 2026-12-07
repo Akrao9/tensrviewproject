@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ingest_support::{proved, v3_metadata};
 use crate::support::map_of;
 use arrow::array::{Array, MapArray, StringArray};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
@@ -160,7 +161,7 @@ fn batch_v5(steps: std::ops::Range<i64>, version: i32) -> RecordBatch {
     decode(schema_v5(), &rows)
 }
 
-/// One open `DoPut` stream whose batches carry metadata of a chosen `schema_version`.
+/// One open `DoPut` stream.
 struct Put {
     messages: mpsc::UnboundedSender<Result<FlightData, FlightError>>,
     acks: BoxStream<'static, Result<PutResult, FlightError>>,
@@ -193,10 +194,7 @@ async fn open(address: &str, schema: Arc<Schema>) -> Put {
 }
 
 impl Put {
-    async fn send(&mut self, batch: RecordBatch, metadata_version: i64, end_byte_offset: i64) {
-        let metadata = format!(
-            "{{\"schema_version\":{metadata_version},\"run_id\":\"{RUN}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{end_byte_offset}}}"
-        );
+    async fn send(&mut self, batch: RecordBatch, metadata: String) {
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_max_flight_data_size(usize::MAX)
             .build(futures::stream::iter([Ok(batch)]))
@@ -232,10 +230,21 @@ impl Put {
     }
 }
 
-/// Sends `batch` on a stream of its own with metadata `version`, and returns its acknowledgement.
-async fn send_one(server: &TestServer, batch: RecordBatch, version: i64, end: i64) -> Result<i64, tonic::Status> {
+/// Sends `batch` (with no proof column) on a stream of its own as the bytes `[start, end)` of the source, as a
+/// sender of metadata version 3 sends it, each row with its place and hash, but with the metadata's
+/// `schema_version` `version`; returns its acknowledgement.
+async fn send_one(
+    server: &TestServer,
+    batch: RecordBatch,
+    version: i64,
+    start: i64,
+    end: i64,
+) -> Result<i64, tonic::Status> {
+    let batch = proved(&batch, start, end);
+    let mut metadata = v3_metadata(RUN, 0, start, end, batch.num_rows());
+    metadata["schema_version"] = serde_json::json!(version);
     let mut put = open(&server.address, batch.schema()).await;
-    put.send(batch, version, end).await;
+    put.send(batch, metadata.to_string()).await;
     let reply = put.reply().await;
     if reply.is_ok() {
         put.finish().await;
@@ -325,14 +334,14 @@ async fn the_refusal_of_an_unread_metadata_version_is_the_shared_fixtures_text()
     let sent = this_server["sent"].as_i64().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
-    let refused = send_one(&server, batch_v5(0..5, 2), sent, 100)
+    let refused = send_one(&server, batch_v5(0..5, 2), sent, 0, 100)
         .await
         .expect_err("refused");
     assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
     assert_eq!(refused.message(), this_server["text"].as_str().unwrap());
 }
 
-/// Section 3, RS10: under batch metadata 2, rows of `schema_version` 0, 1 and 2 are stored and
+/// Section 3, RS10: under batch metadata 3, rows of `schema_version` 0, 1 and 2 are stored and
 /// acknowledged; a row of any other version is dropped and counted under `unsupported_schema_version`, and the rest of its batch
 /// is kept. Fails on the base: a row of version 2 is dropped and counted (D6, `old_server_row_v2`).
 #[tokio::test]
@@ -344,10 +353,8 @@ async fn rows_of_versions_0_1_and_2_are_stored_and_any_other_is_dropped_and_coun
     let mut columns = rows.columns().to_vec();
     columns[0] = Arc::new(versions);
     rows = RecordBatch::try_new(rows.schema(), columns).unwrap();
-    // Under metadata 2, protocol 5's: the versions its batch may hold are 0, 1 and 2. Under metadata 1
-    // a row of version 2 is dropped too (the owner's decision of Nov 25, 2026, tested in
-    // `row_versions_under_v1.rs`).
-    assert_eq!(send_one(&server, rows, 2, 100).await.unwrap(), 100);
+    // Under metadata 3 the versions a batch's rows may hold are 0, 1 and 2.
+    assert_eq!(send_one(&server, rows, 3, 0, 100).await.unwrap(), 100);
     let stored: Vec<i64> = parts(dir.path())
         .iter()
         .flat_map(|part| steps_of(&read_whole(part)))
@@ -363,15 +370,15 @@ async fn rows_of_versions_0_1_and_2_are_stored_and_any_other_is_dropped_and_coun
     );
 }
 
-/// Sections 2.4 and 3, and case `layers_model_order`: a batch of protocol 5's layout (metadata 2,
-/// row version 2) is stored as received, every typed column with it, and its `layers` map keeps the
-/// model's entry order on the part. Fails on the base: the batch is refused.
+/// Sections 2.4 and 3, and case `layers_model_order`: a batch of protocol 5's layout (metadata 3,
+/// row version 2) is stored as received, every typed column with it and the proof's columns, and its `layers` map
+/// keeps the model's entry order on the part. Fails on the base: the batch is refused.
 #[tokio::test]
 async fn a_protocol_5_batch_is_stored_as_received_with_its_typed_columns_in_entry_order() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
-    let sent = batch_v5(0..5, 2);
-    assert_eq!(send_one(&server, sent.clone(), 2, 100).await.unwrap(), 100);
+    assert_eq!(send_one(&server, batch_v5(0..5, 2), 3, 0, 100).await.unwrap(), 100);
+    let sent = proved(&batch_v5(0..5, 2), 0, 100);
     let parts = parts(dir.path());
     assert_eq!(parts.len(), 1);
     let stored = read_whole(&parts[0]);
@@ -412,13 +419,15 @@ async fn a_restart_over_a_store_of_protocol_5_parts_keeps_the_entry_order() {
     let root = dir.path();
     {
         let server = start(root).await;
-        assert_eq!(send_one(&server, batch_v5(0..5, 2), 2, 100).await.unwrap(), 100);
-        assert_eq!(send_one(&server, batch_v5(5..10, 2), 2, 200).await.unwrap(), 200);
+        assert_eq!(send_one(&server, batch_v5(0..5, 2), 3, 0, 100).await.unwrap(), 100);
+        assert_eq!(send_one(&server, batch_v5(5..10, 2), 3, 100, 200).await.unwrap(), 200);
         server.ingest.shutdown().await.unwrap();
     }
-    // The restart: a new server on the same store, which holds nothing of the rank in memory.
+    // The restart: a new server on the same store, which holds nothing of the rank in memory. Steps 8 and 9 are sent
+    // again in a member of their own, at another place than the one stored, so the proof judges them conflicts
+    // (not read here): what this test holds is that they are not stored twice.
     let server = start(root).await;
-    assert_eq!(send_one(&server, batch_v5(8..12, 2), 2, 300).await.unwrap(), 300);
+    assert_eq!(send_one(&server, batch_v5(8..12, 2), 3, 200, 300).await.unwrap(), 300);
     let stored = parts(root);
     assert_eq!(stored.len(), 3, "{stored:?}");
     let steps: Vec<i64> = stored.iter().flat_map(|part| steps_of(&read_whole(part))).collect();

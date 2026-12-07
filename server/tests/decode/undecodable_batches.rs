@@ -18,6 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ingest_support::{proved, v3_metadata};
 use crate::support::{batch, ipc, ipc_cut_short, schema, steps};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -41,15 +42,19 @@ const PROMPT: Duration = Duration::from_secs(5);
 
 // --- protocol 5's rows -----------------------------------------------------------------------------
 
-/// The record batch messages of `rows`, each with the `app_metadata` the SDK's sender gives a batch
-/// ending at `end_byte_offset`.
-async fn messages(run: &str, rows: &[Value], end_byte_offset: i64) -> Vec<FlightData> {
-    let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": null,
-                          "max_step": null, "end_byte_offset": end_byte_offset, "sender_attempt": 1})
-    .to_string();
+/// The record batch messages of `rows`, the bytes `[start, end_byte_offset)` of the source, each with the
+/// `app_metadata` the SDK's sender gives it (version 3).
+async fn messages(run: &str, rows: &[Value], start: i64, end_byte_offset: i64) -> Vec<FlightData> {
+    let mut metadata = v3_metadata(run, 0, start, end_byte_offset, rows.len());
+    metadata["sender_attempt"] = json!(1);
+    let metadata = metadata.to_string();
     let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_max_flight_data_size(usize::MAX)
-        .build(futures::stream::iter([Ok(batch(rows))]))
+        .build(futures::stream::iter([Ok(proved(
+            &batch(rows),
+            start,
+            end_byte_offset,
+        ))]))
         .try_collect()
         .await
         .unwrap();
@@ -64,8 +69,8 @@ async fn messages(run: &str, rows: &[Value], end_byte_offset: i64) -> Vec<Flight
 }
 
 /// AQ5-R1's case: a record batch message whose body is cut to half of what its header names.
-async fn cut_short(run: &str, rows: &[Value], end_byte_offset: i64) -> Vec<FlightData> {
-    let mut out = messages(run, rows, end_byte_offset).await;
+async fn cut_short(run: &str, rows: &[Value], start: i64, end_byte_offset: i64) -> Vec<FlightData> {
+    let mut out = messages(run, rows, start, end_byte_offset).await;
     let last = out.last_mut().unwrap();
     let body = last.data_body.to_vec();
     last.data_body = body[..body.len() / 2].to_vec().into();
@@ -146,7 +151,7 @@ async fn open(address: &str, run: &str) -> Put {
     let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), "rank=0".into()]);
     let opening: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_flight_descriptor(Some(descriptor))
-        .with_schema(schema())
+        .with_schema(proved(&arrow::record_batch::RecordBatch::new_empty(schema()), 0, 0).schema())
         .build(futures::stream::empty())
         .try_collect()
         .await
@@ -293,10 +298,10 @@ async fn a_batch_cut_short_ends_its_stream_with_invalid_argument_and_its_clean_u
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), stored_at_once()).await;
     let mut put = open(&server.address, run).await;
-    put.send(messages(run, &steps(run, 0..3), 10).await);
+    put.send(messages(run, &steps(run, 0..3), 0, 10).await);
     let first = put.reply(BOUND).await;
     assert!(matches!(first, Reply::Ack(10)), "{first:?}");
-    put.send(cut_short(run, &steps(run, 3..6), 20).await);
+    put.send(cut_short(run, &steps(run, 3..6), 10, 20).await);
     let (refused, after, seen) = after_malformed(&mut put, &server.ingest, run).await;
     assert_refused_as_malformed(&refused, &seen);
     assert_cleaned_up(&after, &server.ingest, run, 1, &seen);
@@ -305,7 +310,7 @@ async fn a_batch_cut_short_ends_its_stream_with_invalid_argument_and_its_clean_u
     assert_eq!(parts(dir.path(), run), vec![(0, 2)]);
     // The server goes on serving the rank, and nothing it holds was left locked.
     let mut again = open(&server.address, run).await;
-    again.send(messages(run, &steps(run, 3..6), 20).await);
+    again.send(messages(run, &steps(run, 3..6), 10, 20).await);
     let taken = again.reply(BOUND).await;
     assert!(matches!(taken, Reply::Ack(20)), "{taken:?}");
     again.finish().await;
@@ -327,17 +332,17 @@ async fn a_batch_cut_short_after_one_still_buffered_does_not_leave_the_client_wa
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), held_in_the_buffer()).await;
     let mut put = open(&server.address, run).await;
-    put.send(messages(run, &steps(run, 0..3), 10).await);
+    put.send(messages(run, &steps(run, 0..3), 0, 10).await);
     let ingest = server.ingest.clone();
     until("the first batch is buffered", || ingest.buffered_bytes() > 0).await;
-    put.send(cut_short(run, &steps(run, 3..6), 20).await);
+    put.send(cut_short(run, &steps(run, 3..6), 10, 20).await);
     let (refused, after, seen) = after_malformed(&mut put, &server.ingest, run).await;
     assert_refused_as_malformed(&refused, &seen);
     assert_cleaned_up(&after, &server.ingest, run, 1, &seen);
     // The sender, told nothing past offset 0, sends both batches again from there.
     let again = open(&server.address, run).await;
-    again.send(messages(run, &steps(run, 0..3), 10).await);
-    again.send(messages(run, &steps(run, 3..6), 20).await);
+    again.send(messages(run, &steps(run, 0..3), 0, 10).await);
+    again.send(messages(run, &steps(run, 3..6), 10, 20).await);
     again.finish().await;
     assert_eq!(parts(dir.path(), run), vec![(0, 5)], "every step stored once");
 }
@@ -350,13 +355,13 @@ async fn a_first_batch_cut_short_is_refused_the_same_way() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), stored_at_once()).await;
     let mut put = open(&server.address, run).await;
-    put.send(cut_short(run, &steps(run, 0..3), 10).await);
+    put.send(cut_short(run, &steps(run, 0..3), 0, 10).await);
     let (refused, after, seen) = after_malformed(&mut put, &server.ingest, run).await;
     assert_refused_as_malformed(&refused, &seen);
     assert_cleaned_up(&after, &server.ingest, run, 1, &seen);
     assert!(parts(dir.path(), run).is_empty());
     let mut again = open(&server.address, run).await;
-    again.send(messages(run, &steps(run, 0..3), 10).await);
+    again.send(messages(run, &steps(run, 0..3), 0, 10).await);
     let taken = again.reply(BOUND).await;
     assert!(matches!(taken, Reply::Ack(10)), "{taken:?}");
     again.finish().await;
@@ -437,15 +442,15 @@ async fn the_binary_refuses_a_batch_cut_short_without_a_panic_in_its_log() {
     let dir = tempfile::tempdir().unwrap();
     let binary = spawn_binary(dir.path());
     let mut put = open(&binary.address, run).await;
-    put.send(messages(run, &steps(run, 0..3), 10).await);
+    put.send(messages(run, &steps(run, 0..3), 0, 10).await);
     let first = put.reply(BOUND).await;
     assert!(matches!(first, Reply::Ack(10)), "{first:?}");
-    put.send(cut_short(run, &steps(run, 3..6), 20).await);
+    put.send(cut_short(run, &steps(run, 3..6), 10, 20).await);
     let refused = put.reply(PROMPT).await;
     let after = put.reply(PROMPT).await;
     // The server goes on serving: a second stream is taken.
     let mut again = open(&binary.address, run).await;
-    again.send(messages(run, &steps(run, 3..6), 20).await);
+    again.send(messages(run, &steps(run, 3..6), 10, 20).await);
     let taken = again.reply(BOUND).await;
     again.finish().await;
     drop(put);
@@ -537,14 +542,18 @@ async fn a_union_column_is_refused_and_timed_flushes_go_on() {
             )),
             _ => Arc::new(union),
         };
+        // The rows with their places and hashes (version 3), and the union beside them.
+        let rows = proved(&rows, 0, 30);
         let mut fields = rows.schema().fields().to_vec();
         fields.push(Arc::new(Field::new("u", column.data_type().clone(), false)));
         let mut columns = rows.columns().to_vec();
         columns.push(column);
         let with_union = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-        let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 2,
-                              "end_byte_offset": 30, "sender_attempt": 1})
-        .to_string();
+        let mut metadata = v3_metadata(run, 0, 0, 30, count);
+        metadata["min_step"] = json!(0);
+        metadata["max_step"] = json!(2);
+        metadata["sender_attempt"] = json!(1);
+        let metadata = metadata.to_string();
         let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), "rank=0".into()]);
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_flight_descriptor(Some(descriptor))
@@ -574,7 +583,7 @@ async fn a_union_column_is_refused_and_timed_flushes_go_on() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let after = "a8_after";
         let mut put = open(&server.address, after).await;
-        put.send(messages(after, &steps(after, 0..3), 30).await);
+        put.send(messages(after, &steps(after, 0..3), 0, 30).await);
         until(
             &format!("{shape}: a timed flush of a rank whose stream is still open"),
             || !parts(dir.path(), after).is_empty(),
@@ -619,10 +628,16 @@ async fn a_protocol_4_json_column_is_refused_naming_it_and_nothing_of_its_batch_
         fields.push(Arc::new(Field::new(column, DataType::Utf8, true)));
         let mut columns = rows.columns().to_vec();
         columns.push(Arc::new(StringArray::from(vec!["{}"; rows.num_rows()])) as ArrayRef);
-        let with_json = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-        let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 2,
-                              "end_byte_offset": 30, "sender_attempt": 1})
-        .to_string();
+        let with_json = proved(
+            &RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap(),
+            0,
+            30,
+        );
+        let mut metadata = v3_metadata(run, 0, 0, 30, with_json.num_rows());
+        metadata["min_step"] = json!(0);
+        metadata["max_step"] = json!(2);
+        metadata["sender_attempt"] = json!(1);
+        let metadata = metadata.to_string();
         let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), "rank=0".into()]);
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_flight_descriptor(Some(descriptor))
@@ -663,7 +678,7 @@ async fn a_protocol_4_json_column_is_refused_naming_it_and_nothing_of_its_batch_
         );
         // The same steps in protocol 5's layout are taken and stored.
         let mut put = open(&server.address, run).await;
-        put.send(messages(run, &steps(run, 0..3), 30).await);
+        put.send(messages(run, &steps(run, 0..3), 0, 30).await);
         assert!(matches!(put.reply(BOUND).await, Reply::Ack(30)), "{column}");
         put.finish().await;
         assert_eq!(parts(dir.path(), run), vec![(0, 2)], "{column}");
