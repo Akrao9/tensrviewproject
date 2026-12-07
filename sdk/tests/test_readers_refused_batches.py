@@ -332,20 +332,23 @@ BINARY = Path(_named) if _named else conftest.built_server_binary()
 
 
 def _put(endpoint: str, run: str, rank: int, schema: Any, rows: list[dict[str, Any]], end: int) -> Any:
-    """One stream of one batch, with the metadata the sender writes: the ack's document, or the
-    error the stream ended with."""
+    """One stream of one batch, the 100 bytes of the rank's file before `end`, with the metadata the sender writes
+    (version 3, `ProofSource`): the ack's document, or the error the stream ended with."""
     import pyarrow as pa
     import pyarrow.flight as flight
     from _judge_harness import bearer
+    from conftest import ProofSource
+    from tensorquill.flight import SCHEMA_VERSION
 
+    batch, proof = ProofSource(run, rank).prove(pa.RecordBatch.from_pylist(rows, schema=schema), end, end - 100)
     client = flight.FlightClient(endpoint)
     try:
-        writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", run, f"rank={rank}"), schema,
+        writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", run, f"rank={rank}"), batch.schema,
                                        flight.FlightCallOptions(headers=bearer(endpoint)))
         steps = [row["step"] for row in rows if isinstance(row.get("step"), int)]
-        metadata = {"schema_version": 1, "run_id": run, "rank": rank, "min_step": min(steps, default=None),
-                    "max_step": max(steps, default=None), "end_byte_offset": end}
-        writer.write_with_metadata(pa.RecordBatch.from_pylist(rows, schema=schema), pa.py_buffer(json.dumps(metadata).encode()))
+        metadata = {"schema_version": SCHEMA_VERSION, "run_id": run, "rank": rank, "min_step": min(steps, default=None),
+                    "max_step": max(steps, default=None), "end_byte_offset": end, **proof}
+        writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         try:
             ack = reader.read()
             writer.done_writing()

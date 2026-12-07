@@ -33,7 +33,8 @@ import pytest
 flight = pytest.importorskip("pyarrow.flight")
 import pyarrow as pa  # noqa: E402
 
-from tensorquill.flight import flight_schema, records_to_batch  # noqa: E402
+from conftest import ProofSource  # noqa: E402
+from tensorquill.flight import SCHEMA_VERSION, flight_schema, records_to_batch, sent_schema  # noqa: E402
 from test_flight_e2e import BINARY  # noqa: E402
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
@@ -83,18 +84,31 @@ def rec(run_id: str, rank: int, step: int) -> dict[str, Any]:
             "ts": float(step), "grad_norm": 1.0, "lr": [0.1]}
 
 
+def proven(run_id: str, rank: int, steps: list[int], end: Any, start: int = 0) -> tuple[Any, bytes]:
+    """The steps' records as one batch of metadata version 3 over `[start, end)` (`ProofSource`), and its metadata.
+    An `end` that is no offset (a test of the metadata's refusal) is sent as it is, the rows placed at `start`'s
+    next byte."""
+    source = ProofSource(run_id, rank)
+    batch, proof = source.prove(records_to_batch([rec(run_id, rank, step) for step in steps]),
+                                end if isinstance(end, int) else start + 1, start)
+    metadata = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "rank": rank,
+                "min_step": min(steps), "max_step": max(steps), "end_byte_offset": end, **proof}
+    return batch, json.dumps(metadata).encode()
+
+
 class Stream:
-    def __init__(self, endpoint: str, run_id: str, rank: int = 0) -> None:
-        self.run_id, self.rank = run_id, rank
+    def __init__(self, endpoint: str, run_id: str, rank: int = 0, at: int = 0) -> None:
+        self.run_id, self.rank, self.at = run_id, rank, at
         self.client = flight.FlightClient(endpoint)
         descriptor = flight.FlightDescriptor.for_path("runs", run_id, f"rank={rank}")
-        self.writer, self.reader = self.client.do_put(descriptor, flight_schema(), flight.FlightCallOptions(timeout=30.0))
+        self.writer, self.reader = self.client.do_put(descriptor, sent_schema(), flight.FlightCallOptions(timeout=30.0))
 
     def send(self, steps: list[int], offset: Any) -> None:
-        metadata = {"schema_version": 1, "run_id": self.run_id, "rank": self.rank,
-                    "min_step": min(steps), "max_step": max(steps), "end_byte_offset": offset}
-        batch = records_to_batch([rec(self.run_id, self.rank, step) for step in steps])
-        self.writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
+        """One batch of `steps` from the stream's last end (`at` first) to `offset`."""
+        batch, metadata = proven(self.run_id, self.rank, steps, offset, self.at)
+        if isinstance(offset, int):
+            self.at = offset
+        self.writer.write_with_metadata(batch, pa.py_buffer(metadata))
 
     def ack(self) -> int:
         return int(json.loads(self.reader.read().to_pybytes())["end_byte_offset"])
@@ -160,17 +174,16 @@ def test_a_refused_batch_ends_its_stream_with_its_code_the_offset_acknowledged_b
     assert "(cause:" not in lines[0]  # a refused request's words stop at its first ": " (RUST-18)
 
 
+# The child sends the batch and metadata the test made (`proven`), read from an Arrow IPC file.
 SENDER = textwrap.dedent("""
     import json, sys, time
     import pyarrow as pa
     import pyarrow.flight as flight
-    from tensorquill.flight import flight_schema, records_to_batch
+    with pa.OSFile(sys.argv[2]) as file:
+        batch = pa.ipc.open_stream(file).read_next_batch()
     client = flight.FlightClient(sys.argv[1])
-    writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", "ad2-killed", "rank=0"), flight_schema())
-    row = {"schema_version": 1, "run_id": "ad2-killed", "rank": 0, "attempt": 0, "step": 0, "ts": 0.0,
-           "grad_norm": 1.0, "lr": [0.1]}
-    meta = {"schema_version": 1, "run_id": "ad2-killed", "rank": 0, "min_step": 0, "max_step": 0, "end_byte_offset": 100}
-    writer.write_with_metadata(records_to_batch([row]), pa.py_buffer(json.dumps(meta).encode()))
+    writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", "ad2-killed", "rank=0"), batch.schema)
+    writer.write_with_metadata(batch, pa.py_buffer(sys.argv[3].encode()))
     print(json.loads(reader.read().to_pybytes())["end_byte_offset"], flush=True)
     time.sleep(60)
 """)
@@ -179,7 +192,11 @@ SENDER = textwrap.dedent("""
 def test_a_sender_killed_mid_stream_is_said_to_have_ended_it_without_half_closing(tmp_path):
     server = Server(tmp_path)
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
-    sender = subprocess.Popen([sys.executable, "-c", SENDER, server.endpoint], stdout=subprocess.PIPE, text=True, env=env)
+    batch, metadata = proven("ad2-killed", 0, [0], 100)
+    with pa.OSFile(str(tmp_path / "batch.arrow"), "wb") as file, pa.ipc.new_stream(file, batch.schema) as out:
+        out.write_batch(batch)
+    sender = subprocess.Popen([sys.executable, "-c", SENDER, server.endpoint, str(tmp_path / "batch.arrow"),
+                               metadata.decode()], stdout=subprocess.PIPE, text=True, env=env)
     try:
         assert sender.stdout.readline().strip() == "100"
         sender.kill()  # this test's own child, by its PID
@@ -215,11 +232,11 @@ def test_a_call_whose_deadline_passed_is_timed_out_for_the_sender_and_gets_one_l
     server = Server(tmp_path)
     try:
         client = flight.FlightClient(server.endpoint)
-        writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", "ad2-deadline", "rank=0"), flight_schema(),
+        writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", "ad2-deadline", "rank=0"), sent_schema(),
                                        flight.FlightCallOptions(timeout=1.0))
         opened = time.monotonic()
-        metadata = {"schema_version": 1, "run_id": "ad2-deadline", "rank": 0, "min_step": 0, "max_step": 0, "end_byte_offset": 7}
-        writer.write_with_metadata(records_to_batch([rec("ad2-deadline", 0, 0)]), pa.py_buffer(json.dumps(metadata).encode()))
+        batch, metadata = proven("ad2-deadline", 0, [0], 7)
+        writer.write_with_metadata(batch, pa.py_buffer(metadata))
         assert json.loads(reader.read().to_pybytes())["end_byte_offset"] == 7
         assert reader.read() is None  # nothing more is sent: the response ends when the deadline passes
         waited = time.monotonic() - opened
@@ -246,7 +263,7 @@ def test_each_rank_has_its_own_limit_and_a_ranks_clean_ends_do_not_hold_back_its
     server = Server(tmp_path)
     try:
         for step in range(3):  # three clean ends of rank 0 inside 10 s: one line
-            stream = Stream(server.endpoint, "ad2-limit", 0)
+            stream = Stream(server.endpoint, "ad2-limit", 0, at=100 * step)
             stream.send([step], 100 * (step + 1))
             assert stream.ack() == 100 * (step + 1)
             stream.finish()
@@ -254,7 +271,7 @@ def test_each_rank_has_its_own_limit_and_a_ranks_clean_ends_do_not_hold_back_its
         other.send([0], 100)
         assert other.ack() == 100
         other.finish()
-        refused = Stream(server.endpoint, "ad2-limit", 0)  # rank 0's error: a line of its own
+        refused = Stream(server.endpoint, "ad2-limit", 0, at=300)  # rank 0's error: a line of its own
         refused.send([5], "not-a-number")
         refused.fail()
         lines = server.wait_lines(3)
@@ -301,7 +318,7 @@ def _refused_batch(run_id: str, steps: list[int]):
     return table.to_batches()[0]
 
 
-def _refusal(endpoint: str, run_id: str, end: int, pattern: str) -> tuple[dict | None, str | None]:
+def _refusal(endpoint: str, run_id: str, start: int, end: int, pattern: str) -> tuple[dict | None, str | None]:
     """One refused batch on a stream of its own, read as `pattern`: `half_close` (write, half-close,
     read until the status, as the acceptance run does), `read` (write and read with the request
     still open) or `thread` (a reader thread from the start and the batch written after, as the
@@ -309,10 +326,11 @@ def _refusal(endpoint: str, run_id: str, end: int, pattern: str) -> tuple[dict |
     import threading
 
     client = flight.FlightClient(endpoint)
-    batch = _refused_batch(run_id, [3, 4])
+    batch, proof = ProofSource(run_id).prove(_refused_batch(run_id, [3, 4]), end, start)
     writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", run_id, "rank=0"), batch.schema,
                                    flight.FlightCallOptions(timeout=30.0))
-    metadata = {"schema_version": 1, "run_id": run_id, "rank": 0, "min_step": 3, "max_step": 4, "end_byte_offset": end}
+    metadata = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "rank": 0, "min_step": 3, "max_step": 4,
+                "end_byte_offset": end, **proof}
     answers: list[dict] = []
     status: list[str] = []
 
@@ -355,11 +373,14 @@ def test_a_pyarrow_client_reads_the_refusal_before_the_status_every_time(tmp_pat
         assert stream.ack() == 300
         stream.finish()
         for _ in range(REPEATS):
-            refusal, status = _refusal(server.endpoint, run_id, 500, pattern)
+            refusal, status = _refusal(server.endpoint, run_id, 300, 500, pattern)
             assert status and "`step`" in status and "refused" in status, status
             if refusal is not None:
                 read_first += 1
-                if refusal["end_byte_offset"] != 300 or {k: refusal["refused"][k] for k in ("start_byte_offset", "end_byte_offset", "column")} != {
+                # The refused range starts at the batch's own start_byte_offset, and the stream vouches for what it
+                # was told: nothing (0). A batch of metadata 1 or 2 named no start, and was named from the last
+                # offset told any stream of the rank (300) as both, which went with those versions (Dec 6, 2026).
+                if refusal["end_byte_offset"] != 0 or {k: refusal["refused"][k] for k in ("start_byte_offset", "end_byte_offset", "column")} != {
                         "start_byte_offset": 300, "end_byte_offset": 500, "column": "step"}:
                     wrong.append(refusal)
     finally:

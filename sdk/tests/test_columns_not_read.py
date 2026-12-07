@@ -413,6 +413,7 @@ def test_the_judge_and_every_reader_take_a_stored_row_whose_checkpoint_text_is_n
     pa = pytest.importorskip("pyarrow")
     fl = pytest.importorskip("pyarrow.flight")
     from _judge_harness import HAS_BINARY, JudgedServer, bearer, judged
+    from conftest import ProofSource
 
     if not HAS_BINARY:
         pytest.skip("tensorquill-server is not built")
@@ -420,13 +421,13 @@ def test_the_judge_and_every_reader_take_a_stored_row_whose_checkpoint_text_is_n
     server = JudgedServer(store, 0, "--flush-steps", "10", "--flush-seconds", "0.2", "--watchdog-seconds", "0.3")
     try:
         rows = [_row(step) for step in range(60)]
-        batch = pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema())
+        batch, proof = ProofSource(RUN).prove(pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema()), 1000)
         client = fl.FlightClient(server.endpoint)
         try:
             writer, reader = client.do_put(fl.FlightDescriptor.for_path("runs", RUN, "rank=0"), batch.schema,
                                            fl.FlightCallOptions(headers=bearer(server.endpoint)))
-            metadata = {"schema_version": 2, "run_id": RUN, "rank": 0, "min_step": 0, "max_step": 59,
-                        "end_byte_offset": 1000}
+            metadata = {"schema_version": flight.SCHEMA_VERSION, "run_id": RUN, "rank": 0, "min_step": 0,
+                        "max_step": 59, "end_byte_offset": 1000, **proof}
             writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
             writer.done_writing()
             while reader.read() is not None:

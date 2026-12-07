@@ -1,6 +1,7 @@
 """The real server binary and scalar-only rows (`WAVE_AL_CONTRACT.md` section 4.5): stored apart from the
 training rows (lane AL-2'). The text of the lane's notes is kept above its tests. The tests of a row of row
-version 2 dropped under batch metadata 1 (the owner's fix of Nov 25, 2026) went with metadata 1 on Dec 6, 2026.
+version 2 dropped under batch metadata 1 (the owner's fix of Nov 25, 2026) went with metadata 1 on Dec 6, 2026, and
+the rows here go under version 3, the only one the server takes.
 
 Needs pyarrow and the server binary (`TENSORQUILL_SERVER_BIN`, or one beside the interpreter); each test
 is skipped without either, as on CI's plain jobs.
@@ -13,6 +14,7 @@ import time
 from pathlib import Path
 
 from _layout_server import SKIPS, Server, flight, pa, pq
+from conftest import ProofSource
 
 pytestmark = SKIPS
 
@@ -88,15 +90,24 @@ def scalar_record(run_id: str, step: int, seq: int) -> dict:
 
 
 
+def proven(run_id: str, rows, end: int):
+    """`rows` as metadata version 3 sends them, each row its own line of the file (`ProofSource`): the file's
+    lines are the cases' records in order, so the batch's last row is line `end - 1` and a row sent again in
+    another cut keeps its place."""
+    first = end - rows.num_rows
+    return ProofSource(run_id).prove(rows, end, places=[(at, at + 1) for at in range(first, end)])
+
+
 def put(server: Server, run_id: str, rows, end: int) -> dict:
-    """Sends `rows` on a stream of its own, metadata version 2, and returns the acknowledgement's JSON."""
+    """Sends `rows` on a stream of its own, metadata version 3, and returns the acknowledgement's JSON."""
     client = flight.FlightClient(server.endpoint)
     try:
+        rows, proof = proven(run_id, rows, end)
         descriptor = flight.FlightDescriptor.for_path("runs", run_id, "rank=0")
         writer, reader = client.do_put(descriptor, rows.schema)
         steps = rows.column("step").to_pylist()
-        metadata = {"schema_version": 2, "run_id": run_id, "rank": 0, "min_step": min(steps),
-                    "max_step": max(steps), "end_byte_offset": end}
+        metadata = {"schema_version": 3, "run_id": run_id, "rank": 0, "min_step": min(steps),
+                    "max_step": max(steps), "end_byte_offset": end, **proof}
         writer.write_with_metadata(rows, pa.py_buffer(json.dumps(metadata).encode()))
         ack = reader.read()
         writer.done_writing()
@@ -248,6 +259,6 @@ def test_a_batch_without_a_seq_column_is_handled_as_before(tmp_path):
         server.close()
     assert names(store, run_id, "part-") == ["part-00000000-00001000.parquet"]
     stored = pq.read_table(attempt_dir(store, run_id) / "part-00000000-00001000.parquet", partitioning=None)
-    assert stored.to_batches()[0].equals(first), "stored as received"
+    assert stored.to_batches()[0].equals(proven(run_id, first, 4)[0]), "stored as received"
     assert names(store, run_id, "scalars-") == []
     assert entry["last_step"] == 1000 and "scalars_not_newer" not in entry, entry

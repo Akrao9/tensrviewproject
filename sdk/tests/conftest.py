@@ -1,5 +1,7 @@
 import functools
 import gc
+import hashlib
+import json
 import os
 import warnings
 from pathlib import Path
@@ -53,6 +55,54 @@ def closes_its_files(test):
         return result
 
     return judged
+
+
+class ProofSource:
+    """A made-up records source of one run and rank, as a test sender places hand-made rows under batch metadata
+    version 3 (the upload proof; `server/tests/ingest/proof/support.rs`, `Source`, is the Rust model). Each batch
+    is one gzip-style member `[start, end)` whose N lines are the batch's rows in order: every row has the place
+    `(start, end, line, N)` and as its `record_sha256` the SHA-256 (`flight.record_sha256`) of its line, the row
+    written as JSON unless `lines` gives them, so the same row sent again at the same place is the same line.
+    `start` is the previous batch's end (0 first) unless given; `source_id` is fixed for the run and rank. A test
+    that sends rows again under another cut gives each row its own unit (`places`, one `(start, end)` a row, as
+    a plain file's lines are), so a row keeps its place in every cut. A batch of no rows over `[start, end)` skips
+    that range whole; one of no rows at `start == end` claims no bytes. It works on a batch, not on lines through
+    `flight.prove_batch`, because the tests' rows are often no record (a column of text that is not JSON, a key
+    of another type, another layout)."""
+
+    def __init__(self, run_id: str, rank: int = 0) -> None:
+        self.source_id = hashlib.sha256(f"{run_id}.rank{rank}.jsonl\n".encode()).hexdigest()
+        self.end = 0
+
+    def prove(self, batch, end: int, start: int | None = None, places: list[tuple[int, int]] | None = None,
+              lines: list[bytes] | None = None):
+        """`batch` with the proof's five columns after its own (`flight.PROOF_COLUMNS`, of `flight.sent_schema()`'s
+        types), and the metadata keys version 3 adds (`start_byte_offset`, `source_id`, `skipped`)."""
+        import pyarrow as pa
+
+        from tensorquill import flight
+
+        count = batch.num_rows
+        if start is None:
+            start = places[0][0] if places else self.end
+        self.end = end
+        if lines is None:
+            lines = [json.dumps(row, sort_keys=True, default=str).encode() for row in batch.to_pylist()]
+        if places is None:
+            units, line, of = [(start, end)] * count, list(range(count)), [count] * count
+        else:
+            units, line, of = places, [0] * count, [1] * count
+        proof = [
+            pa.array([flight.record_sha256(text) for text in lines], pa.binary(32)),
+            pa.array([unit[0] for unit in units], pa.int64()),
+            pa.array([unit[1] for unit in units], pa.int64()),
+            pa.array(line, pa.int32()),
+            pa.array(of, pa.int32()),
+        ]
+        fields = [flight.sent_schema().field(name) for name in flight.PROOF_COLUMNS]
+        proven = pa.RecordBatch.from_arrays([*batch.columns, *proof], schema=pa.schema([*batch.schema, *fields]))
+        skipped = [] if count or start == end else [[start, end]]
+        return proven, {"start_byte_offset": start, "source_id": self.source_id, "skipped": skipped}
 
 
 # Before any test module is imported, so the tests' skip decision and the binary `serve` starts agree for the run.

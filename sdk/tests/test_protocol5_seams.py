@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import ProofSource
 from tensorquill import flight, identity, judge
 
 SDK = Path(__file__).resolve().parents[1]
@@ -310,16 +311,15 @@ def test_load_records_refuses_a_part_holding_a_record_version_it_does_not_take_u
     rows = [flight._row(record) for record in _records(run_id, {3: 99})]
     rows[3]["schema_version"] = 2
     assert rows[3]["record_version"] == 99
-    batch = pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema())
+    batch, proof = ProofSource(run_id).prove(pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema()), 5)
     server = _Server(store)
     try:
         client = pa_flight.FlightClient(server.endpoint)
         writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", run_id, "rank=0"), batch.schema)
-        # Metadata version 2 written as a literal: the test is about row versions, not the upload proof, and a
-        # batch of version 3 (flight.SCHEMA_VERSION since Dec 5, 2026) must carry the proof's five columns, which
-        # these hand-built rows do not have. The server still reads version 2.
-        metadata = {"schema_version": 2, "run_id": run_id, "rank": 0, "min_step": 0,
-                    "max_step": 4, "end_byte_offset": 5}
+        # The hand-built rows go with the proof's five columns (`ProofSource`): metadata version 3 is the only one
+        # the server takes since Dec 6, 2026.
+        metadata = {"schema_version": flight.SCHEMA_VERSION, "run_id": run_id, "rank": 0, "min_step": 0,
+                    "max_step": 4, "end_byte_offset": 5, **proof}
         writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         assert json.loads(reader.read().to_pybytes())["end_byte_offset"] == 5
         writer.done_writing()
@@ -396,16 +396,17 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     assert identity.SCHEMA_VERSIONS == (0, 1, 2) and identity.SCALAR_VERSION == 2
     assert record[1].startswith("0 or 1; 2 for a scalar-only record (0 or 1)")
     assert "of version 2 that is not a whole scalar-only record" in record[2]
-    # What the server takes and stores, as `ingest.rs` has it.
+    # What the server takes and stores, as `ingest.rs` has it: the versions are the ones its refusal of another
+    # names, read by the sender's own parser of that sentence (`flight._REFUSED_VERSION`), so the table follows the
+    # server's wording ("reads versions 1, 2 and 3" until Dec 6, 2026; version 3 alone after).
     ingest = server_source("ingest.rs")
-    # Since lane S2 (Dec 5, 2026) the server reads metadata version 3 too, the proof's, and the sender sends it.
-    assert "pub const SCHEMA_VERSIONS: [i64; 3] = [1, 2, crate::proof::PROOF_SCHEMA_VERSION];" in ingest
-    assert "the server takes 1, 2 and 3" in metadata[1]
-    for words in ("1 is protocol 4's JSON-text columns", "2 is protocol 5's typed columns",
-                  "3 is 2 plus each record's hash and place and the upload proof"):
-        assert words in metadata[1], words
-    assert "this server reads versions 1, 2 and 3" in ingest
-    assert '"schema_version 4 is not supported; this server reads versions 1, 2 and 3"' in metadata[2]
+    [said] = re.findall(r'"(schema_version \{\} is not supported; this server reads versions? [^"]+)"', ingest)
+    refusal = said.replace("{}", "4")
+    reads = flight._older_server_reads(refusal, 4)
+    assert reads, refusal
+    assert f"the server takes {reads}" in metadata[1]
+    assert "each record's hash and place and the upload proof" in metadata[1]
+    assert f'"{refusal}"' in metadata[2]
     assert "the server stores 0, 1 and 2" in row[1]
     assert "`unsupported_schema_version`" in row[2] and "detect" not in row[2]
 

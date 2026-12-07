@@ -18,6 +18,7 @@ pytest.importorskip("pyarrow.flight")
 import pyarrow as pa  # noqa: E402
 import pyarrow.flight as fl  # noqa: E402
 
+from conftest import ProofSource  # noqa: E402
 from tensorquill import flight  # noqa: E402
 
 from test_flight_e2e import BINARY, Server, stored_records  # noqa: E402
@@ -27,18 +28,19 @@ RUN = "neg-step"
 
 
 def _put(endpoint: str, steps: list[int], end: int) -> dict:
+    """One batch of `steps` on a stream of its own, the 100 bytes of the file before `end` (metadata version 3)."""
     rows = []
     for step in steps:
         row = flight.record_to_row({"schema_version": 1, "run_id": RUN, "rank": 0, "attempt": 0, "step": 0, "grad_norm": 1.0})
         row["step"] = step
         rows.append(row)
-    batch = pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema())
+    batch, proof = ProofSource(RUN).prove(pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema()), end, end - 100)
     client = fl.FlightClient(endpoint)
     out: dict = {"acks": []}
     try:
         writer, reader = client.do_put(fl.FlightDescriptor.for_path("runs", RUN, "rank=0"), batch.schema)
-        metadata = {"schema_version": 2, "run_id": RUN, "rank": 0, "min_step": min(steps), "max_step": max(steps),
-                    "end_byte_offset": end}
+        metadata = {"schema_version": flight.SCHEMA_VERSION, "run_id": RUN, "rank": 0, "min_step": min(steps),
+                    "max_step": max(steps), "end_byte_offset": end, **proof}
         writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         writer.done_writing()
         while (answer := reader.read()) is not None:

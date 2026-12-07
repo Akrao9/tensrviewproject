@@ -47,16 +47,19 @@ def test_a_store_query_is_answered_whatever_its_columns_and_is_not_a_refused_bat
     Fail before the fix: the query's stream ended with the refusal, and it was counted."""
     import pyarrow as pa
     import pyarrow.flight as pa_flight
+    from conftest import ProofSource
 
     store = tmp_path / "store"
     server = Server(store, 0, *FAST)
     text = pa.schema([pa.field("step", pa.string(), nullable=False) if f.name == "step" else f for f in flight.flight_schema()])
+    query, proof = ProofSource("query").prove(pa.RecordBatch.from_pylist([], schema=text), 0)
     client = pa_flight.FlightClient(server.endpoint)
     try:
-        writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", "query", "rank=0"), text,
+        writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", "query", "rank=0"), query.schema,
                                        pa_flight.FlightCallOptions(timeout=30.0))
-        metadata = {"schema_version": 1, "run_id": "query", "rank": 0, "end_byte_offset": 0, "min_step": None, "max_step": None}
-        writer.write_with_metadata(pa.RecordBatch.from_pylist([], schema=text), pa.py_buffer(json.dumps(metadata).encode()))
+        metadata = {"schema_version": flight.SCHEMA_VERSION, "run_id": "query", "rank": 0, "end_byte_offset": 0,
+                    "min_step": None, "max_step": None, **proof}
+        writer.write_with_metadata(query, pa.py_buffer(json.dumps(metadata).encode()))
         answer = json.loads(reader.read().to_pybytes())
         assert answer["end_byte_offset"] == 0 and "refused" not in answer and answer.get("store_id")
         writer.done_writing()

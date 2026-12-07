@@ -22,10 +22,16 @@ from pathlib import Path
 
 import pytest
 
+from conftest import ProofSource
 from tensorquill import evidence as ev
 from tensorquill import flight
 
 BAD = "{bad json"
+
+
+# Each run and rank's source, kept across streams and servers: every `_put` claims the next 1,000 bytes of it, since
+# a range sent again with another count of rows is refused.
+_SOURCES: dict[tuple[str, int], ProofSource] = {}
 
 
 def _put(endpoint: str, run: str, rank: int, rows: list[dict]) -> None:
@@ -33,14 +39,15 @@ def _put(endpoint: str, run: str, rank: int, rows: list[dict]) -> None:
     fl = pytest.importorskip("pyarrow.flight")
     from _judge_harness import bearer
 
-    batch = pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema())
+    source = _SOURCES.setdefault((run, rank), ProofSource(run, rank))
+    batch, proof = source.prove(pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema()), source.end + 1000)
     client = fl.FlightClient(endpoint)
     try:
         writer, reader = client.do_put(fl.FlightDescriptor.for_path("runs", run, f"rank={rank}"), batch.schema,
                                        fl.FlightCallOptions(headers=bearer(endpoint)))
         steps = [row["step"] for row in rows]
-        metadata = {"schema_version": 2, "run_id": run, "rank": rank, "min_step": min(steps), "max_step": max(steps),
-                    "end_byte_offset": 1000}
+        metadata = {"schema_version": flight.SCHEMA_VERSION, "run_id": run, "rank": rank, "min_step": min(steps),
+                    "max_step": max(steps), "end_byte_offset": source.end, **proof}
         writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         writer.done_writing()
         while reader.read() is not None:

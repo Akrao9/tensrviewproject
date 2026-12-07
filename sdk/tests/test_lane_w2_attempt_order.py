@@ -30,6 +30,7 @@ import pytest
 
 import conftest
 from _judge_harness import bearer
+from conftest import ProofSource
 from tensorquill.evidence import resolve_attempts
 
 RUN = "w2-attempts"
@@ -120,33 +121,39 @@ def beat(endpoint: str, attempt: int | None, *, run_id: str = RUN, phase: str = 
         client.close()
 
 
+# Rank 0's file of each run, kept across streams and servers: each batch is its next 100 bytes a record
+# (`ProofSource`, metadata version 3), as a sender that reconnects goes on from its offset.
+SOURCES: dict[str, ProofSource] = {}
+
+
 class Stream:
     """One `DoPut` stream of rank 0, as a sender of `sender_attempt` opens it. `send` waits for
     the server's acknowledgement, which comes only once the rows are stored."""
 
     def __init__(self, endpoint: str, sender_attempt: int | None, run_id: str = RUN) -> None:
         flight = pytest.importorskip("pyarrow.flight")
-        from tensorquill.flight import flight_schema
+        from tensorquill.flight import sent_schema
 
-        self.run_id, self.sender_attempt, self.offset = run_id, sender_attempt, 0
+        self.run_id, self.sender_attempt = run_id, sender_attempt
+        self.source = SOURCES.setdefault(run_id, ProofSource(run_id))
         self.client = flight.FlightClient(endpoint)
         descriptor = flight.FlightDescriptor.for_path("runs", run_id, "rank=0")
-        self.writer, self.reader = self.client.do_put(descriptor, flight_schema(),
+        self.writer, self.reader = self.client.do_put(descriptor, sent_schema(),
                                                       flight.FlightCallOptions(timeout=60.0, headers=bearer(endpoint)))
 
     def send(self, records: list[dict[str, Any]]) -> int:
         import pyarrow as pa
-        from tensorquill.flight import records_to_batch
+        from tensorquill.flight import SCHEMA_VERSION, records_to_batch
 
-        self.offset += 100 * len(records)
+        batch, proof = self.source.prove(records_to_batch(records), self.source.end + 100 * len(records))
         metadata: dict[str, Any] = {
-            "schema_version": 2, "run_id": self.run_id, "rank": 0,
+            "schema_version": SCHEMA_VERSION, "run_id": self.run_id, "rank": 0,
             "min_step": min(r["step"] for r in records), "max_step": max(r["step"] for r in records),
-            "end_byte_offset": self.offset,
+            "end_byte_offset": self.source.end, **proof,
         }
         if self.sender_attempt is not None:
             metadata["sender_attempt"] = self.sender_attempt
-        self.writer.write_with_metadata(records_to_batch(records), pa.py_buffer(json.dumps(metadata).encode()))
+        self.writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         ack = self.reader.read()
         return int(json.loads(ack.to_pybytes())["end_byte_offset"])
 

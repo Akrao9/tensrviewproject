@@ -215,17 +215,18 @@ class _Stream:
         pa = pytest.importorskip("pyarrow")
         fl = pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
         from _judge_harness import bearer
+        from conftest import ProofSource
         from tensorquill import flight
 
         rows = [flight.record_to_row({"schema_version": 1, "run_id": run, "rank": 0, "attempt": 1, "step": s,
                                       "ts": float(s), "grad_norm": 1.0}) for s in range(10)]
-        batch = pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema())
+        batch, proof = ProofSource(run).prove(pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema()), 100)
         self.client = fl.FlightClient(endpoint)
         self.writer, self.reader = self.client.do_put(fl.FlightDescriptor.for_path("runs", run, "rank=0"), batch.schema,
                                                       fl.FlightCallOptions(headers=bearer(endpoint)))
         self.writer.write_with_metadata(batch, pa.py_buffer(json.dumps(
-            {"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 9,
-             "end_byte_offset": 100}).encode()))
+            {"schema_version": flight.SCHEMA_VERSION, "run_id": run, "rank": 0, "min_step": 0, "max_step": 9,
+             "end_byte_offset": 100, **proof}).encode()))
         self.reader.read()  # the acknowledgement
 
     def close(self) -> None:

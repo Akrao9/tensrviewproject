@@ -1169,25 +1169,30 @@ def test_target_files_in_replay_order(tmp_path, server_factory):
 
 
 def _put(endpoint: str, batches: list, start: int) -> int:
-    """One DoPut stream, an acknowledgement awaited per batch, as the SDK's sender does."""
+    """One DoPut stream, an acknowledgement awaited per batch, as the SDK's sender does: each batch the next 1,000
+    bytes of the file from `start` (metadata version 3, `ProofSource`)."""
     flight = pytest.importorskip("pyarrow.flight")
     import pyarrow as pa
+    from conftest import ProofSource
 
+    source = ProofSource(RUN)
+    source.end = start
     client = flight.FlightClient(endpoint)
     descriptor = flight.FlightDescriptor.for_path("runs", RUN, "rank=0")
-    writer, reader = client.do_put(descriptor, batches[0].schema)
-    end = start
-    for batch in batches:
-        steps = batch.column("step").to_pylist()
-        metadata = {"schema_version": 2, "run_id": RUN, "rank": 0, "min_step": min(steps), "max_step": max(steps),
-                    "start_byte_offset": end, "end_byte_offset": end + 1000}
-        end += 1000
+    writer, reader = None, None
+    for plain in batches:
+        steps = plain.column("step").to_pylist()
+        batch, proof = source.prove(plain, source.end + 1000)
+        if writer is None:
+            writer, reader = client.do_put(descriptor, batch.schema)
+        metadata = {"schema_version": 3, "run_id": RUN, "rank": 0, "min_step": min(steps), "max_step": max(steps),
+                    "end_byte_offset": source.end, **proof}
         writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         assert reader.read() is not None, "no acknowledgement"
     writer.done_writing()
     writer.close()
     client.close()
-    return end
+    return source.end
 
 
 def _report_reaches(rank: Path, last_step: int, deadline: float = 60.0) -> bytes:

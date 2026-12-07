@@ -98,19 +98,21 @@ RUN = "seam-live"
 
 
 def _send(endpoint: str, records: list[dict]) -> None:
-    """One `DoPut` stream holding one batch: the records in the order given, as one part."""
+    """One `DoPut` stream holding one batch (metadata version 3, `ProofSource`): the records in the order given, as one
+    part."""
     import pyarrow as pa
     import pyarrow.flight as flight
-    from tensorquill.flight import records_to_batch
+    from conftest import ProofSource
+    from tensorquill.flight import SCHEMA_VERSION, records_to_batch
 
     client = flight.FlightClient(endpoint)
     try:
-        batch = records_to_batch(records)
+        batch, proof = ProofSource(RUN).prove(records_to_batch(records), 100 * len(records))
         writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", RUN, "rank=0"), batch.schema,
                                        flight.FlightCallOptions(timeout=60.0, headers=bearer(endpoint)))
         steps = [r["step"] for r in records]
-        metadata = {"schema_version": 2, "run_id": RUN, "rank": 0, "end_byte_offset": 100 * len(records),
-                    "min_step": min(steps), "max_step": max(steps), "sender_attempt": 1}
+        metadata = {"schema_version": SCHEMA_VERSION, "run_id": RUN, "rank": 0, "end_byte_offset": 100 * len(records),
+                    "min_step": min(steps), "max_step": max(steps), "sender_attempt": 1, **proof}
         writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         writer.done_writing()
         while reader.read() is not None:

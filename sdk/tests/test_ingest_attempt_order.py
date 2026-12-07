@@ -155,18 +155,19 @@ def test_bug08_python_lists_a_stores_parts_in_that_order(tmp_path, case, entries
 # --- BUG-02, the server side ------------------------------------------------------------------------
 
 def send_rows(server: Server, run_id: str, rows: list[dict], sender: int) -> list[int]:
-    """`rows` (protocol 5's layout, `flight.flight_schema()`) as one batch, metadata version 2."""
+    """`rows` (protocol 5's layout, `flight.flight_schema()`) as one batch of the file's first `len(rows)` bytes,
+    metadata version 3 (`ProofSource`)."""
+    from conftest import ProofSource
     from tensorquill import flight
 
-    schema = flight.flight_schema()
+    batch, proof = ProofSource(run_id).prove(pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema()), len(rows))
     client = pa_flight.FlightClient(server.endpoint)
     try:
-        writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", run_id, "rank=0"), schema)
+        writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", run_id, "rank=0"), batch.schema)
         steps = [row["step"] for row in rows]
-        metadata = {"schema_version": 2, "run_id": run_id, "rank": 0, "min_step": min(steps),
-                    "max_step": max(steps), "end_byte_offset": len(rows), "sender_attempt": sender}
-        writer.write_with_metadata(pa.RecordBatch.from_pylist(rows, schema=schema),
-                                   pa.py_buffer(json.dumps(metadata).encode()))
+        metadata = {"schema_version": flight.SCHEMA_VERSION, "run_id": run_id, "rank": 0, "min_step": min(steps),
+                    "max_step": max(steps), "end_byte_offset": len(rows), "sender_attempt": sender, **proof}
+        writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         acked = [json.loads(reader.read().to_pybytes())["end_byte_offset"]]
         writer.done_writing()
         writer.close()

@@ -26,7 +26,8 @@ flight = pytest.importorskip("pyarrow.flight")
 import pyarrow as pa  # noqa: E402
 
 import tensorquill  # noqa: E402
-from tensorquill.flight import flight_schema, offset_path, read_offset, records_to_batch  # noqa: E402
+from conftest import ProofSource  # noqa: E402
+from tensorquill.flight import SCHEMA_VERSION, offset_path, read_offset, records_to_batch, sent_schema  # noqa: E402
 from test_flight_e2e import BINARY, Server, stored_records  # noqa: E402
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
@@ -125,14 +126,16 @@ def test_a_sender_that_sends_nothing_for_a_while_keeps_its_stream(tmp_path):
     server = Server(tmp_path / "store", 0, *KEEPALIVE, *WATCH, "--flush-steps", "1")
     try:
         client = flight.FlightClient(server.endpoint)
-        writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", "quiet", "rank=0"), flight_schema())
+        writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", "quiet", "rank=0"), sent_schema())
+        source = ProofSource("quiet")
 
         def send(steps: list[int], offset: int) -> int:
             records = [{"schema_version": 1, "run_id": "quiet", "rank": 0, "attempt": 0, "step": step, "ts": float(step),
                         "grad_norm": 1.0, "lr": [0.1]} for step in steps]
-            metadata = {"schema_version": 1, "run_id": "quiet", "rank": 0, "min_step": min(steps),
-                        "max_step": max(steps), "end_byte_offset": offset, "end_version": 1}
-            writer.write_with_metadata(records_to_batch(records), pa.py_buffer(json.dumps(metadata).encode()))
+            batch, proof = source.prove(records_to_batch(records), offset)
+            metadata = {"schema_version": SCHEMA_VERSION, "run_id": "quiet", "rank": 0, "min_step": min(steps),
+                        "max_step": max(steps), "end_byte_offset": offset, "end_version": 1, **proof}
+            writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
             return int(json.loads(reader.read().to_pybytes())["end_byte_offset"])
 
         assert send([0, 1], 100) == 100

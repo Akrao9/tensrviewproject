@@ -149,26 +149,28 @@ def test_the_new_sender_holds_when_a_server_names_the_refused_bytes_from_byte_0(
 # --- Item 2, L30 (WAVE_AE_CONTRACT.md section 6): the server's two counts, against the real server --
 
 
-def _put(endpoint: str, run_id: str, batches: list[list[dict]]) -> None:
-    """One `DoPut` stream holding `batches`, each with the metadata the contract names; ended by the
-    client, so the server stores what it holds before the stream ends."""
+def _put(endpoint: str, run_id: str, batches: list[list[dict]], start: int = 0) -> None:
+    """One `DoPut` stream holding `batches`, each with the metadata the contract names (version 3, each batch the
+    next 100 bytes a record of the file from `start`, `ProofSource`); ended by the client, so the server stores
+    what it holds before the stream ends."""
     import pyarrow.flight as pa_flight
 
-    from tensorquill.flight import records_to_batch
+    from conftest import ProofSource
+    from tensorquill.flight import records_to_batch, sent_schema
 
+    source = ProofSource(run_id)
+    source.end = start
     client = pa_flight.FlightClient(endpoint)
     try:
-        first = records_to_batch(batches[0])
-        writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", run_id, "rank=0"), first.schema,
+        writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", run_id, "rank=0"), sent_schema(),
                                        pa_flight.FlightCallOptions(timeout=60.0))
-        end = 0
         for records in batches:
             steps = [r["step"] for r in records]
-            start, end = end, end + 100 * len(records)
-            metadata = {"schema_version": 2, "run_id": run_id, "rank": 0, "start_byte_offset": start,
-                        "end_byte_offset": end, "min_step": min(steps), "max_step": max(steps), "sender_attempt": 1}
-            writer.write_with_metadata(records_to_batch(records).cast(first.schema) if records is not batches[0] else first,
-                                       pa.py_buffer(json.dumps(metadata).encode()))
+            batch, proof = source.prove(records_to_batch(records), source.end + 100 * len(records))
+            metadata = {"schema_version": flight.SCHEMA_VERSION, "run_id": run_id, "rank": 0,
+                        "end_byte_offset": source.end, "min_step": min(steps), "max_step": max(steps),
+                        "sender_attempt": 1, **proof}
+            writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         writer.done_writing()
         while reader.read() is not None:
             pass
@@ -237,7 +239,7 @@ def test_the_same_discarded_step_sent_again_adds_a_row_not_newer_and_no_second_l
     server = Server(store)          # parts every 500 steps or 10 s: both batches of the first stream are one part
     try:
         _put(server.endpoint, run_id, [sent, again])
-        _put(server.endpoint, run_id, [again])
+        _put(server.endpoint, run_id, [again], start=100 * len(sent))   # the same bytes as the first stream's second batch
     finally:
         server.terminate()
     assert 2 not in {int(r["step"]) for r in stored_records(store, run_id)}

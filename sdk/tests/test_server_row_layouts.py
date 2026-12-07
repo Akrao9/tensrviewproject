@@ -2,7 +2,7 @@
 protocol 5's layout and keeps the `layers` map's entry order across a restart.
 
 - `layers_model_order` on a live server: the case's records in protocol 5's layout (typed `layers`,
-  row version 2) under batch metadata 2 are stored with the model's entry order on the part; after a
+  row version 2) under batch metadata 3 are stored with the model's entry order on the part; after a
   restart the server takes the next steps and drops the ones already stored, every part still holds
   that order, and the Python reader of the store reads every step once.
 - A batch with protocol 4's JSON-text `layers_json` or `moe_stats_json` is refused naming the column, and
@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 from _layout_server import SKIPS, Server, flight, pa, pq
+from conftest import ProofSource
 
 pytestmark = SKIPS
 
@@ -82,18 +83,27 @@ def batch_v5(records: list[dict]):
 
 
 
-def put(server, run_id: str, batch, metadata_version: int, end: int):
-    """Sends `batch` on a stream of its own and returns the acknowledgement's JSON, or the error that ended the
-    stream (a refusal is `pa.ArrowInvalid`). The senders' token of a `serve` is presented (`bearer`)."""
+def proven(run_id: str, batch, end: int):
+    """`batch` as metadata version 3 sends it, each row its own line of the file (`ProofSource`): the lines are the
+    case's records in order, so the batch's last row is line `end - 1` and a row sent again keeps its place."""
+    first = end - batch.num_rows
+    return ProofSource(run_id).prove(batch, end, places=[(at, at + 1) for at in range(first, end)])
+
+
+def put(server, run_id: str, batch, end: int):
+    """Sends `batch` on a stream of its own (metadata version 3, `proven`) and returns the acknowledgement's JSON,
+    or the error that ended the stream (a refusal is `pa.ArrowInvalid`). The senders' token of a `serve` is
+    presented (`bearer`)."""
     from _judge_harness import bearer
 
+    batch, proof = proven(run_id, batch, end)
     client = flight.FlightClient(server.endpoint)
     try:
         descriptor = flight.FlightDescriptor.for_path("runs", run_id, "rank=0")
         writer, reader = client.do_put(descriptor, batch.schema, flight.FlightCallOptions(headers=bearer(server.endpoint)))
         steps = batch.column("step").to_pylist()
-        metadata = {"schema_version": metadata_version, "run_id": run_id, "rank": 0, "min_step": min(steps),
-                    "max_step": max(steps), "end_byte_offset": end}
+        metadata = {"schema_version": 3, "run_id": run_id, "rank": 0, "min_step": min(steps),
+                    "max_step": max(steps), "end_byte_offset": end, **proof}
         try:
             writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
             ack = reader.read()
@@ -146,19 +156,19 @@ def test_layers_model_order_holds_on_the_part_and_across_a_restart(tmp_path):
     store = tmp_path / "store"
     server = Server(store)
     try:
-        assert put(server, run_id, batch_v5(records[:25]), 2, 25)["end_byte_offset"] == 25
+        assert put(server, run_id, batch_v5(records[:25]), 25)["end_byte_offset"] == 25
         stored_through(store, run_id, 24)
     finally:
         server.close()
     stored = parts(store, run_id)
     assert len(stored) == 1
-    assert pq.read_schema(stored[0]).equals(schema_v5(), check_metadata=False)
+    assert pq.read_schema(stored[0]).equals(proven(run_id, batch_v5(records[:25]), 25)[0].schema, check_metadata=False)
     assert layer_keys(stored[0]) == [order] * 25
     # The restart: the next batch repeats steps 20 to 24, which are dropped (the watermark is read from
     # the part's name and footer), and the Python reader reads every part once.
     server = Server(store)
     try:
-        assert put(server, run_id, batch_v5(records[20:]), 2, 40)["end_byte_offset"] == 40
+        assert put(server, run_id, batch_v5(records[20:]), 40)["end_byte_offset"] == 40
         stored_through(store, run_id, 39)
     finally:
         server.close()
@@ -185,12 +195,12 @@ def test_a_batch_with_protocol_4_s_json_columns_is_refused_and_the_same_records_
             schema = pa.schema(_base_fields() + [pa.field(column, pa.string())])
             rows = [{"schema_version": 1, **_identity(record, record["step"]),
                      column: json.dumps(record["layers"]) if column == "layers_json" else None} for record in records]
-            refused = put(server, run_id, pa.RecordBatch.from_pylist(rows, schema=schema), 1, len(records))
+            refused = put(server, run_id, pa.RecordBatch.from_pylist(rows, schema=schema), len(records))
             assert isinstance(refused, pa.ArrowInvalid), refused
             typed = column.removesuffix("_json")
             assert f"column `{column}`" in str(refused) and f"`{typed}`" in str(refused), refused
             assert parts(store, run_id) == [], "nothing of a refused batch is stored"
-        assert put(server, run_id, batch_v5(records), 2, len(records))["end_byte_offset"] == len(records)
+        assert put(server, run_id, batch_v5(records), len(records))["end_byte_offset"] == len(records)
         deadline = time.monotonic() + 30
         while not judged(store, run_id, {0: last}) and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -203,4 +213,5 @@ def test_a_batch_with_protocol_4_s_json_columns_is_refused_and_the_same_records_
     assert {k: report["kind_checks"][k]["value"] for k in want["kind_checks"] if k in report["kind_checks"]} == \
         {k: v for k, v in want["kind_checks"].items() if k in report["kind_checks"]}
     stored = parts(store, run_id)
-    assert len(stored) >= 1 and all(pq.read_schema(part).equals(schema_v5(), check_metadata=False) for part in stored)
+    sent = proven(run_id, batch_v5(records), len(records))[0].schema
+    assert len(stored) >= 1 and all(pq.read_schema(part).equals(sent, check_metadata=False) for part in stored)

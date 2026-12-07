@@ -293,14 +293,18 @@ def test_l3_a_store_id_that_is_not_a_string_is_no_store_id(tmp_path, servers):
 
 def store_named_by(endpoint: str) -> str | None:
     """The `store_id` the server at `endpoint` puts in its ack, asked without the sender: one empty
-    batch of a run of its own, and the first ack read. None when the ack names no store."""
+    batch of a run of its own (metadata version 3, claiming no bytes), and the first ack read. None when the ack
+    names no store."""
+    from conftest import ProofSource
+    from tensorquill.flight import SCHEMA_VERSION
+
+    query, proof = ProofSource("ask-store-id").prove(pa.RecordBatch.from_pylist([], schema=flight_schema()), 0)
     client = pa_flight.FlightClient(endpoint)
     try:
         descriptor = pa_flight.FlightDescriptor.for_path("runs", "ask-store-id", "rank=0")
-        writer, reader = client.do_put(descriptor, flight_schema(), pa_flight.FlightCallOptions(timeout=10.0))
-        metadata = {"schema_version": 1, "run_id": "ask-store-id", "rank": 0, "end_byte_offset": 0}
-        writer.write_with_metadata(pa.RecordBatch.from_pylist([], schema=flight_schema()),
-                                   pa.py_buffer(json.dumps(metadata).encode()))
+        writer, reader = client.do_put(descriptor, query.schema, pa_flight.FlightCallOptions(timeout=10.0))
+        metadata = {"schema_version": SCHEMA_VERSION, "run_id": "ask-store-id", "rank": 0, "end_byte_offset": 0, **proof}
+        writer.write_with_metadata(query, pa.py_buffer(json.dumps(metadata).encode()))
         ack = json.loads(reader.read().to_pybytes())
         writer.done_writing()
         writer.close()

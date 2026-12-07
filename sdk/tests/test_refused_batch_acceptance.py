@@ -50,8 +50,11 @@ EXPECTED = {
     **TODAY,
     # Before it ends the stream, the server confirms on the acknowledgement channel which bytes it
     # refused for good: the range it was sent, and the column. A sender that reads its own range
-    # there does not send those bytes again: it saves their end as its offset and goes on.
-    "refusal_answer": {"end_byte_offset": 300, "refused": {"start_byte_offset": 300, "end_byte_offset": 500, "column": "step"}},
+    # there does not send those bytes again: it saves their end as its offset and goes on. The
+    # stream vouches for what it was told, nothing (0): a batch of metadata 1 or 2 named no start
+    # and was answered with the last offset told any stream of the rank (300), which went with
+    # those versions (Dec 6, 2026).
+    "refusal_answer": {"end_byte_offset": 0, "refused": {"start_byte_offset": 300, "end_byte_offset": 500, "column": "step"}},
     "restart_at": 500,
     "sent": ["A 0-300", "B 300-500", "C 500-800"],   # C directly, and B once
     "ack_after_c": 800,
@@ -69,16 +72,20 @@ class Client:
     def __init__(self, endpoint: str) -> None:
         self.endpoint, self.offset = endpoint, 0
 
-    def _put(self, batch, end: int, steps: tuple[int, ...] | None):
+    def _put(self, batch, start: int, end: int, steps: tuple[int, ...] | None):
+        """One stream of one batch of `[start, end)` (metadata version 3, `ProofSource`)."""
         import pyarrow as pa
         import pyarrow.flight as flight
+        from conftest import ProofSource
+        from tensorquill.flight import SCHEMA_VERSION
 
+        batch, proof = ProofSource(RUN).prove(batch, end, start)
         client = flight.FlightClient(self.endpoint)
         descriptor = flight.FlightDescriptor.for_path("runs", RUN, "rank=0")
         writer, reader = client.do_put(descriptor, batch.schema, flight.FlightCallOptions(timeout=30.0))
-        metadata = {"schema_version": 2, "run_id": RUN, "rank": 0, "end_byte_offset": end,
+        metadata = {"schema_version": SCHEMA_VERSION, "run_id": RUN, "rank": 0, "end_byte_offset": end,
                     "min_step": min(steps) if steps else None, "max_step": max(steps) if steps else None,
-                    "sender_attempt": 1}
+                    "sender_attempt": 1, **proof}
         answers, status = [], None
         try:
             writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
@@ -110,14 +117,14 @@ class Client:
             table = pa.Table.from_batches([batch]).set_column(at, pa.field("step", pa.string(), nullable=False),
                                                               pa.array([str(s) for s in steps], pa.string()))
             batch = table.to_batches()[0]
-        return self._put(batch, self.offset + 100 * len(steps), steps)
+        return self._put(batch, self.offset, self.offset + 100 * len(steps), steps)
 
     def ask(self) -> int:
         """A new stream's first answer: the offset the server names for it."""
         import pyarrow as pa
         from tensorquill.flight import flight_schema
 
-        answers, status = self._put(pa.RecordBatch.from_pylist([], schema=flight_schema()), 0, None)
+        answers, status = self._put(pa.RecordBatch.from_pylist([], schema=flight_schema()), 0, 0, None)
         assert answers, f"the server gave no answer to the first batch: {status}"
         return int(answers[0]["end_byte_offset"])
 

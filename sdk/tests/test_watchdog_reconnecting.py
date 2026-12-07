@@ -140,12 +140,14 @@ STREAM = r"""
 import json, sys
 import pyarrow as pa
 import pyarrow.flight as flight
-from tensorquill.flight import flight_schema, records_to_batch
+from conftest import ProofSource
+from tensorquill.flight import SCHEMA_VERSION, records_to_batch, sent_schema
 
 endpoint, run, rank, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+source = ProofSource(run, rank)
 client = flight.FlightClient(endpoint)
 descriptor = flight.FlightDescriptor.for_path("runs", run, f"rank={rank}")
-writer, reader = client.do_put(descriptor, flight_schema(), flight.FlightCallOptions(timeout=300.0))
+writer, reader = client.do_put(descriptor, sent_schema(), flight.FlightCallOptions(timeout=300.0))
 offset = 0
 print("open", flush=True)
 for line in sys.stdin:
@@ -158,9 +160,10 @@ for line in sys.stdin:
     records = [{"schema_version": 1, "run_id": run, "rank": rank, "attempt": attempt, "step": step,
                 "ts": float(step), "grad_norm": 1.0, "lr": [0.1]} for step in range(first, end)]
     offset += 100 * len(records)
-    metadata = {"schema_version": 2, "run_id": run, "rank": rank, "world_size": 2, "sender_attempt": attempt,
-                "min_step": first, "max_step": end - 1, "end_byte_offset": offset}
-    writer.write_with_metadata(records_to_batch(records), pa.py_buffer(json.dumps(metadata).encode()))
+    batch, proof = source.prove(records_to_batch(records), offset)
+    metadata = {"schema_version": SCHEMA_VERSION, "run_id": run, "rank": rank, "world_size": 2,
+                "sender_attempt": attempt, "min_step": first, "max_step": end - 1, "end_byte_offset": offset, **proof}
+    writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
     reader.read()
     print("stored", flush=True)
 client.close()
@@ -174,7 +177,9 @@ class RankStream:
     def __init__(self, endpoint: str, rank: int) -> None:
         self.process = subprocess.Popen(
             [sys.executable, "-c", STREAM, endpoint, RUN, str(rank), str(ATTEMPT)], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": str(Path(ev.__file__).resolve().parents[1])},
+            stdout=subprocess.PIPE, text=True,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(ev.__file__).resolve().parents[1]),
+                                                              str(Path(__file__).parent)])},
         )
         assert self.process.stdout.readline().strip() == "open"
 
