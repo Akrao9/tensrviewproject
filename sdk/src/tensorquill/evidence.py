@@ -908,11 +908,9 @@ def _with_score(entry: Mapping[str, Any]) -> str:
     return f" ({words})" if words else ""
 
 
-def scalar_context(
-    records: list[dict[str, Any]], step: int, *, window: int = SPIKE_WINDOW
-) -> dict[str, dict[str, Any]]:
+def scalar_context(records: list[dict[str, Any]], step: int) -> dict[str, dict[str, Any]]:
     """Values logged with `session.log` at `step`, each with the median of its finite
-    values over the previous `window` records, so an incident shows what the loss did.
+    values over the previous `SPIKE_WINDOW` records, so an incident shows what the loss did.
     A bool logged as a scalar is left out (DET-16): it is not a measurement, and the row sent
     to the Rust detectors, whose scalars are numbers, cannot carry it either. So is every other
     entry the `scalars` column cannot hold (`_wire_float`: a text other than the sink's "nan",
@@ -921,7 +919,7 @@ def scalar_context(
     `WAVE_AJ_CONTRACT.md` section 3). Before, such an entry was shown with its raw value. A null is
     no value, as in the median before it, and is left out too, as Rust's context skips the column's
     null (seed 3569, filed under AQ5-D7; before, it was shown as a value of None)."""
-    return _ScalarContext(window).feed(records).context(step)
+    return _ScalarContext().feed(records).context(step)
 
 
 class _ScalarContext:
@@ -937,11 +935,10 @@ class _ScalarContext:
     up to 2**53) or another value (then kept itself, beside). With 50 scalars a step that is about
     0.5 kB a step (measured, Nov 30, 2026: see `RankJudge`)."""
 
-    __slots__ = ("window", "steps", "ordered", "layouts", "layout_of", "row_layout", "row_start", "numbers",
+    __slots__ = ("steps", "ordered", "layouts", "layout_of", "row_layout", "row_start", "numbers",
                  "kinds", "extras")
 
-    def __init__(self, window: int = SPIKE_WINDOW) -> None:
-        self.window = window
+    def __init__(self) -> None:
         self.steps: Any = array("q")  # a list instead once a step is not an int
         self.ordered = True  # every step an int, none below the one before: found by bisection
         self.layouts: list[tuple[tuple[str, ...], dict[str, int]]] = []  # each set of names, with each name's place
@@ -1013,7 +1010,7 @@ class _ScalarContext:
             return {}
         names, _ = self.layouts[self.row_layout[index]]
         start, numbers = self.row_start[index], self.numbers
-        earlier = range(max(0, index - self.window), index)
+        earlier = range(max(0, index - SPIKE_WINDOW), index)
         context = {}
         for offset, name in enumerate(names):
             before = []
