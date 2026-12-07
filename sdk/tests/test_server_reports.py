@@ -25,6 +25,7 @@ pytest.importorskip("pyarrow.flight")
 
 import tensorquill  # noqa: E402
 from tensorquill import evidence as ev  # noqa: E402
+from tensorquill import evidence_records
 from tensorquill.evidence import incident_summary, read_server_report, watch  # noqa: E402
 from tensorquill.flight import FlightSender, send_file  # noqa: E402
 
@@ -72,7 +73,7 @@ def no_part_is_read(monkeypatch) -> None:
     def refuse(path):
         raise AssertionError(f"a watcher with a current report read {path}")
 
-    monkeypatch.setattr(ev, "_read_part", refuse)
+    for module in (ev, evidence_records): monkeypatch.setattr(module, "_read_part", refuse)
 
 
 def test_a_current_report_with_no_incidents_is_said_to_be_current(tmp_path, monkeypatch):
@@ -146,7 +147,8 @@ def test_the_incidents_of_a_current_report_are_python_s_and_the_summary_shows_th
     records = everything()
     stream = Stream(tmp_path, *FAST, *QUICK_STATUS)
     stream.send(records)
-    monkeypatch.setattr(ev, "_read_part", lambda path: pytest.fail("a part was read"))
+    for module in (ev, evidence_records):
+        monkeypatch.setattr(module, "_read_part", lambda path: pytest.fail("a part was read"))
     evidence, summary = look(stream, tmp_path)
     assert evidence["detection"]["source"] == "server"
     assert differences(reference(records), evidence["incidents"]) == []

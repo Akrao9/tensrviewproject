@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
+from tensorquill import evidence_records
 from test_mcp_server import report
 
 RUN = "r"
@@ -32,7 +33,7 @@ def parts_are_never_read(monkeypatch):
     def refuse(path):
         raise AssertionError(f"a watcher with a current report read {path}")
 
-    monkeypatch.setattr(ev, "_read_part", refuse)
+    for module in (ev, evidence_records): monkeypatch.setattr(module, "_read_part", refuse)
 
 
 def write_report(folder: Path, rank: int, last_step: int) -> None:

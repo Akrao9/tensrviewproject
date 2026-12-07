@@ -26,6 +26,7 @@ import random
 import pytest
 
 from tensorquill import evidence as ev
+from tensorquill import evidence_records
 
 FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures"
 CASES = json.loads((FIXTURES / "rules" / "cases.json").read_text())["cases"]
@@ -454,7 +455,8 @@ def test_a_look_after_steps_are_appended_feeds_the_states_only_the_new_records(t
         monkeypatch.setattr(state, "feed", counting)
     texts = []
     real_text = ev._json_text
-    monkeypatch.setattr(ev, "_json_text", lambda value: texts.append(1) or real_text(value))
+    for module in (ev, evidence_records):
+        monkeypatch.setattr(module, "_json_text", lambda value: texts.append(1) or real_text(value))
     looks = []
     changes = [lambda: path.write_text(_lines(_record(s) for s in range(200))),
                lambda: (fed.clear(), texts.clear(), _append(path, [_record(s) for s in range(200, 205)]))]

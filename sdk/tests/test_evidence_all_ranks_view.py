@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
+from tensorquill import evidence_records
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -96,7 +97,7 @@ def _refuse_parts(monkeypatch) -> None:
     """From here on, opening a part or comparing observations here fails the test."""
     def refuse(*_args, **_kwargs):
         raise AssertionError("the store's all-ranks view opened a part")
-    monkeypatch.setattr(ev, "_read_part", refuse)
+    for module in (ev, evidence_records): monkeypatch.setattr(module, "_read_part", refuse)
     monkeypatch.setattr(ev, "_replica_judged", refuse)
 
 

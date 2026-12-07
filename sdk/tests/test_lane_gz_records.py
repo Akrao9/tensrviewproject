@@ -30,6 +30,7 @@ from torch import nn
 
 import tensorquill
 from tensorquill import beatfile, compare, evidence, flight, manifest, mcp_server, runs, sink
+from tensorquill import evidence_records
 
 HERE = Path(__file__).resolve().parent
 CASES = json.loads((HERE / "fixtures" / "gz_members" / "cases.json").read_text())
@@ -234,7 +235,7 @@ def test_a_rewrite_in_place_right_after_the_watcher_decodes_is_caught_at_its_nex
             os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
         return got
 
-    monkeypatch.setattr(evidence, "read_members", decode_then_rewrite)
+    for module in (evidence, evidence_records): monkeypatch.setattr(module, "read_members", decode_then_rewrite)
     tail = evidence._Tail(path, None)
     tail.poll()
     assert [r["loss"] for r in tail.records] == ["0.1"] * 3 and tail.restarts == 0
@@ -422,7 +423,7 @@ def test_a_declared_length_read_that_does_not_decode_is_remembered_with_no_look_
             on_the_file.append(1)
         return decode(file, *args, **kwargs)
 
-    monkeypatch.setattr(evidence, "read_members", counted)
+    for module in (evidence, evidence_records): monkeypatch.setattr(module, "read_members", counted)
     tail = evidence._Tail(path, None)
     tail.poll()
     assert tail.records == [] and on_the_file == []
@@ -451,7 +452,7 @@ def test_a_member_of_the_sink_s_longer_than_the_chunk_is_read_once_with_no_look_
             on_the_file.append(1)
         return decode(file, *args, **kwargs)
 
-    monkeypatch.setattr(evidence, "read_members", counted)
+    for module in (evidence, evidence_records): monkeypatch.setattr(module, "read_members", counted)
     tail = evidence._Tail(path, None)
     tail.poll()
     assert [r["step"] for r in tail.records] == list(range(40)) and on_the_file == []

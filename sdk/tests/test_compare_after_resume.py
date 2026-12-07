@@ -17,6 +17,7 @@ import tensorquill
 from tensorquill import compare as cmp
 from tensorquill import divergence as dv
 from tensorquill import evidence as ev
+from tensorquill import evidence_records
 
 from _dense_run_records import manifest, records, store_rank
 
@@ -86,7 +87,7 @@ def fake_parts(monkeypatch, by_folder_rank: dict[tuple[str, int], list[dict] | E
         found = list(found) if scalars else ev.set_apart_scalars(found)[0]
         return found if all_attempts else ev.resolve_attempts(found)
 
-    monkeypatch.setattr(ev, "load_records", load)
+    for module in (ev, evidence_records): monkeypatch.setattr(module, "load_records", load)
 
 
 def test_e2_a_resumed_rank_read_from_a_stores_parts_ends_where_its_resolved_records_end(tmp_path, monkeypatch):
@@ -138,7 +139,7 @@ def test_cli08_a_rank_that_fails_only_when_part_4_reads_it_does_not_end_part_4_f
             raise OSError("the part went away")
         return real(source, rank=rank, all_attempts=all_attempts, scalars=scalars)
 
-    monkeypatch.setattr(ev, "load_records", flaky)
+    for module in (ev, evidence_records): monkeypatch.setattr(module, "load_records", flaky)
     part = tensorquill.compare_runs("base", "after", source=root)["divergence"]
     assert part["state"] == "diverged" and part["ranks_compared"] == [0]
     assert "the part went away" in part["ranks_not_read"][1] and "rank 1" in part["detail"]

@@ -26,6 +26,7 @@ import pytest
 
 import tensorquill
 from tensorquill import evidence as ev
+from tensorquill import evidence_records
 from tensorquill.identity import MalformedRecordError
 
 SRC = Path(__file__).parents[1] / "src"
@@ -109,7 +110,8 @@ def test_a_later_look_that_meets_the_line_writes_not_checked_and_ends_as_a_singl
 def _parts(folder: Path, monkeypatch) -> None:
     """A store's rank folder whose parts are read from JSON lines (`_read_part` replaced), so that no Parquet reader
     is needed; each part's rows are checked as a store's are (`_checked_part`)."""
-    monkeypatch.setattr(ev, "_read_part", lambda part: [json.loads(line) for line in part.read_text().splitlines()])
+    for module in (ev, evidence_records):
+        monkeypatch.setattr(module, "_read_part", lambda part: [json.loads(line) for line in part.read_text().splitlines()])
 
 
 def _part(folder: Path, first: int, records: list[dict]) -> None:
