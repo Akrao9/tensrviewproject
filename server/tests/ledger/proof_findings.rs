@@ -113,7 +113,9 @@ fn dropped_finding(step: i64) -> Finding {
 }
 
 /// The ledger stays bounded with many findings as it does with files (decided Dec 5, 2026): 20,000 findings in 40
-/// appends of 500 write no entry much larger than one append's findings, an append's time does not grow, the state
+/// appends of 500 write no entry larger than a few appends' findings (three since Dec 6, 2026: an entry without
+/// the `unplaced` key is 14 bytes shorter, so one more delta fits under a checkpoint, and the state then holds a
+/// checkpoint of three appends and at most two deltas, 2,500 findings), an append's time does not grow, the state
 /// holds the findings of about one checkpoint, the totals count them by kind, and after an open the same 20,000
 /// appended again add no entry.
 #[tokio::test]
@@ -139,7 +141,7 @@ async fn twenty_thousand_findings_keep_each_entry_and_the_state_near_one_append(
         largest = largest.max(bytes.len());
     }
     assert!(
-        largest < 3 * one_batch,
+        largest < 4 * one_batch,
         "largest entry {largest} bytes, one append's findings {one_batch}"
     );
     let first: f64 = times[..5].iter().sum();
@@ -150,7 +152,7 @@ async fn twenty_thousand_findings_keep_each_entry_and_the_state_near_one_append(
     );
     let reopened = Ledger::open(&storage, "r", 0, 1, writer()).await.unwrap();
     assert!(
-        reopened.state().findings.len() <= 1_500,
+        reopened.state().findings.len() <= 2_500,
         "{}",
         reopened.state().findings.len()
     );

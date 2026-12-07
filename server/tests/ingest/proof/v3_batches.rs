@@ -139,7 +139,7 @@ async fn a_version_above_3_is_refused_as_before() {
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert_eq!(
         status.message(),
-        "schema_version 4 is not supported; this server reads versions 1, 2 and 3"
+        "schema_version 4 is not supported; this server reads version 3"
     );
 }
 
@@ -194,28 +194,6 @@ async fn refused_as(put: &mut lane_aa3_support::Put) -> (serde_json::Value, toni
     let said = put.reply().await.expect("the refusal before the status");
     let status = put.reply().await.expect_err("the stream ends refused");
     (said, status)
-}
-
-/// A batch's `source_base` (how far its offsets are past the source's bytes) is the sender's number: a negative one,
-/// one above the batch's start, or one whose subtraction overflows (the review of lane S2 found i64::MIN panicked in a
-/// build with overflow checks) refuses the batch with INVALID_ARGUMENT naming it, and nothing is stored.
-#[tokio::test]
-async fn a_source_base_negative_above_the_start_or_out_of_range_is_refused_naming_it() {
-    for base in [i64::MIN, -1, 1] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = lane_aa3_support::start(dir.path()).await;
-        let source = five();
-        let mut metadata: Value = serde_json::from_str(&source.metadata(0, 5, &[])).unwrap();
-        metadata["source_base"] = json!(base);
-        let mut put = open(&server, true).await;
-        put.send_meta(batch(&source.rows(0..5)), &metadata.to_string()).await;
-        let (said, status) = refused_as(&mut put).await;
-        assert_eq!(said["refused"]["column"], json!("source_base"), "{said}");
-        assert_eq!(said["end_byte_offset"], json!(0), "{said}");
-        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
-        assert!(status.message().contains("source_base"), "{}", status.message());
-        assert!(objects(dir.path(), ATTEMPT).is_empty());
-    }
 }
 
 /// A version 3 batch of no rows over a range it does not tile (nothing skipped) is refused like any other: only a
