@@ -330,3 +330,25 @@ async fn no_cell_value_reaches_a_finding_s_reason() {
         assert!(!written.contains(mark), "{mark} in {written}");
     }
 }
+
+/// The same batch refused for its rows after a restart records nothing again (note 7b of the review of Dec 6, 2026): a
+/// new server's handle seeds what it knows from the ledger's newest checkpoint and the deltas after it, and the ledger
+/// dedupes every finding at its append against every checkpoint (`tests/ledger/proof_findings.rs` holds that for
+/// findings older than the newest checkpoint). Each finding is written once, by the first server.
+#[tokio::test]
+async fn a_refused_batch_sent_again_after_a_restart_is_recorded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = five();
+    let metadata = with_attempt(&source.metadata(0, 3, &[]));
+    for _ in 0..2 {
+        let server = lane_aa3_support::start(dir.path()).await;
+        refused(&server, text_steps(&source, &[0, 1, 2]), &metadata).await;
+        // A batch stored after it writes an entry, which would carry a finding recorded again.
+        let mut put = open(&server, true).await;
+        put.send_meta(batch(&source.rows(3..5)), &with_attempt(&source.metadata(3, 5, &[])))
+            .await;
+        put.reply().await.expect("an acknowledgement");
+    }
+    let found = refused_findings(dir.path());
+    assert_eq!(found.len(), 3, "{found:?}");
+}
