@@ -52,4 +52,7 @@ Against the development builds of protocol 5 (Nov 24, 2026). [CHANGELOG.unreleas
 - **`detectors=` on `build_evidence` and `watch`, and `--detectors`, are gone**: they took one value. Passing one raises `TypeError` or is a usage error (exit status 2).
 - **`top_k=` on `build_evidence`, `watch`, `read_server_report`, `all_ranks_evidence` and `RankJudge`, and `--top-k`, are gone.** The experts each token picks come from the records' `moe_top_k` only; `serve`'s thresholds refuse a `top_k` key, and a report's `thresholds` no longer lists it.
 - **`tensorquill.detect_data_stalled`, `detect_epoch_order_repeated`, `detect_repeated_steps`, `detect_resume_lr_changes` and `detect_resume_state` are gone** from the package; `build_evidence` gives the same incidents.
+- **`tensorquill.detect_non_finite`, `detect_loss_scale_trouble` and `detect_system_incidents` are gone** from the package; `build_evidence` gives the same incidents (system incidents also carry `class` and `scalars`).
+- **`JsonlSink` no longer takes `level=` or `lock=`.** The gzip form is always written at level 6. Every `JsonlSink` now holds the advisory lock that `init`'s own sink held, so a sink made by hand on a file another writer holds writes `<name>.<pid>.jsonl` beside it and says so.
+- **`scalar_context` no longer takes `window=`**; the median is over the previous 50 records.
 - **The sender uses a saved offset only when the server's first answer names the store it was saved for**; there is no binding to the server's address any more.
