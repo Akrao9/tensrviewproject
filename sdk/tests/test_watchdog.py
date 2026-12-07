@@ -412,7 +412,7 @@ def _write_stuck_fr_dumps(dumps: Path) -> bool:
 
 def test_watch_surfaces_watchdog_and_external_sources_during_report_grace(tmp_path, monkeypatch):
     from tensorquill import evidence as ev
-    from tensorquill import evidence_status
+    from tensorquill import evidence_rank, evidence_status
 
     now = time.time()
     run = tmp_path / "runs" / "r"
@@ -450,7 +450,7 @@ def test_watch_surfaces_watchdog_and_external_sources_during_report_grace(tmp_pa
                 (fr_dir / "dump_rank_0").write_bytes(b"new-dump")
         return real_read_watchdog(path)
 
-    for module in (ev, evidence_status): monkeypatch.setattr(module, "read_watchdog", step_hooks)
+    for module in (ev, evidence_status, evidence_rank): monkeypatch.setattr(module, "read_watchdog", step_hooks)
 
     def on_update(evidence, _out):
         seen.append((evidence["detection"]["state"], [i["kind"] for i in evidence["incidents"]]))
@@ -483,7 +483,7 @@ def test_watch_surfaces_watchdog_and_external_sources_during_report_grace(tmp_pa
         assert any(item.get("check") == "flight_recorder" for item in latest.get("not_checked", []))
 
     # Same on the Python tail path: once stalled and emitted, later Flight Recorder dumps trigger a new emit.
-    for module in (ev, evidence_status): monkeypatch.setattr(module, "read_watchdog", real_read_watchdog)
+    for module in (ev, evidence_status, evidence_rank): monkeypatch.setattr(module, "read_watchdog", real_read_watchdog)
     jsonl = tmp_path / "run.rank0.jsonl"
     jsonl.write_text("".join(json.dumps({"run_id": "r", "rank": 0, "step": s, "grad_norm": 1.0, "ts": now - 10 + s}) + "\n" for s in range(5)))
     py_fr = tmp_path / "py_fr"

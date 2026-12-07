@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
-from tensorquill import evidence_status
+from tensorquill import evidence_rank, evidence_status
 
 from test_evidence_all_ranks_view import SENTENCES
 
@@ -171,7 +171,7 @@ def test_the_all_ranks_view_reads_the_status_once_whatever_the_ranks(tmp_path, m
             reads.append(str(source))
         return real(source)
 
-    for module in (ev, evidence_status): monkeypatch.setattr(module, "read_watchdog", counted)
+    for module in (ev, evidence_status, evidence_rank): monkeypatch.setattr(module, "read_watchdog", counted)
     view = ev.all_ranks_evidence(run)
     assert all(PENDING.fullmatch(entry["detection"]["reason"]) for entry in view["ranks"]) and len(view["ranks"]) == ranks
     assert len(reads) == 1, reads[:5]

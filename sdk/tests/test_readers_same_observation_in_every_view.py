@@ -79,7 +79,7 @@ import time  # noqa: E402
 import pytest  # noqa: E402
 
 from tensorquill import evidence as ev  # noqa: E402
-from tensorquill import evidence_gradients
+from tensorquill import evidence_gradients, evidence_rank
 from tensorquill import mcp_server  # noqa: E402
 from tensorquill.compare import open_run  # noqa: E402
 
@@ -265,7 +265,7 @@ def test_the_python_detectors_decide_unread_gradients_in_one_place(monkeypatch):
     # `grads_not_read_not_checked` makes it from records in hand.
     for name in ("grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"):
         real = getattr(ev, name)
-        for module in (ev, evidence_gradients):
+        for module in (ev, evidence_gradients, evidence_rank):
             if hasattr(module, name):
                 monkeypatch.setattr(module, name, lambda *a, _real=real, _name=name, **k: calls.append(_name) or _real(*a, **k))
     python = ev.build_evidence(records)
