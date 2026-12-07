@@ -337,3 +337,79 @@ async fn a_refused_batch_sent_again_after_restarts_is_counted_once() {
         );
     }
 }
+
+/// A batch of `run`'s rank 0 refused for its `step` column, its rows' bytes those of the made-up source `source`: whether
+/// it was refused.
+async fn refuse_from(ingest: &Arc<Ingest>, run: &str, source: usize) -> bool {
+    let mut metadata = v3_keys(run, 0, &(5..8), 80);
+    metadata["source_id"] = json!(hex(&sha256(format!("source {source}").as_bytes())));
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    rows.put(batch_without_steps(run, 0), metadata.to_string().as_bytes())
+        .await
+        .is_err_and(|status| status.code() == tonic::Code::InvalidArgument)
+}
+
+/// A rank remembers where it refused batches of at most `REFUSALS_KEPT` (16) sources; a refusal of a source past them
+/// is counted and not remembered, so the same bytes refused again are counted again: over, never under. For a run let
+/// go of, that count is news like any other: the run comes back, its status is written with the new count, and it is
+/// let go of again once settled, so a crafted sender that refuses 17 sources makes one come-back a resend while the
+/// run is let go of (none while it is held). The rule was chosen in the review of Dec 7, 2026: a count kept without
+/// bringing the run back would not reach its status on the store, and one not kept could be under. A refusal of a
+/// source remembered, sent again, is nothing new and brings nothing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_past_the_places_remembered_is_counted_again_and_brings_a_run_let_go_of_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), let_go_config()).await;
+    let ingest = &server.ingest;
+    let run = "refusals-past-the-places-remembered";
+    let past = tensorquill_server::watchdog::REFUSALS_KEPT;
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    rows.put(batch_of(run, 0, ATTEMPT, 0..5), fmeta(run, 0, &(0..5), 50).as_bytes())
+        .await
+        .unwrap();
+    rows.close().await.unwrap();
+    for source in 0..=past {
+        assert!(refuse_from(ingest, run, source).await, "source {source} not refused");
+    }
+    let settle = || async {
+        ingest.folder_beat(run, 0, &beat_of(run, 0, ATTEMPT, 5)).await.unwrap();
+        ingest
+            .folder_end(run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+        ingest.write_watchdog().await;
+        ingest.write_watchdog().await;
+        assert!(!ingest.watchdog_statuses().contains_key(run), "{run} not let go of");
+    };
+    settle().await;
+    let counted = |text: &str| serde_json::from_str::<Value>(text).unwrap()["ranks"][0]["refused_batch_keys"].clone();
+    let before = status_text(dir.path(), run);
+    assert_eq!(counted(&before), json!({"step": past + 1}), "{before}");
+    // A source remembered: nothing new.
+    assert!(refuse_from(ingest, run, 0).await);
+    ingest.write_watchdog().await;
+    assert!(
+        !ingest.watchdog_statuses().contains_key(run),
+        "came back for a refusal remembered"
+    );
+    assert_eq!(status_text(dir.path(), run), before);
+    // The source past the places remembered: back, counted again, written, let go of again; each time.
+    for again in 1..=3 {
+        assert!(refuse_from(ingest, run, past).await);
+        let entry = &ingest.watchdog_statuses()[run]["ranks"][0];
+        assert_eq!(
+            entry["refused_batch_keys"],
+            json!({"step": past + 1 + again}),
+            "{entry}"
+        );
+        assert_eq!(entry["state"], json!("finished"), "{entry}");
+        ingest.write_watchdog().await;
+        ingest.write_watchdog().await;
+        assert!(
+            !ingest.watchdog_statuses().contains_key(run),
+            "{run} not let go of again"
+        );
+        let written = status_text(dir.path(), run);
+        assert_eq!(counted(&written), json!({"step": past + 1 + again}), "{written}");
+    }
+}

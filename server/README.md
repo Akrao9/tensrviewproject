@@ -181,7 +181,8 @@ batch answered `UNAVAILABLE` records nothing (round 2 of lane S3). The limits:
   source, for the same column, is taken as those bytes sent again, so a rewritten file that keeps its first line (its
   `source_id`) and is refused at an earlier place is not counted (Dec 6, 2026). A rank remembers at most 16 such
   places (column and source); a refusal past them is counted and not remembered, so the same bytes refused again are
-  counted again: the count can be over, never under. A `source_id` that is not 64 lowercase hex digits is remembered
+  counted again: the count can be over, never under. For a run let go of such a refusal is news: the run comes back,
+  its status is written with the new count, and it is let go of again once settled (Dec 7, 2026). A `source_id` that is not 64 lowercase hex digits is remembered
   under one empty key, not its text, so two batches with such sources are counted as one source.
 - A refused row is named in the ledger (a finding `refused`: its place, hash and the refusal's sentence) only under
   an attempt the rank or its sender already named: a file whose first lines are refused before any row of the rank
@@ -295,7 +296,8 @@ Its limits:
 counted in the rank's `refused_batches` and `refused_batch_keys`, and the same batch sent again
 after its stream ended is not counted again. A refused batch is counted by where it begins (the lowest
 place of its rows). At most 16 places a rank are carried across a restart or a letting go; a refusal
-past them is counted again if it is sent again, so the count can be over and never under.
+past them is counted again if it is sent again, so the count can be over and never under, and a run
+let go of comes back for it, its status written with the new count, until it is let go of again.
 
 ## Starting the server
 

@@ -52,7 +52,8 @@ impl LetGo {
     }
 
     /// A batch of `source` refused for `column` that begins at `at`, at or before the furthest one the rank had
-    /// refused for it: sent again, nothing new.
+    /// refused for it: sent again, nothing new. One of a column and source not among the places remembered is news, and
+    /// is counted again when the run comes back for it (`Ingest::batch_refused`).
     pub fn refused_before(&self, column: &str, source: &str, at: [i64; 2]) -> bool {
         self.refused
             .get(column)

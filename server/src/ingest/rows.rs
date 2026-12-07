@@ -30,7 +30,11 @@ impl Ingest {
     /// offset; a refused batch that begins (`refused_at`: its source and the lowest place of its rows) at or before the
     /// furthest one the rank refused for the same column of that source is those bytes sent again and is not counted again
     /// (`Watchdog::refused`, which remembers at most `REFUSALS_KEPT` places and counts every refusal past them), so the
-    /// count is of batches, not of retries.
+    /// count is of batches, not of retries. A refusal past those places is counted each time it comes, over and never
+    /// under, and for a run let go of it is news like any other: the run comes back, its status is written with the new
+    /// count, and it is let go of again once settled (decided Dec 7, 2026: a count kept without bringing the run back
+    /// would not reach its status on the store, and one not kept could be under). So a sender that refuses batches of
+    /// more sources than are remembered brings its run back at each resend while the run is let go of.
     pub(super) async fn batch_refused(&self, key: &Key, column: &'static str, (source, at): (String, [i64; 2])) {
         // Refused before, of a run let go of: the same bytes sent again (a reader that started again from an offset
         // before them), which is nothing new, and brings nothing back (round 7 of lane FR-4). What the batch made

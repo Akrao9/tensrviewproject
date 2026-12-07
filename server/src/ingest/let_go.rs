@@ -79,7 +79,9 @@ impl Ingest {
     }
 
     /// Whether `key` is a rank the watchdog does not hold of a settled run remembered (`let_go`) that had refused a
-    /// batch of `source` for `column` beginning at or past `at` (`LetGo::refused_before`). Memory alone.
+    /// batch of `source` for `column` beginning at or past `at` (`LetGo::refused_before`). Memory alone. A refusal of a
+    /// column and source past the `REFUSALS_KEPT` places the run was let go of with is not, and brings the run back
+    /// counted again (`Ingest::batch_refused`).
     pub(super) fn refusal_remembered(&self, key: &Key, column: &str, source: &str, at: [i64; 2]) -> bool {
         !self.watchdog.holds(key)
             && locked(&self.let_go).get(&key.0).is_some_and(|run| {
