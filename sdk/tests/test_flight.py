@@ -460,12 +460,12 @@ def test_thread_stacks_name_where_each_thread_is_without_the_caller_or_tensorqui
 
 
 def test_a_heartbeat_carries_a_stack_only_once_work_has_stood_still_and_times_the_unchanged_place(monkeypatch):
-    from tensorquill import flight
+    from tensorquill import flight, flight_heartbeat
 
     clock = {"now": 1000.0}
     monkeypatch.setattr(flight.time, "monotonic", lambda: clock["now"])
     place = {"frames": [{"file": "train.py", "line": 7, "function": "step"}]}
-    monkeypatch.setattr(flight, "thread_stacks", lambda: [{"name": "MainThread", "main": True, "frames": list(place["frames"])}])
+    monkeypatch.setattr(flight_heartbeat, "thread_stacks", lambda: [{"name": "MainThread", "main": True, "frames": list(place["frames"])}])
     beat = flight.Heartbeat.__new__(flight.Heartbeat)  # no thread, no socket
     beat.stack_seconds, beat._work, beat._work_moved, beat._place, beat._place_since = 60.0, None, clock["now"], None, 0.0
 
@@ -491,14 +491,14 @@ def test_a_heartbeat_carries_a_stack_only_once_work_has_stood_still_and_times_th
     beat.stack_seconds = None
     assert beat._stalled_stack(6) is None
     beat.stack_seconds = 60.0
-    monkeypatch.setattr(flight, "thread_stacks", lambda: 1 / 0)
+    monkeypatch.setattr(flight_heartbeat, "thread_stacks", lambda: 1 / 0)
     assert beat._stalled_stack(6) is None
 
 
 def test_frames_of_tensorquill_s_own_files_are_marked_by_where_the_package_is(monkeypatch):
     import threading
 
-    from tensorquill import flight
+    from tensorquill import flight, flight_heartbeat
 
     def capture():
         seen = {}
@@ -509,5 +509,5 @@ def test_frames_of_tensorquill_s_own_files_are_marked_by_where_the_package_is(mo
         return [f for f in main["frames"] if f["file"].endswith("test_flight.py")]
 
     assert capture() and not any(f.get("own") for f in capture())
-    monkeypatch.setattr(flight, "_PACKAGE", str(Path(__file__).parent) + os.sep)  # as if this file were the package's
+    monkeypatch.setattr(flight_heartbeat, "_PACKAGE", str(Path(__file__).parent) + os.sep)  # as if this file were the package's
     assert all(f["own"] is True for f in capture())
