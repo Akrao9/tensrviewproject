@@ -44,11 +44,11 @@ Against the development builds of protocol 5 (Nov 24, 2026). [CHANGELOG.unreleas
 - **`first_divergence` gives null for `times_threshold` and `in_own_movement` past the largest float**, where it gave infinity, which strict JSON refuses.
 - **The activation compare reads a `replica_probe.group` that is not a list of integer ranks as no group** (it raised and ended the compare), and a result cut to its size keeps `incidents_total`.
 - **A gzip records member whose header checksum does not match is read as a cut member** by the SDK's readers; no writer of TensorQuill's makes one.
-- **The read API's layer and router series give no points for parts in protocol 4's layout** (`layers_json`, `moe_stats_json`), which no released sender wrote.
+- **The read API's layer and router series give no points for parts in protocol 4's layout** (`layers_json`, `moe_stats_json`), which only a build before Dec 6, 2026 stored; the server now refuses such batches.
 - **A batch with a union inside a struct, list or map is refused naming its top-level column.**
 - **The catalog keeps no attempts table and no file columns that nothing read.** The catalog file's name is now `catalog-<store_id>-v2.sqlite3` (schema 2), which the server builds from the store; the old `catalog-<store_id>-v1.sqlite3` in the state folder is left unused and may be deleted.
 - **The server's token, no-detect and max-streams-per-connection flags are gone** (a usage error, exit status 2). The senders' token is set in `TENSORQUILL_TOKEN` only, so it never shows in a process listing; a connection holds at most 100 streams.
-- **The SDK reads protocol 5's row layout only.** A stored part in protocol 4's layout (`layers_json`, `moe_stats_json`), which no released sender wrote, is read without its layers and MoE statistics.
+- **The SDK reads protocol 5's row layout only.** A stored part in protocol 4's layout (`layers_json`, `moe_stats_json`), which only a build before Dec 6, 2026 could store, is read without its layers and MoE statistics, and nothing says so.
 - **`detectors=` on `build_evidence` and `watch`, and `--detectors`, are gone**: they took one value. Passing one raises `TypeError` or is a usage error (exit status 2).
 - **`top_k=` on `build_evidence`, `watch`, `read_server_report`, `all_ranks_evidence` and `RankJudge`, and `--top-k`, are gone.** The experts each token picks come from the records' `moe_top_k` only; `serve`'s thresholds refuse a `top_k` key, and a report's `thresholds` no longer lists it.
 - **`tensorquill.detect_data_stalled`, `detect_epoch_order_repeated`, `detect_repeated_steps`, `detect_resume_lr_changes` and `detect_resume_state` are gone** from the package; `build_evidence` gives the same incidents.

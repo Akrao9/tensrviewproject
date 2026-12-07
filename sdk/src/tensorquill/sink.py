@@ -241,7 +241,7 @@ def writers_block(path: str | Path) -> dict[str, Any] | None:
 # - A member starts at the file's start or where the one before it ended. It is complete when its
 #   deflate data ends exactly where its header's length says (or, for a member with no `TQ` field, a
 #   `gzip` tool's, where its deflate data ends), and its trailer's CRC-32 and length match the text (and its
-#   header's CRC-16, when it has one: zlib checks it, the server's folder reader does not).
+#   header's CRC-16, when it has one: zlib checks it, and so does the server's folder reader).
 #   Its text is at most `MEMBER_MOST_BYTES` (256 MiB, the converter's largest batch); one longer is not
 #   complete, and is read no further than that, so a hostile or broken file cannot make a reader inflate
 #   more of one member (the reader's peak is about twice a member's text). A complete member whose text does not end in a newline (no writer of ours makes one) is read

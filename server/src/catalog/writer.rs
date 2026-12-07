@@ -218,7 +218,7 @@ fn run(setup: WriterSetup, reply: oneshot::Sender<Result<Opened, OpenError>>) {
     }
 }
 
-/// Opens the file and brings it to schema 1 as section 1.5's table says, after the busy timeout and the
+/// Opens the file and brings it to the current schema as section 1.5's table says, after the busy timeout and the
 /// pragmas of section 1.3. Only a file that is provably a catalog of ours (`schema::inspect`) is ever
 /// moved aside or rebuilt; a passing error leaves the file as it is.
 fn open(path: &Path, store_id: &str) -> Result<(Connection, Opened), OpenError> {

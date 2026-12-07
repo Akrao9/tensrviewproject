@@ -56,7 +56,7 @@ PROOF_COLUMNS = ("record_sha256", "source_start", "source_end", "source_line", "
 # On the Flight route "replayed" means the server found, for a key it holds, the same hash and place and the same
 # row, value by value (floats by their bits, JSON text as text; since Dec 5, 2026): the row sent equals the row stored.
 # The hash and the place remain the sender's word (the server has no line of its own to hash there), so a row sent
-# with the stored hash and place and another value is a conflict, and one it cannot compare (two layouts, a value in a
+# with the stored hash and place and another value is a conflict, and one it cannot compare (a value in a
 # column only one side has, or a stored part it cannot read) is unproven. "dropped" is a row the server could not
 # store (a null key, say). A server of the proof sends all seven counts on each acknowledgement, for the
 # batches its offset covers (rows that replay rows still in its buffer are counted on the ack after that buffer is
