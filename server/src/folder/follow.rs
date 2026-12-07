@@ -187,7 +187,6 @@ pub enum Step {
 
 struct Pending {
     position: u64,
-    epoch: u64,
     offset: u64,
     identity: Identity,
     skipped: u64,
@@ -1055,12 +1054,17 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
     }
 
-    /// Puts one batch, a panic in the sink caught; on an error the rows are given up.
+    /// Puts one batch, a panic in the sink caught; on an error the rows are given up. Whatever comes of it, the
+    /// position it claims is counted as sent (`sent_position`), so that rows given up start again above every claim
+    /// an acknowledgement of these rows can name.
     async fn put(&mut self, batch: RecordBatch, mut metadata: Value) -> Result<(), SinkError> {
+        if let Some(end) = metadata["end_byte_offset"].as_u64() {
+            self.sent_position = self.sent_position.max(end);
+        }
         if let Err(error) = self.ensure_rows().await {
             // Rows that cannot be opened are refused for the run or the rank, never for a line: the rank waits.
             let why = format!("its rows cannot be opened ({error})");
-            self.sink_refuses(&why);
+            self.rows_failed(&why);
             return Err(SinkError::Busy(why));
         }
         let with_rows = batch.num_rows() > 0;
@@ -1101,10 +1105,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     }
 
     fn push_pending(&mut self, position: u64, budget: Option<OwnedSemaphorePermit>) {
-        self.sent_position = self.sent_position.max(position);
         self.pending.push_back(Pending {
             position,
-            epoch: self.epoch,
             offset: self.read_to,
             identity: self.fingerprint.identity(),
             skipped: self.skipped,
@@ -1113,14 +1115,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         });
     }
 
-    /// An acknowledgement: the offset of the last batch it covers is stored, when it is of the file as it is read
-    /// now.
+    /// An acknowledgement: the offset of the last batch it covers is stored. Every pending batch is of the file as
+    /// it is read now and of these rows: rows given up and a file read again clear them, and the rows after start
+    /// above every position claimed before (`rows_failed`, `read_again`).
     pub async fn take_ack(&mut self, position: u64) {
         let mut last = None;
         while self.pending.front().is_some_and(|pending| pending.position <= position) {
             last = self.pending.pop_front();
         }
-        let Some(done) = last.filter(|done| done.epoch == self.epoch) else {
+        let Some(done) = last else {
             return;
         };
         let saved = Saved {
@@ -1812,7 +1815,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         let span = (end - start).max(1);
         for (index, line) in data.split_inclusive(|byte| *byte == b'\n').enumerate() {
             let within = (index as u64 + 1).min(span - 1);
-            let (chunk, _) = self.convert(line.to_vec(), 1).await?;
+            // A pass given up goes through `rows_failed`: an acknowledgement of these rows must not store the offset
+            // of the members read again after it.
+            let (chunk, _) = match self.convert(line.to_vec(), 1).await {
+                Ok(converted) => converted,
+                Err(error) => {
+                    self.rows_failed(&error);
+                    return Err(error);
+                }
+            };
             // Each line alone carries its place and hash, but in a batch of metadata version 2: its end is a
             // position inside the members' span, which no place of a member's line can tile (lane S2).
             let (batch, others, _) = with_proof(
@@ -1849,6 +1860,10 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         let empty = RecordBatch::new_empty(crate::convert::schema());
         match self.put(empty, metadata).await {
             Ok(()) => {}
+            Err(SinkError::Refused(why)) => {
+                self.rows_failed(&why);
+                return Ok(Step::IngestWaits);
+            }
             Err(_) => return Ok(Step::IngestWaits),
         }
         self.fingerprint = fingerprint;
