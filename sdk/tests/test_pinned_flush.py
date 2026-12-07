@@ -41,7 +41,7 @@ import torch
 from torch import nn
 
 import tensorquill
-from tensorquill import capture
+from tensorquill import capture, capture_transfer
 
 from conftest import ToyMoE
 
@@ -546,7 +546,7 @@ def test_the_cuda_copier_orders_the_copy_after_the_training_stream_and_waits_on_
                 cuda.log.append(("copy",))
             return func(*args, **kwargs)
 
-    monkeypatch.setattr(capture, "_record_stream", lambda tensor, stream: kept.append(("record_stream", stream.name)))
+    monkeypatch.setattr(capture_transfer, "_record_stream", lambda tensor, stream: kept.append(("record_stream", stream.name)))
     staging = torch.arange(32, dtype=torch.uint8)
     host = torch.zeros(64, dtype=torch.uint8)
     with Copy():
