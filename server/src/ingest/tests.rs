@@ -2,6 +2,7 @@
 //! (`use super::*`).
 
 use super::heartbeat::{kept_stack, MAX_HEARTBEAT_STACK_BYTES};
+use super::statuses::status_refresh_due;
 use super::*;
 
 #[test]
