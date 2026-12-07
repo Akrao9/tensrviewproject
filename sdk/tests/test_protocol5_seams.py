@@ -92,12 +92,8 @@ def test_the_server_keeps_one_row_version_list_read_by_ingest():
     ingest = server_source("ingest.rs")
     assert "pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];" in ingest
     assert "STORED_ROW_VERSIONS" not in ingest
-    # What ingest stores (RS10): the versions its batch's metadata version allows, from the one table
-    # (the owner's decision of Nov 25, 2026: 0 and 1 under metadata 1, the whole list under 2).
-    # Metadata 3 (the proof's, lane S2, Dec 2026) allows what 2 does.
-    assert "pub const ROW_VERSIONS: [(i64, &[i32]); 3]" in ingest
-    assert "(SCHEMA_VERSIONS[1], &SUPPORTED_ROW_VERSIONS)," in ingest
-    assert "(SCHEMA_VERSIONS[2], &SUPPORTED_ROW_VERSIONS)," in ingest
+    # What ingest stores (RS10). The table of the row versions each batch metadata version allowed (0 and 1 under
+    # metadata 1) went with metadata versions 1 and 2 (Dec 6, 2026).
     assert "!readable.contains(" in ingest
 
 
