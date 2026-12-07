@@ -56,7 +56,8 @@ async fn send_form(server: &lane_aa3_support::TestServer, source: &Source, form:
 /// and places alone. (Until Dec 6, 2026 the rows that could not be compared were of protocol 4's layout, which the
 /// server no longer takes. Until Dec 6, 2026 the table also had the cells of a side without hashes, sent or stored
 /// under metadata version 2, which the server no longer takes: every row sent and every row in the buffer has its
-/// hash now, and a part without hashes is held by `row_comparison.rs` and review2's `c1`.)
+/// hash now. Rows that can be compared, against a part without hashes, are held by `row_comparison.rs` and review2's
+/// `c1`; rows that cannot be compared, against such a part, are held by no test now.)
 #[tokio::test]
 async fn each_cell_of_the_verdict_table_is_the_same_against_a_part_and_against_the_buffer() {
     let source = five();
