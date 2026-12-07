@@ -85,7 +85,7 @@ def _ends_torn(path: Path) -> bool:
 # --- The records file's name ---------------------------------------------------------------
 #
 # `init` writes `<run_id>.rank<N>.jsonl`. A process that finds that file locked by another writer
-# of the same run ID and rank writes `<run_id>.rank<N>.<pid>.jsonl` (`JsonlSink`, `lock=True`). A run
+# of the same run ID and rank writes `<run_id>.rank<N>.<pid>.jsonl` (`JsonlSink`). A run
 # ID may hold dots (`run-slurm1234.0`), so the name is read from the right, and the rank and the
 # pid are ASCII digits only: `x.rank0.bak.jsonl`, a copy, is no records file of `init`'s.
 #
@@ -671,8 +671,7 @@ class JsonlSink:
     """One JSON object per captured step. Non-finite numbers are written as the strings
     "nan", "inf" and "-inf" so the file stays standard JSON.
 
-    With `lock=True` (`init`'s default sink) the sink holds an exclusive advisory lock (`flock`)
-    on its file until it is closed, taken without waiting. The file is opened for appending on
+    The sink holds an exclusive advisory lock (`flock`) on its file until it is closed, taken without waiting. The file is opened for appending on
     purpose, so a run started again under its run ID appends to it, and the lock is what tells a
     second writer apart: a process (or a second session in this one) that finds the file locked
     writes `<name>.<pid>.jsonl` beside it instead (`records_file_name`, `writers_of`), and says so
@@ -682,7 +681,7 @@ class JsonlSink:
     this. `path` is the file written; `locked` whether the lock is held; `created` whether this
     sink made the file; `other_writer` the file another writer holds when this sink writes a second
     writer's file beside it (None otherwise), which `flight.attach` reads: a second writer is never
-    streamed. A sink made with the default `lock=False` takes no lock, as before.
+    streamed.
 
     A file whose last line was left half written (the process that wrote it was killed in the
     middle of a step) is first given the newline that line lacks, so the first new step starts a
@@ -690,9 +689,9 @@ class JsonlSink:
     fragment stays where it was, as a line that is not a whole JSON object: incomplete history
     that a reader skips. Nothing is removed or moved, so the file is only ever appended to and
     the stream sender's saved offset stays valid. A fragment that happens to be a whole object
-    (the process died just before the newline) becomes a whole line again. With `lock=True` the
-    newline is written only once the lock is held, so it never cuts a line another writer is
-    still writing; a file written unlocked is repaired as before, and if another process is
+    (the process died just before the newline) becomes a whole line again. The newline is written
+    only once the lock is held, so it never cuts a line another writer is still writing; a file
+    written unlocked (no lock could be taken) is repaired as well, and if another process is
     still writing that line, the newline cuts it in two and its step is lost.
 
     A path named in the gzip form (`<name>.jsonl.gz`, `records_suffix`) is written as gzip members, one
@@ -702,7 +701,7 @@ class JsonlSink:
     a member a killed job left cut short is passed over by every reader once a member follows it (the
     reading rule above `read_members`), so the file is only ever appended to here too."""
 
-    def __init__(self, path: str | Path, *, lock: bool = False) -> None:
+    def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.locked = False
         self.other_writer: Path | None = None  # set when another writer holds `path` (`_take_lock`)
@@ -715,13 +714,10 @@ class JsonlSink:
         self.created = not self.path.exists()
         # Locked, the file is opened for reading too, so the torn-line checks read it through this
         # descriptor and no other is opened (`_descriptor_ends_torn`).
-        self._mode = "a+" if lock and hasattr(os, "pread") else "a"
+        self._mode = "a+" if hasattr(os, "pread") else "a"
         self._file = self._open(self.path)
         self._failed = False  # the last write raised: the file may end in part of a line
-        repair = True
-        if lock:
-            repair = self._take_lock()
-        if repair and self.compress is None and self._ends_torn():
+        if self._take_lock() and self.compress is None and self._ends_torn():
             self._file.write("\n")
             self._file.flush()
 

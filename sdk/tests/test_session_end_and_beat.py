@@ -251,9 +251,9 @@ def test_a_second_writer_s_beat_file_is_its_own(tmp_path):
     path = tmp_path / "fr3-two.rank0.jsonl"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        first = sink.JsonlSink(path, lock=True)
+        first = sink.JsonlSink(path)
         try:
-            second = sink.JsonlSink(path, lock=True)  # in this one process: the lock is busy, a file of its own
+            second = sink.JsonlSink(path)  # in this one process: the lock is busy, a file of its own
         except Exception:  # noqa: BLE001
             first.close()
             raise

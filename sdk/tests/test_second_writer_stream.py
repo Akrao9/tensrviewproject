@@ -275,7 +275,7 @@ def test_a_second_writer_that_cannot_open_a_file_of_its_own_writes_the_first_unl
 
 def test_a_sink_that_found_the_file_free_is_never_marked_shared(tmp_path):
     """A guard: only a busy lock marks the sink, not an open that fails for another reason."""
-    sink = tensorquill.JsonlSink(tmp_path / "free.rank0.jsonl", lock=True)
+    sink = tensorquill.JsonlSink(tmp_path / "free.rank0.jsonl")
     try:
         assert sink.locked and sink.shared_with_another is False and sink.other_writer is None
     finally:

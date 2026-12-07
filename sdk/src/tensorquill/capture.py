@@ -8473,7 +8473,7 @@ def _open_default_sink(path: Path, undo: list[Callable[[], Any]]) -> JsonlSink:
     removed when they did not exist before and are still empty."""
     made = [folder for folder in (path.parent, *path.parent.parents) if not folder.exists()]
     try:
-        sink = JsonlSink(path, lock=True)
+        sink = JsonlSink(path)
     except BaseException:
         for folder in made:  # a folder made before the file failed to open is not left behind
             try:

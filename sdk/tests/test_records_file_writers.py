@@ -352,7 +352,7 @@ def test_a_locked_sink_never_opens_its_file_a_second_time(here, monkeypatch):
         return real_open(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", counting)
-    sink = _sink.JsonlSink(path, lock=True)
+    sink = _sink.JsonlSink(path)
     try:
         assert sink.locked is True
         sink._failed = True  # as after a write that raised
@@ -361,16 +361,6 @@ def test_a_locked_sink_never_opens_its_file_a_second_time(here, monkeypatch):
         sink.close()
     assert len(opened) == 1, opened
     assert path.read_text() == '{"step": 0}\n{"cut\n{"step":1}\n'
-
-
-def test_a_jsonl_sink_made_by_hand_takes_no_lock(here):
-    one = _sink.JsonlSink(here / "x.rank0.jsonl")
-    two = _sink.JsonlSink(here / "x.rank0.jsonl")
-    try:
-        assert one.path == two.path and one.locked is False and two.locked is False
-    finally:
-        one.close()
-        two.close()
 
 
 # --- The readers ----------------------------------------------------------------------------
@@ -494,7 +484,7 @@ def test_a_records_file_that_cannot_be_read_is_still_written(here):
     try:
         if os.access(path, os.R_OK):
             pytest.skip("this user can read a file of mode 0o200 (root)")
-        sink = _sink.JsonlSink(path, lock=True)
+        sink = _sink.JsonlSink(path)
         sink.write([{"step": 1}])
         sink.close()
     finally:

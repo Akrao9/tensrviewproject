@@ -59,7 +59,7 @@ CHILD = textwrap.dedent("""
     # A seventh argument names the run.
     whole, cut = (int(sys.argv[5]), int(sys.argv[6])) if len(sys.argv) > 6 else (None, None)
     rng = random.Random(attempt)
-    writer = sink.JsonlSink(path, lock=True)
+    writer = sink.JsonlSink(path)
     print("open", flush=True)
     step = first
     letters = "abcdefghijklmnopqrstuvwxyz0123456789"
