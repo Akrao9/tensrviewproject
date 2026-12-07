@@ -2403,7 +2403,6 @@ fn refusals(carry: &Value, run_id: &str) -> BTreeMap<String, BTreeMap<String, [i
 
 /// Each rank's [`LetGo`] in `status`, by rank; none when the status is not of a settled run (finished or
 /// abandoned): such a run is taken up again by a restarted server, and every look at it is news.
-
 pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
     if !(status["summary"] == "finished" || status["abandoned"] == true) {
         return None;
