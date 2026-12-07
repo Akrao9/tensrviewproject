@@ -20,7 +20,7 @@ import pyarrow as pa  # noqa: E402
 import pyarrow.flight as pa_flight  # noqa: E402
 
 import tensorquill  # noqa: E402
-from tensorquill import flight  # noqa: E402
+from tensorquill import flight, flight_file  # noqa: E402
 from tensorquill.flight import (  # noqa: E402
     FlightSender,
     Heartbeat,
@@ -546,6 +546,6 @@ def test_f04_a_line_longer_than_the_servers_largest_message_is_not_read_whole(tm
             read[0] += len(data)
             return data
 
-    monkeypatch.setattr(flight, "open", lambda *args, **kwargs: Counting(open(*args, **kwargs)), raising=False)
+    monkeypatch.setattr(flight_file, "open", lambda *args, **kwargs: Counting(open(*args, **kwargs)), raising=False)
     assert flight.read_lines(path, 0, flight.BATCH_STEPS, flight.BATCH_BYTES) == ([], 0)
     assert read[0] <= 65 * 1024 * 1024
