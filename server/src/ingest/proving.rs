@@ -36,6 +36,12 @@
 //!   number while `accept` takes it, and its counts join the acknowledgement's only once it is taken whole; a batch
 //!   that fails partway has its counts, and its replays held with the buffer, dropped (its rows already kept stay,
 //!   uncounted, and the batch sent again judges them against the buffer).
+//! - **Rows sent again** (since Dec 7, 2026): a row not newer, or dropped, is counted in the rank's status
+//!   (`rows_not_newer`, `scalars_not_newer`, `dropped_rows`) unless it is sent again: its place holds its hash among
+//!   the rows this server received and has not acknowledged (`Proofs`'s `unacknowledged`), and the row there was
+//!   counted, or was kept and the row sent is its identical replay (`replayed`). A conflict, a row the proof cannot
+//!   compare (`unproven`) and a row without a hash are counted. Until then a batch's rows at or below the highest
+//!   place its source told were taken back, as many as the rows it had kept, whatever their kind.
 //!
 //! **One row, one verdict** (decided Dec 5, 2026): a row at or below the watermark is judged on its stored twin, in
 //! the buffer or in a part, by this table, whichever way round the comparison runs:
@@ -89,13 +95,16 @@
 //! replayed against the buffer, its key, hashes and place, and, unless it is the same line as its twin, a copy of
 //! the row (one row), all of it
 //! charged to the ingest quota (`Ingest::hold_judgements`; a full quota stores the rank's rows, which settles them) and
-//! counted toward `flush_steps`; and per stream, the one message read ahead of a batch being taken, charged to the
-//! quota once read and read only when the quota has room for a message of that batch's size (`Ingest::run_stream`).
+//! counted toward `flush_steps`; per stream, the one message read ahead of a batch being taken, charged to the
+//! quota once read and read only when the quota has room for a message of that batch's size (`Ingest::run_stream`);
+//! and per row received and not acknowledged, kept or counted not newer or dropped, its source, place and hash
+//! (`Proofs`'s `unacknowledged`, not charged to the quota), let go of by the acknowledgement that reaches it.
 //!
 //! Cost: a batch of new rows above the watermark reads nothing more from the store than before; it costs the
-//! tiling check (one sort of its units) and one walk of its kept rows' places to make their receipts. Only a row at
-//! or below the watermark makes a lookup, and only one not in the buffer or the two objects held makes a read of
-//! proofs. Since lane S3 every replay whose hash and place match is compared with its twin: the batch's replayed rows
+//! tiling check (one sort of its units) and one walk of its kept rows' places to make their receipts and to put each
+//! among the rows received and not acknowledged (one hash map insert a row; each acknowledgement walks that map once).
+//! Only a row at or below the watermark makes a lookup, and only one not in the buffer or the two objects held makes a
+//! read of proofs. Since lane S3 every replay whose hash and place match is compared with its twin: the batch's replayed rows
 //! through one Parquet round trip, and each stored object they meet read whole once for the batch. Measured in release
 //! on an Apple M1 Pro, Dec 5, 2026: a whole-file resend of 200,000 rows of protocol 5's layout with twelve layers
 //! (`send --from-start`, 50 lines a batch, the server's defaults: 500 steps or 10 s a part, synced; the machine shared
@@ -403,6 +412,9 @@ enum Staged {
     Unreadable(Path),
     /// An object whose proofs were held and that a fetch found gone: its proofs and listing let go.
     Gone(Path),
+    /// A row not kept and counted (not newer, or dropped): its source, place (`[start, end, line]`), hash and stream, among
+    /// the rows received and not acknowledged (`Proofs::unacknowledged`).
+    Counted(Arc<str>, [i64; 3], [u8; 32], u64),
 }
 
 /// The two objects' proofs held in memory for a rank, the newest last.
@@ -441,7 +453,21 @@ pub(super) struct Proofs {
     lost_said: bool,
     /// What the batch being taken found, by attempt, applied when it is taken whole (`Staged`).
     staged: Vec<(i64, Staged)>,
+    /// The rows received and not acknowledged, by source and place (`[start, end, line]`): each row's hash, whether
+    /// it was kept (`Ingest::note_kept`, as it is taken, so the rows a batch that fails partway kept are among them) or
+    /// counted, not newer or dropped (`Staged::Counted`, once its batch is taken whole). A row not newer, or dropped, is
+    /// sent again, and not counted, when its place holds its hash here and the row there was counted, or was kept and
+    /// the proof finds the row identical to its twin (`replayed`): see [`sent_again`]; and the stream that sent it. An
+    /// acknowledgement to a stream lets go of the rows that end at or before the offset told of that stream and of its
+    /// last source (`Proofs::acknowledged_up_to`); a row sent again after it is counted again (`sdk/README.md`, "Rows that were not newer"). Rows of a stream that ends before it is acknowledged
+    /// stay until an acknowledgement of their source reaches them, at most what one stream had sent and not had
+    /// acknowledged. A panic's reset drops them, and a restart: rows sent again then are counted, over and never under.
+    unacknowledged: Received,
 }
+
+/// Rows received, by source and place (`[start, end, line]`): each one's hash, whether it was kept, and the stream
+/// (`AckSender::id`) whose batch it came in (`Proofs`'s `unacknowledged`).
+type Received = HashMap<(Arc<str>, [i64; 3]), ([u8; 32], bool, u64)>;
 
 impl Proofs {
     /// A batch of the stream `stream` begins to be taken: its number, under which it counts.
@@ -458,9 +484,14 @@ impl Proofs {
             attempts,
             recent,
             staged,
+            unacknowledged,
             ..
         } = self;
         for (attempt, found) in std::mem::take(staged) {
+            if let Staged::Counted(source, place, hash, stream) = found {
+                unacknowledged.entry((source, place)).or_insert((hash, false, stream));
+                continue;
+            }
             let Some(held) = attempts.get_mut(&attempt) else {
                 continue;
             };
@@ -487,6 +518,7 @@ impl Proofs {
                         listed.retain(|listed| listed.location != location);
                     }
                 }
+                Staged::Counted(..) => {}
             }
         }
         if let Some(batch) = self.current.take() {
@@ -566,6 +598,15 @@ impl Proofs {
     /// The acknowledgements of one flush are sent: the attempts touched start again.
     pub(super) fn acknowledgements_sent(&mut self) {
         self.touched.clear();
+    }
+
+    /// The stream `stream`, whose last batch named `source`, was acknowledged `offset`: the rows received that end at or
+    /// before it, of that stream (whatever their source: every batch it sent before is stored) or of that source (another
+    /// stream's, a reconnect's first sending), are no longer unacknowledged.
+    pub(super) fn acknowledged_up_to(&mut self, stream: u64, source: Option<&str>, offset: i64) {
+        self.unacknowledged.retain(|(of, place), (_, _, sender)| {
+            !((*sender == stream || source == Some(&**of)) && place[1] <= offset)
+        });
     }
 
     #[cfg(test)]
@@ -876,6 +917,49 @@ fn object_unproven(attempt: i64, name: String) -> Finding {
     }
 }
 
+/// Whether a row not kept (not newer, or dropped) of `source` at `place` with `hash`, judged `verdict`, is sent again
+/// (`Proofs::unacknowledged`): its place holds its hash among the rows received and not acknowledged, and the row there
+/// was counted, or was kept and this one is its identical replay. A row without a source, place or hash is never sent
+/// again: the proof cannot tell it from another, and it is counted.
+fn sent_again(
+    unacknowledged: &Received,
+    source: Option<&Arc<str>>,
+    place: Option<Place>,
+    hash: Option<[u8; 32]>,
+    verdict: Verdict,
+) -> bool {
+    let (Some(source), Some(place), Some(hash)) = (source, place, hash) else {
+        return false;
+    };
+    unacknowledged
+        .get(&(source.clone(), place.triple()))
+        .is_some_and(|(held, kept, _)| *held == hash && (!*kept || verdict == Verdict::Replayed))
+}
+
+/// Stages a row not kept, counted, of the stream `stream`, among the rows received and not acknowledged, when it has a
+/// source, place and hash.
+fn stage_counted(
+    staged: &mut Vec<(i64, Staged)>,
+    attempt: i64,
+    stream: u64,
+    source: Option<&Arc<str>>,
+    place: Option<Place>,
+    hash: Option<[u8; 32]>,
+) {
+    if let (Some(source), Some(place), Some(hash)) = (source, place, hash) {
+        staged.push((attempt, Staged::Counted(source.clone(), place.triple(), hash, stream)));
+    }
+}
+
+/// The stream (`AckSender::id`) of the batch being taken, 0 when none is.
+fn stream_of(proofs: &Proofs) -> u64 {
+    proofs
+        .current
+        .and_then(|batch| proofs.owners.get(&batch))
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Records `finding` for the attempt's next entry, once.
 fn record(held: &mut AttemptProof, finding: Option<Finding>) {
     if let Some(finding) = finding {
@@ -1169,7 +1253,8 @@ impl Ingest {
     }
 
     /// Takes the kept rows `batch` of one attempt, the batch being taken's, into `buffered`: its rows to be counted
-    /// `stored` and its receipts to be recorded, once their object is created.
+    /// `stored` and its receipts to be recorded, once their object is created; and each row with a place and a hash
+    /// among the rows received and not acknowledged (`Proofs::unacknowledged`), at once.
     pub(super) fn note_kept(
         proofs: &mut Proofs,
         buffered: &mut Buffered,
@@ -1183,11 +1268,17 @@ impl Ingest {
             rows: batch.num_rows() as u64,
             source: checked.source_id.clone(),
         });
+        let stream = stream_of(proofs);
         if let (Some(source), Some(columns)) = (&checked.source_id, proof::proof_columns(batch).ok().flatten()) {
             // The kept rows' places: one walk of the place columns, ranges joined where they meet.
             let mut run: Option<[i64; 2]> = None;
             for row in 0..columns.len() {
                 let Some(place) = columns.place(row) else { continue };
+                if let Some(hash) = columns.hash(row) {
+                    proofs
+                        .unacknowledged
+                        .insert((source.clone(), place.triple()), (hash, true, stream));
+                }
                 if place.lines > 1 {
                     buffered.receipts.push((source.clone(), Receipt::Line(place)));
                     continue;
@@ -1222,11 +1313,13 @@ impl Ingest {
         attempt: i64,
         checked: &BatchProof,
         proofs: &mut Proofs,
-    ) -> Result<(), Status> {
+    ) -> Result<Vec<&'static str>, Status> {
         proofs.count(LOOSE, Verdict::Dropped, dropped.len() as u64);
+        let mut again = Vec::new();
         if dropped.is_empty() {
-            return Ok(());
+            return Ok(again);
         }
+        let stream = stream_of(proofs);
         let columns = proof::proof_columns(sent).ok().flatten();
         let int64 = |name: &str| {
             sent.column_by_name(name)
@@ -1244,6 +1337,14 @@ impl Ingest {
             // Filed under the batch's attempt (placed before anything of the batch was taken), never one a dropped row
             // names: that number is the sender's, unplaced, and may be anything.
             let of = attempt;
+            let place = columns.as_ref().and_then(|columns| columns.place(row));
+            let hash = columns.as_ref().and_then(|columns| columns.hash(row));
+            let source = checked.source_id.as_ref();
+            if sent_again(&proofs.unacknowledged, source, place, hash, Verdict::Dropped) {
+                again.push(reason);
+            } else {
+                stage_counted(&mut proofs.staged, of, stream, source, place, hash);
+            }
             let seq = value(&seqs, row);
             let (family, number) = match seq {
                 Some(seq) => (ObjectFamily::Scalars, Some(seq)),
@@ -1267,7 +1368,7 @@ impl Ingest {
                 proofs.staged.push((of, Staged::Finding(finding)));
             }
         }
-        Ok(())
+        Ok(again)
     }
 
     /// Records the rows of `sent`, a batch refused for its rows (`said`: a key column missing or of another type, a
@@ -1349,7 +1450,8 @@ impl Ingest {
 
     /// Judges the rows `rows` of `sent` (one attempt's rows of `family`, at or below its watermark, by their index in
     /// `sent`) on their key (contract point 4). A row whose twin is in the buffer is held with it (`HeldJudgement`);
-    /// the others are counted and their findings and widened receipts kept for the attempt's next entry.
+    /// the others are counted and their findings and widened receipts kept for the attempt's next entry. Returns the
+    /// rows held, and how many of `rows` are counted not newer: every one but those sent again ([`sent_again`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn judge(
         &self,
@@ -1360,13 +1462,13 @@ impl Ingest {
         rows: &[usize],
         buffer: &mut RankBuffer,
         checked: &BatchProof,
-    ) -> Result<Vec<HeldJudgement>, Status> {
+    ) -> Result<(Vec<HeldJudgement>, u64), Status> {
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let columns = proof::proof_columns(sent).ok().flatten();
         let Some(sent_keys) = keys(sent, family) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), rows.len() as u64));
         };
         let RankBuffer {
             proofs,
@@ -1382,6 +1484,7 @@ impl Ingest {
             _ => (&[], None),
         };
         let batch = proofs.current.unwrap_or(0);
+        let stream = stream_of(proofs);
         self.attempt_proof(key, attempt, proofs).await?;
         proofs.touch(attempt);
         let Proofs {
@@ -1390,6 +1493,7 @@ impl Ingest {
             counts,
             current,
             staged,
+            unacknowledged,
             ..
         } = &mut *proofs;
         let held = attempts.get_mut(&attempt).expect("opened above");
@@ -1604,6 +1708,18 @@ impl Ingest {
             }
             drop(read);
         }
+        // Every row is counted not newer but those sent again; a row counted is kept among the rows received and not
+        // acknowledged once the batch is taken whole.
+        let source = checked.source_id.as_ref();
+        let mut counted = 0;
+        let judgements = holding.iter().map(|held| (held.verdict, held.place, held.sent));
+        let others = judged.iter().map(|judged| (judged.verdict, judged.place, judged.sent));
+        for (verdict, place, hash) in judgements.chain(others) {
+            if !sent_again(unacknowledged, source, place, hash, verdict) {
+                counted += 1;
+                stage_counted(staged, attempt, stream, source, place, hash);
+            }
+        }
         for judged in judged {
             if let (Verdict::Replayed, Some(source), Some(place)) = (judged.verdict, &checked.source_id, judged.place) {
                 staged.push((attempt, Staged::Receipt(source.clone(), place)));
@@ -1626,7 +1742,7 @@ impl Ingest {
             proofs_count(counts, *current, batch, judged.verdict);
         }
         let _ = held_buffer;
-        Ok(holding)
+        Ok((holding, counted))
     }
 
     /// Checks the line counts a version 3 batch gives the gzip members its rows are in against those the first batch

@@ -135,7 +135,7 @@ impl Ingest {
 /// The places (start, line) of a batch's rows that have one, in row order: none for a batch without proof columns. The
 /// line tells apart the folder reader's lines of one gzip member put alone, whose batches all claim the member's bytes
 /// (`members_line_by_line`).
-pub(super) fn places(batch: &RecordBatch) -> Vec<[i64; 2]> {
+fn places(batch: &RecordBatch) -> Vec<[i64; 2]> {
     crate::proof::proof_columns(batch)
         .ok()
         .flatten()

@@ -573,6 +573,37 @@ async fn ao02_a_batch_cut_at_its_second_attempt_leaves_the_rank_at_its_last_step
     server.ingest.shutdown().await.unwrap();
 }
 
+/// AO-02 with a row not newer before the cut: rank 0's batch holds the owner attempt 200's steps 5 to 9, step 7 again
+/// (not newer: below the step kept before it) and ten scalar-only rows of 16 kB, which meet the quota after the step
+/// rows were taken. The cut batch's count was never told, so the batch sent again counts its row not newer, once, and
+/// not the five rows the cut batch kept (from the review of Dec 7, 2026 of the rows sent again).
+#[tokio::test]
+async fn ao02_a_batch_cut_after_a_row_not_newer_counts_that_row_once_when_sent_again() {
+    let run = "ap2_cut_not_newer";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = start(FaultStore::new(root), quota_config(), true).await;
+    let holder = quota_held_by_rank_1(&server, run).await;
+    let mut cut: Vec<Value> = steps(run, 0, 200, 5..10, 0);
+    cut.push(step_row(run, 0, 200, 7, 0));
+    cut.extend((0..10).map(|seq| scalar_row(run, 0, 200, seq, PAD)));
+    let mut put = open(&server.address, run, 0).await;
+    put.send(&cut, 25).await;
+    let refused = put.reply().await.expect_err("the scalar rows do not fit");
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused:?}");
+    let now = status(&server, root, run).await;
+    assert!(entry(&now, 0).get("rows_not_newer").is_none(), "{now}");
+    holder.finish().await;
+    let mut put = open(&server.address, run, 0).await;
+    put.send(&cut, 25).await;
+    assert_eq!(put.reply().await.expect("the batch sent again is accepted"), 25);
+    put.finish().await;
+    let now = status(&server, root, run).await;
+    assert_eq!(progress(&now), (json!(200), json!(9), false), "{now}");
+    assert_eq!(entry(&now, 0)["rows_not_newer"], 1, "{now}");
+    server.ingest.shutdown().await.unwrap();
+}
+
 /// AO-02 with scalar-only rows on both sides of the cut: rank 0's batch holds the owner attempt 200's steps 5
 /// to 9 and four small scalar-only rows, then ten scalar-only rows of 16 kB of attempt 100, which meet the
 /// quota after the rest was taken. When the batch is sent again, the step rows and the scalar-only rows the

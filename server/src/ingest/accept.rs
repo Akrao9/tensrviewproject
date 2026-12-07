@@ -15,9 +15,8 @@ use tonic::Status;
 #[cfg(test)]
 use super::injected;
 use super::{
-    after_a_fault, batch_bytes, decoded_rows, keep_new_rows, keep_new_seqs, places, proving, put_result, refused_at,
+    after_a_fault, batch_bytes, decoded_rows, keep_new_rows, keep_new_seqs, proving, put_result, refused_at,
     rows_refused, AckSender, BatchMetadata, BatchNews, Comeback, DecodedRows, Ingest, Key, Owed, RankBuffer, Taken,
-    Unacknowledged,
 };
 use crate::lock::locked;
 use crate::storage::{AttemptOrder, ObjectFamily};
@@ -86,7 +85,7 @@ impl Ingest {
         let DecodedRows {
             pieces,
             scalar_pieces,
-            dropped,
+            mut dropped,
             attempts,
             dropped_rows,
         } = if question {
@@ -158,13 +157,24 @@ impl Ingest {
                 ));
             }
             let attempt = known.unwrap_or(0);
-            if let Err(status) = self
+            match self
                 .record_dropped(key, &sent_batch, &dropped_rows, attempt, &checked, &mut buffer.proofs)
                 .await
             {
-                let released = proving::abandon(&mut buffer);
-                self.used.fetch_sub(released, Ordering::SeqCst);
-                return Err(status);
+                // The rows dropped that were sent again are not counted again (`Ingest::record_dropped`).
+                Ok(again) => {
+                    for reason in again {
+                        if let Some((_, rows)) = dropped.iter_mut().find(|(column, _)| *column == reason) {
+                            *rows -= 1;
+                        }
+                    }
+                    dropped.retain(|(_, rows)| *rows > 0);
+                }
+                Err(status) => {
+                    let released = proving::abandon(&mut buffer);
+                    self.used.fetch_sub(released, Ordering::SeqCst);
+                    return Err(status);
+                }
             }
             // A gzip member named with another line count than the first batch that named it gave refuses the batch
             // whole (decided Dec 5, 2026), as a batch that does not tile its bytes is.
@@ -210,19 +220,10 @@ impl Ingest {
             // would have. (A folder's rows of a run let go of tell it only when they kept something, and
             // bring the run back first, every rank with it, as every other news does.)
             //
-            // The rows the pieces kept are kept among what the batches told and not acknowledged kept, as a
-            // batch taken whole keeps them (below), so the batch sent again does not count them as rows not
-            // newer (until Dec 3, 2026 it counted every row the pieces before the error had kept).
-            if !question && sent_batch.num_rows() > 0 {
-                let told = told_of(
-                    &mut buffer.unacknowledged,
-                    metadata.source_id.as_deref().unwrap_or_default(),
-                );
-                told.through = told.through.max(end_byte_offset);
-                told.highest = told.highest.max(places(&sent_batch).into_iter().max());
-                told.kept_rows += taken.kept_rows;
-                told.kept_scalars += taken.kept_scalars;
-            }
+            // The rows the pieces kept are among the rows received and not acknowledged (`Ingest::note_kept`), as a
+            // batch taken whole keeps them, so the batch sent again does not count them as rows not newer (until Dec 3,
+            // 2026 it counted every row the pieces before the error had kept); the rows they counted were not told, and
+            // are counted when the batch comes again.
             // Its counts go: the batch sent again counts what it finds (lane S2), and its held rows' charge.
             let released = proving::abandon(&mut buffer);
             self.used.fetch_sub(released, Ordering::SeqCst);
@@ -243,62 +244,23 @@ impl Ingest {
         let Taken {
             progressed,
             superseded,
-            mut not_newer,
-            mut scalars_not_newer,
+            not_newer,
+            scalars_not_newer,
             kept,
-            kept_rows,
-            kept_scalars,
             ..
         } = taken;
-        let mut dropped = dropped;
-        // Counted once, as a refused batch is: batches whose counts were told and whose rows were not acknowledged
-        // (the flush that would store them failed, or their stream ended first) come again from the offset last
-        // acknowledged, and the rows they kept the first time are not newer now. A batch's rows at or below the
-        // highest place (`places`: start, line) of the rows its source told and did not have acknowledged are sent
-        // again: as many of its rows not newer, and of its rows dropped for their keys, as it has such rows are taken
-        // out of what those batches kept and dropped before, and only the rest is counted. That is a bound, not a
-        // match row by row: an honest sender reads again from the offset last acknowledged, so every row it sends at
-        // or below that place was told before, and the count is exact; a batch that begins inside what was told and
-        // reaches past it counts its rows above it. Its progress is told as before. Until Dec 2, 2026 the batches sent
-        // again counted every row they had kept as not newer; until Dec 6, 2026 a batch was sent again when it ended
-        // at or before the highest end told, and the folder reader's lines of one gzip member put alone, which all end
-        // at the member's end, were each taken as the line before sent again; until Dec 7, 2026 when it began at or
-        // before where the furthest batch told began, so a replay cut otherwise than the first sending (0..1 and 1..6
-        // told, 0..4 and 4..6 sent again) had its second batch taken as new and its rows counted. A batch of no row (a
-        // stream's end batch, a keep-alive never comes here) moves nothing.
-        if !question && sent_batch.num_rows() > 0 {
-            let places = places(&sent_batch);
-            let told = told_of(
-                &mut buffer.unacknowledged,
-                metadata.source_id.as_deref().unwrap_or_default(),
-            );
-            let again_rows = told.highest.map_or(0, |highest| {
-                places.iter().filter(|place| **place <= highest).count() as u64
-            });
-            let again = not_newer.min(told.kept_rows).min(again_rows);
-            (not_newer, told.kept_rows) = (not_newer - again, told.kept_rows - again);
-            let again = scalars_not_newer.min(told.kept_scalars).min(again_rows);
-            (scalars_not_newer, told.kept_scalars) = (scalars_not_newer - again, told.kept_scalars - again);
-            for (column, rows) in &mut dropped {
-                if let Some((_, before)) = told.dropped.iter_mut().find(|(held, _)| held == column) {
-                    let again = (*rows).min(*before).min(again_rows);
-                    (*rows, *before) = (*rows - again, *before - again);
-                }
-            }
-            dropped.retain(|(_, rows)| *rows > 0);
-            told.through = told.through.max(end_byte_offset);
-            told.highest = told.highest.max(places.iter().max().copied());
-            told.kept_rows += kept_rows;
-            told.kept_scalars += kept_scalars;
-            for (column, rows) in &dropped {
-                match told.dropped.iter_mut().find(|(held, _)| held == column) {
-                    Some((_, before)) => *before += rows,
-                    None => told.dropped.push((column, *rows)),
-                }
-            }
-        }
-        // Counted once the rest of the batch is taken: a batch refused before (the store could not
-        // be read) is sent again, and its rows would be counted twice.
+        // Counted once, as a refused batch is: a row not newer, or dropped, that this server received and has not
+        // acknowledged (its batch's flush failed, or its stream ended first, and its sender sent it again from the offset
+        // last acknowledged) is not counted again: the proof finds it identical to the row kept, or to the row counted,
+        // at its place (`Ingest::judge`, `Ingest::record_dropped`, `proving::Proofs`'s `unacknowledged`). A row sent
+        // again after its acknowledgement is counted again. Its progress is told as before. Until Dec 2, 2026 the
+        // batches sent again counted every row they had kept as not newer; until Dec 7, 2026 a batch's rows at or below
+        // the highest place its source told and did not have acknowledged were taken out of what those batches kept,
+        // one source at a time, as many as it had there whatever their kind: rows sent again of one kind hid rows of
+        // another never sent before, rows that filled a gap below that place or a rewritten file's rows at places told
+        // were taken for rows sent again, and two files of the rank sent in turn were each counted afresh. Counted once
+        // the rest of the batch is taken: a batch refused before (the store could not be read) is sent again, and its
+        // rows would be counted twice.
         if !dropped.is_empty() {
             self.rows_dropped(key, &dropped);
         }
@@ -382,8 +344,8 @@ impl Ingest {
         }
         self.watchdog.superseded(key, news.superseded, now);
         // L30: every row not stored for a step that was not newer, on arrival. A row sent again after it was
-        // acknowledged is counted again, a row kept by a batch not acknowledged yet is not (`accept`); which of
-        // them arrived late is counted apart, when their part is stored.
+        // acknowledged is counted again; one the server received and has not acknowledged, kept or counted, is not
+        // (`accept`); which of them arrived late is counted apart, when their part is stored.
         self.watchdog.not_newer(key, news.not_newer, now);
         // Section 4.5: every scalar row not stored for a `seq` that was not newer, on arrival.
         self.watchdog.scalars_not_newer(key, news.scalars_not_newer, now);
@@ -405,10 +367,9 @@ impl Ingest {
         checked: &proving::BatchProof,
     ) -> Result<(), Status> {
         for (attempt, batch) in pieces {
-            let (kept, discarded) = self.accept_attempt(key, attempt, batch, buffer, checked).await?;
-            taken.not_newer += discarded;
+            let (kept, not_newer) = self.accept_attempt(key, attempt, batch, buffer, checked).await?;
+            taken.not_newer += not_newer;
             taken.kept |= kept.is_some();
-            taken.kept_rows += kept.map_or(0, |(_, rows)| rows as u64);
             if let Some((last, rows)) = kept {
                 taken.kept_attempt = Some(attempt);
                 if owner.is_none_or(|owner| owner == attempt) {
@@ -421,14 +382,12 @@ impl Ingest {
         // The scalar-only rows never meet the step watermark and are never progress: not the rank's
         // `last_step`, not the step given to the watchdog, never in a part.
         for (attempt, batch) in scalar_pieces {
-            let rows = batch.num_rows() as u64;
-            let (discarded, kept) = self.accept_scalars(key, attempt, batch, buffer, checked).await?;
-            taken.scalars_not_newer += discarded;
+            let (not_newer, kept) = self.accept_scalars(key, attempt, batch, buffer, checked).await?;
+            taken.scalars_not_newer += not_newer;
             taken.kept |= kept;
             if kept {
                 taken.kept_attempt = Some(attempt);
             }
-            taken.kept_scalars += rows.saturating_sub(discarded);
         }
         Ok(())
     }
@@ -463,7 +422,8 @@ impl Ingest {
     }
 
     /// Buffers the new rows of a batch whose rows all belong to one attempt. Returns the last step
-    /// and the rows kept, if any, and how many rows were not kept because their step was not newer.
+    /// and the rows kept, if any, and how many rows were not kept because their step was not newer,
+    /// less those sent again (`Ingest::judge`).
     ///
     /// Of those, the steps confirmed to have arrived out of order inside the buffered part (L30,
     /// contract section 6) are taken into `RankBuffer::late_steps`, to be counted when the part is
@@ -511,7 +471,6 @@ impl Ingest {
                 }
             }
         }
-        let not_newer = discarded.len() as u64;
         if batch.num_rows() > 0 {
             if buffer.sealed {
                 self.flush(key, buffer).await?;
@@ -550,7 +509,7 @@ impl Ingest {
             buffer.note_held();
             // The rows not kept are judged once the kept ones are held, so that a row sent twice in one batch is
             // found among them.
-            let holding = self
+            let (holding, not_newer) = self
                 .judge(
                     key,
                     attempt,
@@ -566,7 +525,7 @@ impl Ingest {
         }
         // No row kept: a step is confirmed late only behind a row of the open part (`open`).
         buffer.late_steps.append(&mut late);
-        let holding = self
+        let (holding, not_newer) = self
             .judge(
                 key,
                 attempt,
@@ -583,7 +542,7 @@ impl Ingest {
 
     /// Buffers the new scalar-only rows of a batch whose rows all belong to one attempt
     /// (`WAVE_AL_CONTRACT.md` section 4.5), and returns how many were not kept because their `seq` was
-    /// not newer. They are kept apart from the step rows, so they never raise the step watermark (D8)
+    /// not newer, less those sent again (`Ingest::judge`). They are kept apart from the step rows, so they never raise the step watermark (D8)
     /// and are never progress. A row is deduplicated by `(run_id, rank, attempt, seq)`: one at or
     /// below the attempt's `seq` watermark, or not above the rows before it, is dropped, so a replay
     /// stores nothing twice.
@@ -619,9 +578,9 @@ impl Ingest {
             }
         };
         let sent = batch.clone();
-        let (batch, first, last, discarded, discarded_rows) = keep_new_seqs(key, batch, watermark)?;
+        let (batch, first, last, _, discarded_rows) = keep_new_seqs(key, batch, watermark)?;
         if batch.num_rows() == 0 {
-            let holding = self
+            let (holding, not_newer) = self
                 .judge(
                     key,
                     attempt,
@@ -634,7 +593,7 @@ impl Ingest {
                 .await?;
             self.hold_judgements(key, ObjectFamily::Scalars, holding, buffer)
                 .await?;
-            return Ok((discarded, false));
+            return Ok((not_newer, false));
         }
         // A write of the buffered rows that failed may have stored their object (a timeout after the
         // store committed it): no row is added until it is stored, so the retry is the same object
@@ -679,7 +638,7 @@ impl Ingest {
         scalars.rows += batch.num_rows();
         scalars.bytes += bytes;
         scalars.batches.push(batch);
-        let holding = self
+        let (holding, not_newer) = self
             .judge(
                 key,
                 attempt,
@@ -692,7 +651,7 @@ impl Ingest {
             .await?;
         self.hold_judgements(key, ObjectFamily::Scalars, holding, buffer)
             .await?;
-        Ok((discarded, true))
+        Ok((not_newer, true))
     }
 
     /// Reads the rank's order from the store once since this server took it up: its
@@ -750,16 +709,4 @@ impl Ingest {
         self.watchdog.set_order(key, order, Instant::now());
         Ok(())
     }
-}
-
-/// What the rank's batches of `source` told and did not have acknowledged (`RankBuffer::unacknowledged`): kept for one
-/// source at a time, started afresh when what is kept is of another.
-fn told_of<'a>(unacknowledged: &'a mut Option<Unacknowledged>, source: &str) -> &'a mut Unacknowledged {
-    if unacknowledged.as_ref().is_some_and(|told| told.source != source) {
-        *unacknowledged = None;
-    }
-    unacknowledged.get_or_insert_with(|| Unacknowledged {
-        source: source.to_string(),
-        ..Unacknowledged::default()
-    })
 }

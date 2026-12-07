@@ -641,10 +641,10 @@ async fn a_manifest_that_cannot_be_stored_never_refuses_the_batch() {
     assert_eq!(steps_in(&store).await, (0..10).collect::<Vec<_>>());
 }
 
-/// Rows not newer are counted once per end offset: a batch whose flush failed is sent again with the same end offset,
-/// and its rows, kept the first time and not newer now, are not counted again, while rows beyond them are; a replay
-/// of a batch that was acknowledged (an acknowledgement lost on the way) still is. Until Dec 2, 2026 the batch sent
-/// again after the failed flush counted its 50 rows as not newer.
+/// Rows not newer are counted once until they are acknowledged: a batch whose flush failed is sent again, and its rows,
+/// kept the first time and not newer now, are not counted again, while rows received before and acknowledged are; a
+/// replay of a batch that was acknowledged (an acknowledgement lost on the way) still is. Until Dec 2, 2026 the batch
+/// sent again after the failed flush counted its 50 rows as not newer.
 #[tokio::test]
 async fn rows_not_newer_are_counted_once_per_end_offset() {
     use std::sync::atomic::Ordering;
@@ -678,8 +678,9 @@ async fn rows_not_newer_are_counted_once_per_end_offset() {
 }
 
 /// At the default of 500 steps a part, ten batches of 50 rows are acknowledged together, and when the flush of the
-/// tenth fails all ten are sent again: none of their 500 rows counts as not newer, as each batch ends within what was
-/// told and not acknowledged. When only the last batch's end offset was remembered, this read 500.
+/// tenth fails all ten are sent again: none of their 500 rows counts as not newer, as each was received and not
+/// acknowledged (the first batch sent again stores all 500, and is acknowledged only its own offset). When only the last
+/// batch's end offset was remembered, this read 500.
 #[tokio::test]
 async fn ten_batches_sent_again_after_a_failed_flush_are_not_counted_as_not_newer() {
     use std::sync::atomic::Ordering;

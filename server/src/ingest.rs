@@ -116,9 +116,7 @@ pub use decode::{decode_put, DecodedBatch};
 
 mod rows;
 pub use rows::SEQ_COLUMN;
-use rows::{
-    decoded_rows, drop_scalar_records_without_seq, keep_new_rows, keep_new_seqs, places, refused_at, rows_refused,
-};
+use rows::{decoded_rows, drop_scalar_records_without_seq, keep_new_rows, keep_new_seqs, refused_at, rows_refused};
 
 mod metadata;
 use metadata::{end_keys, keepalive_of};
@@ -530,9 +528,6 @@ struct RankBuffer {
     /// what the server holds of its own file is named as an empty range at its end, which confirms nothing
     /// (`confirm_refusal`).
     told_by_source: HashMap<String, i64>,
-    /// What the batches of one source whose counts (rows dropped, of another attempt, not newer) were told and that
-    /// are not acknowledged yet kept: not counted again when they come again (`accept`).
-    unacknowledged: Option<Unacknowledged>,
     /// The highest step kept for the buffered attempt when the buffered part began (L30): a row not
     /// stored for a step above it, and not one the part kept, arrived out of order inside the part.
     part_base: Option<i64>,
@@ -622,9 +617,6 @@ struct Taken {
     not_newer: u64,
     scalars_not_newer: u64,
     kept: bool,
-    /// Rows kept, step rows of any attempt and scalar-only rows (`RankBuffer::counted`).
-    kept_rows: u64,
-    kept_scalars: u64,
     /// The attempt of the last piece that kept a row, of either kind: what the batch is news of when no step
     /// row of it is progress (scalar-only rows), so that it brings a run let go of back as news of that
     /// attempt, never of attempt 0.
@@ -645,23 +637,6 @@ impl Taken {
             .or(self.kept_attempt)
             .unwrap_or(buffered)
     }
-}
-
-/// What the batches with rows of one source (`source_id`) told and not acknowledged yet kept
-/// (`RankBuffer::unacknowledged`): the highest end offset told (an acknowledgement that reaches it lets this go), the
-/// highest place (start, line) of their rows (`places`), and the rows they kept, of each kind, and dropped for their
-/// keys, less what rows sent again have taken back. One source at a time: a batch of another source starts it afresh
-/// (from the review of Dec 7, 2026; until then a second file of the rank was netted against the first file's rows), so
-/// the first file's rows sent again after it are counted as not newer, over and never under. One source bounds it as
-/// before; no bound on the sources a rank names exists to keep one each.
-#[derive(Default)]
-struct Unacknowledged {
-    source: String,
-    through: i64,
-    highest: Option<[i64; 2]>,
-    kept_rows: u64,
-    kept_scalars: u64,
-    dropped: Dropped,
 }
 
 /// What one batch tells the watchdog (`Ingest::tell`), once it is taken.

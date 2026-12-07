@@ -113,13 +113,9 @@ impl Ingest {
                 let told = buffer.told_by_source.entry(source.clone()).or_insert(offset);
                 *told = (*told).max(offset);
             }
-            if buffer
-                .unacknowledged
-                .as_ref()
-                .is_some_and(|told| told.through <= offset)
-            {
-                buffer.unacknowledged = None;
-            }
+            buffer
+                .proofs
+                .acknowledged_up_to(stream.ack.id, stream.source.as_deref(), offset);
         }
         // The attempts touched are let go only once an acknowledgement named them, as before: a flush that tells no
         // stream anything (one that makes room in the middle of a batch) keeps them for the batch's own.
