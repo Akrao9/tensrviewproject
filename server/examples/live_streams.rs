@@ -17,11 +17,12 @@
 //! sends as fast as the acknowledgements return). `--first-step`, `--batches` and `--attempt`
 //! send a few batches from a given step or as a new attempt, to time what a restart costs.
 //!
-//! Each batch's metadata names `schema_version` 2 when the source part is in protocol 5's layout,
-//! told by its columns (`layers`, `moe_stats`, `probe_maps`, `probe_histograms` or `record_version`,
-//! `WAVE_AL_CONTRACT.md` section 3), and 1 otherwise, as the Python sender does; `--metadata-version`
-//! names one for every batch instead (1 sends a typed source to a protocol 4 server, as the
-//! contract's prototype arm was measured). The parts are sent whole, probe arrays included
+//! Each batch is sent as batch metadata version 3, the only one the server takes (since Dec 6, 2026; until then
+//! this sent 2, or 1 for a part of protocol 4's layout, and `--metadata-version` chose): each row is placed as one
+//! line of its own, the rows of a rank counted from 0 as the positions (`[r, r + 1)`, line 0 of 1), with a hash of
+//! its rank and step in `record_sha256` (on the Flight route the server checks a row's hash and place against the
+//! batch's own claims, never against the row's values, so a made-up hash serves this timing) and one `source_id` a
+//! rank. The proof columns a stored part carries are replaced. The parts are sent whole, probe arrays included
 //! (`Storage::read_part`).
 //!
 //! Timed per batch: from sending it to its acknowledgement (the server stores the part first;
@@ -44,13 +45,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch};
+use arrow::array::{Array, ArrayRef, FixedSizeBinaryArray, Int32Array, Int64Array, RecordBatch};
 use arrow::compute::concat_batches;
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::{FlightClient, FlightData, FlightDescriptor};
 use clap::Parser;
 use futures::{StreamExt, TryStreamExt};
+use tensorquill_server::proof::{hex, sha256, PROOF_COLUMNS};
 use tensorquill_server::storage::{Error, Storage, StoredPart};
 use tokio::sync::{mpsc, Barrier, Mutex, Semaphore};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -95,32 +98,41 @@ struct Args {
     /// Milliseconds of training per step; 0 sends as fast as acknowledgements return.
     #[arg(long, default_value_t = 0.0)]
     step_ms: f64,
-    /// The batch metadata's `schema_version` for every batch (default: 2 for a part in protocol 5's
-    /// layout, told by its columns, and 1 for any other).
-    #[arg(long)]
-    metadata_version: Option<i64>,
 }
 
-/// The columns only protocol 5's layout has (`WAVE_AL_CONTRACT.md` sections 1.2, 2.4 and 3).
-const PROTOCOL_5_COLUMNS: [&str; 5] = [
-    "layers",
-    "moe_stats",
-    "probe_maps",
-    "probe_histograms",
-    "record_version",
-];
-
-/// The batch metadata version a sender gives `batch`: 2 for protocol 5's layout, 1 for protocol 4's.
-fn metadata_version(batch: &RecordBatch) -> i64 {
+/// `batch` with the five proof columns (`proof::PROOF_COLUMNS`) in place of any it has: row `i` placed at
+/// `[first + i, first + i + 1)`, line 0 of 1, hashed from `rank` and its step.
+fn proved(batch: &RecordBatch, first: i64, rank: i32) -> Result<RecordBatch, Error> {
     let schema = batch.schema();
-    if PROTOCOL_5_COLUMNS
-        .iter()
-        .any(|name| schema.column_with_name(name).is_some())
-    {
-        2
-    } else {
-        1
+    let kept: Vec<usize> = (0..schema.fields().len())
+        .filter(|at| !PROOF_COLUMNS.contains(&schema.field(*at).name().as_str()))
+        .collect();
+    let mut fields: Vec<Field> = kept.iter().map(|at| schema.field(*at).clone()).collect();
+    let mut columns: Vec<ArrayRef> = kept.iter().map(|at| batch.column(*at).clone()).collect();
+    let rows = batch.num_rows() as i64;
+    let steps = batch
+        .column_by_name("step")
+        .and_then(|steps| steps.as_any().downcast_ref::<Int64Array>())
+        .ok_or("the part has no Int64 step column")?;
+    let hashes = FixedSizeBinaryArray::try_from_iter(
+        steps
+            .iter()
+            .map(|step| sha256(format!("{rank} {}", step.unwrap_or(-1)).as_bytes())),
+    )?;
+    fields.push(Field::new(PROOF_COLUMNS[0], DataType::FixedSizeBinary(32), true));
+    columns.push(Arc::new(hashes));
+    for (name, values) in [
+        (PROOF_COLUMNS[1], (first..first + rows).collect::<Vec<i64>>()),
+        (PROOF_COLUMNS[2], (first + 1..first + rows + 1).collect()),
+    ] {
+        fields.push(Field::new(name, DataType::Int64, true));
+        columns.push(Arc::new(Int64Array::from(values)));
     }
+    for (name, value) in [(PROOF_COLUMNS[3], 0), (PROOF_COLUMNS[4], 1)] {
+        fields.push(Field::new(name, DataType::Int32, true));
+        columns.push(Arc::new(Int32Array::from(vec![value; rows as usize])));
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 /// One source rank's parts, read once for all the simulated ranks that replay it: they ask
@@ -230,7 +242,7 @@ fn reason(error: &FlightError) -> String {
 }
 
 async fn open(args: &Args, rank: i32, source: &Source, connecting: &Semaphore) -> Result<Stream, Error> {
-    let first = source.part(0).await?;
+    let first = proved(&source.part(0).await?, 0, rank)?;
     let _connecting = connecting.acquire().await?;
     let channel = Channel::from_shared(args.endpoint.clone())?.connect().await?;
     let mut client = FlightClient::new(channel);
@@ -273,6 +285,9 @@ async fn send(args: &Args, rank: i32, source: &Source, stream: Stream, timings: 
     let started = Instant::now();
     let mut waiting = Vec::new();
     let mut step = args.first_step;
+    // The rank's rows sent so far: the positions, each row one place (`proved`).
+    let mut sent_rows: i64 = 0;
+    let source_id = hex(&sha256(format!("{} {rank}", args.run_id).as_bytes()));
     for index in 0..total {
         // A training job has the batch ready when its last step is done. Getting it ready
         // is left until a second before then, when the server is done with the batch before.
@@ -280,9 +295,10 @@ async fn send(args: &Args, rank: i32, source: &Source, stream: Stream, timings: 
         if let Some(early) = due.checked_sub(Duration::from_secs(1)) {
             tokio::time::sleep_until(early.into()).await;
         }
-        let batch = renumber(&next, step, rank, args.attempt)?;
-        let version = args.metadata_version.unwrap_or_else(|| metadata_version(&batch));
+        let batch = proved(&renumber(&next, step, rank, args.attempt)?, sent_rows, rank)?;
         let rows = batch.num_rows();
+        let (start, end) = (sent_rows, sent_rows + rows as i64);
+        sent_rows = end;
         step += rows as i64;
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
             .with_max_flight_data_size(usize::MAX)
@@ -296,11 +312,11 @@ async fn send(args: &Args, rank: i32, source: &Source, stream: Stream, timings: 
             .late
             .max(Instant::now().saturating_duration_since(due).as_secs_f64());
         tokio::time::sleep_until(due.into()).await;
-        let metadata = format!(
-            "{{\"schema_version\":{version},\"run_id\":\"{}\",\"rank\":{rank},\"min_step\":null,\"max_step\":null,\"end_byte_offset\":{}}}",
-            args.run_id,
-            index + 1
-        );
+        let metadata = serde_json::json!({
+            "schema_version": 3, "run_id": args.run_id, "rank": rank, "min_step": null, "max_step": null,
+            "start_byte_offset": start, "end_byte_offset": end, "source_id": source_id, "skipped": [],
+        })
+        .to_string();
         let sent = Instant::now();
         // Each encoder starts with a schema message; the stream already has one.
         for mut message in encoded.into_iter().skip(1) {

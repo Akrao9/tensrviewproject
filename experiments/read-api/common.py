@@ -4,6 +4,7 @@ summaries. No product code; this tree's `sdk/src` is put first on `sys.path`."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -119,15 +120,30 @@ def put(endpoint: str, run_id: str, rank: int, batches: list, start: int = 0) ->
     import pyarrow as pa
     from pyarrow import flight
 
+    def proved(batch, at: int):
+        # Batch metadata version 3, the only one the server takes (since Dec 6, 2026): each batch one made-up gzip-style
+        # member [at, at + 1000) whose lines are its rows, each hashed from its rank and step (on the Flight route the
+        # server checks the hash and place against the batch's own claims, never against the row's values).
+        n = batch.num_rows
+        hashes = [hashlib.sha256(f"{rank} {step}".encode()).digest() for step in batch.column("step").to_pylist()]
+        for name, values, kind in (("record_sha256", hashes, pa.binary(32)), ("source_start", [at] * n, pa.int64()),
+                                   ("source_end", [at + 1000] * n, pa.int64()),
+                                   ("source_line", list(range(n)), pa.int32()), ("source_lines", [n] * n, pa.int32())):
+            batch = batch.append_column(name, pa.array(values, kind))
+        return batch
+
     client = flight.FlightClient(endpoint)
     descriptor = flight.FlightDescriptor.for_path("runs", run_id, f"rank={rank}")
-    writer, reader = client.do_put(descriptor, batches[0].schema)
+    writer, reader = client.do_put(descriptor, proved(batches[0], start).schema)
+    source_id = hashlib.sha256(f"{run_id} {rank}".encode()).hexdigest()
     out, end = [], start
     try:
         for batch in batches:
             steps = batch.column("step").to_pylist()
-            metadata = {"schema_version": 2, "run_id": run_id, "rank": rank, "min_step": min(steps),
-                        "max_step": max(steps), "start_byte_offset": end, "end_byte_offset": end + 1000}
+            batch = proved(batch, end)
+            metadata = {"schema_version": 3, "run_id": run_id, "rank": rank, "min_step": min(steps),
+                        "max_step": max(steps), "start_byte_offset": end, "end_byte_offset": end + 1000,
+                        "source_id": source_id, "skipped": []}
             end += 1000
             began = time.perf_counter()
             writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))

@@ -113,10 +113,12 @@ files and findings since that one. A batch that records nothing new writes no en
 A **finding** is a record the store does not hold as it was sent: `conflict` (its key stored with another hash,
 place or value), `gap` (not stored though its place lies inside a range received), `late` (not stored, at or below the
 stored steps and outside every range received), `unproven` (it cannot be compared with what is stored, or a stored
-object cannot be read) and `dropped` (a row of a version 3 batch that could not be stored, with the key it
-lacked). Each names its source, place, attempt and step, and for a conflict both hashes and the stored file. Every
+object cannot be read), `dropped` (a row of a batch that could not be stored, with the key it lacked) and
+`refused` (since Dec 6, 2026: a row of a batch refused for its rows, a key column missing or of another type, that its
+sender will not send again; its place and hash and the refusal's sentence, never its values; an acknowledgement
+counts none). Each names its source, place, attempt and step, and for a conflict both hashes and the stored file. Every
 record of an acknowledgement is counted under one of seven kinds in its `verdicts` (`stored`, `replayed` and the
-five above), with `ledger`, the entry written (null when none was), and `ledgers` (`{attempt: entry}`) when more than
+first five above), with `ledger`, the entry written (null when none was), and `ledgers` (`{attempt: entry}`) when more than
 one attempt was touched. The SDK's README says what a sender does with them ("What the server proves about an
 upload"). An attempt stored before the ledger is taken as it is: its first entry lists its parts as `adopted`, with
 no check of their hashes.
@@ -170,10 +172,15 @@ batch answered `UNAVAILABLE` records nothing (round 2 of lane S3). The limits:
   server's deletes a part.
 - An object whose name says a later last step than it holds, and that cannot be read, makes new rows at or below
   that step `unproven`, not stored.
-- A batch that claims no start (a sender from before `start_byte_offset`), refused on a stream the server has
-  acknowledged nothing, is named from the offset last acknowledged for the rank.
 - `refused_batches` in the status counts a resend that was held back with an empty range, which the sender does
-  not count.
+  not count, when it is the first refusal of those bytes the server saw. A refused batch is counted by where it begins
+  in its source (its first row's place): one that begins at or before the furthest the rank refused of that source is
+  taken as those bytes sent again, so a rewritten file that keeps its first line (its `source_id`) and is refused at
+  an earlier place is not counted (Dec 6, 2026).
+- A refused row is named in the ledger (a finding `refused`: its place, hash and the refusal's sentence) only under
+  an attempt the rank or its sender already named: a file whose first lines are refused before any row of the rank
+  is taken, with no beat or sender naming its attempt, leaves them counted in `refused_batches` and the lines left
+  out, and not in a ledger (Dec 6, 2026).
 
 Not run: any of this on S3 or GCS.
 
