@@ -60,7 +60,7 @@ fn fleet(world: i32, seen: &[i32], declared: bool, t0: Instant) -> Watchdog {
         }
         if rank % 19 == 0 {
             dog.dropped(&key, &[("step", 2)], at(t0, 61));
-            dog.refused(&key, "rank", 100, at(t0, 62));
+            dog.refused(&key, "rank", "", [100, 0], at(t0, 62));
         }
     }
     dog
@@ -147,11 +147,11 @@ fn documents((world, _, seen, declared, judged_at): &Case) -> (String, String) {
     let now = at(t0, *judged_at);
     let mut status = status_of(&dog, now);
     let state = run_state(&status, &reports_for(seen));
-    // Round 7 of lane FR-4 carries a rank's last refused batch (`last_refused`, in `restart`): the bytes are
-    // taken without it, every other byte as it was.
+    // Round 7 of lane FR-4 carries what the rank refused (`refused_at` since Dec 6, 2026, in `restart`): the bytes
+    // are taken without it, every other byte as it was.
     for carry in status["restart"].as_array_mut().into_iter().flatten() {
         if let Some(carry) = carry.as_object_mut() {
-            carry.remove("last_refused");
+            carry.remove("refused_at");
         }
     }
     (status.to_string(), state.to_string())

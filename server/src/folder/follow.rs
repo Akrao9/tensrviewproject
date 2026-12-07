@@ -18,10 +18,13 @@
 //! second (from the page cache, as a rule). A new session's attempt written over the old bytes changes the first
 //! record, and so the head's hash: no record is parsed for its attempt.
 //!
-//! **Positions.** A rank's positions are the file's offsets plus a base that only grows, so a rank's rows are
-//! never acknowledged backwards when its file is read again; an acknowledgement of a position from before then
-//! moves no offset. The base moves above every position claimed so far when rows are given up, when the file is read
-//! again, and before each put of a gzip member's lines one at a time (see "The gzip form").
+//! **Positions.** A batch's positions (`start_byte_offset`, `end_byte_offset`) are the file's own offsets, as the SDK's
+//! sender's are. An acknowledgement moves the offset only on the rows it was told on: rows given up and a file read
+//! again drop the rows (`rows_failed`, `read_again`) and with them every pending batch, and the next rows have an
+//! acknowledgement counter of their own (`FolderRows` starts at none), so an acknowledgement of a position before
+//! then moves no offset. Until Dec 6, 2026 the positions were the offsets plus a base raised above every position
+//! claimed at each of those and before each put of a gzip member's line alone: positions grew by about the file's
+//! offset at each, and ingest counted bytes sent again as new ones.
 //!
 //! **Lines.** A last line with no newline is never read; how far the bytes after the offset hold no newline is
 //! kept, so a later look searches only bytes that came since, and a look with nothing new reads nothing. A line
@@ -264,9 +267,7 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     rows: Option<S::Rows>,
     rows_fresh: bool,
     epoch: u64,
-    base: u64,
     read_to: u64,
-    sent_position: u64,
     fingerprint: Fingerprint,
     skipped: u64,
     left_out: u64,
@@ -774,9 +775,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             rows: None,
             rows_fresh: false,
             epoch: 0,
-            base: 0,
             read_to: 0,
-            sent_position: 0,
             fingerprint: Fingerprint::default(),
             skipped: 0,
             left_out: 0,
@@ -845,10 +844,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if self.said.len() < MAX_SAID && self.said.insert(kind.to_string()) {
             crate::say_err!("tensorquill-server: {}: {line}", self.name.file);
         }
-    }
-
-    fn position(&self, offset: u64) -> u64 {
-        self.base + offset
     }
 
     fn note(&self, problem: Option<String>) {
@@ -938,7 +933,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
         self.pending.clear();
         self.epoch += 1;
-        self.base = self.sent_position + 1;
         self.read_to = 0;
         self.no_newline_until = 0;
         self.suspect = None;
@@ -955,20 +949,23 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     }
 
     /// After rows that failed: what was sent and not stored is sent again from the offset last stored, on new
-    /// rows.
+    /// rows. A stop (`STOPPED`) gives the rows up the same way and says so; it waits for nothing.
     fn rows_failed(&mut self, why: &str) {
-        self.say(
-            &format!("rows-{why}"),
-            format!("its rows failed ({why}); sent again from the offset stored"),
-        );
         self.rows = None;
         self.pending.clear();
         self.epoch += 1;
-        self.base = self.sent_position + 1;
         if let Some((epoch, _)) = &mut self.stored {
             *epoch = self.epoch;
         }
         self.started = false;
+        if why == STOPPED {
+            self.note(Some(format!("{STOPPED}: what it sent and was not stored is sent again from the offset stored")));
+            return;
+        }
+        self.say(
+            &format!("rows-{why}"),
+            format!("its rows failed ({why}); sent again from the offset stored"),
+        );
         self.sink_refuses(why);
     }
 
@@ -980,9 +977,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         Ok(())
     }
 
-    /// A batch's metadata, version 3 (the record proof, lane S2): its positions, `skipped`, `source_base`, the base the
-    /// positions have over the file's offsets, which the places are (`position`), and `source_id`, which a batch with
-    /// rows names (one with none may leave it out).
+    /// A batch's metadata, version 3 (the record proof, lane S2): its positions (the file's offsets), `skipped`, and
+    /// `source_id`, which a batch with rows names (one with none may leave it out).
     fn metadata(&self, start: u64, end: u64, steps: &[i64], source_id: Option<&str>, skipped: Value) -> Value {
         let mut metadata = json!({
             "schema_version": PROOF_SCHEMA_VERSION,
@@ -990,11 +986,10 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             "rank": self.key.rank,
             "min_step": steps.iter().min(),
             "max_step": steps.iter().max(),
-            "end_byte_offset": self.position(end),
-            "start_byte_offset": self.position(start),
+            "end_byte_offset": end,
+            "start_byte_offset": start,
             "end_version": END_VERSION,
             "skipped": skipped,
-            "source_base": self.base,
         });
         if let Some(source_id) = source_id {
             metadata["source_id"] = json!(source_id);
@@ -1054,13 +1049,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
     }
 
-    /// Puts one batch, a panic in the sink caught; on an error the rows are given up. Whatever comes of it, the
-    /// position it claims is counted as sent (`sent_position`), so that rows given up start again above every claim
-    /// an acknowledgement of these rows can name.
+    /// Puts one batch, a panic in the sink caught; on an error the rows are given up.
     async fn put(&mut self, batch: RecordBatch, mut metadata: Value) -> Result<(), SinkError> {
-        if let Some(end) = metadata["end_byte_offset"].as_u64() {
-            self.sent_position = self.sent_position.max(end);
-        }
         if let Err(error) = self.ensure_rows().await {
             // Rows that cannot be opened are refused for the run or the rank, never for a line: the rank waits.
             let why = format!("its rows cannot be opened ({error})");
@@ -1116,8 +1106,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     }
 
     /// An acknowledgement: the offset of the last batch it covers is stored. Every pending batch is of the file as
-    /// it is read now and of these rows: rows given up and a file read again clear them, and the rows after start
-    /// above every position claimed before (`rows_failed`, `read_again`).
+    /// it is read now and of these rows: rows given up and a file read again clear them and drop the rows, whose
+    /// acknowledgements are then read no more (`rows_failed`, `read_again`).
     pub async fn take_ack(&mut self, position: u64) {
         let mut last = None;
         while self.pending.front().is_some_and(|pending| pending.position <= position) {
@@ -1517,7 +1507,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.no_newline_until = end;
         self.skipped += chunk.converted.lines_skipped;
         self.left_out += chunk.converted.lines_left_out + others;
-        self.push_pending(self.position(end), Some(budget));
+        self.push_pending(end, Some(budget));
         self.progress.rank(&self.key, &self.name.file, |rank| {
             rank.bytes_read = end;
             rank.problem = None;
@@ -1591,7 +1581,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             Err(SinkError::Refused(_)) => return Ok(Step::Read(end - start)),
             Err(_) => return Ok(Step::IngestWaits),
         }
-        self.push_pending(self.position(end), None);
+        self.push_pending(end, None);
         if self.flush_now().await.is_err() && self.wait.is_some() {
             return Ok(Step::IngestWaits);
         }
@@ -1803,7 +1793,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.no_newline_until = end;
         self.skipped += chunk.converted.lines_skipped;
         self.left_out += chunk.converted.lines_left_out + others + long;
-        self.push_pending(self.position(end), Some(budget));
+        self.push_pending(end, Some(budget));
         self.progress.rank(&self.key, &self.name.file, |rank| {
             rank.bytes_read = end;
             rank.problem = None;
@@ -1817,12 +1807,14 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     /// the cap), and a member of no text, is claimed on a batch of no row that skips it whole. No line is claimed twice
     /// as a row, and every member is claimed. Then the offset moves to the members' end, stored at once.
     ///
-    /// Before each put the positions start above every position claimed before (`base`), so each batch has an end of
-    /// its own: an acknowledgement of a line covers no line put after it, and ingest counts each line refused once
-    /// (`refused_batches`, by its column and end). The cost: each put adds about the members' end to every later
-    /// position of the rank. Any other refusal, and a conversion that fails, gives the rows up (`rows_failed`): the rank
-    /// waits, and the members are read again from the offset stored on new rows, at positions above every one claimed,
-    /// so no acknowledgement of these puts can store the offset of the members read again.
+    /// Every line of a member claims the member's bytes, so several batches end where it ends: no pending batch is pushed
+    /// before the members' end, so no acknowledgement of a line moves the offset, and ingest counts a refusal by where
+    /// its batch begins (the line's place, `refused_batches`), so each line refused counts once and the same line put
+    /// again does not. Any other refusal, and a conversion that fails or a stop, gives the rows up (`rows_failed`):
+    /// the members are read again from the offset stored, on new rows, whose acknowledgements are the only ones read
+    /// from then on, so no acknowledgement of these puts can store the offset of the members read again. A member
+    /// claimed whole by a batch of no row after some of its lines were stored keeps their receipts: a unit skipped whole
+    /// says only that the batch sends no row of it (`proof::check_tiling`).
     #[allow(clippy::too_many_arguments)]
     async fn members_line_by_line(
         &mut self,
@@ -1887,7 +1879,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                     continue;
                 }
                 let steps = training_steps(&batch);
-                self.base = self.sent_position + 1;
                 let metadata = self.metadata(from, to, &steps, Some(source_id), member_skipped);
                 match self.put(batch, metadata).await {
                     Ok(()) => claimed = true,
@@ -1909,7 +1900,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             // these rows (new after a refusal) hold a claim of its end: the members' last end is what the offset
             // moves to, once an acknowledgement on these rows covers it.
             if !claimed {
-                self.base = self.sent_position + 1;
                 let metadata = self.metadata(from, to, &[], None, json!([[from, to]]));
                 match self
                     .put(RecordBatch::new_empty(crate::convert::schema()), metadata)
@@ -1931,7 +1921,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.no_newline_until = end;
         self.skipped += skipped;
         self.left_out += left_out;
-        self.push_pending(self.position(end), None);
+        self.push_pending(end, None);
         if self.flush_now().await.is_err() && self.wait.is_some() {
             return Ok(Step::IngestWaits);
         }
@@ -2009,7 +1999,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.fingerprint = fingerprint;
         self.read_to = end;
         self.no_newline_until = end;
-        self.push_pending(self.position(end), None);
+        self.push_pending(end, None);
         self.flush_now().await?;
         self.note(Some(format!("a line was left out at byte {start} ({why})")));
         self.progress

@@ -798,6 +798,7 @@ async fn a_per_line_pass_given_up_after_a_timed_flush_saves_no_offset_past_rows_
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let stop = Arc::new(stop);
     let shared = Shared::new(1, u32::MAX as usize, 4);
+    let progress = Progress::default();
     let sink = Arc::new(Fencing {
         state: state.clone(),
         stop: stop.clone(),
@@ -817,7 +818,7 @@ async fn a_per_line_pass_given_up_after_a_timed_flush_saves_no_offset_past_rows_
             batch_lines: 500,
             ..read_config()
         },
-        Progress::default(),
+        progress.clone(),
         None,
     )
     .with_stop(stopped);
@@ -826,6 +827,11 @@ async fn a_per_line_pass_given_up_after_a_timed_flush_saves_no_offset_past_rows_
         match f.pass().await {
             Err(_) => {
                 gave_up += 1;
+                // A stop gives the rows up and says so, and waits for nothing (Dec 6, 2026: until then it read
+                // "waits: ingest refuses rows").
+                let problem = progress.snapshot().ranks[0].problem.clone().unwrap_or_default();
+                assert!(problem.starts_with("the reader is stopping"), "{problem}");
+                assert!(!f.has_stream());
                 state.lock().unwrap().held = None;
                 stop.send_replace(false);
             }
@@ -1246,4 +1252,178 @@ async fn two_refused_lines_in_one_member_are_each_counted_and_left_out_as_in_the
     }
     assert_eq!(found[1].1, 3, "refused_batches of the gzip form: {found:?}");
     assert!(found[0].1 >= 2, "refused_batches of the plain form: {found:?}");
+}
+
+// --- Dec 6, 2026 (lane L2): version 3 only, a refused line's place in the refusal count and in the ledger ---------
+
+/// A sink that refuses, typed, every put that holds a step above 1, and keeps every put's end.
+#[derive(Default)]
+struct Ends {
+    ends: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+struct EndsRows {
+    ends: Arc<std::sync::Mutex<Vec<u64>>>,
+    acknowledged: Option<u64>,
+}
+
+impl RankRows for EndsRows {
+    async fn put(&mut self, batch: arrow::record_batch::RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        let end = metadata["end_byte_offset"].as_u64().unwrap();
+        self.ends.lock().unwrap().push(end);
+        let steps = batch.column_by_name("step").unwrap();
+        let steps = steps.as_any().downcast_ref::<Int64Array>().unwrap();
+        if steps.values().iter().any(|step| *step > 1) {
+            return Err(SinkError::Refused("InvalidArgument: a row this sink does not take".to_string()));
+        }
+        self.acknowledged = Some(end);
+        Ok(())
+    }
+
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+}
+
+impl FolderSink for Ends {
+    type Rows = EndsRows;
+
+    async fn rows(&self, _key: &RankKey) -> Result<EndsRows, SinkError> {
+        Ok(EndsRows {
+            ends: self.ends.clone(),
+            acknowledged: None,
+        })
+    }
+
+    async fn beat(&self, _key: &RankKey, _bytes: &[u8]) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn end(&self, _key: &RankKey, end: Option<&Value>, _attempt: Option<i64>) -> Result<bool, String> {
+        Ok(end.is_some())
+    }
+
+    async fn liveness(&self, _key: &RankKey, _not_checked: Option<&str>) {}
+
+    async fn lines_counted(&self, _key: &RankKey, _skipped: u64, _left_out: u64) {}
+
+    fn writers(&self, _key: &RankKey, _files: &[String]) {}
+}
+
+/// A member of 1,000 lines each refused alone: 1,000 puts of a line, none of whose positions passes the file's end
+/// (the review of L1: each put alone raised every later position by about the members' end, so the last of them
+/// claimed about 1,000 times the file's size).
+#[tokio::test]
+async fn a_thousand_lines_refused_alone_claim_no_position_past_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("many.rank0.jsonl.gz");
+    append(&path, &member(lines("many", 0..2).as_bytes()));
+    append(&path, &member(lines("many", 2..1_002).as_bytes()));
+    let size = std::fs::metadata(&path).unwrap().len();
+    let sink = Arc::new(Ends::default());
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "many".into(),
+            rank: 0,
+        },
+        records_name("many.rank0.jsonl.gz").unwrap(),
+        dir.path().to_path_buf(),
+        sink.clone(),
+        Arc::new(NoOffsets),
+        Shared::new(1, u32::MAX as usize, 4),
+        ReadConfig {
+            batch_lines: 5_000,
+            ..read_config()
+        },
+        Progress::default(),
+        None,
+    );
+    for _ in 0..10 {
+        if f.pass().await.unwrap() == Step::CaughtUp {
+            break;
+        }
+    }
+    assert_eq!(f.read_to(), size);
+    let ends = sink.ends.lock().unwrap().clone();
+    assert!(ends.len() > 1_000, "{}", ends.len());
+    assert_eq!(ends.iter().max(), Some(&size));
+}
+
+/// A sink whose rows cannot be opened (`FolderSink::rows` refused: the run or the rank, never a line), counting the
+/// tries.
+#[derive(Default)]
+struct Unopened {
+    tries: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl FolderSink for Unopened {
+    type Rows = EndsRows;
+
+    async fn rows(&self, _key: &RankKey) -> Result<EndsRows, SinkError> {
+        self.tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(SinkError::Busy("Unavailable: the rank is not taken now".to_string()))
+    }
+
+    async fn beat(&self, _key: &RankKey, _bytes: &[u8]) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn end(&self, _key: &RankKey, end: Option<&Value>, _attempt: Option<i64>) -> Result<bool, String> {
+        Ok(end.is_some())
+    }
+
+    async fn liveness(&self, _key: &RankKey, _not_checked: Option<&str>) {}
+
+    async fn lines_counted(&self, _key: &RankKey, _skipped: u64, _left_out: u64) {}
+
+    fn writers(&self, _key: &RankKey, _files: &[String]) {}
+}
+
+/// Rows that cannot be opened give the rows up (`rows_failed`) in every put, in both forms: the rank waits (its first
+/// wait is at least half a second), so passes at once after it try nothing and say why, and nothing is left out (L1
+/// left this unchecked: a revert of it failed no test).
+#[tokio::test]
+async fn rows_that_cannot_be_opened_make_the_rank_wait_in_both_forms() {
+    for file in ["closed.rank0.jsonl", "closed.rank0.jsonl.gz"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file);
+        if file.ends_with(".gz") {
+            append(&path, &member(lines("closed", 0..3).as_bytes()));
+        } else {
+            append(&path, lines("closed", 0..3).as_bytes());
+        }
+        let sink = Arc::new(Unopened::default());
+        let progress = Progress::default();
+        let mut f = Follower::new(
+            RankKey {
+                run_id: "closed".into(),
+                rank: 0,
+            },
+            records_name(file).unwrap(),
+            dir.path().to_path_buf(),
+            sink.clone(),
+            Arc::new(NoOffsets),
+            Shared::new(1, u32::MAX as usize, 4),
+            read_config(),
+            progress.clone(),
+            None,
+        );
+        let mut steps = Vec::new();
+        for _ in 0..5 {
+            steps.push(f.pass().await.unwrap());
+        }
+        assert_eq!(sink.tries.load(std::sync::atomic::Ordering::SeqCst), 1, "{file}: {steps:?}");
+        assert!(steps.iter().all(|step| *step == Step::IngestWaits), "{file}: {steps:?}");
+        assert_eq!(f.read_to(), 0, "{file}");
+        let problem = progress.snapshot().ranks[0].problem.clone().unwrap_or_default();
+        assert!(problem.starts_with("waits: ingest refuses rows"), "{file}: {problem}");
+    }
 }

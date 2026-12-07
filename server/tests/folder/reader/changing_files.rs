@@ -92,15 +92,27 @@ async fn a_truncated_or_replaced_file_is_read_again_from_its_start_on_the_same_s
     std::fs::rename(&replaced, &path).unwrap();
     catch_up(&mut f).await;
     assert_eq!(&sink.steps()[7..], &(10..20).collect::<Vec<_>>()[..]);
-    // New rows for each read from the start (the truncated file's, the replaced file's), positions only growing.
+    // New rows for each read from the start (the truncated file's, the replaced file's). A batch's positions are the
+    // file's own offsets (since Dec 6, 2026; until then they only grew, across the reads): on each rows they grow,
+    // and each read from the start begins again at the start of its file.
     let opens = sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count();
     assert_eq!(opens, 3);
-    let positions: Vec<u64> = sink
-        .batches()
-        .iter()
-        .map(|m| m["end_byte_offset"].as_u64().unwrap())
-        .collect();
-    assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
+    let mut reads: Vec<Vec<(u64, u64)>> = Vec::new();
+    for event in sink.events() {
+        match event {
+            Event::Open(_) => reads.push(Vec::new()),
+            Event::Batch { metadata, .. } => reads.last_mut().unwrap().push((
+                metadata["start_byte_offset"].as_u64().unwrap(),
+                metadata["end_byte_offset"].as_u64().unwrap(),
+            )),
+            _ => {}
+        }
+    }
+    assert_eq!(reads.len(), 3, "{reads:?}");
+    for read in &reads {
+        assert_eq!(read[0].0, 0, "{reads:?}");
+        assert!(read.windows(2).all(|w| w[0].1 == w[1].0 && w[0].1 < w[1].1), "{reads:?}");
+    }
     // The offset saved is of the file as it is now.
     let saved = offsets.read("fr-cut.rank0.jsonl").await.unwrap().unwrap();
     assert_eq!(saved.offset, size(&path));

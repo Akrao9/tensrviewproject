@@ -148,10 +148,10 @@ pub(super) struct ProofRefused {
 }
 
 /// `metadata` and `batch`'s proof, checked (contract points 2, 3 and 6): for version 3, the five proof columns of
-/// their types where there are rows, `source_id` as 64 hex digits, `start_byte_offset`, `skipped` readable,
-/// `source_base` (0 when absent) neither negative nor above the start, and the rows' places with the skipped units
-/// tiling `[start_byte_offset - source_base, end_byte_offset - source_base)` exactly; else a refusal naming the
-/// column or key. Only a batch that claims no bytes (no rows, nothing skipped, and a start equal to its end) is not
+/// their types where there are rows, `source_id` as 64 hex digits, `start_byte_offset`, `skipped` readable, and the
+/// rows' places with the skipped units tiling `[start_byte_offset, end_byte_offset)` exactly; else a refusal naming the
+/// column or key. (Until Dec 6, 2026 a `source_base` could shift the offsets from the places: the folder reader's
+/// growing positions, gone, and no other sender sent one; a key `source_base` is now passed over as any unknown one.) Only a batch that claims no bytes (no rows, nothing skipped, and a start equal to its end) is not
 /// checked for its tiling: an empty batch over a range nothing tiles is refused like any other (decided Dec 5, 2026).
 /// An empty batch that names no start starts at `accepted`, the end of its stream's last batch taken, and with none
 /// is refused naming `start_byte_offset`. Version 3 is the only one `batch_metadata` lets through (since Dec 6, 2026;
@@ -229,24 +229,8 @@ pub(super) fn batch_proof(
             false,
         ));
     };
-    // The base the offsets have over the source's own bytes, which the places are: never negative, never above the
-    // start, and the subtractions checked (a number of the sender's).
-    let base = metadata.source_base.unwrap_or(0);
-    let shifted = (base >= 0 && base <= start)
-        .then(|| Some((start.checked_sub(base)?, end.checked_sub(base)?)))
-        .flatten();
-    let Some((from, to)) = shifted else {
-        return Err(refuse(
-            "source_base",
-            format!(
-                "source_base {base} is negative, above the batch's start_byte_offset {start} or out of range of its \
-                 end_byte_offset {end}; the batch is refused"
-            ),
-            false,
-        ));
-    };
     let places = (0..rows).map(|row| columns.as_ref().and_then(|columns| columns.place(row)));
-    proof::check_tiling(places, &skipped, from, to).map_err(|reason| {
+    proof::check_tiling(places, &skipped, start, end).map_err(|reason| {
         refuse(
             proof::PLACE_COLUMNS[0],
             format!(

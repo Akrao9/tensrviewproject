@@ -359,10 +359,6 @@ struct BatchMetadata {
     /// rows, or a value that is not an integer, is no keep-alive.
     #[serde(default)]
     keepalive: Option<serde_json::Value>,
-    /// Version 3: how far the batch's offsets are past the source's own byte offsets, which its places are (0 when
-    /// absent). The folder route's reader counts positions that only grow when it reads a file again (`follow.rs`).
-    #[serde(default)]
-    source_base: Option<i64>,
     // The end message's keys (`end_version`, `rank_end`) are not read here: this pass reads the metadata
     // as a server older than them does, so nothing in them can refuse a batch. [`end_keys`] reads them.
 }
@@ -733,11 +729,6 @@ struct RankBuffer {
     /// what the server holds of its own file is named as an empty range at its end, which confirms nothing
     /// (`confirm_refusal`).
     told_by_source: HashMap<String, i64>,
-    /// The key column and end offset of the rank's last batch refused because no row of it could be
-    /// read (RS10), on this buffer: the same batch sent again on it is not counted again. What a restart or
-    /// a letting go keeps of it is the watchdog's (`Progress::last_refused`, carried in the status, round 7 of
-    /// lane FR-4).
-    last_refused: Option<(&'static str, i64)>,
     /// What the batches whose counts (rows dropped, of another attempt, not newer) were told and that are not
     /// acknowledged yet kept: not counted again when they come again (`accept`).
     unacknowledged: Option<Unacknowledged>,
@@ -1095,24 +1086,19 @@ impl Ingest {
     /// A batch of `key` that no row of can be read, for its key `column`, was refused (RS10): counted
     /// in the rank's status (`refused_batches`, `refused_batch_keys`). Its stream ends with the
     /// status that names the column, and its sender, which keeps the rows, sends them again from its
-    /// offset; the same batch sent again (the same column and end offset as the rank's last refusal)
-    /// is not counted again, so the count is of batches, not of retries.
-    async fn batch_refused(&self, key: &Key, column: &'static str, end_byte_offset: i64) {
-        let buffer = self.buffer(key);
-        let mut buffer = self.hold(&buffer).await;
-        if buffer.last_refused == Some((column, end_byte_offset)) {
-            return;
-        }
-        buffer.last_refused = Some((column, end_byte_offset));
-        // The rank's last refusal again, of a run let go of: the same batch sent again (a reader that started
-        // again from an offset before it), which is nothing new, and brings nothing back (round 7 of lane
-        // FR-4). What the batch made (the rank's buffer) is let go of at the next pass.
-        if self.refusal_remembered(key, column, end_byte_offset) {
+    /// offset; a refused batch that begins (`refused_at`: its source and its first row's place) at or before the
+    /// furthest one the rank refused of that source is those bytes sent again and is not counted again
+    /// (`Watchdog::refused`), so the count is of batches, not of retries.
+    async fn batch_refused(&self, key: &Key, column: &'static str, (source, at): (String, [i64; 2])) {
+        // Refused before, of a run let go of: the same bytes sent again (a reader that started again from an offset
+        // before them), which is nothing new, and brings nothing back (round 7 of lane FR-4). What the batch made
+        // (the rank's buffer) is let go of at the next pass.
+        if self.refusal_remembered(key, &source, at) {
             locked(&self.residue).insert(key.0.clone());
             return;
         }
         self.told(key, Comeback::Same, || {
-            self.watchdog.refused(key, column, end_byte_offset, Instant::now())
+            self.watchdog.refused(key, column, &source, at, Instant::now())
         });
     }
 
@@ -1424,7 +1410,7 @@ impl Ingest {
                 Ok(checked) => checked,
                 Err(proving::ProofRefused { refused, rows }) => {
                     if let Some(column) = refused.column {
-                        self.batch_refused(key, column, end_byte_offset).await;
+                        self.batch_refused(key, column, refused_at(&batch, metadata)).await;
                         self.confirm_refusal(key, column, end_byte_offset, metadata.source_id.as_deref(), ack)
                             .await;
                     }
@@ -1447,7 +1433,7 @@ impl Ingest {
                 Ok(rows) => rows,
                 Err(refused) => {
                     if let Some(column) = refused.column {
-                        self.batch_refused(key, column, end_byte_offset).await;
+                        self.batch_refused(key, column, refused_at(&sent_batch, metadata)).await;
                         self.confirm_refusal(key, column, end_byte_offset, metadata.source_id.as_deref(), ack)
                             .await;
                     }
@@ -1517,7 +1503,8 @@ impl Ingest {
                     let released = proving::abandon(&mut buffer);
                     self.used.fetch_sub(released, Ordering::SeqCst);
                     drop(buffer);
-                    self.batch_refused(key, "source_lines", end_byte_offset).await;
+                    self.batch_refused(key, "source_lines", refused_at(&sent_batch, metadata))
+                        .await;
                     self.confirm_refusal(key, "source_lines", end_byte_offset, metadata.source_id.as_deref(), ack)
                         .await;
                     return Err(Status::invalid_argument(said));
@@ -2791,15 +2778,15 @@ impl Ingest {
         tell()
     }
 
-    /// Whether `key` is a rank the watchdog does not hold of a settled run remembered (`let_go`) whose last batch
-    /// refused for its key column was this one (`LetGo::refusal_unchanged`). Memory alone.
-    fn refusal_remembered(&self, key: &Key, column: &str, end_byte_offset: i64) -> bool {
+    /// Whether `key` is a rank the watchdog does not hold of a settled run remembered (`let_go`) that had refused a
+    /// batch of `source` beginning at or past `at` (`LetGo::refused_before`). Memory alone.
+    fn refusal_remembered(&self, key: &Key, source: &str, at: [i64; 2]) -> bool {
         !self.watchdog.holds(key)
             && locked(&self.let_go).get(&key.0).is_some_and(|run| {
                 run.as_ref().is_some_and(|run| {
                     run.ranks
                         .get(&key.1)
-                        .is_some_and(|rank| rank.refusal_unchanged(column, end_byte_offset))
+                        .is_some_and(|rank| rank.refused_before(source, at))
                 })
             })
     }
@@ -3854,6 +3841,21 @@ pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];
 
 /// The key under which rows of a version this server does not read are counted.
 pub const UNSUPPORTED_SCHEMA_VERSION: &str = "unsupported_schema_version";
+
+/// Where a refused batch begins, as the rank's count of refused batches reads it (`Watchdog::refused`): its
+/// `source_id` and the place (start, line) of its first row, else the start it claims (or its end).
+fn refused_at(batch: &RecordBatch, metadata: &BatchMetadata) -> (String, [i64; 2]) {
+    let first = crate::proof::proof_columns(batch)
+        .ok()
+        .flatten()
+        .filter(|columns| !columns.is_empty())
+        .and_then(|columns| columns.place(0));
+    let at = match first {
+        Some(place) => [place.start, i64::from(place.line)],
+        None => [metadata.start_byte_offset.unwrap_or(metadata.end_byte_offset), 0],
+    };
+    (metadata.source_id.clone().unwrap_or_default(), at)
+}
 
 /// A batch none of whose rows can be stored: the key column it lacks or holds in another type (none
 /// for an error of the server's own, which is not counted), and the status its stream ends with.
