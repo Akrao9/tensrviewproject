@@ -55,6 +55,7 @@ from .flight_file import (
     read_batch, Unit, read_units, unit_places, record_sha256, first_unit_id, source_id_of, _source_in,
     _read_plain_lines, parse_lines,
 )
+from .flight_endpoint import _location, _host_and_port, _is_loopback, _ipv4
 # The proof's columns, after `flight_schema()`'s on every row sent: the SHA-256 of the record's line (its bytes
 # without the final newline; for a `.jsonl.gz` file, the line of the member's text) and its place in the file.
 PROOF_COLUMNS = ("record_sha256", "source_start", "source_end", "source_line", "source_lines")
@@ -387,65 +388,6 @@ def _closed_at_once(endpoint: str, *texts: str) -> ConnectionClosedAtOnce | None
             "stderr says so), as a proxy or tunnel (ssh -L, kubectl port-forward, a load balancer) does when the server "
             "behind it is down, or as something there that is not a Flight server of this scheme does")
     except Exception:  # noqa: BLE001  explaining a failure must never be one
-        return None
-
-
-def _location(endpoint: str) -> str:
-    if endpoint.startswith("grpc://"):
-        return endpoint
-    if endpoint.startswith("grpcs://"):
-        return "grpc+tls://" + endpoint[len("grpcs://") :]
-    raise ValueError(f"endpoint must be grpc://host:port or grpcs://host:port, got {endpoint!r}")
-
-
-def _host_and_port(location: str) -> tuple[str, int | None]:
-    """The host and port of a `grpc://` or `grpc+tls://` location as written (`[::1]` as `::1`), the port None
-    when none is written or it is not a number."""
-    rest = location.split("://", 1)[-1].split("/", 1)[0]
-    if rest.startswith("["):
-        host, _, after = rest[1:].partition("]")
-        port_text = after[1:] if after.startswith(":") else ""
-    else:
-        host, _, port_text = rest.rpartition(":") if ":" in rest else (rest, "", "")
-    return host, int(port_text) if port_text.isdigit() else None
-
-
-def _is_loopback(host: str) -> bool:
-    """Whether `host` is loopback as written, decided from its text alone and the same on every Python (the
-    `ipaddress` module's answers changed between versions, for an IPv4-mapped address in 3.13): after one pair of
-    brackets and one final dot are taken off and the text is lower-cased, the name `localhost`; an IPv4 address of
-    127.0.0.0/8 written as four decimal numbers of 0 to 255 with no leading zero; `::1`; or an IPv4-mapped IPv6
-    address (`::ffff:a.b.c.d` or `::ffff:7f00:1`) whose IPv4 part is in 127.0.0.0/8. Nothing is looked up: a name
-    that merely starts with one (`localhost.example`, `127.0.0.1.example`), one with a user part (`127.0.0.1@evil`)
-    or a zone (`::1%lo0`), the unspecified `0.0.0.0` and a name that resolves to loopback are not."""
-    text = host.strip().lower() if isinstance(host, str) else ""
-    if text.startswith("[") and text.endswith("]"):
-        text = text[1:-1]
-    if text.endswith("."):
-        text = text[:-1]
-    if text == "localhost":
-        return True
-    four = _ipv4(text)
-    if four is not None:
-        return four[0] == 127
-    if ":" not in text or "%" in text or not all(c in "0123456789abcdef:." for c in text):
-        return False
-    import ipaddress
-
-    try:
-        packed = ipaddress.IPv6Address(text).packed  # parsing only; the decision is made here, from the bytes
-    except ValueError:
-        return False
-    if packed == bytes(15) + b"\x01":
-        return True
-    return packed[:12] == bytes(10) + b"\xff\xff" and packed[12] == 127
-
-
-def _ipv4(text: str) -> tuple[int, ...] | None:
-    """The four numbers of a dotted IPv4 address written in decimal (0 to 255, no leading zero), else None."""
-    try:
-        return tuple(ipaddress.IPv4Address(text).packed)
-    except ValueError:
         return None
 
 
