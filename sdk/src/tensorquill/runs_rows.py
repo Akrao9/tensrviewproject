@@ -1,0 +1,754 @@
+"""One row a run, as `list_runs` gives it (`run_row`): a local run's row from its manifest, its records files and the
+evidence files beside them (one rank's file, a file of several ranks, a records file of several run IDs or of two
+writers, and the all-ranks view's rules for a run of several ranks), a store run's row from its status and each
+rank's report, the cells both kinds share (incidents by class, the first incident, the kinds checked), the run's
+end, and a records refusal on the row.
+
+Divided out of `runs.py` on Dec 6, 2026, moved without a change: `tensorquill.runs` still gives every name
+defined here.
+
+Imports: the standard library and, of the package, `manifest`, `jsontext`, `sink`, `runs_ranks`, `runs_freshness` and
+`runs_not_stored`, and `evidence` inside the functions that read it. It must not import `runs` or `runs_listing`,
+which import it, nor `evidence` at its top: `evidence` imports `runs` at its top.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from . import manifest as _manifest
+from .jsontext import loads as _json_loads
+from .sink import beside_records, is_records_path, read_end_marker
+from .runs_ranks import _run_ids_text, _local_ranks, _rank_list, _named_rank
+from .runs_freshness import freshness, _with_freshness
+from .runs_not_stored import dropped_rows, refused_batches, rows_not_newer
+
+
+# --- One row a run ------------------------------------------------------------------------
+
+
+def _by_class(incidents: Iterable[Any]) -> dict[str, int]:
+    from .evidence import incident_class
+
+    counts: dict[str, int] = {}
+    for incident in incidents:
+        if isinstance(incident, Mapping):
+            own = incident.get("class")
+            kind_class = incident_class(incident.get("kind")) or (own if isinstance(own, str) else "unclassified")
+            counts[kind_class] = counts.get(kind_class, 0) + 1
+    return counts
+
+
+def _first(incidents: Iterable[Any]) -> dict[str, Any] | None:
+    stepped = [i for i in incidents if isinstance(i, Mapping)]
+    if not stepped:
+        return None
+
+    def step(incident: Mapping[str, Any]) -> float:
+        value = incident.get("step")
+        return value if isinstance(value, int) and not isinstance(value, bool) else float("inf")
+
+    first = min(stepped, key=step)  # the earliest step; the evidence's own order breaks a tie
+    # A router flagged since its first sample (DETECTOR_RULES_CONTRACT.md, part 3): `step` is when it
+    # began, and it became reportable later; the two are kept apart (lane AD5).
+    since = ({"since_start": True, "reportable_step": first.get("reportable_step")}
+             if first.get("since_start") is True else {})
+    return {"kind": first.get("kind"), "step": first.get("step"), **since}
+
+
+def _below_precision(kind_checks: Any) -> dict[str, Any] | None:
+    """The stalls of weights held as 16-bit floats that the evidence shows and does not raise (`kind_checks.
+    stalled_weights.below_precision`): how many, from which step, with the ranks in a run of several; None for none."""
+    check = kind_checks.get("stalled_weights") if isinstance(kind_checks, Mapping) else None
+    below = check.get("below_precision") if isinstance(check, Mapping) else None
+    if not isinstance(below, Mapping):
+        return None
+    return {key: below[key] for key in ("count", "step", "ranks", "optimizer", "reason") if key in below}
+
+
+def _kinds_checked(kind_checks: Any) -> dict[str, int] | None:
+    if not isinstance(kind_checks, Mapping):
+        return None
+    values = [check.get("value") for check in kind_checks.values() if isinstance(check, Mapping)]
+    return {"checked": values.count("checked"), "of": len(values)}
+
+
+def _iso(ts: Any) -> str | None:
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        try:
+            return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def refused_detail(refused: Mapping[str, Any]) -> str:
+    """The words for a run whose records the readers refuse (`refused` on its row, `_refused`), as `runs` prints
+    them, and as `runs --json` and the MCP `list_runs` give them in `evidence.detail` where no evidence file was
+    read."""
+    return (f"cannot be compared or read: {refused['reason']}. python -m tensorquill compare and python -m tensorquill "
+            "refuse the file for that record")
+
+
+def _with_refused(row: dict[str, Any], refused: Mapping[str, Any]) -> None:
+    """A run of which a file holds a record the readers refuse: the row is built as for any run and kept, never left
+    out, and gains `refused`. Where no evidence file was read (`evidence.state` `missing`, whose advice to write one
+    with a command that refuses the file is not followed), `evidence.state` is `refused`, with why."""
+    row["refused"] = dict(refused)
+    evidence = row.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("state") == "missing":
+        # The block's other keys (a run of several ranks' `judged_ranks` and `unknown_ranks`) are kept.
+        row["evidence"] = {**evidence, "state": "refused", "path": refused["path"], "detail": refused_detail(refused)}
+
+
+def _holds(path: Path, known: Mapping[str, Any]) -> str:
+    """What the listing can say of the ranks a file of its own name (or a misnamed one) holds."""
+    ranks = _rank_list(known["held"][path])
+    if "why" not in known or path in known.get("every_line", ()):
+        return f"holds {ranks}"
+    # A file named for a rank is read for the rank of every record of its last megabyte (XC5).
+    by = ("its name, its first record and its last megabyte" if _named_rank(path) is not None
+          else "its first and last records")
+    return f"may hold several ranks ({by} name {ranks})"
+
+
+def _local_row(run: Mapping[str, Any], known: Mapping[str, Any] | None) -> dict[str, Any]:
+    """`_local_row_of`, and `other_form` when a rank's file is in the folder in both forms: the plain
+    one is the one read, and the gzip one is named, never merged into it."""
+    row = _local_row_of(run, known)
+    twins = run.get("other_forms") or {}
+    if twins:
+        names = {str(rank): [path.name for path in paths] for rank, paths in sorted(twins.items())}
+        first = next(iter(names.values()))[0]
+        row["other_form"] = {
+            "files": names,
+            "detail": (f"{first} holds a rank's records in the gzip form beside the same file in the plain form "
+                       f"({first[: -len('.gz')]}); the plain one is read and {first} is not, while both are there. "
+                       "Move one of them away"),
+        }
+    return row
+
+
+def _local_row_of(run: Mapping[str, Any], known: Mapping[str, Any] | None) -> dict[str, Any]:
+    files: Mapping[int, Path] = run.get("files") or {}
+    row: dict[str, Any] = {"ranks": sorted(files)}
+    if run.get("other_writers"):
+        return _several_writers_row(files, run["other_writers"], known, row)
+    if not files or known is None:
+        row["evidence"] = {"state": "no_records", "detail": "the manifest is written and no rank has written a record yet"}
+        return row
+    row["ranks"] = known["ranks"]
+    if "why" in known:
+        row["rank_count_not_known"] = known["why"]
+    if known["several_run_ids"]:
+        return _several_run_ids_row(known["several_run_ids"], row)
+    more = run.get("more_files") or {}
+    if len(files) > 1 or known["missing"] or known["beyond"] or more:
+        return _local_all_ranks_row(files, row, known, more)
+    rank = min(files)
+    records = files[rank]
+    if known["shared"]:
+        return _local_shared_file_row(records, known, row)
+    first, last = known["ends"][records]
+    step = _file_step(records, last, known)
+    if step is not None:
+        row["last_step"] = step
+    row["started_from_records"] = _iso((first or {}).get("ts"))
+    evidence, look = _read_evidence_file(records)
+    if evidence is not None:
+        # The file's end as it is now (`sink.read_end_marker`), as the single-file reader reads it: a stop notice written
+        # after the evidence file makes the run state say so (`evidence.with_run_end`).
+        from .evidence import with_run_end
+
+        evidence = with_run_end(evidence, read_end_marker(records))
+    if evidence is None:
+        row["evidence"] = {**look, "rank": rank}
+        if look["state"] == "missing":
+            row["evidence"]["detail"] = f"{look['detail']}: write it with python -m tensorquill {records}"
+        return row
+    stale = look["state"] == "older_than_records"
+    row["evidence"] = {
+        "state": look["state"], "rank": rank, "path": look["path"],
+        **({"detail": f"{records.name} has grown since {Path(look['path']).name} was written; the row is as of that file"}
+           if stale else {}),
+        **({"compact": True} if isinstance(evidence.get("compact"), Mapping) else {}),
+    }
+    incidents = evidence.get("incidents") or []
+    row["run_state"] = (evidence.get("run_state") or {}).get("state")
+    row["incidents"] = _by_class(incidents)
+    row["first_incident"] = _first(incidents)
+    row["kinds_checked"] = _kinds_checked(evidence.get("kind_checks"))
+    if (below := _below_precision(evidence.get("kind_checks"))) is not None:
+        row["below_precision"] = below
+    return _with_freshness(row, freshness([(evidence, look, step)], step))
+
+
+def _several_run_ids_row(several: list[Mapping[str, Any]], row: dict[str, Any]) -> dict[str, Any]:
+    """A run one of whose files holds, for a rank, the records of more than one run ID
+    (WAVE_AE_CONTRACT.md, section 5): its rows are not one run's, so the row claims no run state, no
+    last step and no incident, and an evidence file beside the file is not read, whatever it says.
+    `evidence.state` is `several_run_ids`, with the run IDs and the files that hold them.
+
+    The run IDs are of every line, a scalar-only record's among them, as `compare` and
+    `scalar_series` read the file. The detail says what each reader does without saying which
+    kind of record named the second run, which the scan of a large file's middle does not know.
+    Before lane AO-6 it said `python -m tensorquill` refused the file, which that command did not
+    do when only a scalar-only record named the second run (BUG-29)."""
+    first = several[0]
+    ids = sorted({run for item in several for run in item["run_ids"]}, key=lambda run: (run is not None, run or ""))
+    ranks = first["ranks"]
+    more = f" (and {len(several) - 1} more file{'s' if len(several) > 2 else ''} like it)" if len(several) > 1 else ""
+    row["evidence"] = {
+        "state": "several_run_ids", "run_ids": ids,
+        "files": [{"path": str(item["path"]), "ranks": item["ranks"], "run_ids": item["run_ids"]} for item in several],
+        "detail": f"{Path(first['path']).name}{more} holds, for {_rank_list(ranks)}, the records of more than one run "
+                  f"({_run_ids_text(first['run_ids'])}): they are not one run's, so no run state, last step or incident is "
+                  "claimed for it, and an evidence file beside it is not read. Read each run's records on their own: "
+                  "python -m tensorquill compare gives no divergence answer for such a file, and python -m tensorquill "
+                  "refuses it when its training records are of more than one run",
+    }
+    return row
+
+
+def _several_writers_row(files: Mapping[int, Path], others: Mapping[int, list[Path]],
+                         known: Mapping[str, Any] | None, row: dict[str, Any]) -> dict[str, Any]:
+    """A run of which a rank was written by two processes at once, each in a file of its own: the
+    first's `<run_id>.rank<N>.jsonl` and the second's `<run_id>.rank<N>.<pid>.jsonl` (`sink.JsonlSink`,
+    which writes the second when it finds the first locked). Neither file is the rank's whole, and
+    read together they would be one rank that repeated its steps, or, by attempts, a restart that
+    hid the other process: so, as for `several_run_ids`, the row claims no run state, last step or
+    incident, and no evidence file beside them is read. `evidence.state` is `several_writers`, with
+    each such rank's files, the first writer's first."""
+    ranks = sorted(set(known["ranks"] if known is not None else files) | set(others))
+    row["ranks"] = ranks
+    writers = [{"rank": number, "files": [p.name for p in ([files[number]] if number in files else []) + others[number]]}
+               for number in sorted(others)]
+    first = writers[0]
+    more = f" (and {len(writers) - 1} more rank{'s' if len(writers) > 2 else ''} like it)" if len(writers) > 1 else ""
+    row["evidence"] = {
+        "state": "several_writers", "writers": writers,
+        "detail": f"rank {first['rank']}{more} was written by {len(first['files'])} processes at once, each in a file of "
+                  f"its own ({', '.join(first['files'])}): they are not one rank's records, so no run state, last step "
+                  "or incident is claimed for the run, and an evidence file beside them is not read. Give each process "
+                  "its own rank (start it under torchrun or srun, or set RANK and WORLD_SIZE) or its own run_id=",
+    }
+    return row
+
+
+def _file_step(path: Path, last: Mapping[str, Any] | None, known: Mapping[str, Any]) -> int | None:
+    """The last step of a file that holds one rank: its last line's, unless the file shows the
+    rank in more than one attempt, and then the step `resolve_attempts` leaves it at, the file
+    read whole (`known["resolved"]`, XC4)."""
+    resolved = [s for s in (known["resolved"].get(path) or {}).values() if s is not None]
+    if resolved:
+        return max(resolved)
+    step = (last or {}).get("step")
+    return step if isinstance(step, int) and not isinstance(step, bool) else None
+
+
+def _local_shared_file_row(records: Path, known: Mapping[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """One `.jsonl` file that holds several ranks. Its evidence file, if any, is one rank's:
+    the command line judges one rank of such a file (`--rank N`). So its incidents are listed as
+    found, the run state is `unhealthy` if it shows any and otherwise unknown (the other ranks
+    are not judged: the all-ranks rule), and what was checked is not counted for the run.
+
+    The evidence names the rank it judged (`rank`) and, when it was picked out of a file of
+    several ranks, the ranks that file held (`ranks_in_source`, lane Z2). When it names one of
+    the file's ranks, the row's evidence cell names it too (`rank`) and the detail says the ranks
+    the file held when it was written (lane AA5, Nov 20, 2026; it said "without saying which").
+    Evidence that names no rank, or one the file is read not to hold (its ranks all read), is
+    read as before."""
+    first, last = known["ends"][records]
+    # The furthest rank's, as for a run of several files or a store: the last line is one rank's,
+    # and another rank may be ahead of it.
+    steps = known["last_steps"].get(records) or {}
+    if steps:
+        row["last_step"] = max(steps.values())
+    elif isinstance((last or {}).get("step"), int):
+        row["last_step"] = last["step"]
+    row["started_from_records"] = _iso((first or {}).get("ts"))
+    holds = _holds(records, known)
+    evidence, look = _read_evidence_file(records)
+    if evidence is None:
+        row["evidence"] = {
+            **look, "rank": None,
+            "detail": f"{records.name} {holds} and no evidence file is "
+                      f"beside it: write one rank's with python -m tensorquill {records} --rank N, or compare the run "
+                      "(python -m tensorquill compare reads every rank of the file)",
+        }
+        return row
+    incidents = evidence.get("incidents") or []
+    row["incidents"] = _by_class(incidents)
+    row["first_incident"] = _first(incidents)
+    row["run_state"] = "unhealthy" if (evidence.get("run_state") or {}).get("state") == "unhealthy" else "unknown"
+    judged = evidence.get("rank")
+    # A rank the file is read to hold, or any rank when the listing does not read all of them
+    # (`why`: a file of a name of its own is read at its ends only).
+    judged = judged if isinstance(judged, int) and not isinstance(judged, bool) and (
+        judged in known["ranks"] or "why" in known) else None
+    in_source = evidence.get("ranks_in_source")
+    in_source = (sorted(set(in_source)) if isinstance(in_source, list) and in_source
+                 and all(isinstance(n, int) and not isinstance(n, bool) for n in in_source) else None)
+    if judged is None:
+        whose = "one rank's, without saying which: the row's incidents are that rank's"
+    else:
+        held = f" of the {_rank_list(in_source)} the file held when it was written" if in_source else ""
+        whose = f"rank {judged}'s{held}: the row's incidents are rank {judged}'s"
+    row["evidence"] = {
+        "state": "ranks_unknown", "rank": judged, "path": look.get("path"), "judged_ranks": 1,
+        "unknown_ranks": len(known["ranks"]) - 1 if "why" not in known else None,
+        **({"ranks_in_source": in_source} if judged is not None and in_source else {}),
+        **({"compact": True} if isinstance(evidence.get("compact"), Mapping) else {}),
+        "detail": f"{records.name} {holds}, and its evidence file is {whose}, the other ranks are not judged, "
+                  "and what was checked is not counted for the run (python -m tensorquill compare reads every rank)"
+                  + ("; the records have grown since it was written" if look["state"] == "older_than_records" else ""),
+    }
+    return _with_freshness(row, freshness([(evidence, look, row.get("last_step"))], row.get("last_step")))
+
+
+EVIDENCE_ENDINGS = (".evidence.json", ".evidence.compact.json")  # the full file, and the one `--compact` writes
+
+
+def _evidence_path(records: Path) -> Path | None:
+    """The evidence file beside a `.jsonl` file: `<name>.evidence.json` or the compact
+    `<name>.evidence.compact.json` that `--compact` writes by default. When both are there, the
+    one written later is read, as the nearer to the records; on the same time, the full one.
+    The compact file keeps every key a row reads (only per-step `samples` are cut), so either
+    gives the same row when both were written from the same records. None when neither is
+    there (lane V4, E7: the compact file alone was listed as `missing`)."""
+    found: list[tuple[float, int, Path]] = []
+    for order, ending in enumerate(EVIDENCE_ENDINGS):
+        path = beside_records(records, ending) if is_records_path(records) else records.with_suffix(ending)
+        try:
+            found.append((path.stat().st_mtime, -order, path))
+        except OSError:
+            continue
+    return max(found)[2] if found else None
+
+
+def _read_evidence_file(records: Path) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """A rank's evidence file beside its `.jsonl` file (`_evidence_path`), and what the row says
+    of it."""
+    path = _evidence_path(records)
+    if path is None:
+        return None, {"state": "missing", "detail": f"no evidence file beside {records.name}"}
+    try:
+        evidence = _json_loads(path.read_text(encoding="utf-8"))
+        written = path.stat().st_mtime
+    except FileNotFoundError:
+        return None, {"state": "missing", "detail": f"no evidence file beside {records.name}"}
+    except (OSError, ValueError) as error:
+        return None, {"state": "unreadable", "path": str(path), "detail": str(error)}
+    if not isinstance(evidence, dict):
+        return None, {"state": "unreadable", "path": str(path), "detail": "not a JSON object"}
+    if not isinstance(evidence.get("run_state"), (dict, type(None))):
+        # Every reader of the row takes the run state as an object (its state, its reasons).
+        return None, {"state": "unreadable", "path": str(path),
+                      "detail": f"its run_state is not a JSON object ({type(evidence['run_state']).__name__})"}
+    try:
+        stale = written < records.stat().st_mtime
+    except OSError:
+        stale = False
+    return evidence, {"state": "older_than_records" if stale else "current", "path": str(path)}
+
+
+def _local_all_ranks_row(files: Mapping[int, Path], row: dict[str, Any], known: Mapping[str, Any],
+                         more: Mapping[int, list[Path]] | None = None) -> dict[str, Any]:
+    """A local run of several ranks: every rank's evidence file, put together by the
+    all-ranks view's rules (`combine_rank_evidence`). No record is judged here: a rank without
+    an evidence file is unknown, never clean, and so is a rank the manifest's world size counts
+    that has no file (`known["missing"]`).
+
+    A file that holds several ranks (`known["several"]`) has an evidence file of one rank, which
+    the row names when the evidence names a rank the file holds, as for a lone such file
+    (`_local_shared_file_row`): it is given to no rank. Its ranks are unknown unless a file of their own judges them; its incidents are
+    listed with no rank (one that is the same, by the view's identity, as a judged rank's is
+    counted once), and the run is `unhealthy` by its incidents as the run-state classifier reads
+    them (an observation is not a failure). Its ranks' last steps count toward the run's, each
+    rank's own (`_steps_by_rank`).
+
+    A rank whose records are in several files (`more`) is unknown: an evidence file is of one
+    file. Its last step is the furthest that `resolve_attempts` keeps of every record of its
+    files, the attempts in contract 1's order across them (`known["split"]`), so an attempt that
+    a later one replaced does not count (lane V4, CLI-13), and one seen only in the middle of a
+    file is seen (lane X5). The files are named."""
+    from .evidence import MAX_EXPECTED_RANKS, RUN_STATES, _incident_identity, _rank_ranges, combine_rank_evidence, run_state
+
+    def ranks(numbers: list[int]) -> str:
+        return f"rank{'s' if len(numbers) != 1 else ''} {_rank_ranges(numbers, 8)}"
+
+    per_rank: dict[int, dict[str, Any]] = {}
+    no_evidence: dict[int, str] = {}
+    looks: dict[int, dict[str, Any]] = {}
+    steps: list[int] = []
+    shared: list[tuple[Path, dict[str, Any] | None, dict[str, Any]]] = []
+    split: dict[int, str] = {}
+    looked: list[tuple[dict[str, Any] | None, dict[str, Any], int | None]] = []  # for `freshness`
+    for number in sorted(files):
+        records = files[number]
+        if number in (more or {}):
+            paths = [records, *more[number]]
+            # Every record of the files, the attempts in contract 1's order across them (each
+            # file's own order first, then `ts`, then number; never path order; lanes W3, X5).
+            across = known["split"][number]
+            if across["last_step"] is not None:
+                steps.append(across["last_step"])
+            report = across["report"] or {}
+            split[number] = (f"its records are in {len(paths)} files ({', '.join(p.name for p in paths)}), and an evidence "
+                             "file is of one file: compare it (python -m tensorquill compare reads them all)"
+                             + (f"; {report['reason']}" if report.get("attempt_order") == "numeric" else ""))
+            continue
+        _, last = known["ends"][records]
+        step = _file_step(records, last, known)
+        steps += list((known["last_steps"].get(records) or {}).values()) or ([step] if step is not None else [])
+        evidence, look = _read_evidence_file(records)
+        looks[number] = look
+        rank_steps = list((known["last_steps"].get(records) or {}).values()) or ([step] if step is not None else [])
+        looked.append((evidence, look, max(rank_steps) if rank_steps else None))
+        if records in known["several"]:
+            shared.append((records, evidence, look))
+        elif evidence is None:
+            no_evidence[number] = f"{look['state']}: {look['detail']}"
+        else:
+            # The rank's file's end as it is now (`sink.read_end_marker`), not as its evidence file found it: a stop
+            # notice written after the evidence file is the rank's stop all the same (`evidence.capture_stopped_in`).
+            per_rank[number] = {**evidence, "last_step": step, "run_end": read_end_marker(records)}
+    in_shared: dict[int, str] = {}
+    notes = []
+    for records, evidence, look in shared:
+        # The rank the evidence names, when the file holds it, as for a lone such file
+        # (`_local_shared_file_row`). Its incidents are still listed with no rank.
+        named = evidence.get("rank") if evidence is not None else None
+        named = named if type(named) is int and named in known["held"][records] else None
+        said = (f"its evidence file is rank {named}'s" if named is not None
+                else "its evidence file is one rank's, without saying which" if evidence is not None
+                else "no evidence file is beside it" if look["state"] == "missing"
+                else f"its evidence file cannot be read ({look['detail']})")
+        why = f"its file {records.name} {_holds(records, known)}, and {said}"
+        new = [n for n in known["held"][records] if n not in per_rank and n not in no_evidence and n not in in_shared]
+        in_shared.update((n, why) for n in new)
+        notes.append(f"{records.name} {_holds(records, known)}, and {said}"
+                     + (": its incidents are listed with no rank" if evidence is not None else "")
+                     + (f", and {ranks(new)} {'are' if len(new) != 1 else 'is'} not judged" if new else ""))
+    one, many = known["missing_verb"]
+    missing = {n: f"this rank {one}: {why}" for n, why in known["missing"].items()}
+    unknown = {**no_evidence, **split, **in_shared, **missing}
+    if steps:
+        row["last_step"] = max(steps)
+    first, _ = known["ends"][files[min(files)]]
+    row["started_from_records"] = _iso((first or {}).get("ts"))
+    stale = [n for n, look in looks.items() if look["state"] == "older_than_records"]
+    if no_evidence:
+        notes.insert(0, f"{ranks(sorted(no_evidence))} {'have' if len(no_evidence) != 1 else 'has'} no evidence file (write "
+                        f"it with python -m tensorquill <the rank's .jsonl file>), so nothing is said about incidents there")
+    for number, why in split.items():
+        notes.append(f"rank {number}: {why}, so nothing is said about incidents there")
+    if missing:
+        notes.append(f"{ranks(sorted(missing))} {many if len(missing) != 1 else one}: "
+                     f"{next(iter(known['missing'].values()))}, so nothing is said about incidents there")
+    beyond = known["beyond"]
+    if beyond:  # XC6: counted, never listed
+        notes.append(f"{beyond:,} more rank{'s' if beyond != 1 else ''} {many if beyond != 1 else one}: the run manifest "
+                     f"says world size {beyond + len(row['ranks']):,}, more than the {MAX_EXPECTED_RANKS:,} ranks this "
+                     "listing counts, so nothing is said about incidents there")
+    if stale:
+        notes.append(f"the records of {ranks(stale)} have grown since their evidence files were written; the row is as "
+                     "of those files")
+    shared_evidence = [evidence for _, evidence, _ in shared if evidence is not None]
+    if not per_rank and not shared_evidence:
+        if split and not no_evidence:  # every rank without one is in several files: no evidence file is missing
+            row["evidence"] = {"state": "ranks_unknown", "judged_ranks": 0, "unknown_ranks": len(row["ranks"]) + beyond,
+                               "detail": "; ".join(notes)}
+            return row
+        detail = (f"no evidence file beside any of its {len(files)} ranks' .jsonl files: write each with python -m "
+                  f"tensorquill <the rank's .jsonl file>, as for {files[min(files)].name}")
+        row["evidence"] = {"state": "missing", "judged_ranks": 0, "unknown_ranks": len(row["ranks"]) + beyond,
+                           "detail": "; ".join([detail] + notes[1 if no_evidence else 0:])}
+        return row
+    combined = combine_rank_evidence(per_rank, unknown_ranks=unknown)
+    # A rank whose file has a stop notice beside it (its evidence's `run_end`) is among the unknown ranks, named with its
+    # stop, its incidents counted (`evidence.capture_stopped_in`, Dec 4, 2026).
+    unknown_now = list(combined.get("unknown_ranks") or ())
+    state = "ranks_unknown" if unknown_now or beyond else "older_than_records" if stale else "current"
+    row["evidence"] = {
+        "state": state, "from": "each rank's evidence file", "judged_ranks": len(combined.get("judged_ranks") or ()),
+        "unknown_ranks": len(unknown_now) + beyond,
+        **({"capture_stopped": dict(combined["capture_stopped"])} if combined.get("capture_stopped") else {}),
+        **({"judged_to_stop": dict(combined["judged_to_stop"])} if combined.get("judged_to_stop") else {}),
+        **({"detail": "; ".join(notes)} if notes else {}),
+    }
+    _all_ranks_cells(row, combined)
+    if beyond:  # the ranks above the cap are in no value, as an unknown rank: the run is not healthy
+        row["run_state"] = max((row.get("run_state") or "unknown", "unknown"), key=RUN_STATES.index)
+    if shared_evidence:
+        groups = [g["incident"] for g in combined.get("incident_groups") or () if isinstance(g.get("incident"), Mapping)]
+        counted = {_incident_identity(incident) for incident in groups}
+        extra = []
+        for incident in (i for evidence in shared_evidence for i in evidence.get("incidents") or ()):
+            if isinstance(incident, Mapping) and "kind" in incident and _incident_identity(incident) not in counted:
+                counted.add(_incident_identity(incident))
+                extra.append(incident)
+        if extra:
+            incidents = groups + [i for i in combined.get("run_incidents") or () if isinstance(i, Mapping)] + extra
+            row["incidents"] = _by_class(incidents)
+            row["first_incident"] = _first(incidents)
+            # The shared file's incidents by the run-state classifier, as every other incident:
+            # an observation is never a failure, and the worse of the two states stands (lane V4,
+            # E4: any incident here made the run `unhealthy`, an observation among them).
+            theirs = run_state(incidents=extra, steps_judged=True, status=None, status_expected=False)["state"]
+            row["run_state"] = max((row.get("run_state") or "healthy", theirs), key=RUN_STATES.index)
+            if not per_rank:
+                row["rank_incidents_not_known"] = True
+    return _with_freshness(row, freshness(looked, row.get("last_step")))
+
+
+def _incident_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
+    """The incidents and the first incident, from the all-ranks view or `combine_rank_evidence`.
+
+    With no judged rank nothing is said about the ranks' incidents, so the count is not known
+    (None, printed `?`), never "none". The run's own incidents (the server's status) are still
+    counted when there are any, and `rank_incidents_not_known` says the ranks' are not (lane V4,
+    CLI-09: an empty count was printed `none` for a store run with no judged rank)."""
+    incidents = [group["incident"] for group in view.get("incident_groups") or () if isinstance(group.get("incident"), Mapping)]
+    incidents += [i for i in view.get("run_incidents") or () if isinstance(i, Mapping)]
+    # A rank judged up to its capture's stop (`judged_to_stop_ranks`) had its stored steps judged: its incidents, or
+    # none, are known for them (Dec 4, 2026).
+    if not view.get("judged_ranks") and not view.get("judged_to_stop_ranks"):
+        if not incidents:
+            row["incidents"] = row["first_incident"] = None
+            return
+        row["rank_incidents_not_known"] = True
+    row["incidents"] = _by_class(incidents)
+    row["first_incident"] = _first(incidents)
+
+
+def _all_ranks_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
+    """The run state, incidents and kinds checked of a run of several ranks, from the
+    all-ranks view or `combine_rank_evidence`: the whole run's, with no rank named."""
+    row["run_state"] = (view.get("run_state") or {}).get("state")
+    _incident_cells(row, view)
+    row["ranks_with_incidents"] = list(view.get("ranks_with_incidents") or ())
+    row["kinds_checked"] = _kinds_checked(view.get("kind_checks"))
+    if (below := _below_precision(view.get("kind_checks"))) is not None:
+        row["below_precision"] = below
+    if row["kinds_checked"] is None and isinstance(view.get("kind_checks_not_stated"), Mapping):
+        row["kinds_not_stated"] = view["kind_checks_not_stated"].get("detail")
+    withheld = ((view.get("kind_checks") or {}).get("replica_drift") or {}).get("not_raised")
+    if isinstance(withheld, Mapping):
+        # Drifts between ranks the judge saw and did not raise, and steps it left not compared, for a column not read
+        # (`judge._hold_back`): counted, with their steps, in one bounded line; the all-ranks view lists the first.
+        said = []
+        for key in ("not_raised", "not_compared"):
+            block = withheld.get(key)
+            if not (isinstance(block, Mapping) and isinstance(block.get("count"), int)):
+                continue
+            steps = (f"step {block['first_step']}" if block.get("first_step") == block.get("last_step")
+                     else f"steps {block.get('first_step')} to {block.get('last_step')}")
+            if key == "not_compared":
+                said.append(f"{block['count']} step{'s' if block['count'] != 1 else ''} left not compared ({steps})")
+                continue
+            spreads = block.get("spreads") if isinstance(block.get("spreads"), int) else 0
+            parts = [f"{n} {one if n == 1 else many}" for n, one, many in (
+                (block["count"] - spreads, "difference between ranks", "differences between ranks"),
+                (spreads, "gathered spread over the tolerance", "gathered spreads over the tolerance")) if n]
+            said.append(f"{' and '.join(parts)} seen and not raised ({steps})")
+        extra = withheld.get("spread_rows_more")
+        if isinstance(extra, Mapping) and isinstance(extra.get("rows"), int) and extra["rows"] > 0:
+            # A rank's rows with such a spread past the steps the status lists (`evidence.UNREAD_SPREAD_STEPS_KEPT`):
+            # counted in rows, not steps.
+            n = extra["rows"]
+            said.append(f"{n} more row{'s' if n != 1 else ''} with a gathered spread over the tolerance not listed"
+                        f" (of such rows at steps {extra.get('first_step')} to {extra.get('last_step')})")
+        if said:
+            row["replica_not_raised"] = (" and ".join(said) + ", for a column not read; the all-ranks view lists the"
+                                         " first, and every one is in the run's status"
+                                         + (", which counts a rank's spreads past the steps it lists"
+                                            if isinstance(extra, Mapping) and extra.get("rows") else ""))
+    check = (view.get("kind_checks") or {}).get("replica_activation_mismatch")
+    if isinstance(check, Mapping) and check.get("value") == "unavailable" and isinstance(check.get("reason"), str):
+        # The activation compare was asked for and could not be made: why (a GPU, ranks whose buffers differed).
+        row["activation_not_checked"] = check["reason"]
+    if isinstance(view.get("activation_not_raised"), str):
+        # A difference in the ranks' activations the judge saw and did not raise, for the same reason
+        # (`judge._probe_object`), said bounded (`activation_compare.not_raised_words`).
+        row["activation_not_raised"] = view["activation_not_raised"]
+
+
+def _status_clock_cell(view: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What the view found of a status whose time disagreed with this reader's clock (`evidence.read_status_once`):
+    the reason's `clock` with its `detail`, from `clocks_disagree`, `status_rewritten` or `status_old`; None when it
+    found nothing."""
+    for reason in (view.get("run_state") or {}).get("reasons") or ():
+        if isinstance(reason, Mapping) and reason.get("code") in ("clocks_disagree", "status_rewritten", "status_old") \
+                and isinstance(reason.get("clock"), Mapping):
+            return {**reason["clock"], "code": reason["code"], "detail": reason.get("detail")}
+    return None
+
+
+def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
+    """From each rank's `incidents.json`, the names of the newest parts and `watchdog.json`."""
+    from .evidence import _report_evidence, all_ranks_evidence, read_server_report, read_watchdog
+
+    folder = Path(run["path"])
+    row: dict[str, Any] = {}
+    # L22: the rows the server dropped, when it dropped any (no key otherwise).
+    status = read_watchdog(folder / "watchdog.json")
+    dropped = dropped_rows(status)
+    if dropped is not None:
+        row["dropped_rows"] = dropped
+    # RS10: the batches the server refused whole, apart from the rows (no key when none).
+    refused = refused_batches(status)
+    if refused is not None:
+        row["refused_batches"] = refused
+    # L30: the rows not stored because their step was not newer (no key when none).
+    not_newer = rows_not_newer(status)
+    if not_newer is not None:
+        row["rows_not_newer"] = not_newer
+    try:
+        view = all_ranks_evidence(folder)
+    except (OSError, ValueError) as error:
+        row["evidence"] = {"state": "unreadable", "detail": str(error)}
+        return row
+    judged = view.get("judged_ranks") or []
+    if (clock := _status_clock_cell(view)) is not None:
+        row["status_clock"] = clock
+    row["ranks"] = sorted(entry["rank"] for entry in view.get("ranks") or () if isinstance(entry.get("rank"), int))
+    # A rank whose capture stopped (`evidence.capture_stopped_in`) is among the unknown ranks, its incidents counted.
+    stopped = view.get("capture_stopped") if isinstance(view.get("capture_stopped"), Mapping) else {}
+    row["evidence"] = {"state": "current" if judged and not view.get("unknown_ranks") else "ranks_unknown",
+                       "from": "each rank's incidents.json and the run's watchdog.json",
+                       "judged_ranks": len(judged), "unknown_ranks": len(view.get("unknown_ranks") or ()),
+                       **({"capture_stopped": {n: dict(stop) for n, stop in stopped.items()}} if stopped else {}),
+                       **({"judged_to_stop": dict(view["judged_to_stop"])} if view.get("judged_to_stop") else {})}
+    last = view.get("last_step")
+    if isinstance(last, Mapping):
+        row["last_step"] = last.get("max")
+    if len(row["ranks"]) > 1:
+        # What was checked for the whole run, by the all-ranks rule: a kind is checked only
+        # when every judged rank checked it.
+        _all_ranks_cells(row, view)
+        return row
+    row["run_state"] = (view.get("run_state") or {}).get("state")
+    _incident_cells(row, view)
+    if (below := _below_precision(view.get("kind_checks"))) is not None:
+        row["below_precision"] = below
+    # One rank: the count is that rank's own evidence, as before the all-ranks view said what
+    # was checked, and the row names the rank.
+    # A rank judged up to its capture's stop (`judged_to_stop_ranks`) was judged on the steps it stored (Dec 4, 2026).
+    basis = judged or list(view.get("judged_to_stop_ranks") or ())
+    if basis:
+        # The rank's evidence as the watcher builds it from the report and the status: the
+        # server's own values for its kinds and this reader's for the rest. No part is read.
+        look = read_server_report(folder / f"rank={basis[0]}")
+        if look["state"] == "current":
+            rank_evidence = _report_evidence(folder / f"rank={basis[0]}", look, read_watchdog(folder / "watchdog.json"))
+            checked = _kinds_checked(rank_evidence.get("kind_checks"))
+            if checked is not None:
+                row["kinds_checked"] = {**checked, "rank": basis[0]}
+    return row
+
+
+def run_row(run: Mapping[str, Any]) -> dict[str, Any]:
+    manifest = run.get("manifest")
+    block = _manifest.run_block(run["run_id"], manifest)
+    row: dict[str, Any] = {
+        **block,
+        "group": (manifest or {}).get("group"),
+        "tags": list((manifest or {}).get("tags") or ()),
+        "has_manifest": manifest is not None,
+        "source": run["source"],
+        "path": str(run["path"]),
+        "started": (manifest or {}).get("created_at"),
+        "run_state": None,
+        "last_step": None,
+        "incidents": None,
+        "first_incident": None,
+        "kinds_checked": None,
+    }
+    if run.get("also_in_store") is not None:
+        row["also_in_store"] = str(run["also_in_store"])
+    if run["source"] == "local":
+        files = run.get("files") or {}
+        known = (_local_ranks(files, manifest, bool(run.get("files_given")), run.get("more_files"), run["run_id"])
+                 if files else None)
+        row.update(_local_row(run, known))
+        if known is not None and known["refused"]:
+            _with_refused(row, known["refused"])
+        if known is not None:
+            row["end"] = _local_end(files, known["missing"], known["missing_verb"][0], known["split"], known["beyond"])
+            # A rank's stop notice is the rank's stop whether or not an evidence file was written beside its file: the
+            # row's evidence names it (`evidence.capture_stopped_in` of the files' ends).
+            stops = row["end"].get("capture_stopped") if isinstance(row.get("end"), Mapping) else None
+            if stops and isinstance(row.get("evidence"), dict):
+                row["evidence"]["capture_stopped"] = {**stops, **(row["evidence"].get("capture_stopped") or {})}
+    else:
+        row.update(_store_row(run))
+    # None when the files cannot say without being read whole; `rank_count_not_known` says why.
+    row["rank_count"] = None if row.get("rank_count_not_known") else len(row.get("ranks") or ())
+    if row["started"] is None:
+        row["started"] = row.get("started_from_records")
+    row.pop("started_from_records", None)
+    return row
+
+
+def _local_end(files: Mapping[int, Path], missing: Mapping[int, str] | None = None,
+               verb: str = "has no file", split: Mapping[int, Mapping[str, Any]] | None = None,
+               beyond: int = 0) -> dict[str, Any]:
+    """Whether every rank's session closed its file (`sink.read_end_marker`). `closed` only when
+    each file has a marker that matches it; otherwise `not_closed`, with the ranks: still running,
+    killed or never closed look the same from the files. A rank the manifest's world size counts
+    and that has no file, or whose file was not read (`missing`, with why), is not known to have
+    closed one. A rank whose records are in several files (`split`, `_rank_across_files`) is read
+    from the file its newest attempt wrote (`_newest_end`). A store's run has no such cell: the
+    server's status says how each stream ended. `beyond` counts ranks above the ones a reader
+    lists (XC6): none of them is known to have closed a file, and they are a count, not a list."""
+    ends = {number: _newest_end(split[number]) if number in (split or {}) else read_end_marker(path)
+            for number, path in files.items()}
+    closed = sorted(n for n, end in ends.items() if end["state"] == "closed")
+    raised = sorted(n for n, end in ends.items() if end["state"] == "closed" and end.get("outcome") == "raised")
+    # A rank whose file has a stop notice beside it (`sink.read_end_marker`, WAVE_AS_CONTRACT.md 5.1): not
+    # closed, and named with its reason and step, so the listing does not read it as merely cut off.
+    stopped = {n: end for n, end in ends.items() if end["state"] == "capture_stopped"}
+    other = sorted({n for n in ends if n not in closed} | set(missing or ()))
+    found: dict[str, Any] = {"state": "closed" if not other and not beyond else "not_closed", "closed_ranks": closed}
+    if raised:
+        found["raised_ranks"] = raised
+    if stopped:
+        found["capture_stopped_ranks"] = sorted(stopped)
+        # As every reader takes a stop (`evidence.capture_stopped_in`): the reason capped, the step only where it is one.
+        from .evidence import capture_stopped_in
+
+        found["capture_stopped"] = {str(n): stop for n, stop in capture_stopped_in(None, None, stopped).items()}
+    if other:
+        found["not_closed_ranks"] = other
+        found["detail"] = (ends[other[0]]["detail"] if other[0] in ends
+                           else f"rank {other[0]} {verb}: {(missing or {})[other[0]]}")
+    if beyond:
+        found["ranks_not_counted"] = beyond
+        found.setdefault("detail", f"the run manifest's world size counts {beyond:,} more rank{'s' if beyond != 1 else ''}"
+                                   " than this listing reads, none known to have closed a file")
+    return found
+
+
+def _newest_end(across: Mapping[str, Any]) -> dict[str, Any]:
+    """How a rank whose records are in several files ended: by the end marker of a file that
+    holds its newest attempt, in contract 1's order (lane X5, CLI-13: the first file's marker was
+    read, which may be an attempt the resume replaced). `closed` when one of those files has a
+    marker of that attempt (or one that names none); a copy of the file has no marker of its own,
+    and the marker of an older attempt's file says nothing of the newest."""
+    order, holding = across.get("order") or [], across.get("holders") or []
+    if not holding:
+        return {"state": "not_closed", "detail": "no file holds a step of the rank's newest attempt, so it is not known"
+                " to have closed"}
+    newest = order[-1]
+    read = [(path, read_end_marker(path)) for path in holding]
+    for _, end in read:
+        if end["state"] == "closed" and end.get("attempt") in (None, newest):
+            return end
+    path, end = read[0]
+    other = next((end.get("attempt") for _, end in read if end["state"] == "closed"), None)
+    detail = (f"the end marker beside it is attempt {other}'s" if other is not None else end["detail"])
+    return {**end, "state": "not_closed" if end["state"] == "closed" else end["state"],
+            "detail": f"{path.name}, the file of the rank's newest attempt ({newest}): {detail}"}
