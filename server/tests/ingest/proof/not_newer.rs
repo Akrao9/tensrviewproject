@@ -104,3 +104,107 @@ async fn a_batch_of_no_row_between_two_batches_takes_none_of_the_next_one_s_rows
     let entry = crate::support::rank_entry(&server.ingest, RUN);
     assert_eq!(entry["rows_not_newer"], json!(1), "{entry}");
 }
+
+/// A sender that cut its first read as lines 0..1 and 1..6, was acknowledged nothing, and read again from line 0 cut
+/// as 0..4 and 4..6 sends only rows it sent before: none is counted as not newer. Before the fix (from the review of
+/// Dec 7, 2026) the replay's second batch began past where the furthest batch told began, was taken as new, and its 2
+/// rows were counted. A keep-alive and an empty batch between the two sendings change nothing.
+#[tokio::test]
+async fn a_replay_cut_otherwise_than_the_first_sending_counts_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let mut rows = server.ingest.folder_rows(RUN, 0).unwrap();
+    let source = Source::plain((0..6).map(|n| step(n, 0.5)).collect());
+    for (from, to) in [(0, 1), (1, 6)] {
+        rows.put(batch(&source.rows(from..to)), source.metadata(from, to, &[]).as_bytes())
+            .await
+            .unwrap();
+    }
+    let end = source.starts[6];
+    let empty = arrow::array::RecordBatch::new_empty(schema(true));
+    let mut keepalive: serde_json::Value =
+        serde_json::from_str(&v3_metadata(end, end, &source.source_id(), json!([]))).unwrap();
+    keepalive["keepalive"] = json!(7);
+    rows.put(empty.clone(), keepalive.to_string().as_bytes()).await.unwrap();
+    rows.put(empty, v3_metadata(end, end, &source.source_id(), json!([])).as_bytes())
+        .await
+        .unwrap();
+    for (from, to) in [(0, 4), (4, 6)] {
+        rows.put(batch(&source.rows(from..to)), source.metadata(from, to, &[]).as_bytes())
+            .await
+            .unwrap();
+    }
+    let entry = crate::support::rank_entry(&server.ingest, RUN);
+    assert_eq!(entry.get("rows_not_newer"), None, "{entry}");
+}
+
+/// A batch sent again that reaches past what was told (lines 0..3 told, then 0..4, line 3 a step that arrived late)
+/// counts only its row above the highest place told: 1.
+#[tokio::test]
+async fn a_replay_that_reaches_past_what_was_told_counts_its_late_row_above_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let mut rows = server.ingest.folder_rows(RUN, 0).unwrap();
+    let source = Source::plain(vec![step(0, 0.5), step(1, 0.5), step(2, 0.5), step(1, 0.25)]);
+    for (from, to) in [(0, 3), (0, 4)] {
+        rows.put(batch(&source.rows(from..to)), source.metadata(from, to, &[]).as_bytes())
+            .await
+            .unwrap();
+    }
+    let entry = crate::support::rank_entry(&server.ingest, RUN);
+    assert_eq!(entry["rows_not_newer"], json!(1), "{entry}");
+}
+
+/// A batch that begins inside what was told and reaches past it (lines 0..3 told, then 2..5, lines 3 and 4 steps that
+/// arrived late) nets against the rows kept before no more than its own rows at or below the highest place told (line
+/// 2): its two late rows count, 2. Before the fix it began past where the furthest batch told began, was taken as new,
+/// and all 3 rows were counted.
+#[tokio::test]
+async fn a_batch_that_straddles_what_was_told_nets_only_its_rows_at_or_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let mut rows = server.ingest.folder_rows(RUN, 0).unwrap();
+    let source = Source::plain(vec![
+        step(0, 0.5),
+        step(1, 0.5),
+        step(2, 0.5),
+        step(1, 0.25),
+        step(0, 0.25),
+    ]);
+    for (from, to) in [(0, 3), (2, 5)] {
+        rows.put(batch(&source.rows(from..to)), source.metadata(from, to, &[]).as_bytes())
+            .await
+            .unwrap();
+    }
+    let entry = crate::support::rank_entry(&server.ingest, RUN);
+    assert_eq!(entry["rows_not_newer"], json!(2), "{entry}");
+}
+
+/// The rows told and not acknowledged are those of one source: a second file of the rank (another `source_id`) whose
+/// rows are not newer is counted, 3, and not netted against the first file's 6 rows kept. Before the fix it began at or
+/// before where the first file's furthest batch began and no row was counted. The first file's rows sent again after
+/// the second file's are then counted too: what was told of it is not kept once another source is told.
+#[tokio::test]
+async fn rows_not_newer_of_another_source_are_not_netted_against_the_first_source_s_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let mut rows = server.ingest.folder_rows(RUN, 0).unwrap();
+    let first = Source::plain((0..6).map(|n| step(n, 0.5)).collect());
+    let second = Source::plain((0..3).map(|n| step(n, 0.25)).collect());
+    assert_ne!(first.source_id(), second.source_id());
+    for (from, to) in [(0, 1), (1, 6)] {
+        rows.put(batch(&first.rows(from..to)), first.metadata(from, to, &[]).as_bytes())
+            .await
+            .unwrap();
+    }
+    rows.put(batch(&second.rows(0..3)), second.metadata(0, 3, &[]).as_bytes())
+        .await
+        .unwrap();
+    let entry = crate::support::rank_entry(&server.ingest, RUN);
+    assert_eq!(entry["rows_not_newer"], json!(3), "{entry}");
+    rows.put(batch(&first.rows(0..6)), first.metadata(0, 6, &[]).as_bytes())
+        .await
+        .unwrap();
+    let entry = crate::support::rank_entry(&server.ingest, RUN);
+    assert_eq!(entry["rows_not_newer"], json!(9), "{entry}");
+}

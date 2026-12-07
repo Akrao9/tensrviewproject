@@ -128,16 +128,26 @@ impl Ingest {
     }
 }
 
-/// Where a batch begins in its source: the lowest place (start, line) of its rows, whatever their order, else the start
-/// it claims (or its end). The line tells apart the folder reader's lines of one gzip member put alone, whose batches
-/// all claim the member's bytes (`members_line_by_line`).
+/// The places (start, line) of a batch's rows that have one, in row order: none for a batch without proof columns. The
+/// line tells apart the folder reader's lines of one gzip member put alone, whose batches all claim the member's bytes
+/// (`members_line_by_line`).
+pub(super) fn places(batch: &RecordBatch) -> Vec<[i64; 2]> {
+    crate::proof::proof_columns(batch)
+        .ok()
+        .flatten()
+        .map(|columns| {
+            (0..columns.len())
+                .filter_map(|row| columns.place(row))
+                .map(|place| [place.start, i64::from(place.line)])
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where a batch begins in its source: the lowest place of its rows (`places`), whatever their order, else the start
+/// it claims (or its end).
 pub(super) fn begins_at(batch: &RecordBatch, metadata: &BatchMetadata) -> [i64; 2] {
-    let lowest = crate::proof::proof_columns(batch).ok().flatten().and_then(|columns| {
-        (0..columns.len())
-            .filter_map(|row| columns.place(row))
-            .map(|place| [place.start, i64::from(place.line)])
-            .min()
-    });
+    let lowest = places(batch).into_iter().min();
     lowest.unwrap_or([metadata.start_byte_offset.unwrap_or(metadata.end_byte_offset), 0])
 }
 

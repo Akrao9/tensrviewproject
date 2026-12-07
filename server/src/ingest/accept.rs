@@ -15,7 +15,7 @@ use tonic::Status;
 #[cfg(test)]
 use super::injected;
 use super::{
-    after_a_fault, batch_bytes, begins_at, decoded_rows, keep_new_rows, keep_new_seqs, proving, put_result, refused_at,
+    after_a_fault, batch_bytes, decoded_rows, keep_new_rows, keep_new_seqs, places, proving, put_result, refused_at,
     rows_refused, AckSender, BatchMetadata, BatchNews, Comeback, DecodedRows, Ingest, Key, Owed, RankBuffer, Taken,
     Unacknowledged,
 };
@@ -213,13 +213,13 @@ impl Ingest {
             // The rows the pieces kept are kept among what the batches told and not acknowledged kept, as a
             // batch taken whole keeps them (below), so the batch sent again does not count them as rows not
             // newer (until Dec 3, 2026 it counted every row the pieces before the error had kept).
-            if !question {
-                let told = buffer.unacknowledged.get_or_insert_with(Unacknowledged::default);
+            if !question && sent_batch.num_rows() > 0 {
+                let told = told_of(
+                    &mut buffer.unacknowledged,
+                    metadata.source_id.as_deref().unwrap_or_default(),
+                );
                 told.through = told.through.max(end_byte_offset);
-                // Only a batch with rows says where rows begin: one of none moves nothing (`begins_at` would give its
-                // claimed start, where the next batch begins).
-                let begins = (sent_batch.num_rows() > 0).then(|| begins_at(&sent_batch, metadata));
-                told.begins = told.begins.max(begins);
+                told.highest = told.highest.max(places(&sent_batch).into_iter().max());
                 told.kept_rows += taken.kept_rows;
                 told.kept_scalars += taken.kept_scalars;
             }
@@ -253,36 +253,41 @@ impl Ingest {
         let mut dropped = dropped;
         // Counted once, as a refused batch is: batches whose counts were told and whose rows were not acknowledged
         // (the flush that would store them failed, or their stream ended first) come again from the offset last
-        // acknowledged, and the rows they kept the first time are not newer now. A batch that ends at or below the
-        // highest end told and not acknowledged takes its rows not newer, and its rows dropped for their keys, out
-        // of what those batches kept and dropped before, and counts only the rest (a sender that read again from
-        // further back than they began). Its progress is told as before. Until Dec 2, 2026 the batches sent again
-        // counted every row they had kept as not newer. A batch is sent again when it begins (`begins_at`) at or before
-        // where the furthest batch told and not acknowledged begins: until Dec 6, 2026 when it ended at or before the
-        // highest end told, and the folder reader's lines of one gzip member put alone, which all end at the member's
-        // end, were each taken as the line before sent again, so a later line not newer was netted against the rows an
-        // earlier one kept and not counted.
-        if !question {
-            // Only a batch with rows: one of none (a stream's end batch, at its last end) would mark where the next
-            // batch begins as sent again.
-            let begins = (sent_batch.num_rows() > 0).then(|| begins_at(&sent_batch, metadata));
-            let told = buffer.unacknowledged.get_or_insert_with(Unacknowledged::default);
-            if begins.is_some_and(|begins| told.begins.is_some_and(|furthest| begins <= furthest)) {
-                let again = not_newer.min(told.kept_rows);
-                (not_newer, told.kept_rows) = (not_newer - again, told.kept_rows - again);
-                let again = scalars_not_newer.min(told.kept_scalars);
-                (scalars_not_newer, told.kept_scalars) = (scalars_not_newer - again, told.kept_scalars - again);
-                for (column, rows) in &mut dropped {
-                    if let Some((_, before)) = told.dropped.iter_mut().find(|(held, _)| held == column) {
-                        let again = (*rows).min(*before);
-                        (*rows, *before) = (*rows - again, *before - again);
-                    }
+        // acknowledged, and the rows they kept the first time are not newer now. A batch's rows at or below the
+        // highest place (`places`: start, line) of the rows its source told and did not have acknowledged are sent
+        // again: as many of its rows not newer, and of its rows dropped for their keys, as it has such rows are taken
+        // out of what those batches kept and dropped before, and only the rest is counted. That is a bound, not a
+        // match row by row: an honest sender reads again from the offset last acknowledged, so every row it sends at
+        // or below that place was told before, and the count is exact; a batch that begins inside what was told and
+        // reaches past it counts its rows above it. Its progress is told as before. Until Dec 2, 2026 the batches sent
+        // again counted every row they had kept as not newer; until Dec 6, 2026 a batch was sent again when it ended
+        // at or before the highest end told, and the folder reader's lines of one gzip member put alone, which all end
+        // at the member's end, were each taken as the line before sent again; until Dec 7, 2026 when it began at or
+        // before where the furthest batch told began, so a replay cut otherwise than the first sending (0..1 and 1..6
+        // told, 0..4 and 4..6 sent again) had its second batch taken as new and its rows counted. A batch of no row (a
+        // stream's end batch, a keep-alive never comes here) moves nothing.
+        if !question && sent_batch.num_rows() > 0 {
+            let places = places(&sent_batch);
+            let told = told_of(
+                &mut buffer.unacknowledged,
+                metadata.source_id.as_deref().unwrap_or_default(),
+            );
+            let again_rows = told.highest.map_or(0, |highest| {
+                places.iter().filter(|place| **place <= highest).count() as u64
+            });
+            let again = not_newer.min(told.kept_rows).min(again_rows);
+            (not_newer, told.kept_rows) = (not_newer - again, told.kept_rows - again);
+            let again = scalars_not_newer.min(told.kept_scalars).min(again_rows);
+            (scalars_not_newer, told.kept_scalars) = (scalars_not_newer - again, told.kept_scalars - again);
+            for (column, rows) in &mut dropped {
+                if let Some((_, before)) = told.dropped.iter_mut().find(|(held, _)| held == column) {
+                    let again = (*rows).min(*before).min(again_rows);
+                    (*rows, *before) = (*rows - again, *before - again);
                 }
-                dropped.retain(|(_, rows)| *rows > 0);
-            } else {
-                told.through = told.through.max(end_byte_offset);
-                told.begins = told.begins.max(begins);
             }
+            dropped.retain(|(_, rows)| *rows > 0);
+            told.through = told.through.max(end_byte_offset);
+            told.highest = told.highest.max(places.iter().max().copied());
             told.kept_rows += kept_rows;
             told.kept_scalars += kept_scalars;
             for (column, rows) in &dropped {
@@ -745,4 +750,16 @@ impl Ingest {
         self.watchdog.set_order(key, order, Instant::now());
         Ok(())
     }
+}
+
+/// What the rank's batches of `source` told and did not have acknowledged (`RankBuffer::unacknowledged`): kept for one
+/// source at a time, started afresh when what is kept is of another.
+fn told_of<'a>(unacknowledged: &'a mut Option<Unacknowledged>, source: &str) -> &'a mut Unacknowledged {
+    if unacknowledged.as_ref().is_some_and(|told| told.source != source) {
+        *unacknowledged = None;
+    }
+    unacknowledged.get_or_insert_with(|| Unacknowledged {
+        source: source.to_string(),
+        ..Unacknowledged::default()
+    })
 }
