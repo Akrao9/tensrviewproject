@@ -1,5 +1,5 @@
 {
-  "about": "The server's refusal of a batch metadata schema_version it does not read (INVALID_ARGUMENT, nothing acknowledged), in its wordings, read by both sides: server/tests/decode/protocol5_layout.rs asserts this server's real refusal is this_server's text, and sdk/tests/test_protocol5_seams.py asserts the sender's _older_server_reads recognises each and reads the versions out of each. protocol_4_server is what a protocol 4 server prints for this sender's version 3: its wording for version 2 was recorded against the protocol 4 binary (WAVE_AL_CONTRACT.md D6, Nov 24, 2026), and only the version it names is changed here. protocols_5_to_7_server is what a server of protocols 5 to 7 prints for version 3 (its refusal of version 4 before Dec 5, 2026, with the version changed). this_server is what this server (protocol 8) prints for a version it does not read, as a later sender's 4. Edited by hand on Dec 5, 2026, for the upload proof (the server reads version 3 and the sender sends it): the generator of the wave AL files ran the Rust detectors and cannot be run any more. Wave AL step 1 seam, Nov 24, 2026.",
+  "about": "The server's refusal of a batch metadata schema_version it does not read (INVALID_ARGUMENT, nothing acknowledged), in its wordings, read by both sides: server/tests/decode/protocol5_layout.rs asserts this server's real refusal is this_server's text, and sdk/tests/test_protocol5_seams.py asserts the sender's _older_server_reads recognises each and reads the versions out of each. protocol_4_server is what a protocol 4 server prints for this sender's version 3: its wording for version 2 was recorded against the protocol 4 binary (WAVE_AL_CONTRACT.md D6, Nov 24, 2026), and only the version it names is changed here. protocols_5_to_7_server is what a server of protocols 5 to 7 prints for version 3 (its refusal of version 4 before Dec 5, 2026, with the version changed). this_server is what this server (protocol 8) prints for a version it does not read, as a later sender's 4. Edited by hand on Dec 5, 2026, for the upload proof (the server reads version 3 and the sender sends it), and on Dec 6, 2026, when the server came to read version 3 alone: the generator of the wave AL files ran the Rust detectors and cannot be run any more. Wave AL step 1 seam, Nov 24, 2026.",
   "protocol_4_server": {
     "sent": 3,
     "text": "schema_version 3 is not supported; this server reads version 1",
@@ -12,7 +12,7 @@
   },
   "this_server": {
     "sent": 4,
-    "text": "schema_version 4 is not supported; this server reads versions 1, 2 and 3",
-    "reads": "1, 2 and 3"
+    "text": "schema_version 4 is not supported; this server reads version 3",
+    "reads": "3"
   }
 }

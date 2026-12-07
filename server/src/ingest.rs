@@ -2,15 +2,15 @@
 //!
 //! A sender opens one stream per `(run_id, rank)` with the descriptor path
 //! `["runs", "<run_id>", "rank=<rank>"]`. Every record batch carries `app_metadata` JSON:
-//! `{"schema_version": 1, "run_id", "rank", "min_step", "max_step", "end_byte_offset"}`,
-//! where `end_byte_offset` is the position in the sender's local file just after the batch. The
-//! metadata's `schema_version` is 1 from a protocol 4 sender and 2 from one of protocol 5's layout
-//! (`WAVE_AL_CONTRACT.md` section 3, from Nov 24, 2026); the server takes both, and refuses any other
-//! with `INVALID_ARGUMENT`, acknowledging nothing. The metadata version also says which row versions
-//! the batch may hold (`ROW_VERSIONS`, the owner's decision of Nov 25, 2026): 0 and 1 under metadata
-//! 1, and 0, 1 and 2 under metadata 2; a row of another version is dropped and counted (below), so a
-//! protocol 4 sender that sends a protocol 5 capture's scalar-only record (row version 2, no `seq`)
-//! never has it stored as a training step. Each batch is stored as received, with no conversion. A batch
+//! `{"schema_version": 3, "run_id", "rank", "min_step", "max_step", "start_byte_offset", "end_byte_offset",
+//! "source_id", "skipped"}`, where `end_byte_offset` is the position in the sender's local file just after the batch.
+//! Version 3 is the upload proof's (lane S2, Dec 2026, `proof.rs`, `ingest/proving.rs`): each row carries its record's
+//! hash and place, and the rows and the units skipped tile the batch's bytes exactly. It is the only version the
+//! server takes since Dec 6, 2026: any other, 1 and 2 (protocol 4's and protocol 5's batches without the proof)
+//! among them, is refused with `INVALID_ARGUMENT`, acknowledging nothing, so no client passes the proof by naming an
+//! older version. A row of a version the server does not read (`SUPPORTED_ROW_VERSIONS`) is dropped and counted
+//! (below), and a scalar-only record (row version 2) with no `seq`
+//! is never stored as a training step. Each batch is stored as received, with no conversion. A batch
 //! with protocol 4's JSON-text `layers_json` or `moe_stats_json` is refused with `INVALID_ARGUMENT` before any
 //! row of it is kept (since Dec 6, 2026: no reader reads them, so its rows would be judged without their layers
 //! and MoE statistics); protocol 5's typed `layers` and `moe_stats` are the columns stored.
@@ -46,8 +46,7 @@
 //! is handled as before.
 //!
 //! A row whose run, rank, step, attempt or schema version is null, or whose `schema_version` is not
-//! one its batch's metadata version allows (`ROW_VERSIONS`: 0 and 1 under metadata 1, a protocol 4
-//! sender's; 0, 1 and 2 under metadata 2, from the owner's decision of Nov 25, 2026), or whose
+//! one this server reads (`SUPPORTED_ROW_VERSIONS`), or whose
 //! record is version 2 (`record_version`, the scalar-only record) with no `seq` (from wave AO,
 //! BUG-02), cannot be stored: it is dropped and counted, under its first null key, under
 //! `unsupported_schema_version`, or under `seq`, with a line on
@@ -119,38 +118,11 @@ use crate::watchdog::{
     FolderBeat, RankEnd, RankReport, StreamClose, Watchdog, WatchdogConfig, DEFAULT_WATCHDOG_INTERVAL,
 };
 
-/// The batch metadata versions this server takes: 1, a protocol 4 sender's, 2, protocol 5's
-/// layout (`WAVE_AL_CONTRACT.md` section 3, D6), and 3, protocol 5's layout with the proof (each record's hash
-/// and place beside its row, `source_id` and `skipped` in the metadata; lane S2, Dec 2026, `proof.rs`). Any
-/// other refuses the stream.
-pub const SCHEMA_VERSIONS: [i64; 3] = [1, 2, crate::proof::PROOF_SCHEMA_VERSION];
+/// The batch metadata versions this server takes: 3 alone, the proof's (each record's hash and place beside its row,
+/// `source_id` and `skipped` in the metadata; lane S2, Dec 2026, `proof.rs`). Any other refuses the stream: 1 and 2,
+/// unchecked, were taken until Dec 6, 2026.
+pub const SCHEMA_VERSIONS: [i64; 1] = [crate::proof::PROOF_SCHEMA_VERSION];
 
-/// The one place that says which row versions a batch of each metadata version may hold, keyed by
-/// `SCHEMA_VERSIONS` in its order (the owner's decision of Nov 25, 2026): under metadata 1, a
-/// protocol 4 sender's, rows of versions 0 and 1; under metadata 2, protocol 5's layout, rows of versions 0, 1 and 2 (`SUPPORTED_ROW_VERSIONS`).
-/// A row of another version than its batch's metadata allows is dropped and counted under
-/// `unsupported_schema_version` (RS10). Until then every version in `SUPPORTED_ROW_VERSIONS` was
-/// stored whatever the metadata: a protocol 4 sender sending a protocol 5 capture's scalar-only
-/// record (row version 2, no `seq` column) had it stored as a training step, and the step watermark
-/// it raised dropped the training steps after it.
-/// Metadata version 3 allows what 2 does.
-pub const ROW_VERSIONS: [(i64, &[i32]); 3] = [
-    (SCHEMA_VERSIONS[0], &PROTOCOL_4_ROW_VERSIONS),
-    (SCHEMA_VERSIONS[1], &SUPPORTED_ROW_VERSIONS),
-    (SCHEMA_VERSIONS[2], &SUPPORTED_ROW_VERSIONS),
-];
-
-/// The row versions a protocol 4 sender writes: 0 for a record that named none, and 1.
-const PROTOCOL_4_ROW_VERSIONS: [i32; 2] = [0, 1];
-
-/// The row versions a batch of metadata version `metadata` may hold, per `ROW_VERSIONS`; none for a
-/// metadata version this server does not read (its stream is refused before any row is looked at).
-pub fn row_versions(metadata: i64) -> &'static [i32] {
-    ROW_VERSIONS
-        .iter()
-        .find(|(version, _)| *version == metadata)
-        .map_or(&[], |(_, rows)| *rows)
-}
 pub const DEFAULT_QUOTA_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_FLUSH_STEPS: usize = 500;
 pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
@@ -1489,7 +1461,7 @@ impl Ingest {
         } = if question {
             DecodedRows::default()
         } else {
-            match decoded_rows(batch, metadata.schema_version) {
+            match decoded_rows(batch) {
                 Ok(rows) => rows,
                 Err(refused) => {
                     if let Some(column) = refused.column {
@@ -3894,8 +3866,8 @@ const KEY_COLUMNS: [(&str, DataType); 5] = [
 /// The row versions (`schema_version`) this server stores: 0 and 1, a protocol 4 sender's (0 is what `flight.py` wrote for a record
 /// that named none), and 2, a row of protocol 5's layout (`WAVE_AL_CONTRACT.md` section 3, D7, from
 /// Nov 24, 2026). Live, a row of any other version is dropped and counted under
-/// `unsupported_schema_version` (RS10, decided by the author on Nov 20, 2026). A batch of metadata
-/// version 1 may hold only 0 and 1 of them (`ROW_VERSIONS`). (Until Nov 30, 2026 the offline modes of
+/// `unsupported_schema_version` (RS10, decided by the author on Nov 20, 2026). (Until Dec 6, 2026 a batch of metadata
+/// version 1 could hold only 0 and 1 of them; until Nov 30, 2026 the offline modes of
 /// `detect` refused their input for any other version, from this same list.)
 pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];
 
@@ -3932,8 +3904,7 @@ pub const ROWS_REFUSED_COLUMN_KEY: &str = "tensorquill-refused-column";
 
 /// Drops the rows that cannot be stored and says how many, by key (RS10): first the rows whose run,
 /// rank, step, attempt or schema version is null, by the first null key of each row in that order;
-/// then, of the rest, the rows whose `schema_version` is not one of `readable`, the versions the
-/// batch's metadata version allows (`row_versions`: 0 and 1 under metadata 1, 0, 1 and 2 under 2);
+/// then, of the rest, the rows whose `schema_version` is not one this server reads (`SUPPORTED_ROW_VERSIONS`);
 /// then, of the rest, the rows of a version 2 record with no `seq`, counted under `seq`
 /// (`drop_scalar_records_without_seq`, from wave AO). The
 /// rest of the batch is kept: until Nov 19, 2026 one null key refused the whole batch, which ended
@@ -3947,7 +3918,7 @@ pub const ROWS_REFUSED_COLUMN_KEY: &str = "tensorquill-refused-column";
 /// the proof records for a version 3 batch (lane S2).
 type DroppedRows = Vec<(usize, &'static str)>;
 
-fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordBatch, Dropped, DroppedRows), Refused> {
+fn drop_unstorable_rows(batch: RecordBatch) -> Result<(RecordBatch, Dropped, DroppedRows), Refused> {
     // Parquet cannot write a union (`parquet` 60.2.0 panics, `arrow/schema/mod.rs:967`): refused before any row is
     // kept, or the first flush of it panics the timed flusher's task for good (AUDIT.md A-8, Dec 6, 2026). A union as a
     // dictionary's values never comes here: a dictionary batch ends its stream (`Decoder::decode`). A union inside a
@@ -4029,7 +4000,7 @@ fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordB
         .expect("checked above");
     let mut rows = 0;
     for (row, kept) in keep.iter_mut().enumerate() {
-        if *kept && !readable.contains(&versions.value(row)) {
+        if *kept && !SUPPORTED_ROW_VERSIONS.contains(&versions.value(row)) {
             *kept = false;
             reasons[row] = Some(UNSUPPORTED_SCHEMA_VERSION);
             rows += 1;
@@ -4104,8 +4075,8 @@ fn drop_scalar_records_without_seq(batch: &RecordBatch, keep: &mut [bool]) -> u6
 /// they first appear in the batch (`attempts_in_row_order`).
 type ReadableRows = (RecordBatch, Dropped, Option<RecordBatch>, Vec<i64>, DroppedRows);
 
-fn readable_rows(batch: RecordBatch, readable: &[i32]) -> Result<ReadableRows, Refused> {
-    let (batch, dropped, dropped_rows) = drop_unstorable_rows(batch, readable)?;
+fn readable_rows(batch: RecordBatch) -> Result<ReadableRows, Refused> {
+    let (batch, dropped, dropped_rows) = drop_unstorable_rows(batch)?;
     let attempts = attempts_in_row_order(&batch);
     let (batch, scalars) = split_scalar_rows(batch)?;
     Ok((batch, dropped, scalars, attempts, dropped_rows))
@@ -4304,7 +4275,7 @@ fn batch_metadata(key: &Key, app_metadata: &[u8]) -> Result<BatchMetadata, Statu
     })?;
     if !SCHEMA_VERSIONS.contains(&metadata.schema_version) {
         return Err(Status::invalid_argument(format!(
-            "schema_version {} is not supported; this server reads versions 1, 2 and 3",
+            "schema_version {} is not supported; this server reads version 3",
             metadata.schema_version
         )));
     }
@@ -4344,14 +4315,14 @@ struct DecodedRows {
     dropped_rows: DroppedRows,
 }
 
-/// Takes a data batch of metadata version `schema_version` apart (`accept`). Rows that cannot be
+/// Takes a data batch apart (`accept`). Rows that cannot be
 /// stored are dropped, and a batch none of whose rows can be read is refused naming its column
 /// (RS10). Then the scalar-only rows, those whose `seq` is not null, are taken out before the step
 /// watermark is looked at (`WAVE_AL_CONTRACT.md` section 4.5). A negative step, `seq` or attempt
 /// refuses the batch whole, with no column named.
-fn decoded_rows(batch: RecordBatch, schema_version: i64) -> Result<DecodedRows, Refused> {
+fn decoded_rows(batch: RecordBatch) -> Result<DecodedRows, Refused> {
     let plain = |status: Status| Refused { column: None, status };
-    let (batch, dropped, scalars, attempts, dropped_rows) = readable_rows(batch, row_versions(schema_version))?;
+    let (batch, dropped, scalars, attempts, dropped_rows) = readable_rows(batch)?;
     refuse_negative_steps(&batch).map_err(plain)?;
     let scalar_pieces = match scalars {
         Some(scalars) => {
@@ -4424,7 +4395,7 @@ pub fn decode_put(messages: Vec<FlightData>) -> Result<Vec<DecodedBatch>, Status
         let rows = if question {
             DecodedRows::default()
         } else {
-            decoded_rows(batch, metadata.schema_version).map_err(|refused| refused.status)?
+            decoded_rows(batch).map_err(|refused| refused.status)?
         };
         out.push(DecodedBatch {
             run_id: key.0.clone(),
@@ -4987,22 +4958,6 @@ mod tests {
         assert_eq!(log.due(t0 + Duration::from_secs(9)), None);
         assert_eq!(log.due(t0 + STREAM_ERROR_LOG_INTERVAL), Some(2));
         assert_eq!(log.due(t0 + STREAM_ERROR_LOG_INTERVAL * 3), Some(0));
-    }
-
-    /// The owner's decision of Nov 25, 2026: one table says which row versions go with which batch
-    /// metadata version, and the metadata versions taken are its keys.
-    #[test]
-    fn each_metadata_version_reads_its_own_row_versions_from_one_table() {
-        assert_eq!(row_versions(1), [0, 1]);
-        assert_eq!(row_versions(2), SUPPORTED_ROW_VERSIONS);
-        // Version 3 (lane S2, the proof) allows what 2 does.
-        assert_eq!(row_versions(3), SUPPORTED_ROW_VERSIONS);
-        assert!(row_versions(4).is_empty() && row_versions(0).is_empty());
-        let keys: Vec<i64> = ROW_VERSIONS.iter().map(|(metadata, _)| *metadata).collect();
-        assert_eq!(keys, SCHEMA_VERSIONS);
-        for (_, rows) in ROW_VERSIONS {
-            assert!(rows.iter().all(|row| SUPPORTED_ROW_VERSIONS.contains(row)), "{rows:?}");
-        }
     }
 
     #[test]
