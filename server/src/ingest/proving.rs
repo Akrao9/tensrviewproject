@@ -1250,6 +1250,75 @@ impl Ingest {
         Ok(())
     }
 
+    /// Records the rows of `sent`, a batch refused for its rows (`said`: a key column missing or of another type, a
+    /// negative step, a proof column that cannot be read), in the ledger of its attempt: each row with a place as a
+    /// finding `refused` naming its source, place and hash and the refusal's sentence (`reason`, which names the
+    /// column), never its values. A dead letter by reference: Kafka Connect's errant record reporter (KIP-610) names a
+    /// failed record's topic, partition and offset with the exception's class and message, and Logstash's dead-letter
+    /// entry its reason, the plugin and the time; here the entry's `at_ms` and `writer` say when and by whom. Written
+    /// with the attempt's next entry, before the next acknowledgement (`confirm_refusal` flushes at once). Only rows
+    /// that will not come again in another cut are recorded: every row of a stream's batch (its sender takes the refused
+    /// range as its own and moves past it, `flight.refusal_outcome`), and a folder's batch of one row (`folder`: the
+    /// reader halves a refused batch of more, or puts its gzip members' lines alone, and leaves out the line refused
+    /// alone). Filed under the sender's attempt, else the rank's; with neither known nothing is recorded, as no ledger
+    /// is opened under an attempt only a refused row names (a dropped row's rule). A ledger that cannot be opened
+    /// records nothing: the refusal stands, and the next flush says the store's fault.
+    pub(super) async fn record_refused(
+        &self,
+        key: &Key,
+        sent: &RecordBatch,
+        source: Option<&str>,
+        sender: Option<i64>,
+        said: &Status,
+        folder: bool,
+    ) {
+        if said.code() != tonic::Code::InvalidArgument || (folder && sent.num_rows() != 1) {
+            return;
+        }
+        let Some(attempt) = sender.or_else(|| self.watchdog.owner(key)) else {
+            return;
+        };
+        let Some(columns) = proof::proof_columns(sent).ok().flatten() else {
+            return;
+        };
+        let int64 = |name: &str| {
+            sent.column_by_name(name)
+                .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+                .cloned()
+        };
+        let (steps, seqs) = (int64("step"), int64(super::SEQ_COLUMN));
+        let value = |column: &Option<Int64Array>, row: usize| {
+            column
+                .as_ref()
+                .filter(|column| column.is_valid(row))
+                .map(|column| column.value(row))
+        };
+        let buffer = self.buffer(key);
+        let mut buffer = self.hold(&buffer).await;
+        let Ok(held) = self.attempt_proof(key, attempt, &mut buffer.proofs).await else {
+            return;
+        };
+        for row in 0..sent.num_rows() {
+            let Some(place) = columns.place(row) else { continue };
+            let seq = value(&seqs, row);
+            record(
+                held,
+                Some(Finding {
+                    kind: FindingKind::Refused,
+                    source_id: source.map(String::from),
+                    place: Some(place.triple()),
+                    attempt,
+                    step: value(&steps, row).filter(|_| seq.is_none()),
+                    seq,
+                    sent_sha256: columns.hash(row).as_ref().map(proof::hex),
+                    stored_sha256: None,
+                    file: None,
+                    reason: Some(said.message().to_string()),
+                }),
+            );
+        }
+    }
+
     /// Judges the rows `rows` of `sent` (one attempt's rows of `family`, at or below its watermark, by their index in
     /// `sent`) on their key (contract point 4). A row whose twin is in the buffer is held with it (`HeldJudgement`);
     /// the others are counted and their findings and widened receipts kept for the attempt's next entry.

@@ -1256,6 +1256,348 @@ async fn two_refused_lines_in_one_member_are_each_counted_and_left_out_as_in_the
 
 // --- Dec 6, 2026 (lane L2): version 3 only, a refused line's place in the refusal count and in the ledger ---------
 
+/// A sink over real ingest (`Negating`, which sends the given steps' `step` column as text, refused typed for its rows
+/// by ingest) that keeps every put's `(rows, start, end, skipped)` and whether it was taken.
+struct Logging {
+    inner: Fr4Sink,
+    steps: Vec<i64>,
+    puts: Arc<std::sync::Mutex<Vec<(usize, u64, u64, Value, bool)>>>,
+    /// The one-row put of this step fails once with an error that is no refusal (a transport that broke), which
+    /// gives the rows up (`rows_failed`).
+    fail_once: Arc<std::sync::Mutex<Option<i64>>>,
+}
+
+struct LoggingRows {
+    inner: NegatingRows,
+    puts: Arc<std::sync::Mutex<Vec<(usize, u64, u64, Value, bool)>>>,
+    fail_once: Arc<std::sync::Mutex<Option<i64>>>,
+}
+
+impl RankRows for LoggingRows {
+    async fn put(&mut self, batch: arrow::record_batch::RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        let steps: Vec<i64> = batch
+            .column_by_name("step")
+            .and_then(|steps| steps.as_any().downcast_ref::<Int64Array>())
+            .map(|steps| steps.values().to_vec())
+            .unwrap_or_default();
+        {
+            let mut fail = self.fail_once.lock().unwrap();
+            if steps.len() == 1 && *fail == Some(steps[0]) {
+                *fail = None;
+                return Err(SinkError::Failed("Unavailable: the transport broke".to_string()));
+            }
+        }
+        let rows = batch.num_rows();
+        let (start, end) = (
+            metadata["start_byte_offset"].as_u64().unwrap(),
+            metadata["end_byte_offset"].as_u64().unwrap(),
+        );
+        let skipped = metadata["skipped"].clone();
+        let result = self.inner.put(batch, metadata).await;
+        self.puts
+            .lock()
+            .unwrap()
+            .push((rows, start, end, skipped, result.is_ok()));
+        result
+    }
+
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        self.inner.acknowledged()
+    }
+
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        self.inner.flush().await
+    }
+
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        self.inner.close().await
+    }
+}
+
+impl FolderSink for Logging {
+    type Rows = LoggingRows;
+
+    async fn rows(&self, key: &RankKey) -> Result<LoggingRows, SinkError> {
+        Ok(LoggingRows {
+            inner: NegatingRows {
+                inner: self.inner.rows(key).await?,
+                steps: self.steps.clone(),
+            },
+            puts: self.puts.clone(),
+            fail_once: self.fail_once.clone(),
+        })
+    }
+
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        self.inner.beat(key, bytes).await
+    }
+
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
+        self.inner.end(key, end, attempt).await
+    }
+
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.inner.liveness(key, not_checked).await
+    }
+
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.inner.lines_counted(key, skipped, left_out).await
+    }
+
+    fn writers(&self, key: &RankKey, files: &[String]) {
+        self.inner.writers(key, files)
+    }
+}
+
+/// What a file of refused lines read to its end through real ingest left.
+struct Refusals {
+    size: u64,
+    /// The saved offset and lines left out.
+    saved: (u64, u64),
+    steps: Vec<i64>,
+    refused_batches: u64,
+    puts: Vec<(usize, u64, u64, Value, bool)>,
+    /// The attempt's ledger: its findings, `receipt_lines` and `member_lines`, every entry's.
+    findings: Vec<Value>,
+    receipt_lines: Vec<Value>,
+    member_lines: Vec<Value>,
+}
+
+/// `units` written to `<run>.rank0.jsonl.gz` as gzip members (`gzip`) or to `<run>.rank0.jsonl` as plain text, read
+/// to its end marker by a follower of `batch_lines` over real ingest that refuses the lines of `refuse`, and the
+/// one-row put of `fail_once` failing once with no refusal.
+async fn refusals(run: &str, gzip: bool, units: &[String], refuse: &[i64], fail_once: Option<i64>, batch_lines: usize) -> Refusals {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let file = format!("{run}.rank0.jsonl{}", if gzip { ".gz" } else { "" });
+    let path = records.join(&file);
+    for unit in units {
+        if gzip {
+            append(&path, &member(unit.as_bytes()));
+        } else {
+            append(&path, unit.as_bytes());
+        }
+    }
+    let ingest = ingest_on(&store);
+    let puts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut f = Follower::new(
+        RankKey {
+            run_id: run.into(),
+            rank: 0,
+        },
+        records_name(&file).unwrap(),
+        records.clone(),
+        Arc::new(Logging {
+            inner: Fr4Sink::new(ingest.clone()),
+            steps: refuse.to_vec(),
+            puts: puts.clone(),
+            fail_once: Arc::new(std::sync::Mutex::new(fail_once)),
+        }),
+        Arc::new(OffsetStore::local(&store).unwrap()),
+        Shared::new(1, u32::MAX as usize, 4),
+        ReadConfig {
+            batch_lines,
+            ..read_config()
+        },
+        Progress::default(),
+        None,
+    );
+    end_marker(&path);
+    let mut ended = false;
+    for _ in 0..2_000 {
+        match f.pass().await.unwrap() {
+            Step::Ended => {
+                ended = true;
+                break;
+            }
+            Step::Read(_) => continue,
+            Step::IngestWaits => tokio::time::sleep(Duration::from_millis(20)).await,
+            _ => f.look_now().await,
+        }
+    }
+    assert!(ended, "{run}: the rank never ended");
+    let saved = OffsetStore::local(&store).unwrap().read(&file).await.unwrap().unwrap();
+    let status = ingest.watchdog_statuses();
+    let refused_batches = status[run]["ranks"][0]["refused_batches"].as_u64().unwrap_or(0);
+    let entries = ledger_entries(&store.join(format!("runs/{run}/rank=0/attempt=1/ledger")));
+    let all = |key: &str| -> Vec<Value> {
+        entries
+            .iter()
+            .flat_map(|entry| match &entry[key] {
+                Value::Object(by_source) => by_source
+                    .values()
+                    .flat_map(|v| v.as_array().cloned().unwrap_or_default())
+                    .collect(),
+                Value::Array(items) => items.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let puts = puts.lock().unwrap().clone();
+    Refusals {
+        size: std::fs::metadata(&path).unwrap().len(),
+        saved: (saved.offset, saved.lines_left_out),
+        steps: steps_stored(&store, run),
+        refused_batches,
+        puts,
+        findings: all("findings"),
+        receipt_lines: all("receipt_lines"),
+        member_lines: all("member_lines"),
+    }
+}
+
+/// The places `[start, end, line]` of the findings `refused`, sorted, each checked to name the column refused and
+/// to carry the line's hash and no value of it.
+fn refused_places(out: &Refusals) -> Vec<[i64; 3]> {
+    let mut places: Vec<[i64; 3]> = out
+        .findings
+        .iter()
+        .filter(|finding| finding["kind"] == "refused")
+        .map(|finding| {
+            assert!(finding["reason"].as_str().unwrap().contains("`step`"), "{finding}");
+            assert_eq!(finding["sent_sha256"].as_str().map(str::len), Some(64), "{finding}");
+            assert_eq!(finding["attempt"], 1, "{finding}");
+            serde_json::from_value(finding["place"].clone()).unwrap()
+        })
+        .collect();
+    places.sort();
+    places
+}
+
+/// The members' bounds `[start, end)` of a gzip file written as `units`, in order.
+fn bounds(units: &[String]) -> Vec<(i64, i64)> {
+    let mut at = 0i64;
+    units
+        .iter()
+        .map(|unit| {
+            let len = member(unit.as_bytes()).len() as i64;
+            at += len;
+            (at - len, at)
+        })
+        .collect()
+}
+
+/// Adjacent refused lines inside gzip members, through real ingest: every line of a member, the first, the last, the
+/// last two, and a member of one line. Each refused line is counted once in `refused_batches` (by where its batch
+/// begins: the members' batch, refused first, and each line put alone after it but one put again from the members'
+/// first line), left out, and named in the attempt's ledger as a finding `refused` with its place; the rest is
+/// stored; no put claims a position past the file's end. Before this lane each line put alone claimed a position
+/// above every one before (about the members' end more each time), and three adjacent refused lines read 2 when the
+/// position moved only on a put taken (the review of L1); and a refused line left no trace in the ledger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adjacent_refused_lines_are_each_counted_once_and_named_in_the_ledger() {
+    // (name, members as step ranges after a first member of steps 0 and 1, refused steps, refused_batches, the
+    // refused lines as (member, line)).
+    type Case = (&'static str, Vec<std::ops::Range<i64>>, Vec<i64>, u64, Vec<(usize, i64)>);
+    let cases: Vec<Case> = vec![
+        ("all", vec![2..5, 5..7], vec![2, 3, 4], 4, vec![(1, 0), (1, 1), (1, 2)]),
+        ("first", vec![2..6], vec![2], 2, vec![(1, 0)]),
+        ("last", vec![2..6, 6..8], vec![5], 2, vec![(1, 3)]),
+        ("lasttwo", vec![2..6, 6..8], vec![4, 5], 3, vec![(1, 2), (1, 3)]),
+        ("single", vec![2..3, 3..5], vec![2], 2, vec![(1, 0)]),
+    ];
+    for (name, members, refuse, counted, lines_refused) in cases {
+        let run = format!("adj-{name}");
+        let mut units = vec![lines(&run, 0..2)];
+        units.extend(members.iter().map(|steps| lines(&run, steps.clone())));
+        let out = refusals(&run, true, &units, &refuse, None, 500).await;
+        let all: Vec<i64> = (0..members.last().unwrap().end).collect();
+        let want: Vec<i64> = all.iter().copied().filter(|step| !refuse.contains(step)).collect();
+        assert_eq!(out.steps, want, "{name}");
+        assert_eq!(out.saved, (out.size, refuse.len() as u64), "{name}");
+        assert_eq!(out.refused_batches, counted, "{name}");
+        let at = bounds(&units);
+        let mut want_places: Vec<[i64; 3]> = lines_refused
+            .iter()
+            .map(|(unit, line)| [at[*unit].0, at[*unit].1, *line])
+            .collect();
+        want_places.sort();
+        assert_eq!(refused_places(&out), want_places, "{name}");
+        assert!(out.puts.iter().all(|(_, _, end, _, _)| *end <= out.size), "{name}: {:?}", out.puts);
+    }
+}
+
+/// A member whose last line put alone was refused is claimed whole by a batch of no row after its other lines were
+/// stored (an overlapping claim, decided Dec 6, 2026: a unit skipped whole is no receipt and takes none back): ingest
+/// takes it, the lines stored keep their receipts, the member keeps its line count, and the refused line is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_claimed_whole_after_some_of_its_lines_were_stored_keeps_their_receipts() {
+    let run = "overlap";
+    let units = vec![lines(run, 0..2), lines(run, 2..6)];
+    let out = refusals(run, true, &units, &[5], None, 500).await;
+    let at = bounds(&units);
+    let (from, to) = at[1];
+    // The member's whole claim, taken: a batch of no row that skips it whole.
+    assert!(
+        out.puts
+            .iter()
+            .any(|(rows, start, end, skipped, taken)| *rows == 0
+                && (*start, *end) == (from as u64, to as u64)
+                && *skipped == serde_json::json!([[from, to]])
+                && *taken),
+        "{:?}",
+        out.puts
+    );
+    let mut received: Vec<Value> = out.receipt_lines.clone();
+    received.sort_by_key(|line| line[2].as_i64());
+    assert_eq!(
+        received,
+        (0..3).map(|line| serde_json::json!([from, to, line])).collect::<Vec<_>>()
+    );
+    assert_eq!(out.member_lines, vec![serde_json::json!([from, to, 4])]);
+    assert_eq!(refused_places(&out), vec![[from, to, 3]]);
+    assert_eq!(out.steps, (0..5).collect::<Vec<_>>());
+}
+
+/// A batch of one line refused counts once in both forms (the review of L1: a one-line span counted 2 in the gzip
+/// form, its members' batch and its line put alone each claiming their own end, and 1 in the plain form), and leaves
+/// a finding `refused` at the line's place in both: the plain form's line is claimed by a batch of no row that skips
+/// it whole, as the gzip form claims its member (until Dec 6, 2026 the plain line was in no batch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_line_alone_counts_once_and_is_named_alike_in_both_forms() {
+    for gzip in [false, true] {
+        let run = if gzip { "one-gz" } else { "one-plain" };
+        let units: Vec<String> = (0..3).map(|step| lines(run, step..step + 1)).collect();
+        let out = refusals(run, gzip, &units, &[1], None, 1).await;
+        assert_eq!(out.steps, [0, 2], "{run}");
+        assert_eq!(out.saved, (out.size, 1), "{run}");
+        assert_eq!(out.refused_batches, 1, "{run}");
+        let (from, to) = if gzip {
+            bounds(&units)[1]
+        } else {
+            let first = units[0].len() as i64;
+            (first, first + units[1].len() as i64)
+        };
+        assert_eq!(refused_places(&out), vec![[from, to, 0]], "{run}");
+        assert!(
+            out.puts.iter().any(|(rows, start, end, skipped, taken)| *rows == 0
+                && (*start, *end) == (from as u64, to as u64)
+                && *skipped == serde_json::json!([[from, to]])
+                && *taken),
+            "{run}: {:?}",
+            out.puts
+        );
+    }
+}
+
+/// A per-line pass given up after a refused line (a put that fails with no refusal: the transport broke) reads the
+/// members again from the offset stored on new rows; the refused line, refused again, is not counted again, nor is the
+/// members' batch (the review of L1 found 4 for these 2, each put again claiming a new end), and no position passes the
+/// file's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_line_read_again_after_its_rows_were_given_up_is_counted_once() {
+    let run = "again";
+    let units = vec![lines(run, 0..5), lines(run, 5..8)];
+    let out = refusals(run, true, &units, &[2], Some(6), 500).await;
+    assert_eq!(out.steps, [0, 1, 3, 4, 5, 6, 7]);
+    assert_eq!(out.saved, (out.size, 1));
+    assert_eq!(out.refused_batches, 2, "{:?}", out.puts);
+    let (from, to) = bounds(&units)[0];
+    assert_eq!(refused_places(&out), vec![[from, to, 2]]);
+    assert!(out.puts.iter().all(|(_, _, end, _, _)| *end <= out.size), "{:?}", out.puts);
+}
+
 /// A sink that refuses, typed, every put that holds a step above 1, and keeps every put's end.
 #[derive(Default)]
 struct Ends {

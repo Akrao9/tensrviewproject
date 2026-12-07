@@ -1573,8 +1573,10 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.note(Some(format!(
             "the line at byte {start} is left out: ingest refuses its rows ({why})"
         )));
-        // A batch of no row that claims no byte (its start is its end): the line itself is in no batch.
-        let metadata = self.metadata(end, end, &[], None, json!([]));
+        // A batch of no row that claims the line, skipped whole, as the gzip form claims a member whose line was
+        // refused (until Dec 6, 2026 it claimed no byte, and the line was in no batch). Ingest's ledger holds the line's
+        // finding `refused` from its put alone.
+        let metadata = self.metadata(start, end, &[], None, json!([[start, end]]));
         let empty = RecordBatch::new_empty(crate::convert::schema());
         match self.put(empty, metadata).await {
             Ok(()) => {}

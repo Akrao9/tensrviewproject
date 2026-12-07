@@ -305,7 +305,10 @@ struct Cover {
 /// unit skipped or a gzip member (or a plain line) whose lines `0..lines` are each a row or a line skipped exactly
 /// once, the units joined end to end from `start` to `end` with no hole and no overlap. A unit holding no row is to
 /// be skipped whole. The sentence of the first fault otherwise. A batch's boundaries are never compared with
-/// another's.
+/// another's: a unit skipped whole says only that this batch sends no row of it, so a later batch may skip whole a
+/// gzip member some of whose lines an earlier batch sent as rows (the folder reader claims so a member whose last line
+/// it put alone was refused), and the receipts of those lines stand (decided Dec 6, 2026: a skip is no receipt and
+/// takes none back).
 pub fn check_tiling(
     places: impl IntoIterator<Item = Option<Place>>,
     skipped: &[Skipped],

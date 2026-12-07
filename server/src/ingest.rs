@@ -1409,6 +1409,11 @@ impl Ingest {
             match proving::batch_proof(&batch, metadata, (accepted >= 0).then_some(accepted)) {
                 Ok(checked) => checked,
                 Err(proving::ProofRefused { refused, rows }) => {
+                    if rows {
+                        let source = metadata.source_id.as_deref();
+                        self.record_refused(key, &batch, source, sender, &refused.status, ack.idle_release)
+                            .await;
+                    }
                     if let Some(column) = refused.column {
                         self.batch_refused(key, column, refused_at(&batch, metadata)).await;
                         self.confirm_refusal(key, column, end_byte_offset, metadata.source_id.as_deref(), ack)
@@ -1432,6 +1437,9 @@ impl Ingest {
             match decoded_rows(batch) {
                 Ok(rows) => rows,
                 Err(refused) => {
+                    let source = metadata.source_id.as_deref();
+                    self.record_refused(key, &sent_batch, source, sender, &refused.status, ack.idle_release)
+                        .await;
                     if let Some(column) = refused.column {
                         self.batch_refused(key, column, refused_at(&sent_batch, metadata)).await;
                         self.confirm_refusal(key, column, end_byte_offset, metadata.source_id.as_deref(), ack)

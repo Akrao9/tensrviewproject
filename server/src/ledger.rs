@@ -200,6 +200,8 @@ pub struct FindingTotals {
     pub unproven: u64,
     #[serde(default)]
     pub dropped: u64,
+    #[serde(default)]
+    pub refused: u64,
 }
 
 impl FindingTotals {
@@ -210,6 +212,7 @@ impl FindingTotals {
             FindingKind::Late => self.late += 1,
             FindingKind::Unproven => self.unproven += 1,
             FindingKind::Dropped => self.dropped += 1,
+            FindingKind::Refused => self.refused += 1,
         }
     }
 }
@@ -255,6 +258,10 @@ pub enum FindingKind {
     /// A row of a version 3 batch that could not be stored (a key null or unreadable, a version not read): its
     /// place, its hash and `reason`, the key it lacked (lane S2, Dec 5, 2026).
     Dropped,
+    /// A row of a batch refused for its rows (a key column missing or of another type, a negative step, a proof
+    /// column that cannot be read), which its sender will not send again: its place, its hash and `reason`, the
+    /// refusal's sentence, which names the column (Dec 6, 2026). Not a row's verdict: an acknowledgement counts none.
+    Refused,
 }
 
 /// One finding of the proof (contract point 3). `place` is `[start, end, line]`; a step row has `step`, a
@@ -277,7 +284,8 @@ pub struct Finding {
     pub stored_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// Why a row was dropped (`dropped`): the key it lacked, as ingest counts it.
+    /// Why a row was dropped (`dropped`): the key it lacked, as ingest counts it; why a batch was refused (`refused`):
+    /// the sentence its sender was told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
