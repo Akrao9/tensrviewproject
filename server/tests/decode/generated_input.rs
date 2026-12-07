@@ -384,8 +384,8 @@ fn run<T>(check: &impl Fn(T) -> Outcome, input: T) -> Outcome {
 /// Runs `check` on each input `make` gives for `iterations()` iterations. Every input must give an
 /// outcome; a panic fails the test naming its seed and iteration. Until wave AR (lane AR-4) the panics of
 /// AQ5-R1 and AQ5-R2 were counted here by their message and let pass; from then until Dec 6, 2026 a guard
-/// turned them into the malformed-batch status, and since `arrow-ipc` 60.2.0 Arrow returns an error for them. The outcomes are printed with
-/// their counts.
+/// turned them into the malformed-batch status; since Arrow 60.2.0 AQ5-R1 is Arrow's error and AQ5-R2
+/// decodes. The outcomes are printed with their counts.
 fn never_panics<T>(
     test: &str,
     seed: u64,
@@ -519,12 +519,14 @@ fn mutated_column_values_never_panic_the_put_decode() {
     );
 }
 
-// --- the record batches Arrow's reader refuses (AQ5-R1, AQ5-R2) ------------------------------------
+// --- the record batches Arrow's reader refuses (AQ5-R1) ----------------------------------------------
 //
 // Lane AQ-5 found that `arrow-ipc` 60.1.0's reader panicked (through `arrow-buffer`) on a record batch
-// message whose header names buffers its body does not hold. `arrow-ipc` 60.2.0 returns an error for it
-// (`Buffer::try_slice_with_length`, apache/arrow-rs 60.2.0), and `decode_put` refuses such a batch with the
-// malformed-batch status (`stream_error`), as the live stream does.
+// message whose header names buffers its body does not hold (AQ5-R1), or a buffer longer than a whole number
+// of its values (AQ5-R2). `arrow-ipc` 60.2.0 returns an error for the first (`Buffer::try_slice_with_length`,
+// arrow-rs#11881), and `decode_put` refuses such a batch with the malformed-batch status (`stream_error`), as
+// the live stream does; the second decodes since `arrow-data` 60.2.0 takes the trailing bytes (arrow-rs#11944),
+// to the rows that were sent (checked on the nine such inputs of a probe of 15,000 mutated streams, Dec 6, 2026).
 
 /// A record batch message whose body is cut short of what its header names.
 fn cut_body() -> Vec<FlightData> {
@@ -549,6 +551,7 @@ fn arrow_decoder_refuses_a_batch(messages: Vec<FlightData>) -> Option<String> {
                 {
                     return Some(text)
                 }
+                Err(arrow_flight::error::FlightError::Arrow(error)) => return Some(format!("Arrow: {error}")),
                 Err(_) => return None,
             }
         }
@@ -558,7 +561,7 @@ fn arrow_decoder_refuses_a_batch(messages: Vec<FlightData>) -> Option<String> {
 
 #[test]
 fn mutated_put_streams_whose_batch_arrow_s_decoder_refuses_give_the_malformed_batch_status() {
-    // AQ5-R1 and AQ5-R2 on the live path: every mutated `DoPut` stream of seed 14 on which Arrow
+    // AQ5-R1 on the live path: every mutated `DoPut` stream of seed 14 on which Arrow
     // Flight's own decoder refuses a record batch is refused by `decode_put` (the decode `run_stream`
     // runs) with the malformed-batch status, counted by Arrow's message.
     let mut rng = Rng::new(14);
@@ -588,6 +591,37 @@ fn mutated_put_streams_whose_batch_arrow_s_decoder_refuses_give_the_malformed_ba
         "no mutated DoPut stream of seed 14 has a batch arrow's decoder refuses"
     );
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// A record batch message whose header names no buffers: its `buffers` field is taken out of the vtable of its
+/// `RecordBatch` table, so the field reads as absent. Arrow's decoder refuses it with its own error
+/// (`RecordBatchDecoder::try_new`, "Unable to get buffers from IPC RecordBatch"), not a decode error.
+fn no_buffers() -> Vec<FlightData> {
+    let mut rng = Rng::new(1);
+    let mut messages = put_messages(&valid_batches(&mut rng));
+    let mut header = messages[1].data_header.to_vec();
+    let u16_at = |bytes: &[u8], at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
+    let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let vtable_of = |bytes: &[u8], table: usize| {
+        (table as isize - i32::from_le_bytes(bytes[table..table + 4].try_into().unwrap()) as isize) as usize
+    };
+    // The `Message` table's `header` (its third field) points to the `RecordBatch` table, whose `buffers` is its
+    // third field too.
+    let message = u32_at(&header, 0);
+    let slot = message + u16_at(&header, vtable_of(&header, message) + 4 + 2 * 2);
+    let batch = slot + u32_at(&header, slot);
+    let buffers = vtable_of(&header, batch) + 4 + 2 * 2;
+    header[buffers..buffers + 2].copy_from_slice(&[0, 0]);
+    let read = arrow::ipc::root_as_message(&header).unwrap();
+    assert!(read.header_as_record_batch().unwrap().buffers().is_none());
+    messages[1].data_header = header.into();
+    messages
+}
+
+#[test]
+fn a_put_batch_whose_header_names_no_buffers_is_refused_as_a_malformed_batch() {
+    let status = decode_put(no_buffers()).unwrap_err();
+    assert!(is_malformed(&status), "{status:?}");
 }
 
 #[test]

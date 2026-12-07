@@ -4243,9 +4243,9 @@ fn stream_error(error: FlightError) -> Status {
     }
 }
 
-/// The status a stream ends with when Arrow's IPC reader cannot decode one of its record batches (AQ5-R1,
-/// AQ5-R2: a header that names bytes its body does not hold; `arrow-ipc` 60.2.0 returns an error for it where
-/// 60.1.0 panicked): what the client is told, with nothing of Arrow's own text. The words before the first
+/// The status a stream ends with when Arrow's IPC reader cannot decode one of its record batches (AQ5-R1: a
+/// header that names bytes its body does not hold, which `arrow-ipc` 60.2.0 refuses with an error where 60.1.0
+/// panicked): what the client is told, with nothing of Arrow's own text. The words before the first
 /// `": "` are what the server's line for the stream shows of an `INVALID_ARGUMENT` (`stream_closed`), so there
 /// are none.
 const MALFORMED_BATCH: &str = "a malformed record batch, which the Arrow IPC reader cannot decode (its header names \
@@ -4259,8 +4259,9 @@ const MALFORMED_BATCH: &str = "a malformed record batch, which the Arrow IPC rea
 /// and nothing of the transport. A message that only changes the decoder's state (a dictionary batch) is refused: the SDK
 /// sends none, and what the decoder keeps of one, a delta most of all, is outside the quota (AUDIT.md B-6, Dec 6,
 /// 2026). Until Dec 6, 2026 the poll ran under a guard that caught a panic of Arrow's reader (`decode_guard`, lane
-/// AR-4, AQ5-R1 and AQ5-R2); `arrow-ipc` 60.2.0 returns an error for those messages, and a panic left anywhere in a
-/// stream's task is caught by `do_put`'s own `catch_unwind`.
+/// AR-4, AQ5-R1 and AQ5-R2). In 60.2.0 `arrow-ipc` refuses AQ5-R1's messages with an error, and `arrow-data` takes
+/// AQ5-R2's buffers that are longer than their values need (arrow-rs#11944), so those decode to the rows sent. A panic
+/// left anywhere in a stream's task is caught by `do_put`'s own `catch_unwind`.
 struct Decoder {
     feed: futures::channel::mpsc::UnboundedSender<Result<FlightData, FlightError>>,
     decoder: FlightDataDecoder,
