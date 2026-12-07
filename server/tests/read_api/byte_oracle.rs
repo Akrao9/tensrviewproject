@@ -604,8 +604,7 @@ async fn every_route_gives_the_recorded_bytes() {
         std::fs::write(&file, &got).unwrap();
         return;
     }
-    let wanted =
-        std::fs::read_to_string(&file).expect("byte_oracle.expected: write it with WRITE_BYTE_ORACLE=1");
+    let wanted = std::fs::read_to_string(&file).expect("byte_oracle.expected: write it with WRITE_BYTE_ORACLE=1");
     for (line, (got, wanted)) in got.lines().zip(wanted.lines()).enumerate() {
         assert_eq!(got, wanted, "line {} of byte_oracle.expected", line + 1);
     }
