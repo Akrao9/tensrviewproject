@@ -1,7 +1,7 @@
 //! Lane AL-2 of wave AL (`WAVE_AL_CONTRACT.md` sections 2.4, 3 and 5): the server takes protocol 5's
 //! layout.
 //!
-//! - Batch metadata `schema_version` 1 and 2 are both taken; any other is refused, naming both.
+//! - A batch metadata version this server does not read is refused with the shared fixture's text.
 //! - Row `schema_version` 0, 1 and 2 are stored; any other is dropped and counted (RS10).
 //! - `Storage::read_part` reads every column (the owner's choice at the seam, Nov 24, 2026: a read loses nothing
 //!   by default), the probe's arrays included. (Until Nov 30, 2026 the server's detectors read parts through
@@ -330,37 +330,6 @@ async fn the_refusal_of_an_unread_metadata_version_is_the_shared_fixtures_text()
         .expect_err("refused");
     assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
     assert_eq!(refused.message(), this_server["text"].as_str().unwrap());
-}
-
-/// Section 3: a protocol 5 server takes batch metadata versions 1 and 2, and refuses any other with
-/// `INVALID_ARGUMENT` naming the versions it reads, before storing or acknowledging anything. Fails
-/// on the base (`5c286ed`): version 2 is refused, "this server reads version 1" (D6). Since lane S2 (Dec 2026) it
-/// reads version 3 too (the proof's, held by `server/tests/ingest/proof/`), and 4 is the first it refuses.
-#[tokio::test]
-async fn batch_metadata_versions_1_and_2_are_taken_and_any_other_is_refused_naming_both() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = start(dir.path()).await;
-    assert_eq!(send_one(&server, batch_v5(0..5, 1), 1, 100).await.unwrap(), 100);
-    assert_eq!(send_one(&server, batch_v5(5..10, 2), 2, 200).await.unwrap(), 200);
-    for version in [0, 4, 5, -1] {
-        let refused = send_one(&server, batch_v5(10..15, 2), version, 300)
-            .await
-            .expect_err("refused");
-        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
-        assert_eq!(
-            refused.message(),
-            format!("schema_version {version} is not supported; this server reads versions 1, 2 and 3")
-        );
-    }
-    let stored: Vec<i64> = parts(dir.path())
-        .iter()
-        .flat_map(|part| steps_of(&read_whole(part)))
-        .collect();
-    assert_eq!(
-        stored,
-        (0..10).collect::<Vec<_>>(),
-        "nothing of a refused batch is stored"
-    );
 }
 
 /// Section 3, RS10: under batch metadata 2, rows of `schema_version` 0, 1 and 2 are stored and
