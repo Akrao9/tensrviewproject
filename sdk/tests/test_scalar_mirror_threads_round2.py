@@ -174,11 +174,13 @@ def test_keyboard_interrupts_from_another_thread_never_leave_the_lock_taken(monk
     waits for it. The interrupt is sent from the code it lands in, so where it lands does not depend on timing (the
     first form used a timer, and under load one of 60 did not land within the round)."""
     import _thread
+    from pathlib import Path
 
     monkeypatch.setattr(capture, "SCALARS_LOCK_SECONDS", 2.0)
     session, model, opt = _open(every=8)
     _step(model, opt)
-    here = capture.__file__
+    # capture.py and the modules divided from it on Dec 6, 2026 (capture_stats.py and the others): the same lines as before.
+    here = {str(path) for path in Path(capture.__file__).parent.glob("capture*.py")}
     slow = []
     landed = 0
     for round_ in range(60):
@@ -193,7 +195,7 @@ def test_keyboard_interrupts_from_another_thread_never_leave_the_lock_taken(monk
             return local
 
         def tracer(frame, event, arg, count=count, nth=nth):
-            return local if frame.f_code.co_filename == here and count[0] < nth else None
+            return local if frame.f_code.co_filename in here and count[0] < nth else None
 
         try:
             sys.settrace(tracer)

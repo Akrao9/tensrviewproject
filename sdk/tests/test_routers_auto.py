@@ -565,9 +565,10 @@ def test_the_registry_imports_no_transformers():
     import inspect
     import re
 
-    from tensorquill import capture
+    from tensorquill import capture, capture_routers, capture_stats
 
-    for module in (capture, router_registry):
+    # capture_routers and capture_stats hold the router and hook code divided from capture.py on Dec 6, 2026.
+    for module in (capture, capture_routers, capture_stats, router_registry):
         source = inspect.getsource(module)
         assert not re.search(r"^\s*(import|from)\s+transformers\b", source, re.M), module.__name__
 
