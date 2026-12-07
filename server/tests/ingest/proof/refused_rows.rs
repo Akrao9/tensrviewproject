@@ -287,3 +287,46 @@ async fn the_rows_of_a_batch_refused_for_a_negative_step_are_recorded() {
     assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!(found[0]["step"], json!(-7), "{found:?}");
 }
+
+/// A finding's reason is the refusal's sentence, built from the server's words, the batch's schema (column and field
+/// names and types) and a step or `seq` number, which is a key (the finding names it in its own field too); never a
+/// cell's value. Rows that hold marked text and a marked float are refused for a negative step and, as text, for their
+/// step column's type: no finding holds either mark.
+#[tokio::test]
+async fn no_cell_value_reaches_a_finding_s_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    let marked = |rows: RecordBatch| {
+        let n = rows.num_rows();
+        let rows = replaced(
+            &rows,
+            "extra_json",
+            Arc::new(StringArray::from(vec!["{\"secret\": \"CELL-TEXT-MARK\"}"; n])),
+        );
+        replaced(
+            &rows,
+            "grad_norm",
+            Arc::new(arrow::array::Float64Array::from(vec![0.987654321; n])),
+        )
+    };
+    let negative = replaced(
+        &batch(&source.rows(0..2)),
+        "step",
+        Arc::new(arrow::array::Int64Array::from(vec![-7, 1])),
+    );
+    let status = refused(&server, marked(negative), &with_attempt(&source.metadata(0, 2, &[]))).await;
+    assert!(status.message().contains("-7"), "{}", status.message());
+    let text = replaced(
+        &batch(&source.rows(2..4)),
+        "step",
+        Arc::new(StringArray::from(vec!["STEP-TEXT-MARK"; 2])),
+    );
+    refused(&server, marked(text), &with_attempt(&source.metadata(2, 4, &[]))).await;
+    let found = refused_findings(dir.path());
+    assert_eq!(found.len(), 4, "{found:?}");
+    let written = serde_json::to_string(&found).unwrap();
+    for mark in ["CELL-TEXT-MARK", "STEP-TEXT-MARK", "987654321"] {
+        assert!(!written.contains(mark), "{mark} in {written}");
+    }
+}

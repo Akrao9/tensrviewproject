@@ -117,8 +117,9 @@ place or value), `gap` (not stored though its place lies inside a range received
 stored steps and outside every range received), `unproven` (it cannot be compared with what is stored, or a stored
 object cannot be read), `dropped` (a row of a batch that could not be stored, with the key it lacked) and
 `refused` (since Dec 6, 2026: a row of a batch refused for its rows, a key column missing or of another type, that its
-sender will not send again; its place and hash and the refusal's sentence, never its values; an acknowledgement
-counts none). Each names its source, place, attempt and step, and for a conflict both hashes and the stored file. Every
+sender will not send again; its place and hash and the refusal's sentence, never its values: the sentence is built
+from the batch's schema, column and field names and types, and at most a step or `seq` number, which is a key, never
+from a cell; an acknowledgement counts none). Each names its source, place, attempt and step, and for a conflict both hashes and the stored file. Every
 record of an acknowledgement is counted under one of seven kinds in its `verdicts` (`stored`, `replayed` and the
 first five above), with `ledger`, the entry written (null when none was), and `ledgers` (`{attempt: entry}`) when more than
 one attempt was touched. The SDK's README says what a sender does with them ("What the server proves about an
