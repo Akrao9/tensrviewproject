@@ -18,9 +18,9 @@
 //!
 //! **The verdict** on a record at or below the watermark ([`Verdict`]), on its key `(attempt, step)` or
 //! `(attempt, seq)`: stored with another hash or place, a conflict, read no further; otherwise the rows themselves are
-//! compared ([`compare_rows`], [`compare_pairs`]): the same values, replayed, other values, a conflict, rows of two
-//! layouts that cannot be compared, unproven; not stored with its place inside a receipt, a gap; not stored and outside
-//! every receipt, late. Until lane S3 (Dec 5, 2026) the rows were compared only where a side had no hash.
+//! compared ([`compare_rows`], [`compare_pairs`]): the same values, replayed, other values, a conflict, rows that
+//! cannot be compared (a column of one name with two types, or a value in a column only one side has), unproven;
+//! not stored with its place inside a receipt, a gap; not stored and outside every receipt, late. Until lane S3 (Dec 5, 2026) the rows were compared only where a side had no hash.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -90,8 +90,8 @@ pub enum Verdict {
     Gap,
     /// Not stored, its place outside every receipt.
     Late,
-    /// Stored, but the rows cannot be compared (two layouts, or a column of two types) or the stored object cannot be
-    /// read.
+    /// Stored, but the rows cannot be compared (a column of two types, or a value in a column only one side has) or
+    /// the stored object cannot be read.
     Unproven,
     /// Not stored: a row of the batch that could not be stored (a key null or unreadable, a version not read).
     Dropped,
@@ -430,17 +430,16 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 pub enum Compared {
     Same,
     Differs,
-    /// Of two layouts, or a column of one name with two types: the rows cannot be compared.
+    /// A column of one name with two types, or a value in a column only one side has: the rows cannot be compared.
     Incomparable,
 }
 
 /// Compares row `stored_row` of `stored` with row `sent_row` of `sent` (contract point 5), both taken through
 /// one Parquet round trip first ([`round_trip`]) so that a row read from a part and one received are of one
-/// type: of two layouts (protocol 4's JSON-text columns against protocol 5's typed ones, told by the columns
-/// present, `catalog::events::layout_of`), or with a column of one name and two types, they cannot be compared;
-/// otherwise every column but the five of the proof, by name: a column only one side has is the same where that
-/// side's value is null, and where it holds a value the rows are two mappings of a line (a sender that gained a typed
-/// column for a key the other keeps in `extra_json`) and cannot be compared (since lane S3, Dec 5, 2026; until then
+/// type: with a column of one name and two types they cannot be compared; otherwise every column but the five of
+/// the proof, by name: a column only one side has is the same where that side's value is null, and where it holds a
+/// value the rows are two mappings of a line (a sender that gained a typed column for a key the other keeps in
+/// `extra_json`) and cannot be compared (since lane S3, Dec 5, 2026; until then
 /// they differed); values by Arrow's equality, floats by their bits, so a NaN equals itself and -0.0 is not 0.0, and
 /// JSON text as text. The types are all looked at before any value (since lane S3, Dec 5, 2026: until then a
 /// value that differed in a column before the one of two types made the rows differ), so rows that cannot be compared
@@ -530,12 +529,10 @@ struct Columns {
 }
 
 impl Columns {
-    /// None when the rows cannot be compared: of two layouts, or a column of one name with two types.
+    /// None when the rows cannot be compared: a column of one name with two types. (Until Dec 6, 2026 also rows of
+    /// two layouts, protocol 4's JSON-text columns against protocol 5's typed ones, which the server no longer takes:
+    /// such a pair has a value in a column only one side has, which [`Columns::one_sided`] finds.)
     fn of(stored: &RecordBatch, sent: &RecordBatch) -> Option<Columns> {
-        use crate::catalog::events::layout_of;
-        if layout_of(&stored.schema()) != layout_of(&sent.schema()) {
-            return None;
-        }
         let mut columns = Columns {
             shared: Vec::new(),
             only_stored: Vec::new(),

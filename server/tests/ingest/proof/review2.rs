@@ -523,7 +523,7 @@ async fn f1_a_dropped_row_resent_200_times_adds_no_entry() {
 }
 
 /// Rows stored by a version 2 sender (no hash), sent again by a version 3 sender whose rows have the proof columns
-/// and another layout (no record_version): unproven, 200 times; one finding a row, no entry past the first.
+/// and no record_version, which the stored rows hold: unproven, 200 times; one finding a row, no entry past the first.
 #[tokio::test]
 async fn f2_unproven_rows_resent_200_times_add_no_entry() {
     let dir = tempfile::tempdir().unwrap();
@@ -538,10 +538,10 @@ async fn f2_unproven_rows_resent_200_times_add_no_entry() {
     let keep: Vec<usize> = (0..full.num_columns())
         .filter(|i| full.schema().field(*i).name() != "record_version")
         .collect();
-    let other_layout = full.project(&keep).unwrap();
-    let mut put = lane_aa3_support::open(&server.address, RUN, 0, other_layout.schema()).await;
+    let without = full.project(&keep).unwrap();
+    let mut put = lane_aa3_support::open(&server.address, RUN, 0, without.schema()).await;
     for round in 0..200 {
-        put.send_meta(other_layout.clone(), &source.metadata(0, 5, &[])).await;
+        put.send_meta(without.clone(), &source.metadata(0, 5, &[])).await;
         let reply = put.reply().await.unwrap();
         if round == 0 {
             eprintln!("{reply}");

@@ -126,7 +126,9 @@ Parts written by a sender of protocol 8 and by the folder route carry five more 
 `source_start`, `source_end` (Int64), `source_line` and `source_lines` (Int32). Parts from older senders have
 none. Every replay whose hash and place match, or that has no hash on one side, is compared row by row with the
 stored row, value by value (since Dec 5, 2026; until then a row with the stored hash and place was replayed unread,
-and on the Flight route both are the sender's word). Rows of two layouts cannot be compared and are `unproven`.
+and on the Flight route both are the sender's word). Rows that cannot be compared (a column of one name with two
+types, or a value in a column only one side has) are `unproven`: a part of protocol 4's layout that a build before
+Dec 6, 2026 stored is one such case, and every line of it sent again reads `unproven`.
 
 Its cost on a local store is one synced ledger entry for each part stored: measured on an Apple M-series SSD on
 Dec 5, 2026, 100,000 rows sent in 500-row batches on loopback were stored at 21 to 28 thousand rows a second with

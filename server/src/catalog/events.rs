@@ -62,20 +62,6 @@ impl CatalogEvent {
     }
 }
 
-/// A part's layout by its columns, never by a version (`WAVE_AL_CONTRACT.md` section 3): 5 when it has
-/// protocol 5's typed `layers`, `moe_stats` or `record_version`, 4 when it has protocol 4's
-/// `layers_json` or `moe_stats_json`, none when it has neither.
-pub fn layout_of(schema: &arrow::datatypes::Schema) -> Option<u8> {
-    let has = |name: &str| schema.column_with_name(name).is_some();
-    if has("layers") || has("moe_stats") || has("record_version") {
-        Some(5)
-    } else if has("layers_json") || has("moe_stats_json") {
-        Some(4)
-    } else {
-        None
-    }
-}
-
 /// What the catalog's thread is sent: events from the puts, and what its own tasks read from the store.
 pub(crate) enum Message {
     /// An event, with its place in the order of everything the catalog applies (`seq`, taken when it
@@ -340,22 +326,5 @@ mod tests {
             shared.resynced("r", last - 1);
             assert_eq!(shared.stale.load(Ordering::Acquire), THREADS as u64, "trial {trial}");
         }
-    }
-
-    #[test]
-    fn the_layout_is_told_by_the_columns() {
-        use arrow::datatypes::{DataType, Field, Schema};
-        let schema = |names: &[&str]| {
-            Schema::new(
-                names
-                    .iter()
-                    .map(|name| Field::new(*name, DataType::Utf8, true))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        assert_eq!(layout_of(&schema(&["step", "layers", "moe_stats"])), Some(5));
-        assert_eq!(layout_of(&schema(&["step", "record_version"])), Some(5));
-        assert_eq!(layout_of(&schema(&["step", "layers_json", "moe_stats_json"])), Some(4));
-        assert_eq!(layout_of(&schema(&["step", "grad_norm"])), None);
     }
 }

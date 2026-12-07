@@ -2992,8 +2992,8 @@ fn scalar_value(batch: &RecordBatch, row: usize, key: &str) -> Option<Json> {
     number(map.values().as_ref(), at).map(Json::Float)
 }
 
-/// `owner.field` of a map of structs. A part of protocol 4's layout, whose `layers_json` and `moe_stats_json` hold
-/// the statistics as JSON text, gives no point.
+/// `owner.field` of a map of structs. A part with no such map column gives no point: one of protocol 4's layout (its
+/// `layers_json` and `moe_stats_json` held the statistics as JSON text), which only a build before Dec 6, 2026 stored.
 fn struct_entry(batch: &RecordBatch, row: usize, column: &str, owner: &str, field: &str) -> Option<f64> {
     let map = batch.column_by_name(column)?.as_map_opt()?;
     let at = map_entry(map, row, owner)?;

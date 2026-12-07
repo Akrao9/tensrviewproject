@@ -24,7 +24,7 @@
 //!   listed once, at the first need, and every object a create meets is added to that list), each read for its key,
 //!   hash and place columns alone (`Storage::part_proofs`). A row whose hash or place differs from its twin's is a
 //!   conflict, read no further; every other row is compared with its twin, values and all (`proof::compare_pairs`, as
-//!   `proof::compare_rows` row by row; lane S3, Dec 5, 2026); rows of two layouts are `unproven`. A row judged
+//!   `proof::compare_rows` row by row; lane S3, Dec 5, 2026); rows that cannot be compared are `unproven`. A row judged
 //!   against the buffer is held with the buffered rows and settled with them when their object is created: as judged
 //!   for `New` and `Same`, against the object found for `Differs`. Conflicts, gaps, late and unproven rows are
 //!   findings; so is a row of a version 3 batch that cannot be stored (`dropped`, with the key it lacked).
@@ -41,7 +41,7 @@
 //! **One row, one verdict** (decided Dec 5, 2026): a row at or below the watermark is judged on its stored twin, in
 //! the buffer or in a part, by this table, whichever way round the comparison runs:
 //!
-//! | sent has a hash | stored has a hash | layouts equal | verdict |
+//! | sent has a hash | stored has a hash | rows comparable | verdict |
 //! |---|---|---|---|
 //! | yes | yes | yes | another hash or place: conflict; else the rows compared: replayed if equal, else conflict |
 //! | yes | yes | no | another hash or place: conflict; else unproven |
@@ -51,6 +51,10 @@
 //! | no | yes | no | unproven |
 //! | no | no | yes | the rows compared |
 //! | no | no | no | unproven |
+//!
+//! Rows are comparable when no column of one name has two types and no column only one side has holds a value
+//! (`proof::compare_rows`). Until Dec 6, 2026 rows of protocol 4's layout and protocol 5's were not comparable by
+//! their layouts alone (`catalog::events::layout_of`); the server no longer takes protocol 4's.
 //!
 //! Until lane S3 (Dec 5, 2026) the first row read "yes | yes | either | replayed if the hashes and places are equal,
 //! else conflict": the values of a row whose hashes and places matched were never read, and on the Flight route both
