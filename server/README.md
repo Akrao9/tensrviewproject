@@ -103,7 +103,9 @@ of what it stored and what it found, `runs/<run_id>/rank=<r>/attempt=<a>/ledger/
 zero-padded so that a listing's order is the entries' order. Each entry is created once (create-only, as parts
 are), never rewritten or deleted, and written before the acknowledgement of the rows it records. An entry holds
 the files stored (`files`: each part or scalars object's name, kind, first and last step or `seq`, rows, bytes,
-and whether it has the hash column), the byte ranges of each source file received (`receipts`, by `source_id`,
+and whether it has the hash column), the byte ranges of each source file received (`receipts`, by `source_id`; offsets of the
+file from 0, as a batch must name them since Dec 6, 2026: a negative `start_byte_offset` or place, or an end below
+its start, refuses the batch, and any end up to the largest 64-bit offset is taken;
 with `receipt_lines` and `member_lines` for a gzip member taken in part), the `findings`, and its `writer` (the server process's token, the store's ID and the
 handle that wrote it). Most entries are a **delta**, holding only what it adds; a **checkpoint** (entry 1, and then
 at least one in 256 entries, or sooner when the deltas since the last one outgrow it) holds the receipts

@@ -196,6 +196,26 @@ pub(super) fn batch_proof(
         start => start,
     };
     checked.start = start;
+    // A batch's bytes are offsets of its source file: never negative, and its end not below its start. Its end may be
+    // any offset up to `i64::MAX` (a file's offset is a signed 64-bit `off_t`; the server does no arithmetic on one).
+    // Checked before a batch that claims no bytes is let through (from the review of Dec 6, 2026: the removed
+    // `source_base` check was the only lower bound, and rows at bytes -10000 to -9763 were stored).
+    if let Some(start) = start {
+        if start < 0 {
+            return Err(refuse(
+                "start_byte_offset",
+                format!("start_byte_offset {start} is negative; a batch's bytes are offsets of its source file; the batch is refused"),
+                false,
+            ));
+        }
+        if end < start {
+            return Err(refuse(
+                "end_byte_offset",
+                format!("end_byte_offset {end} is below start_byte_offset {start}; the batch is refused"),
+                false,
+            ));
+        }
+    }
     if rows == 0 && skipped.is_empty() && start == Some(end) {
         return Ok(checked);
     }

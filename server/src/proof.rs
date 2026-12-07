@@ -304,7 +304,8 @@ struct Cover {
 /// Whether the rows' places and `skipped` tile `[start, end)` exactly (contract point 3): every unit is a whole
 /// unit skipped or a gzip member (or a plain line) whose lines `0..lines` are each a row or a line skipped exactly
 /// once, the units joined end to end from `start` to `end` with no hole and no overlap. A unit holding no row is to
-/// be skipped whole. The sentence of the first fault otherwise. A batch's boundaries are never compared with
+/// be skipped whole; a place or unit at a negative byte is none (a source's bytes are offsets of a file). The sentence
+/// of the first fault otherwise. A batch's boundaries are never compared with
 /// another's: a unit skipped whole says only that this batch sends no row of it, so a later batch may skip whole a
 /// gzip member some of whose lines an earlier batch sent as rows (the folder reader claims so a member whose last line
 /// it put alone was refused), and the receipts of those lines stand (decided Dec 6, 2026: a skip is no receipt and
@@ -318,7 +319,8 @@ pub fn check_tiling(
     let mut units: BTreeMap<(i64, i64), Cover> = BTreeMap::new();
     for (row, place) in places.into_iter().enumerate() {
         let place = place.ok_or_else(|| format!("row {row} has no place (a proof column is null there)"))?;
-        if place.start >= place.end || place.lines < 1 || place.line < 0 || place.line >= place.lines {
+        if place.start < 0 || place.start >= place.end || place.lines < 1 || place.line < 0 || place.line >= place.lines
+        {
             return Err(format!(
                 "row {row} has the place [{}, {}) line {} of {}, which no unit can be",
                 place.start, place.end, place.line, place.lines
@@ -346,8 +348,10 @@ pub fn check_tiling(
     for item in skipped {
         match *item {
             Skipped::Unit { start: from, end: to } => {
-                if from >= to {
-                    return Err(format!("skipped holds the empty or reversed unit [{from}, {to}]"));
+                if from < 0 || from >= to {
+                    return Err(format!(
+                        "skipped holds the negative, empty or reversed unit [{from}, {to}]"
+                    ));
                 }
                 let cover = units.entry((from, to)).or_default();
                 if cover.whole || !cover.seen.is_empty() || cover.skipped_lines > 0 {
@@ -362,7 +366,7 @@ pub fn check_tiling(
                 end: to,
                 line,
             } => {
-                if from >= to || line < 0 {
+                if from < 0 || from >= to || line < 0 {
                     return Err(format!("skipped holds [{from}, {to}, {line}], which no line can be"));
                 }
                 let cover = units.entry((from, to)).or_default();
@@ -620,6 +624,24 @@ mod tests {
             line,
             lines,
         })
+    }
+
+    /// A place or a skipped unit at a negative byte is no unit, even where it would tile a batch whose start is as
+    /// negative (`batch_proof` refuses such a start first; from the review of Dec 6, 2026).
+    #[test]
+    fn a_place_or_a_unit_at_a_negative_byte_does_not_tile() {
+        let row = check_tiling([plain(-10, 0)], &[], -10, 0).unwrap_err();
+        assert!(row.contains("which no unit can be"), "{row}");
+        let unit = check_tiling([], &[Skipped::Unit { start: -10, end: 0 }], -10, 0).unwrap_err();
+        assert!(unit.contains("negative"), "{unit}");
+        let line = Skipped::Line {
+            start: -10,
+            end: 0,
+            line: 0,
+        };
+        assert!(check_tiling([], &[line], -10, 0)
+            .unwrap_err()
+            .contains("which no line can be"));
     }
 
     #[test]
