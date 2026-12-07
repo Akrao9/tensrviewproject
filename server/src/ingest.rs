@@ -1548,7 +1548,10 @@ impl Ingest {
             if !question {
                 let told = buffer.unacknowledged.get_or_insert_with(Unacknowledged::default);
                 told.through = told.through.max(end_byte_offset);
-                told.begins = told.begins.max(Some(begins_at(&sent_batch, metadata)));
+                // Only a batch with rows says where rows begin: one of none moves nothing (`begins_at` would give its
+                // claimed start, where the next batch begins).
+                let begins = (sent_batch.num_rows() > 0).then(|| begins_at(&sent_batch, metadata));
+                told.begins = told.begins.max(begins);
                 told.kept_rows += taken.kept_rows;
                 told.kept_scalars += taken.kept_scalars;
             }
@@ -1592,9 +1595,11 @@ impl Ingest {
         // end, were each taken as the line before sent again, so a later line not newer was netted against the rows an
         // earlier one kept and not counted.
         if !question {
-            let begins = begins_at(&sent_batch, metadata);
+            // Only a batch with rows: one of none (a stream's end batch, at its last end) would mark where the next
+            // batch begins as sent again.
+            let begins = (sent_batch.num_rows() > 0).then(|| begins_at(&sent_batch, metadata));
             let told = buffer.unacknowledged.get_or_insert_with(Unacknowledged::default);
-            if told.begins.is_some_and(|furthest| begins <= furthest) {
+            if begins.is_some_and(|begins| told.begins.is_some_and(|furthest| begins <= furthest)) {
                 let again = not_newer.min(told.kept_rows);
                 (not_newer, told.kept_rows) = (not_newer - again, told.kept_rows - again);
                 let again = scalars_not_newer.min(told.kept_scalars);
@@ -1608,7 +1613,7 @@ impl Ingest {
                 dropped.retain(|(_, rows)| *rows > 0);
             } else {
                 told.through = told.through.max(end_byte_offset);
-                told.begins = Some(begins);
+                told.begins = told.begins.max(begins);
             }
             told.kept_rows += kept_rows;
             told.kept_scalars += kept_scalars;

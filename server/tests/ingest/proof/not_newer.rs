@@ -71,3 +71,36 @@ async fn a_later_line_put_alone_that_is_not_newer_is_counted_not_as_a_replay() {
     let entry = crate::support::rank_entry(&server.ingest, RUN);
     assert_eq!(entry["rows_not_newer"], json!(2), "{entry}");
 }
+
+/// A batch of no row that claims no bytes (a stream's end batch, at its last end) moves nothing: the batch after it,
+/// beginning there, is no batch sent again, and its row not newer is counted.
+#[tokio::test]
+async fn a_batch_of_no_row_between_two_batches_takes_none_of_the_next_one_s_rows_for_a_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let mut rows = server.ingest.folder_rows(RUN, 0).unwrap();
+    let source = hex(&sha256(b"plain"));
+    let line = |rec: Rec, start: i64, end: i64| {
+        let row = Row {
+            hash: Some(sha256(&rec.line())),
+            place: Some(Place {
+                start,
+                end,
+                line: 0,
+                lines: 1,
+            }),
+            rec,
+        };
+        (batch(&[row]), v3_metadata(start, end, &source, json!([])))
+    };
+    let (first, metadata) = line(step(10, 0.5), 0, 50);
+    rows.put(first, metadata.as_bytes()).await.unwrap();
+    let empty = arrow::array::RecordBatch::new_empty(schema(true));
+    rows.put(empty, v3_metadata(50, 50, &source, json!([])).as_bytes())
+        .await
+        .unwrap();
+    let (next, metadata) = line(step(5, 0.5), 50, 100);
+    rows.put(next, metadata.as_bytes()).await.unwrap();
+    let entry = crate::support::rank_entry(&server.ingest, RUN);
+    assert_eq!(entry["rows_not_newer"], json!(1), "{entry}");
+}
