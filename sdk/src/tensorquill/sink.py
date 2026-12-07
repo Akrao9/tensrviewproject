@@ -767,7 +767,7 @@ class JsonlSink:
             if busy:
                 # The first writer's file, written unlocked beside it: it must not be streamed a second time.
                 self.shared_with_another = True
-                _say(f"tensorquill.init found {self.path} held by another writer of the same run ID and rank and "
+                _say(f"TensorQuill found {self.path} held by another writer of the same run ID and rank and "
                      f"could not open a file of its own beside it ({_brief(failure)}), so this session writes "
                      f"{self.path.name} unlocked, beside that writer: two processes are writing one rank's file. "
                      "Give each process its own rank or its own run_id=.", stacklevel=5)
@@ -781,12 +781,12 @@ class JsonlSink:
         state, error = _try_lock(file)
         self.locked = state == "held"
         if state == "busy":  # a third writer of this run ID and rank in this one process
-            _say(f"tensorquill.init found {first.name} and {second.name} both held by other writers of the same "
+            _say(f"TensorQuill found {first.name} and {second.name} both held by other writers of the same "
                  f"run ID and rank (the second by another session in this process), so this session writes "
                  f"{second.name} unlocked beside the session there. Give each session its own run_id=.",
                  stacklevel=5)
             return False
-        _say(f"tensorquill.init found {first} held by another writer of the same run ID and rank, so this "
+        _say(f"TensorQuill found {first} held by another writer of the same run ID and rank, so this "
              f"process writes {second.name} beside it: two processes are writing one rank, and the readers say so. "
              "Give each process its own rank (start it under torchrun or srun, or set RANK and WORLD_SIZE) or its "
              "own run_id=.", stacklevel=5)
