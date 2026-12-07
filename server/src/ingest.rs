@@ -4993,15 +4993,18 @@ mod tests {
         assert!(status_refresh_due(Duration::from_millis(140), short));
         assert!(status_refresh_due(Duration::from_millis(200), short));
     }
-    /// Note 7c of the review of Dec 6, 2026, the ingest side: rows a folder's `FolderRows` put and a panic's reset of the
-    /// rank's buffer dropped are not stored, and another `FolderRows` made after the reset is acknowledged for its own
-    /// rows (an acknowledgement covers every row held for the rank, and none of the dropped ones is held). The first
-    /// rows would have been told (their next put is `UNAVAILABLE`, `after_a_fault`); the folder reader drops them at a
-    /// typed refusal and keeps their pending batches for the next rows (`folder/follow.rs`, `put`), so a reset in
-    /// that window would let the next rows' acknowledgement save the offset past rows never stored. Here the refusal
-    /// names no column (a negative step), so nothing was stored before it.
+    /// Note 7c of the review of Dec 6, 2026: the folder reader drops its rows at a typed refusal and keeps their pending
+    /// batches for the next rows (`folder/follow.rs`, `put`), whose acknowledgement covers every row then held for the
+    /// rank. Had a panic's reset of the rank's buffer dropped rows the first rows put and left unstored, the next rows'
+    /// acknowledgement would save the offset past them (the first rows would have been told, at their next put,
+    /// `after_a_fault`, but the reader no longer has them). Every typed refusal of the row path stores what the rank
+    /// holds before it is answered (`confirm_refusal` for one naming a column, `accept` for one naming none, since Dec
+    /// 7, 2026), so the pending batches carried over are of stored rows and a reset after the refusal drops none of them.
+    /// Here the refusal names no column (a negative step): before Dec 7 it stored nothing first, and steps 0 to 2 were
+    /// lost under the next rows' acknowledgement of 70. Left: a refusal whose flush fails (a store error) leaves the rows
+    /// held, and the reader's carry-over is then still exposed to a reset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rows_dropped_by_a_reset_are_not_covered_by_a_later_rows_acknowledgement() {
+    async fn rows_held_before_a_typed_refusal_are_stored_so_a_reset_after_it_loses_none() {
         use super::injected::{self, Point};
         use super::test_support::{proved, schema, stored_steps, v3_metadata};
         let run = "review-7c-reset";
@@ -5053,6 +5056,6 @@ mod tests {
         let (batch, metadata) = put(3..5, 50, 70);
         next.put(batch, &metadata).await.unwrap();
         assert_eq!(next.flush().await.unwrap(), Some(70));
-        assert_eq!(stored_steps(dir.path(), run), vec![3, 4]);
+        assert_eq!(stored_steps(dir.path(), run), vec![0, 1, 2, 3, 4]);
     }
 }
