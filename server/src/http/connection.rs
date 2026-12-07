@@ -1,8 +1,8 @@
 //! One connection of the read API: what its stream, its timer and the service share ([`Shared`], `ConnState`), the
 //! socket's send queue (`send_queue`, per platform), the connection's own timer (`watch`), and its stream with its
 //! permit ([`TimedIo`], tokio's `AsyncRead` and `AsyncWrite`) and its address as the handler sees it
-//! ([`Connection`], axum's `ConnectInfo`). As hyper keeps a connection's state in `proto/h1/conn.rs` and tonic its
-//! stream in `transport/server/io_stream.rs`.
+//! ([`Connection`], axum's `ConnectInfo`). As hyper keeps a connection's state in `proto/h1/conn.rs` (`Conn`) and tonic
+//! the address a handler sees in `transport/server/conn.rs` (`Connected`, `TcpConnectInfo`).
 //!
 //! It uses tokio's I/O traits, `libc` for the send queue on Unix, the timeouts of the parent and the listener of its
 //! sibling `listener`.
