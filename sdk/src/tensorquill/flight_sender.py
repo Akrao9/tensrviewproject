@@ -1,0 +1,1492 @@
+"""The sender: `FlightSender`, the daemon thread that tails a rank's records file and sends it on one `DoPut` stream,
+advancing the offset file only when the server acknowledges the bytes, with its timings (batches, backoff,
+keep-alive) and the end message it sends at its close. Moved out of `flight.py`, which still exports every name
+defined here.
+
+Imports the other `flight_*` modules and never `flight`, which imports it. `pyarrow` is imported only inside the
+functions that need it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import random
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Mapping
+
+from .jsontext import loads as _json_loads
+from .identity import BOUNDS, MAX_EXPECTED_RANKS, MalformedRecordError, _shown
+from .manifest import METADATA_KEY as MANIFEST_KEY, _say, manifest_to_send
+from .sink import is_gzip_records
+from .flight_rows import SCHEMA_VERSION, SENDER_FIELDS, flight_schema
+from .flight_file import (
+    HEAD_BYTES, TAIL_BYTES, _count_of, _digest, _left_out_of, _refused_of, _source_in, _source_of, _store_of,
+    _verdicts_of, _windows, first_unit_id, offset_path, read_binding, read_units, source_id_of, write_offset,
+)
+from .flight_endpoint import _location
+from .flight_errors import (
+    BatchRefused, ConnectionClosedAtOnce, KeepAliveUnanswered, LocalFileUnreadable, MALFORMED_BATCH, MalformedBatch,
+    OlderServer, OverTheLimit, ProxyUnusable, RUN_ID_REFUSED, RunIdRefused, _GRPC_CODES, _close_quietly,
+    _closed_at_once, _grpc_status_name, _older_server_reads, _scrubbed, _without_traceback, refusal_outcome,
+)
+from .flight_proof import VERDICTS, prove_batch, sent_schema
+from .flight_proxy import (
+    ADDRESS_PROXY_ENABLED_VARIABLE, ADDRESS_PROXY_VARIABLE, _address_proxy_may_take, _grpc_proxy_unusable,
+    _proxy_channel_options, _say_proxy_unusable, _say_trace_with_proxy_credentials, proxy_named, proxy_unusable_words,
+)
+from .flight_auth import TOKEN_ENV, _read_tls_root_certs, _say_cleartext_token, served_token
+from .flight_heartbeat import FIRST_BEAT_HOLD_SECONDS
+
+
+# The keep-alive (the contract's point 9): this long after the later of the server's last answer on the stream and the
+# last keep-alive sent, the sender writes an empty batch with `"keepalive": k`, which a server answers; two in a row
+# with no answer end the stream, which is opened again. Behind nginx a quiet stream was cut by the proxy's idle timers
+# although gRPC PINGs it every 30 s, since only a frame the server answers counts there. A data write does not put it
+# off (the coordinator's decision of Dec 5, 2026): behind nginx with every timer at 20 s, rows written after a quiet
+# gap put the keep-alive off by 15 s while the server's answer to them waited for its 10 s flush, and the proxy cut
+# the stream. 0 turns it off; `KEEPALIVE_ENV` sets it for every sender.
+KEEPALIVE_SECONDS = 15.0
+# The lowest interval taken: a positive one below it is raised to it, and said once (the coordinator's decision of
+# Dec 5, 2026). A dead stream is let go three intervals after the server's last answer on it (or its start, before
+# any): the first keep-alive goes one interval after that answer, the second one interval later, and one interval after
+# that both are counted unanswered (45 s at the default). The next stream opens once the old call has ended, or after `CALL_END_SECONDS` when the server holds it:
+# 5.05 to 5.07 s after the server's last answer at an interval of 1 s against a stand-in that holds the call (3
+# intervals and 2 s), three runs on an Apple M1 Pro, Dec 5, 2026, with the keep-alive due from the last answer.
+KEEPALIVE_FLOOR = 1.0
+# How long a stream that ends waits for its writer to end (`FlightSender._end_call`) before the next stream opens.
+CALL_END_SECONDS = 2.0
+KEEPALIVE_ENV = "TENSORQUILL_KEEPALIVE_SECONDS"
+KEEPALIVE_KEY = "keepalive"
+KEEPALIVE_MISSED = 2
+BATCH_STEPS = 50
+BATCH_SECONDS = 2.0
+BATCH_BYTES = 4 * 1024 * 1024
+BACKOFF_BASE = 0.1
+BACKOFF_CAP = 30.0
+CLOSE_TIMEOUT = 5.0
+# At most this long, a stream that failed waits for its ack reader to finish, so a last answer the
+# server sent before the status that ended the stream (an ack, or a refusal's range, RS10) is taken
+# before the next stream chooses where it starts.
+ACK_DRAIN_SECONDS = 1.0
+POLL_SECONDS = 0.2
+# The end message (`WAVE_AS_CONTRACT.md` section 9, the owner's Q1 a and Q15 a, the sidecar contract's
+# names): a sender that sends its rank's end says `"end_version": 1` on every batch, and at its own close
+# sends the end as `rank_end` on the metadata of an empty last batch, after its last rows and before
+# `done_writing()`. A server built before it ignores both keys (`BatchMetadata` takes unknown keys) and
+# reads the clean close as `finished`, as lane AM-0 showed on its binary.
+END_VERSION = 1
+END_VERSION_KEY = "end_version"
+RANK_END_KEY = "rank_end"
+CLOSED_END: dict[str, Any] = {"state": "closed", "outcome": "closed"}
+
+
+def keepalive_seconds_from_env() -> float:
+    """The keep-alive interval `KEEPALIVE_ENV` sets: a number of seconds of 0 or more (0 turns the keep-alive off), or
+    `KEEPALIVE_SECONDS` when it is not set. A value that is not such a number is said once here and passed over."""
+    text = os.environ.get(KEEPALIVE_ENV)
+    if text is None or not text.strip():
+        return KEEPALIVE_SECONDS
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _say(f"tensorquill: {KEEPALIVE_ENV}={text!r} is not a number of seconds of 0 or more, so a quiet stream's "
+             f"keep-alive is sent after {KEEPALIVE_SECONDS:g} s, as by default (0 turns it off).", stacklevel=3)
+        return KEEPALIVE_SECONDS
+    return _keepalive_floor(value, f"{KEEPALIVE_ENV}={text!r}", 4)
+
+
+def _keepalive_floor(value: float, named: str, stacklevel: int) -> float:
+    """`value` (a number of seconds of 0 or more), raised to `KEEPALIVE_FLOOR` when it is positive and below it,
+    which is said."""
+    if 0 < value < KEEPALIVE_FLOOR:
+        _say(f"tensorquill: {named} is below the keep-alive's floor of {KEEPALIVE_FLOOR:g} s, so a quiet stream's "
+             f"keep-alive is sent after {KEEPALIVE_FLOOR:g} s (0 turns it off).", stacklevel=stacklevel)
+        return KEEPALIVE_FLOOR
+    return value
+
+
+# --- The sender ------------------------------------------------------------------------
+
+
+class FlightSender:
+    """Tails one rank's `.jsonl` file and streams it to the ingest server.
+
+    One `DoPut` stream stays open. Each batch carries `end_byte_offset`, the file position
+    just after its last line; the server answers with the offset it has stored durably, and
+    only then does the `.offset` file move. After any failure the sender sleeps (full-jitter
+    exponential backoff) and starts again from the saved offset, so at most one batch is in
+    memory at a time and the server's `(run_id, rank, attempt, step)` filter drops what it already has.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        endpoint: str,
+        run_id: str,
+        rank: int = 0,
+        *,
+        token: str | None = None,
+        tls_root_certs: bytes | str | os.PathLike[str] | None = None,
+        world_size: int | None = None,
+        manifest: Mapping[str, Any] | None = None,
+        batch_steps: int = BATCH_STEPS,
+        batch_seconds: float = BATCH_SECONDS,
+        batch_bytes: int = BATCH_BYTES,
+        poll_seconds: float = POLL_SECONDS,
+        backoff_base: float = BACKOFF_BASE,
+        backoff_cap: float = BACKOFF_CAP,
+        hold: threading.Event | None = None,
+        await_attempt: bool = False,
+        sends_end: bool = False,
+        end_unknown: bool = False,
+        keepalive_seconds: float | None = None,
+        _said_from: int = 1,
+    ) -> None:
+        import pyarrow.flight  # noqa: F401  fail here, at init, when pyarrow is missing
+
+        self.path = Path(path)
+        self.offset_path = offset_path(self.path)
+        self.endpoint = endpoint
+        self.run_id = run_id
+        self.rank = rank
+        self.world_size = world_size  # lets the server name ranks that never connect
+        # The run manifest (`manifest.py`), given on rank 0 only. It rides on the first batch
+        # of each stream, and the server writes `runs/<run_id>/run.json` from it.
+        # A copy too large for a batch's metadata goes without its config, or not at all.
+        self.manifest, left_out = manifest_to_send(manifest)
+        if left_out:
+            # Said, never raised (lane Y6, XC3): under `python -W error` it is logged instead.
+            _say(f"tensorquill: {left_out}. The local file has all of it; the run streams as usual.", stacklevel=4)
+        self.last_error: BaseException | None = None
+        self.skipped_lines = 0
+        # Lines of this run the sender left out (`rows_to_send`'s count: a key it cannot send) in the
+        # part of the file the server confirmed, kept in the offset file (`left_out`) so a later
+        # sender of the same file counts them too (wave AO, BUG-24 c). See `left_out_lines`.
+        self._left_out_acked = 0
+        # Fields sent in `extra_json` because their column cannot hold the value (`rows_to_send`):
+        # the step is sent and the server reads that value as absent. Said once per sender.
+        self.moved_fields = 0
+        self._said_moved = False
+        self._said_skipped = False
+        # What explains the last stream that ended without this sender having closed it (lane AD4;
+        # the plan's unexplained endings, "h2 protocol error", 3 of 22 synthetic runs): set beside
+        # `last_error` when a stream fails before `done_writing`, and kept after later progress,
+        # which clears `last_error`. See `_note_stream_end`. Holds no token and no header.
+        self.last_stream_end: dict[str, Any] | None = None
+        # RS10 (detector rules contract, part 8): batches the server refused for good, naming the
+        # exact byte range this sender sent. Their bytes are passed over: the saved offset moves to
+        # the refused range's end. `last_refused` is the last such range, with its column.
+        self.refused_batches = 0
+        self.last_refused: dict[str, Any] | None = None
+        # Batches refused for good in the part of the file the confirmed offset covers, by this sender or an earlier one
+        # of the same file and destination: kept in the offset file (`refused`) as `left_out` is, so every later
+        # close and send_file of the file says False. See `refused_in_file`.
+        self._refused_acked = 0
+        self._said_cleared = False
+        self._said_refused = False
+        self._said_older = False  # a server of an older protocol (`OlderServer`) is said once per sender
+        # The upload proof's acknowledgements (`VERDICTS`): this sender's counts of every kind, the last ledger entry
+        # a server named, and the records of `NOT_PROVEN` kinds in the part of the file the confirmed offset covers,
+        # kept in the offset file (`verdicts`) as `refused` is, so a later sender or `send_file` of the file says
+        # False too. Each kind is said once per sender.
+        self.verdicts: dict[str, int] = dict.fromkeys(VERDICTS, 0)
+        self.last_ledger: int | None = None
+        self._verdicts_acked: dict[str, int] = {}
+        # Every row accounted for (the coordinator's decision of Dec 5, 2026): the rows in batches whose offset the
+        # server acknowledged, and the sum of the counts received for them, both from byte 0 and kept in the offset
+        # file (`rows`, `accounted`); compared at close, after the last answer. Counts that came with an offset this
+        # sender could not take yet are held by that offset (`_held`) and counted once it is acknowledged; a new
+        # stream drops them, so a resend is never counted twice.
+        self._rows_acked = 0
+        self._accounted = 0
+        self._batch_rows: dict[int, int] = {}  # batch end offset -> its rows, until acknowledged
+        self._held: dict[int, dict[str, int]] = {}
+        # Each stream's number; an answer read for an earlier stream changes nothing (`_answers_lock`).
+        self._stream_no = 0
+        self._answers_lock = threading.Lock()
+        self.parked_calls = 0  # calls whose writer did not end within `CALL_END_SECONDS` and were left
+        self._verdicts_unsaved = False
+        self._said_verdicts: set[str] = set()
+        self._saved: tuple[int, dict[str, Any]] | None = None  # the offset and identity this stream last wrote
+        # The source ID (`first_unit_id`) of the file this stream sends, stated on each batch and kept in the offset
+        # file; worked out once a stream knows where it starts (`_source_at_start`).
+        self._source_id: str | None = None
+        # The keep-alive (`KEEPALIVE_SECONDS`): the interval, and the keep-alives this sender has written.
+        if keepalive_seconds is None:
+            self._keepalive = keepalive_seconds_from_env()
+        elif (isinstance(keepalive_seconds, (int, float)) and not isinstance(keepalive_seconds, bool)
+              and math.isfinite(keepalive_seconds) and keepalive_seconds >= 0):
+            self._keepalive = _keepalive_floor(float(keepalive_seconds), f"keepalive_seconds={keepalive_seconds!r}",
+                                               2 + _said_from)
+        else:
+            _say(f"tensorquill: keepalive_seconds={keepalive_seconds!r} is not a number of seconds of 0 or more, so "
+                 f"a quiet stream's keep-alive is sent after {KEEPALIVE_SECONDS:g} s (0 turns it off).",
+                 stacklevel=1 + _said_from)
+            self._keepalive = KEEPALIVE_SECONDS
+        self.keepalives_sent = 0
+        self._said_keepalive = False
+        self._said_malformed = False  # a batch the server could not decode (`MalformedBatch`), once per sender
+        self._stopped_for_good: RunIdRefused | None = None  # the server refused the run ID: the sender has stopped
+        self._life: dict[str, Any] | None = None  # the stream now open: when, and what it carried
+        self._location = _location(endpoint)
+        self._token = token if token is not None else os.environ.get(TOKEN_ENV)
+        # No token given and none in the environment: on loopback, the one a `serve` of this user keeps for the port
+        # (`served_token`), read again at each stream, so one written or replaced after this sender started is used.
+        self._from_serve = token is None and not self._token
+        _say_cleartext_token(self._location, self._token)
+        self._tls_root_certs = (
+            _read_tls_root_certs(tls_root_certs)
+            if (tls_root_certs is not None or self._location.startswith("grpc+tls://"))
+            else None
+        )
+        self._batch_steps = batch_steps
+        self._batch_seconds = batch_seconds
+        self._batch_bytes = batch_bytes
+        self._poll_seconds = poll_seconds
+        self._backoff_base = backoff_base
+        self._backoff_cap = backoff_cap
+        # The jitter's own generator: drawing from the global `random` during an outage would
+        # change what a training script's seeded sampler draws next.
+        self._random = random.Random()
+        # Where the offset file binds its offset: this server, run and rank (see `write_offset`).
+        self._destination = {"endpoint": self._location, "run_id": run_id, "rank": rank}
+        self.replayed: str | None = None  # why the last stream started again at byte 0, if it did
+        self._binding: dict[str, Any] = {"offset": 0}  # the offset file as the stream started
+        self._store_id: str | None = None  # the store this stream's server named, once it has
+        self._said_store = False  # a replay for want of the same store is said once per sender
+        # Set from the offset file once the server has named its store (`_stream`), never before:
+        # an offset that store did not confirm is not counted as confirmed.
+        self._acked = 0
+        self._head = b""  # the file's first bytes and the bytes just before `sent`, to bind acks
+        self._tail = b""
+        self._pending: dict[int, dict[str, str]] = {}  # batch end offset -> the file's identity there
+        self._starts: dict[int, int] = {}  # batch end offset -> its start, for a refusal's range (RS10)
+        self._pending_lock = threading.Lock()
+        self._progress = False
+        self._reported = False
+        self._pid = os.getpid()
+        self._closing = threading.Event()
+        self._deadline = math.inf
+        self._hold = hold  # set once the heartbeat has named the attempt (or given up waiting)
+        # The attempt of the session whose process sends this stream (contract 1): every batch names
+        # it as `sender_attempt`, so the server can tell a claim from backlog rows of an earlier
+        # attempt. Set by the session as it starts (`capture.Session`); `attach` makes the first
+        # connection wait for it, `FIRST_BEAT_HOLD_SECONDS` at most, so the first batch names it too.
+        self._attempt: int | None = None
+        self._named = threading.Event()
+        self._await_attempt = await_attempt
+        # The end message (section 9 of the folder route's page): with `sends_end` (`attach`, for a
+        # session) every batch says `end_version`, and the sender's own close sends `rank_end` on an empty
+        # last batch: the one the session set (`rank_end`), or `CLOSED_END` when none was. Without it
+        # (`send_file`, a sender made by hand) neither key is sent, as before: a stream that declared the
+        # version and then closed cleanly with no end would read as a dropped one.
+        self._sends_end = bool(sends_end or end_unknown)
+        # A send made after the job (`end_unknown`): the end message is declared (`sends_end`), but a close given no
+        # end sends none, so the server records the rank as closed without notice instead of finished.
+        self._end_unknown = bool(end_unknown)
+        self._rank_end: dict[str, Any] | None = None
+        # A rank or world size the server refuses (lane AR-7): nothing is sent, so no thread is started
+        # and no connection made, said once here, at the call that made the sender (`_said_from`
+        # frames above this one). The attempt is on the file's lines, each checked as it is read.
+        over = _over_the_servers_limits(rank, world_size, None)
+        self._over: str | None = "; ".join(over) or None
+        if self._over is not None:
+            self.last_error = OverTheLimit(self._over)
+            _say(f"tensorquill: {self._over}, so nothing of {self.path.name} is sent to {endpoint}: the server would "
+                 "refuse it, so no connection is made. The file is kept as written.", stacklevel=1 + _said_from)
+            return
+        self._thread = threading.Thread(
+            target=self._run, name=f"tensorquill-flight-rank{rank}", daemon=True
+        )
+        self._thread.start()
+
+    @property
+    def attempt(self) -> int | None:
+        return self._attempt
+
+    @attempt.setter
+    def attempt(self, attempt: int | None) -> None:
+        self._attempt = attempt
+        if attempt is not None:
+            self._named.set()
+
+    @property
+    def sends_end(self) -> bool:
+        """Whether this sender declares `end_version` and sends its rank's end at its own close."""
+        return self._sends_end
+
+    @property
+    def rank_end(self) -> dict[str, Any] | None:
+        """The rank's end state the sender's own close sends (`sends_end`): `{"state": "closed", "outcome":
+        "closed" | "raised", "exception"?}` or `{"state": "capture_stopped", "reason", "step"}`; None until
+        the session sets it, when the close sends `CLOSED_END` (or, with `end_unknown`, no end)."""
+        return None if self._rank_end is None else dict(self._rank_end)
+
+    @rank_end.setter
+    def rank_end(self, end: Mapping[str, Any] | None) -> None:
+        self._rank_end = None if end is None else dict(end)
+
+    @property
+    def acked_offset(self) -> int:
+        """Bytes of the local file that the server has stored."""
+        return self._acked
+
+    @property
+    def left_out_lines(self) -> int:
+        """Lines of this run in the part of the file the server confirmed (`acked_offset`) that were
+        never sent: a line `rows_to_send` leaves out for a key it cannot send (a step past Int64, a
+        negative rank, a record of version 2 that is not a whole scalar-only record). The confirmed
+        offset moves past such a line, so its bytes count as acknowledged, but the server does not
+        have it. Kept in the offset file, so a later sender of the same file starts from the same
+        count; this sender's own skips are also in `skipped_lines`. A line that is not one of this
+        run's records (not JSON, another run's) is counted in `skipped_lines` alone. While this is
+        above 0, `close()` returns False."""
+        return self._left_out_acked
+
+    @property
+    def refused_in_file(self) -> int:
+        """Batches of this file the server refused for good before the confirmed offset (`acked_offset`), counted by
+        every sender of the file to the same destination and kept in the offset file (`refused`), so a later sender
+        or `send_file` of the file starts with the same count; this sender's own are also in `refused_batches`.
+        While it is above 0, `close()` returns False: the server does not hold those steps. It goes back to 0 only
+        when the file is sent again from its first byte, to another store, run or rank (or another address, for a
+        server that names no store) or because the file is not the one the offset was saved for; that is said once."""
+        return self._refused_acked
+
+    @property
+    def verdicts_in_file(self) -> dict[str, int]:
+        """The records of the file before the confirmed offset (`acked_offset`) that a server of the upload proof
+        answered with a verdict other than stored or replayed, by kind: the five of `NOT_PROVEN` (conflict, gap, late,
+        unproven, dropped) and any kind this tensorquill does not know, which is read as not proven. Counted by every
+        sender of the file to the same destination since the file was last sent from its first byte, and kept in the
+        offset file (`verdicts`). While any is counted, `close()` returns False. This sender's own counts of every
+        kind are in `verdicts`."""
+        return dict(self._verdicts_acked)
+
+    @property
+    def unaccounted_records(self) -> int:
+        """Records in batches the server acknowledged that its verdicts do not account for (the rows acknowledged less
+        the seven counts received for them; below 0 when the counts add up to more). While it is not 0, `close()`
+        returns False."""
+        return self._rows_acked - self._accounted
+
+    def _through_proxy(self) -> str:
+        """A sentence for a line about a failing stream when gRPC sends it through an HTTP proxy (`proxy_named`),
+        else nothing: behind a proxy that is down, gRPC's error names the proxy's address and not the endpoint's."""
+        through = proxy_named(self.endpoint)
+        if through is not None:
+            return f" gRPC sends this stream through the HTTP proxy named by {through}, so the failure may be the proxy's."
+        if _address_proxy_may_take(self.endpoint):
+            return (f" gRPC may send this stream through the HTTP proxy named by {ADDRESS_PROXY_VARIABLE} (when an "
+                    f"address the endpoint's name resolves to is in {ADDRESS_PROXY_ENABLED_VARIABLE}), so the failure "
+                    "may be the proxy's.")
+        return ""
+
+    def unacked_bytes(self) -> int | None:
+        """Bytes of the local file the server has not confirmed; None when the file cannot be
+        read, which is not "nothing left to send"."""
+        try:
+            return max(0, self.path.stat().st_size - self._acked)
+        except OSError:
+            return None
+
+    def close(self, timeout: float = CLOSE_TIMEOUT, *, end: Mapping[str, Any] | None = None) -> bool:
+        """Send the complete lines that are left and wait up to `timeout` seconds for the
+        server to store them. A sender that `sends_end` then sends the rank's end, `end` when given
+        (it is kept as `rank_end`), on an empty last batch before it ends the stream; a stream that
+        fails during the close and is opened again sends it again after its rows, and one that cannot
+        be opened again before `timeout` sends none, so the server reads that rank as a dropped stream. Returns whether the whole file was acknowledged, no line of this
+        run in it was left out (`left_out_lines`, counted across senders of the file; wave AO,
+        BUG-24 c) and the server refused no batch of the file for good (`refused_in_file`, kept in the
+        offset file, so a later sender or `send_file` of the same file returns False too, until the file is
+        sent from its first byte to another store, run or rank, which is said); if not, says where the local
+        file is. A refusal for good this sender met was said once when it came, so the close adds no line
+        for it; one an earlier sender met is said here, once. Call after the local file's writer has been
+        closed.
+
+        In a forked child (a `DataLoader` worker, a `multiprocessing` process) this does
+        nothing and returns False: a fork copies this object but not its thread, and the
+        process that called `init` is the one that streams the file."""
+        if os.getpid() != self._pid:
+            return False
+        if self._over is not None:
+            return False  # nothing was sent, and that was said when the sender was made
+        if end is not None:
+            self.rank_end = end  # before the stream is told to close: the close reads it once its rows are sent
+        self._deadline = time.monotonic() + timeout
+        self._closing.set()
+        self._thread.join(timeout)
+        if self._stopped_for_good is not None:
+            return False  # the server refused the run ID for good, said once when it did; the local file has it all
+        try:
+            shorter = self.path.stat().st_size < self._acked  # cut or replaced since the server confirmed its bytes
+        except OSError:
+            shorter = False  # said below as a file that cannot be read
+        if shorter:
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(f"tensorquill: {self.path} is shorter than the {self._acked} bytes {self.endpoint} confirmed (cut or "
+                      "replaced since they were sent), so whether it has all of the file is not known.", file=sys.stderr)
+            return False
+        left = self.unacked_bytes()
+        if left is None:
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {self.path} cannot be read, so whether {self.endpoint} has all of it is not "
+                    f"known ({self.last_error or 'the file is missing'}).",
+                    file=sys.stderr,
+                )
+            return False
+        if left:
+            reason = f" ({self.last_error})" if self.last_error is not None else ""
+            through = self._through_proxy() if self.last_error is not None else ""
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {left} bytes of {self.path} were not confirmed by "
+                    f"{self.endpoint}{reason}. The local file is complete; streaming resumes from "
+                    f"{self.offset_path.name} the next time this run ID streams.{through}",
+                    file=sys.stderr,
+                )
+        left_out = self._left_out_acked
+        if left_out:
+            lines = "1 line" if left_out == 1 else f"{left_out} lines"
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {lines} of run {self.run_id} in {self.path} {'was' if left_out == 1 else 'were'} "
+                    f"not sent to {self.endpoint}, which does not have {'it' if left_out == 1 else 'them'}: "
+                    f"{'its' if left_out == 1 else 'their'} identity fields cannot be sent (said when the sender skipped "
+                    f"{'it' if left_out == 1 else 'the first'}). The local file keeps "
+                    f"{'it' if left_out == 1 else 'them'} as written; sender.left_out_lines counts them.",
+                    file=sys.stderr,
+                )
+        # A batch refused for good is not stored: the server does not hold the whole file, so this is no success
+        # even though the saved offset moved past those bytes. Said once when the refusal came (`_refusal`).
+        refused = self._refused_acked
+        if refused and not self.refused_batches:
+            # Refused by an earlier sender of this file, which said so then: said here too, since nothing else would.
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {refused} batch(es) of {self.path} {'was' if refused == 1 else 'were'} refused for good by "
+                    f"{self.endpoint} when an earlier send of this file reached it, and the server does not hold those "
+                    "steps; the local file has them. sender.refused_in_file counts them.",
+                    file=sys.stderr,
+                )
+        # Records the store does not hold as this file has them, or cannot show it does (the upload proof's verdicts):
+        # said once per kind when this sender met them (`_count`); counted by an earlier sender, said here.
+        unproven = {kind: n for kind, n in self._verdicts_acked.items() if n}
+        if unproven and not self._said_verdicts:
+            counts = ", ".join(f"{n} {kind}" for kind, n in unproven.items())
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: when an earlier send of {self.path} reached {self.endpoint}, it answered {counts} for "
+                    "records of the file: the store does not hold them as this file has them, or cannot show it does. The "
+                    "local file has them; sender.verdicts_in_file counts them.",
+                    file=sys.stderr,
+                )
+        # Every row of the batches the server acknowledged accounted for by its counts (compared here, after the last
+        # answer: counts for replays of rows in the server's buffer come with a later one).
+        unaccounted = self._rows_acked - self._accounted
+        if unaccounted > 0:
+            records = "1 record" if unaccounted == 1 else f"{unaccounted} records"
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {self.endpoint} acknowledged {records} without saying what it did with them (of "
+                    f"{self._rows_acked} acknowledged records of {self.path}; its answers carried no verdicts, or counts "
+                    "that cannot be read), so the file is not known to be whole there. The local file has them.",
+                    file=sys.stderr,
+                )
+        elif unaccounted < 0:
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(
+                    f"tensorquill: {self.endpoint}'s verdicts count {self._accounted} records where {self._rows_acked} "
+                    f"were acknowledged of {self.path}, so the file is not known to be whole there. The local file has "
+                    "them.",
+                    file=sys.stderr,
+                )
+        return left == 0 and left_out == 0 and refused == 0 and not unproven and unaccounted == 0
+
+    # Everything below runs on the sender thread.
+
+    def _run(self) -> None:
+        # The first connection waits for the heartbeat that names the attempt, and for the session to
+        # name its attempt to this sender, a moment at most.
+        deadline = time.monotonic() + FIRST_BEAT_HOLD_SECONDS + 1.0
+        while (
+            ((self._hold is not None and not self._hold.is_set())
+             or (self._await_attempt and not self._named.is_set()))
+            and not self._closing.is_set() and time.monotonic() < deadline
+        ):
+            (self._hold if self._hold is not None and not self._hold.is_set() else self._named).wait(0.05)
+        ceiling = self._backoff_base  # the next delay's upper bound, doubled after each failure up to the cap
+        retried_on_close = False
+        while True:
+            was_closing = self._closing.is_set()
+            refused = self.refused_batches
+            try:
+                self._stream()
+                return
+            except BaseException as error:  # noqa: BLE001  the stream must never raise into training
+                # What the failure is, worked out first and set once: a reader of `last_error` (a test, a close on
+                # another thread) never sees the raw error that one of the readings below replaces.
+                found: BaseException = _scrubbed(_without_traceback(error), self._token)
+                if isinstance(found, ProxyUnusable):
+                    # A refusal for good, made before any connection: said once (with the heartbeat's), nothing more
+                    # is tried. Training is not told; the local file keeps every line.
+                    self.last_error = self._stopped_for_good = found
+                    _say_proxy_unusable(getattr(found, "variable", "the proxy variable"))
+                    return
+                if self.refused_batches != refused and self.last_refused is not None:
+                    # RS10: the stream ended because the server refused a batch for good, and said so.
+                    named = self.last_refused
+                    column = f" (column {named['column']!r})" if named.get("column") else ""
+                    found = BatchRefused(
+                        f"the server refused bytes {named['start_byte_offset']} to {named['end_byte_offset']} for good"
+                        f"{column}, {self.refused_batches} batch(es) so far; the stream goes on from byte "
+                        f"{named['end_byte_offset']} ({self._scrub(str(error))[:200]})"
+                    )
+                older = self._older(error)
+                malformed = self._malformed(error) if older is None else None
+                refused_run = self._run_id_refused(error) if older is None and malformed is None else None
+                # Closed at the cap (or by a peer that closes every connection): read so, and said with the outage's
+                # line below, once per outage, instead of gRPC's text.
+                closed = (self._closed(error) if older is None and malformed is None and refused_run is None
+                          and self.refused_batches == refused else None)
+                self.last_error = older or malformed or refused_run or closed or found
+                self._note_stream_end(error)
+                if refused_run is not None:
+                    # A refusal for good: no stream of this sender can be taken, so it stops here, said once, and
+                    # nothing more is tried. Training is not told; the local file keeps every line.
+                    self._stopped_for_good = refused_run
+                    try:
+                        print(f"tensorquill: {refused_run}. This sender stops and sends nothing more; {self.path} "
+                              "keeps every line. Training continues; said once.", file=sys.stderr)
+                    except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+                        pass
+                    return
+            if self._progress:
+                self._progress = False
+                ceiling = self._backoff_base
+                self._reported = False
+            elif isinstance(self.last_error, OlderServer):
+                # Said once per sender, in place of the outage's line: retrying cannot help until the
+                # server is upgraded, and the sender keeps trying for when it is.
+                self._reported = True
+                if not self._said_older:
+                    self._said_older = True
+                    try:
+                        print(f"tensorquill: {self.last_error}. Training continues; said once.", file=sys.stderr)
+                    except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+                        pass
+            elif isinstance(self.last_error, MalformedBatch):
+                # Said once per sender, on a line of its own: the generic outage line would read as a
+                # server that is down. `_reported` is left as it is, so a different outage later is
+                # still said once with that line. The retry, the offset and the counts are as for it.
+                if not self._said_malformed and not self._closing.is_set():
+                    self._said_malformed = True
+                    try:
+                        print(f"tensorquill: {self.last_error}. It is sent again from byte {self.last_error.start} "
+                              f"at the backoff, and {self.path} stays complete. If this repeats, this tensorquill is "
+                              "encoding a record batch the server cannot read: please report it. Training "
+                              "continues; said once.", file=sys.stderr)
+                    except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+                        pass
+            elif not self._reported and not self._closing.is_set():
+                # Say once per outage that nothing is arriving: a wrong token or address
+                # would otherwise stay silent until close(). close() reports on its own.
+                self._reported = True
+                if isinstance(self.last_error, LocalFileUnreadable):
+                    message = (f"tensorquill: {self.last_error}, so nothing more of it can be streamed to "
+                               f"{self.endpoint}. Training continues; the sender tries the file again later.")
+                else:
+                    message = (f"tensorquill: streaming to {self.endpoint} is failing ({self.last_error}). Training "
+                               f"continues and {self.path} stays complete; the sender keeps retrying.")
+                    message += self._through_proxy()
+                with contextlib.suppress(Exception):  # a closed stderr is not the stream's failure
+                    print(message, file=sys.stderr)
+            if self._closing.is_set():
+                if time.monotonic() >= self._deadline or isinstance(self.last_error, LocalFileUnreadable):
+                    return  # close() says the file cannot be read; waiting would not change that
+                if not was_closing and not retried_on_close:
+                    retried_on_close = True
+                    ceiling = self._backoff_base
+                    continue
+                delay, ceiling = self._backoff(ceiling)
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(delay, remaining))
+                if time.monotonic() >= self._deadline:
+                    return
+                continue
+            delay, ceiling = self._backoff(ceiling)
+            if self._closing.wait(delay):
+                if time.monotonic() >= self._deadline:
+                    return
+                retried_on_close = True
+                ceiling = self._backoff_base
+
+    def _backoff(self, ceiling: float) -> tuple[float, float]:
+        """Full jitter: a delay drawn below `ceiling`, and the next ceiling, doubled and held at
+        the cap, so a long outage keeps retrying every `backoff_cap` seconds at most."""
+        ceiling = min(self._backoff_cap, max(0.0, ceiling))
+        return self._random.uniform(0.0, ceiling), min(self._backoff_cap, ceiling * 2.0)
+
+    def _resume(self) -> int:
+        """Where this stream may start as far as this side can tell: the saved offset when the
+        offset file names this run and rank and the file's bytes match its digests, else 0 (the
+        server drops what it already has), with `replayed` saying why. A saved offset above 0 is
+        used only once the server has named its store and it is the one the offset was saved for (`_bound`), so
+        the address is not checked. Raises `LocalFileUnreadable` when the file cannot be read."""
+        binding = read_binding(self.offset_path)
+        self._binding = binding
+        offset = binding["offset"]
+        try:
+            head, tail = _windows(self.path, 0)
+            reason = None
+            if offset and any(binding.get(key) != self._destination[key] for key in ("run_id", "rank")):
+                reason = "the offset file names another server, run or rank" if "endpoint" in binding else (
+                    "the offset file names no server or file")
+            elif offset:
+                try:
+                    found_head, found_tail = _windows(self.path, offset)
+                except ValueError:
+                    reason = f"the file is shorter than its saved offset {offset}"
+                else:
+                    if (_digest(found_head), _digest(found_tail)) != (binding.get("head"), binding.get("tail")):
+                        reason = "the file's bytes are not the ones the offset was saved for"
+                    else:
+                        head, tail = found_head, found_tail
+        except OSError as error:
+            raise LocalFileUnreadable(f"{self.path} cannot be read ({error})") from None
+        self.replayed = reason
+        self._head, self._tail = head, tail
+        with self._pending_lock:
+            self._pending.clear()
+            self._starts.clear()
+        return 0 if reason else offset
+
+    def _bound(self, store_id: str | None) -> str | None:
+        """Why the saved offset that passed `_resume` must not be used with the store this stream's
+        server named in its first ack (`store_id`; None when the ack names none, which is not the same store), or
+        None."""
+        saved = _store_of(self._binding)
+        if saved is None:
+            return "the offset was saved before the server named its store"
+        if saved != store_id:
+            return "the server's store is not the one the offset was saved for"
+        return None  # the same store, at this address or another
+
+    def _replay(self, reason: str) -> None:
+        """Start this stream again at byte 0, for `reason`. A replay for want of the same store is
+        said once per sender: the stream may be opened again before the first ack is stored."""
+        self.replayed = reason
+        self._head, self._tail = b"", b""
+        with self._pending_lock:
+            self._pending.clear()
+            self._starts.clear()
+        if "store" in reason and not self._said_store:
+            self._said_store = True
+            saved, named = _store_of(self._binding), self._store_id
+            which = f" (store {named}; the offset was saved for store {saved})" if saved else f" (store {named})"
+            with contextlib.suppress(Exception):  # a closed stderr is not the stream's failure
+                print(
+                    f"tensorquill: {reason}{which}, so {self.path} is sent to {self.endpoint} again from its start, "
+                    f"once. The server keeps each step once; training is not affected.",
+                    file=sys.stderr,
+                )
+
+    def _say_cleared(self, reason: str) -> None:
+        """Once per sender: the file goes again from its first byte (`reason`) while its offset file counted batches
+        refused for good (`refused_in_file`), so that count starts again from 0 with what this server takes."""
+        self._say_verdicts_dropped(reason)
+        refused = _refused_of(self._binding)
+        if not refused or self._said_cleared:
+            return
+        self._said_cleared = True
+        try:
+            print(f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the {refused} batch(es) "
+                  f"refused for good where its offset was saved are sent to {self.endpoint} again: "
+                  "sender.refused_in_file counts only what this one refuses.", file=sys.stderr)
+        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+            pass
+
+    def _say_verdicts_dropped(self, reason: str) -> None:
+        """Once per sender: the file goes again from its first byte (`reason`) while its offset file kept verdicts
+        other than stored or replayed (`verdicts_in_file`), which are dropped: the counts start again from what this
+        server answers. Never raises."""
+        dropped = _verdicts_of(self._binding)
+        if not dropped or getattr(self, "_said_verdicts_dropped", False):
+            return
+        self._said_verdicts_dropped = True
+        try:
+            counts = ", ".join(f"{n} {kind}" for kind, n in dropped.items())
+            print(f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the verdicts its offset file "
+                  f"kept from the earlier send ({counts}) are dropped: sender.verdicts_in_file counts only what "
+                  f"{self.endpoint} answers now.", file=sys.stderr)
+        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+            pass
+
+    def _note_stream_end(self, error: BaseException) -> None:
+        """Keep what would explain a stream that ended before this sender said it was done writing,
+        as `last_stream_end`: the error and the gRPC status it names (code and name, from the text
+        pyarrow gives, "gRPC client debug context: UNAVAILABLE:..."), its details, what the ack
+        reader and `writer.close()` raised (one can hide the other), how long the stream had been
+        open, the file bytes, batches and Arrow bytes it sent, the acks it got and the last offset
+        acknowledged. Not for a file that cannot be read (that is not the stream's ending) or a
+        stream the sender closed. The token is cut out of every text kept; no header is kept.
+        Never raises, and changes nothing the sender does."""
+        try:
+            life = self._life
+            self._life = None
+            if isinstance(error, LocalFileUnreadable) or (life is not None and life.get("done_writing")):
+                return
+            text = self._scrub(f"{error}")
+            name = _grpc_status_name(text, error)
+            opened = life.get("opened") if life else None
+            self.last_stream_end = {
+                "at": time.time(),
+                "error": type(error).__name__,
+                "grpc_code": _GRPC_CODES.get(name) if name else None,
+                "grpc_status": name,
+                "details": text[:500],
+                "ack_reader_error": life.get("ack_error") if life else None,
+                "writer_close_error": life.get("close_error") if life else None,
+                "stream_opened": opened is not None,
+                "seconds_open": round(time.monotonic() - opened, 3) if opened is not None else None,
+                "start_offset": life.get("start", 0) if life else 0,
+                "bytes_sent": (life.get("sent", 0) - life.get("start", 0)) if life else 0,
+                "batches_sent": life.get("batches", 0) if life else 0,
+                "arrow_bytes_sent": life.get("arrow_bytes", 0) if life else 0,
+                "acks": life.get("acks", 0) if life else 0,
+                "last_acked_offset": self._acked,
+                "sender_closing": self._closing.is_set(),
+            }
+        except Exception:  # noqa: BLE001  explaining a failure must never be one
+            pass
+
+    def _older(self, error: BaseException) -> OlderServer | None:
+        """An `OlderServer` when the stream that ended with `error` was refused for its batch metadata
+        version, else None. The refusal can be the error itself (the server's status, raised by a write
+        or the close), or what the ack reader or `writer.close()` met, behind another error (a stream
+        that asked for the store with an empty batch and got no answer). Never raises."""
+        try:
+            life = self._life or {}
+            texts = [f"{error}", f"{life.get('ack_error') or ''}", f"{life.get('close_error') or ''}"]
+            reads = next((found for found in map(_older_server_reads, texts) if found is not None), None)
+            if reads is None:
+                return None
+            return OlderServer(
+                f"the server at {self.endpoint} speaks an older protocol: upgrade tensorquill-server "
+                f"(pip install -U tensorquill-server). It reads batch schema_version{'s' if ' ' in reads else ''} "
+                f"{reads} and this tensorquill "
+                f"sends version {SCHEMA_VERSION}, the upload proof's, and sends no older version to a server that cannot "
+                f"check the proof, so it acknowledges nothing; {self.path} keeps every line, and "
+                "they are sent once the server is upgraded")
+        except Exception:  # noqa: BLE001  explaining a failure must never be one
+            return None
+
+    def _malformed(self, error: BaseException) -> MalformedBatch | None:
+        """A `MalformedBatch` when the stream that ended with `error` was ended by the server because it
+        could not decode a record batch (its `MALFORMED_BATCH`, in the error itself or behind another,
+        as `_older` reads them), else None. It names the byte the bytes are sent again from: the offset
+        the server last confirmed. Never raises."""
+        try:
+            life = self._life or {}
+            texts = [f"{error}", f"{life.get('ack_error') or ''}", f"{life.get('close_error') or ''}"]
+            if not any(MALFORMED_BATCH in text for text in texts):
+                return None
+            start = read_binding(self.offset_path)["offset"]
+            found = MalformedBatch(f"the server at {self.endpoint} could not decode the record batch this sender sent "
+                                   f"from byte {start} of {self.path}: {MALFORMED_BATCH}")
+            found.start = start
+            return found
+        except Exception:  # noqa: BLE001  explaining a failure must never be one
+            return None
+
+    def _closed(self, error: BaseException) -> ConnectionClosedAtOnce | None:
+        """A `ConnectionClosedAtOnce` when the stream that ended with `error` could not connect because the server
+        closed each connection as soon as it was accepted (in the error itself or behind another, as `_older` reads
+        them), else None. Never raises."""
+        try:
+            life = self._life or {}
+            return _closed_at_once(self.endpoint, self._scrub(f"{error}"), f"{life.get('ack_error') or ''}",
+                                   f"{life.get('close_error') or ''}")
+        except Exception:  # noqa: BLE001  explaining a failure must never be one
+            return None
+
+    def _run_id_refused(self, error: BaseException) -> RunIdRefused | None:
+        """A `RunIdRefused` when the stream that ended with `error` was refused for its run ID (`RUN_ID_REFUSED`, in
+        the error itself or behind another, as `_older` reads them), else None. Never raises."""
+        try:
+            life = self._life or {}
+            # The text and the status the server sends it with, INVALID_ARGUMENT: the same words under another status
+            # (an UNAVAILABLE or INTERNAL that quotes them) are no refusal for good, and are retried.
+            texts = [(f"{error}", error), (f"{life.get('ack_error') or ''}", None),
+                     (f"{life.get('close_error') or ''}", None)]
+            found = next((text for text, raised in texts if RUN_ID_REFUSED in text
+                          and _grpc_status_name(text, raised if raised is not None else ValueError()) == "INVALID_ARGUMENT"),
+                         None)
+            if found is None:
+                return None
+            reason = found[found.index(RUN_ID_REFUSED):].splitlines()[0].split(". gRPC client debug context")[0]
+            return RunIdRefused(f"the server at {self.endpoint} refused run ID {self.run_id!r} for good "
+                                f"({self._scrub(reason)[:200]})")
+        except Exception:  # noqa: BLE001  explaining a failure must never be one
+            return None
+
+    def _scrub(self, text: str) -> str:
+        """`text` with the token cut out, should a server or library ever echo it."""
+        if self._token:
+            text = text.replace(self._token, "<token>")
+        return text
+
+    def _brief(self, error: BaseException | None) -> str | None:
+        """`error` as short text, the token cut out. Only text is kept of an error here: its traceback
+        holds the stream's frames, the cycle `_without_traceback` is there to avoid. Never raises."""
+        if error is None:
+            return None
+        try:
+            return self._scrub(f"{type(error).__name__}: {error}")[:300]
+        except Exception:  # noqa: BLE001  an error whose str() raises
+            return type(error).__name__
+
+    def _refusal(self, refused: Any) -> None:
+        """A batch the server refused for good (RS10, detector rules contract part 8), told on the
+        acknowledgement channel before the status that ends the stream:
+        `{"start_byte_offset": S, "end_byte_offset": E, "column": ...}`.
+
+        The saved offset moves for two reasons only: the server stored the bytes (`_ack`), or it
+        refused, naming exactly the range this sender sent, a batch: S is the last offset the server
+        confirmed and E the end of a batch this stream sent that began at S. Then the batch is
+        counted (`refused_batches`), E is saved as the offset, as an ack of E would be, and the next
+        stream goes on from E without sending those bytes again. Anything else (no range, a start or
+        an end that is not this sender's, an answer that cannot be read) moves nothing: the bytes go
+        again from the last confirmed offset, as before. Runs on the ack thread."""
+        try:
+            start, end = refused["start_byte_offset"], refused["end_byte_offset"]
+            column = refused.get("column")
+        except Exception:  # noqa: BLE001  not a range: nothing moves
+            return
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (start, end)) or end <= start:
+            return
+        with self._pending_lock:
+            identity = self._pending.get(end)
+            batches = dict(self._starts)
+        if identity is None or not refusal_outcome(self._acked, refused, batches, self._acked)[1]:
+            return
+        refused_now = self._refused_acked + 1
+        with self._pending_lock:
+            for done in [done for done in self._pending if done <= end]:
+                self._batch_rows.pop(done, None)  # a refused batch's rows are not acknowledged, so not accounted
+        self._save(end, identity, refused_now)
+        self._acked = end
+        self._refused_acked = refused_now
+        self._left_out_acked = identity.get("left_out", 0)
+        with self._pending_lock:
+            for done in [done for done in self._pending if done <= end]:
+                del self._pending[done]
+                self._starts.pop(done, None)
+        self.refused_batches += 1
+        self.last_refused = {"start_byte_offset": start, "end_byte_offset": end,
+                             "column": column if isinstance(column, str) else None}
+        self._progress = True  # the offset moved: the next stream goes at once, not after a backoff
+        if not self._said_refused:
+            self._said_refused = True
+            try:
+                print(
+                    f"tensorquill: {self.endpoint} refused bytes {start} to {end} of {self.path} for good"
+                    f"{f' (column {column!r})' if isinstance(column, str) else ''}, so those steps are not stored "
+                    f"and are not sent again; the stream goes on from byte {end}. The local file has them. "
+                    "Said once; sender.refused_batches counts them.",
+                    file=sys.stderr,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _say_moved(self, moved: list[tuple[int, str]]) -> None:
+        """Count fields sent in `extra_json` because their column cannot hold the value, and say the
+        first once per sender. Never raises."""
+        self.moved_fields += len(moved)
+        if self._said_moved:
+            return
+        self._said_moved = True
+        step, key = moved[0]
+        try:
+            print(
+                f"tensorquill: step {step}'s {key!r} cannot be held by its column in the stream to {self.endpoint} "
+                f"(a number out of range, or text Arrow cannot encode), so it is sent in extra_json with the rest of "
+                f"the step, and the server reads it as absent. {self.path} has it as written. Said once; "
+                "sender.moved_fields counts them.",
+                file=sys.stderr,
+            )
+        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+            pass
+
+    def _say_skipped(
+        self, start: int, lines: list[bytes], places: list[int], refused: list[tuple[int, str, Any]],
+        steps: list[Any],
+    ) -> None:
+        """Say the first line left out for a key once per sender (wave AG): its byte offset in the
+        file, its step, and the field. `start` is the byte offset of `lines[0]`; `places` maps each
+        record's index to its line, and `steps` holds each record's `step` as written. Every such
+        line is counted in `skipped_lines`. Never raises."""
+        if self._said_skipped or not refused:
+            return
+        self._said_skipped = True
+        try:
+            index, field, value = refused[0]
+            line_index = places[index]
+            offset = start + sum(len(line) + 1 for line in lines[:line_index])
+            where = f"byte {offset}"
+            if is_gzip_records(self.path):  # the offset counts the file's own bytes: a member's, not a line's
+                where = f"line {line_index + 1} of the gzip members from byte {start}"
+            step = steps[index]
+            found = "absent" if value is MalformedRecordError.ABSENT else _shown(value)
+            if field == "schema_version":
+                why = ('schema version 2 is the scalar-only record, which has "record": "scalars"; sent, it would '
+                       "be stored as a step no reader takes")
+            elif field in SENDER_FIELDS and isinstance(value, int) and not isinstance(value, bool) and value < 0:
+                why = "tensorquill reads an integer of 0 or more; the server would refuse the whole batch holding it"
+            else:
+                why = "its column in the stream cannot hold it"
+            shown_step = "" if step is MalformedRecordError.ABSENT else f" (step {_shown(step)})"
+            print(
+                f"tensorquill: the line at {where} of {self.path}{shown_step} is not sent to {self.endpoint}: "
+                f"its {field} is {found}, and {why}. The lines after it are sent, and the file keeps it as written. "
+                "Said once; sender.skipped_lines counts such lines.",
+                file=sys.stderr,
+            )
+        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+            pass
+
+    def _sent(self, data: bytes, end: int, left_out: int = 0) -> int:
+        """Move the identity windows past `data`, the bytes just sent, which end at `end`, and return
+        where they begin: the start a refusal of them must name (RS10), which the batch's metadata
+        states too (`start_byte_offset`). `left_out` is the count of lines of this run left out from
+        byte 0 to `end` (`left_out_lines`), which the offset file keeps beside `end` once it is
+        confirmed; 0 is not written."""
+        start = end - len(data)
+        if len(self._head) < HEAD_BYTES:
+            self._head += data[: HEAD_BYTES - len(self._head)]
+        self._tail = (self._tail + data[-TAIL_BYTES:])[-TAIL_BYTES:]
+        with self._pending_lock:
+            self._pending[end] = {"head": _digest(self._head), "tail": _digest(self._tail),
+                                  **({"left_out": left_out} if left_out else {})}
+            self._starts[end] = start  # where the batch that ends here began (RS10)
+        return start
+
+    def _ack(self, offset: int, store_id: str | None = None, counts: Mapping[str, int] | None = None) -> None:
+        """Take the server's ack of `offset`, which names `store_id` when the server names its store, and the verdict
+        `counts` it carries (`_counts_of`). An ack naming another store than this stream's first ack did ends the
+        stream: its offset is not this store's to confirm. The counts are taken when the offset is acknowledged now or
+        was before; counts with an offset this sender does not take (yet) are held by it, and taken once it is."""
+        if self._take_offset(offset, store_id, counts):
+            return  # the counts were written with the offset they came with
+        if counts:
+            if offset <= self._acked:
+                self._count(counts)
+            else:
+                held = self._held.setdefault(offset, {})
+                for kind, n in counts.items():
+                    held[kind] = held.get(kind, 0) + n
+        self._release_held()
+        self._resave()
+
+    def _release_held(self) -> None:
+        """Count the held verdicts whose offset is now acknowledged."""
+        for offset in sorted(o for o in self._held if o <= self._acked):
+            self._count(self._held.pop(offset))
+
+    def _take_offset(self, offset: int, store_id: str | None, counts: Mapping[str, int] | None = None) -> bool:
+        """`_ack`'s offset and store, as before the verdicts. When it moves the offset, the rows it covers, `counts` and
+        the counts held for offsets it reaches are taken before the offset file is written, in one write, so a crash
+        between leaves no file whose rows outrun its counts; returns whether it did."""
+        if store_id is not None:
+            if self._store_id is None:
+                self._store_id = store_id
+            elif store_id != self._store_id:
+                raise ConnectionError(
+                    f"the server named store {store_id} after naming store {self._store_id} on the same stream")
+        if offset > self._acked:
+            with self._pending_lock:
+                identity = self._pending.get(offset)
+            if identity is None:
+                return False  # an offset this stream did not send: a server acknowledges only its own stream's (L4)
+            with self._pending_lock:
+                done = [end for end in self._pending if end <= offset]
+                rows = sum(self._batch_rows.pop(end, 0) for end in done)
+            self._rows_acked += rows
+            if counts:
+                self._count(counts)
+            for reached in sorted(o for o in self._held if o <= offset):
+                self._count(self._held.pop(reached))
+            self._save(offset, identity)
+            self._acked = offset
+            self._left_out_acked = identity.get("left_out", 0)
+            with self._pending_lock:
+                for end in done:
+                    del self._pending[end]
+                    self._starts.pop(end, None)
+            self._progress = True
+            self.last_error = None
+            return True
+        return False
+
+    def _save(self, offset: int, identity: Mapping[str, Any], refused: int | None = None) -> None:
+        """Write the offset file at `offset` with the file's `identity` there and what it keeps beside: the store, the
+        batches refused for good (`refused` when given, else the count so far), the verdicts of `NOT_PROVEN` kinds
+        and the source ID. Runs on the ack thread."""
+        refused = self._refused_acked if refused is None else refused
+        verdicts = {kind: n for kind, n in self._verdicts_acked.items() if n}
+        write_offset(self.offset_path, offset, {
+            **self._destination, **identity,
+            **({"store_id": self._store_id} if self._store_id is not None else {}),
+            **({"refused": refused} if refused else {}),
+            **({"verdicts": verdicts} if verdicts else {}),
+            **({"rows": self._rows_acked, "accounted": self._accounted}
+               if self._rows_acked or self._accounted else {}),
+            **({"source_id": self._source_id} if self._source_id is not None else {}),
+        })
+        self._saved = (offset, dict(identity))
+        self._verdicts_unsaved = False
+
+    def _counts_of(self, document: Mapping[str, Any]) -> dict[str, int] | None:
+        """The verdict counts of an acknowledgement, by kind: each count that is an integer of 0 or more (a bool, a
+        negative number, text or a float is passed over, so its rows stay unaccounted), a kind not in `VERDICTS` kept
+        under its own name. None when the answer has no `verdicts` object. Its `ledger` is kept as `last_ledger`."""
+        ledger = document.get("ledger")
+        if isinstance(ledger, int) and not isinstance(ledger, bool):
+            self.last_ledger = ledger
+        verdicts = document.get("verdicts")
+        if not isinstance(verdicts, dict):
+            return None
+        return {kind: n for kind, n in verdicts.items()
+                if isinstance(kind, str) and isinstance(n, int) and not isinstance(n, bool) and n >= 0}
+
+    def _count(self, counts: Mapping[str, int]) -> None:
+        """Count verdicts whose offset is acknowledged: every kind into `verdicts` and the rows accounted for; the
+        kinds other than stored and replayed (`NOT_PROVEN`'s five, and a kind this tensorquill does not know, read as
+        not proven) into `verdicts_in_file`, each said the first time this sender meets it. Runs on the ack thread."""
+        new: list[tuple[str, int]] = []
+        for kind, n in counts.items():
+            self.verdicts[kind] = self.verdicts.get(kind, 0) + n
+            self._accounted += n
+            self._verdicts_unsaved = True
+            if kind in ("stored", "replayed") or n <= 0:
+                continue
+            self._verdicts_acked[kind] = self._verdicts_acked.get(kind, 0) + n
+            if kind not in self._said_verdicts:
+                self._said_verdicts.add(kind)
+                new.append((kind, n))
+        for kind, n in new:
+            records = "1 record" if n == 1 else f"{n} records"
+            what = {
+                "conflict": f"already holds {records} of {self.path} at the same step with other bytes or another place "
+                            "than this file's line (conflict): the store's copy is not this file's",
+                "gap": f"has lost {records} of {self.path} that it had acknowledged before (gap)",
+                "late": f"did not store {records} of {self.path} that came after it had stored later steps (late)",
+                "unproven": f"cannot compare {records} of {self.path} with what it holds, stored without the proof "
+                            "(unproven)",
+                "dropped": f"could not store {records} of {self.path} (dropped)",
+            }.get(kind, f"answered {records} of {self.path} with a verdict this tensorquill does not know ({kind!r}), "
+                        "read as not proven")
+            try:
+                print(f"tensorquill: {self.endpoint} {what}. The stream goes on, the local file keeps every line, and "
+                      "close() returns False. Said once; sender.verdicts counts them.", file=sys.stderr)
+            except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+                pass
+
+    def _resave(self) -> None:
+        """Write the verdict counts an acknowledgement added when it did not move the offset: at the offset this
+        stream last wrote, or the saved one it resumed from. Runs on the ack thread."""
+        if not self._verdicts_unsaved or not self._acked:
+            return
+        if self._saved is not None and self._saved[0] == self._acked:
+            self._save(*self._saved)
+        elif self._binding.get("offset") == self._acked and "head" in self._binding and "tail" in self._binding:
+            identity = {"head": self._binding["head"], "tail": self._binding["tail"],
+                        **({"left_out": self._left_out_acked} if self._left_out_acked else {})}
+            self._save(self._acked, identity)
+
+    def _say_keepalive_unanswered(self) -> None:
+        """Once per sender: a quiet stream's keep-alives went unanswered, so it is opened again. Never raises."""
+        if self._said_keepalive:
+            return
+        self._said_keepalive = True
+        try:
+            print(f"tensorquill: {self.endpoint} answered none of the last {KEEPALIVE_MISSED} keep-alives on the quiet "
+                  f"stream of {self.path} ({self._keepalive:g} s apart), so the stream is taken as dead (a proxy "
+                  "between may have cut it) and opened again from the confirmed offset. Training continues; said once.",
+                  file=sys.stderr)
+        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+            pass
+
+    def _source_at_start(self, start: int) -> str | None:
+        """The source ID of a stream that starts at `start`: None at 0 (the first batch's bytes give it); else from
+        the identity window `_resume` read when it holds the first unit (so it agrees with the offset file's `head`
+        digest, taken over the same bytes), else the one the offset file keeps, else read from the file."""
+        if start == 0:
+            return None
+        found = _source_in(self._head, is_gzip_records(self.path))
+        return found or _source_of(self._binding) or source_id_of(self.path)
+
+    def _stream(self) -> None:
+        import pyarrow as pa
+        import pyarrow.flight as flight
+
+        unusable = _grpc_proxy_unusable(self._location)
+        if unusable is not None:  # before anything of a stream: no connection is made, no stream end is kept
+            refused = ProxyUnusable(proxy_unusable_words(unusable))
+            refused.variable = unusable
+            raise refused
+        life: dict[str, Any] = {"opened": None, "start": 0, "sent": 0, "batches": 0, "arrow_bytes": 0, "acks": 0}
+        # A new stream: from here no answer read for an earlier one changes anything (its reader checks the number
+        # under the same lock before it takes an answer).
+        with self._answers_lock:
+            self._stream_no += 1
+            number = self._stream_no
+            self._acked = 0
+            self._left_out_acked = 0
+            self._refused_acked = 0  # until the saved offset is taken: a stream from byte 0 is judged afresh
+            self._verdicts_acked = {}  # the same for the upload proof's verdicts and its accounting
+            self._rows_acked = self._accounted = 0
+            self._batch_rows = {}
+            self._held = {}
+            self._verdicts_unsaved = False
+            self._saved = None
+            self._source_id = None
+        self._life = life  # read by `_note_stream_end` if this stream fails
+        saved = self._resume()  # 0 when the file is not the one the offset was saved for
+        # A saved offset is used once the server has named its store, in answer to an empty first
+        # batch (L3): until then nothing past byte 0 is sent and nothing is counted as confirmed.
+        probing = saved > 0
+        if self.replayed is not None:
+            self._say_cleared(self.replayed)
+        left_out = 0  # lines of this run left out from byte 0 to `sent` (`left_out_lines`)
+        self._store_id = None
+        sent = 0
+        schema = flight_schema()  # the record's columns, which `prove_batch` follows with the proof's
+        wire = sent_schema()
+        if self._from_serve:
+            self._token = served_token(self._location)
+        headers = [(b"authorization", f"Bearer {self._token}".encode())] if self._token else []
+        client_kwargs: dict[str, Any] = {
+            "generic_options": [("grpc.keepalive_time_ms", 30_000), ("grpc.keepalive_timeout_ms", 10_000),
+                                *_proxy_channel_options(self._location)],
+        }
+        if self._tls_root_certs is not None:
+            client_kwargs["tls_root_certs"] = self._tls_root_certs
+        _say_trace_with_proxy_credentials(self._location)
+        client = flight.FlightClient(self._location, **client_kwargs)
+        handed = False  # the client is ended with its call (`_end_call`), not here
+        try:
+            descriptor = flight.FlightDescriptor.for_path("runs", self.run_id, f"rank={self.rank}")
+            writer, reader = client.do_put(descriptor, wire, flight.FlightCallOptions(headers=headers))
+            life["opened"] = time.monotonic()
+            failure: list[BaseException] = []
+            ended = threading.Event()
+            answered = threading.Event()  # the first ack has come: it names the store, or none
+            decided = threading.Event()  # and this thread has chosen where the stream starts
+            named: list[str | None] = []
+            chose: list[bool] = []
+
+            def read_acks() -> None:
+                try:
+                    while True:
+                        buffer = reader.read()
+                        if buffer is None:
+                            return
+                        with self._answers_lock:
+                            if number != self._stream_no:
+                                return  # an answer on a stream already let go: nothing of it is taken
+                            if not take(buffer):
+                                return
+                except BaseException as error:  # noqa: BLE001
+                    failure.append(error)
+                    life["ack_error"] = self._brief(error)  # text only: an error's traceback holds this stream
+                finally:
+                    ended.set()
+
+            def take(buffer: Any) -> bool:
+                """One answer of this stream, taken under `_answers_lock`; False when the reader is to stop."""
+                life["acks"] += 1
+                life["answered_at"] = time.monotonic()  # the keep-alive is due from here (or from the last one sent)
+                document = _json_loads(buffer.to_pybytes())
+                if isinstance(document, dict) and KEEPALIVE_KEY in document and "end_byte_offset" not in document:
+                    # A keep-alive's answer from a server of the proof: `{"keepalive": k, "store_id"}`, no offset (the
+                    # store ID absent until the server has read it). Counted as alive above; its store is checked as
+                    # an ack's is, and nothing moves.
+                    self._ack(0, _store_of(document))
+                    return True
+                offset, store_id = int(document["end_byte_offset"]), _store_of(document)
+                counts = self._counts_of(document)
+                if probing and not answered.is_set():
+                    named.append(store_id)
+                    answered.set()
+                    decided.wait()  # its offset is taken once the stream knows where it starts
+                    if not chose:
+                        return False  # the stream failed before it chose: nothing of this store is taken
+                refused = document.get("refused")
+                if refused is not None:
+                    with self._pending_lock:
+                        batches = dict(self._starts)
+                    offset = refusal_outcome(offset, refused, batches, self._acked)[0]
+                self._ack(offset, store_id, counts)
+                if refused is not None:
+                    self._refusal(refused)
+                    self._release_held()
+                    self._resave()
+                return True
+
+            acks = threading.Thread(target=read_acks, name="tensorquill-flight-acks", daemon=True)
+            acks.start()
+            waiting_since: float | None = None
+            first_batch = True
+
+            def metadata_for(end: int, steps: list[int], asking: bool = False, start: int | None = None,
+                             ending: Mapping[str, Any] | None = None, skipped: list[list[int]] | None = None,
+                             keepalive: int | None = None) -> bytes:
+                """A batch's metadata. The empty batch that asks for the store (`asking`) carries no
+                manifest: that rides on the stream's first batch of rows, as before the question.
+                A batch of rows states where its bytes begin (`start`, RS10, wave AE): a server that
+                has acknowledged nothing for the rank since it started names a refusal of the batch
+                from there. It is the same number `_starts` holds, so a refusal that names it is one
+                `_refusal` can confirm; the asking batch claims no bytes and states none. The end batch
+                (`ending`, the rank's end) claims none either: it carries no start and no manifest, and
+                `end_byte_offset` is where the rows sent end.
+
+                The upload proof's keys come last: a batch of rows names its file (`source_id`) and the units of its
+                bytes it does not send (`skipped`, `prove_batch`); a keep-alive is the store question's metadata with
+                `keepalive`, its number on this stream from 1."""
+                nonlocal first_batch
+                asking = asking or ending is not None
+                metadata = {
+                    "schema_version": SCHEMA_VERSION,
+                    "run_id": self.run_id,
+                    "rank": self.rank,
+                    "min_step": min(steps) if steps else None,
+                    "max_step": max(steps) if steps else None,
+                    "end_byte_offset": end,
+                    # Where the batch's bytes begin (RS10, wave AE): on every batch since the upload proof's second round
+                    # (Dec 5, 2026), an empty one claiming no bytes naming its end, since a server of the proof refuses
+                    # an empty version-3 batch that names none as its stream's first. A server older than it ignores it.
+                    "start_byte_offset": start if start is not None and not asking else end,
+                    **({"world_size": self.world_size} if self.world_size else {}),
+                    # Optional, and unknown to a server older than it, which ignores it.
+                    **({"sender_attempt": self._attempt} if self._attempt is not None else {}),
+                    # Optional, and unknown to a server older than it, which ignores it.
+                    **({MANIFEST_KEY: self.manifest} if first_batch and self.manifest and not asking else {}),
+                    # The end message (section 9): declared on every batch, the end on the last one only.
+                    **({END_VERSION_KEY: END_VERSION} if self._sends_end else {}),
+                    **({RANK_END_KEY: dict(ending)} if ending is not None else {}),
+                    **({"source_id": self._source_id, "skipped": skipped or []}
+                       if (start is not None and not asking) or self._source_id is not None else {}),
+                    **({KEEPALIVE_KEY: keepalive} if keepalive is not None else {}),
+                }
+                first_batch = first_batch and asking
+                return json.dumps(metadata).encode()
+
+            try:
+                if probing:
+                    self._source_id = self._source_at_start(saved)  # the question names the file too
+                    try:
+                        # No rows and no bytes claimed: the server answers it at once with what it
+                        # already holds (an offset of 0 on this stream) and, when it has one, its store ID.
+                        empty = pa.RecordBatch.from_pylist([], schema=wire)
+                        writer.write_with_metadata(empty, pa.py_buffer(metadata_for(0, [], asking=True)))
+                        while not answered.is_set() and not ended.is_set():
+                            if self._closing.is_set() and time.monotonic() >= self._deadline:
+                                break
+                            answered.wait(self._poll_seconds)
+                        if not answered.is_set():
+                            if failure:
+                                raise failure[0]
+                            raise ConnectionError(
+                                "the server did not answer the stream's first batch, so the saved offset was not used")
+                        self._store_id = named[0]
+                        reason = self._bound(named[0])
+                        if reason is None:
+                            self._acked = sent = saved
+                            self._left_out_acked = left_out = _left_out_of(self._binding)
+                            self._refused_acked = _refused_of(self._binding)
+                            self._verdicts_acked = _verdicts_of(self._binding)
+                            self._rows_acked = _count_of(self._binding, "rows")
+                            self._accounted = _count_of(self._binding, "accounted")
+                            life["start"] = life["sent"] = saved
+                        else:
+                            self._replay(reason)
+                            self._say_cleared(reason)
+                        chose.append(True)
+                    finally:
+                        decided.set()
+                if sent == 0 or self._source_id is None:
+                    self._source_id = self._source_at_start(sent)
+                # The keep-alive (`KEEPALIVE_SECONDS`): written by this thread alone, between the batches it writes, so
+                # it never races a data batch on the writer. It is due an interval after the later of the server's last
+                # answer on this stream (`life["answered_at"]`, set by the ack reader) and the last keep-alive sent
+                # (`asked_since`), from the stream's start before either: a data write does not put it off, so neither
+                # side of the stream is silent for longer than the interval (and a round trip) whatever the server's
+                # flush time. `asked_at` is the count of answers when the last keep-alive went, so any answer after it
+                # counts as alive.
+                opened_at = asked_since = time.monotonic()
+                keepalives = unanswered = 0
+                asked_at: int | None = None
+                # The ack reader returning is how a stream the server ended shows up here;
+                # the server's status (such as "ingest buffer full") is raised by close().
+                while not ended.is_set():
+                    closing = self._closing.is_set()  # read before the file, so nothing is missed
+                    units, end, raw = read_units(self.path, sent, self._batch_steps, self._batch_bytes)
+                    lines = [line for unit in units for line in unit.lines]
+                    now = time.monotonic()
+                    if units and waiting_since is None:
+                        waiting_since = now
+                    # The lines' bytes, not the file's: a gzip file's offsets count its compressed bytes, and its
+                    # batch is whole members (`read_batch`), so it may pass the step and byte caps by one member.
+                    full = (len(lines) >= self._batch_steps
+                            or sum(len(line) + 1 for line in lines) >= self._batch_bytes)
+                    if units and (full or closing or now - waiting_since >= self._batch_seconds):
+                        proof = prove_batch(units, self.run_id, schema)
+                        self.skipped_lines += proof.skipped + proof.unstorable
+                        left_out += proof.unstorable
+                        if proof.moved:
+                            self._say_moved(proof.moved)
+                        if proof.refused:
+                            self._say_skipped(sent, proof.lines, proof.places, proof.refused,
+                                              [r.get("step", MalformedRecordError.ABSENT) for r in proof.records])
+                        start = self._sent(raw, end, left_out)
+                        with self._pending_lock:
+                            self._batch_rows[end] = proof.batch.num_rows
+                        if self._source_id is None:
+                            self._source_id = first_unit_id(units, raw, start) or source_id_of(self.path)
+                        metadata = metadata_for(end, proof.steps, start=start, skipped=proof.skipped_units)
+                        writer.write_with_metadata(proof.batch, pa.py_buffer(metadata))
+                        sent = life["sent"] = end
+                        life["batches"] += 1
+                        life["arrow_bytes"] += proof.batch.nbytes
+                        waiting_since = None
+                        continue
+                    if closing and not units:
+                        break
+                    due_from = max(life.get("answered_at") or opened_at, asked_since)
+                    if self._keepalive > 0 and not closing and now - due_from >= self._keepalive:
+                        if asked_at is not None:
+                            unanswered = unanswered + 1 if life["acks"] == asked_at else 0
+                            if unanswered >= KEEPALIVE_MISSED:
+                                self._say_keepalive_unanswered()
+                                raise KeepAliveUnanswered(
+                                    f"the server answered none of {KEEPALIVE_MISSED} keep-alives sent "
+                                    f"{self._keepalive:g} s apart on a quiet stream, so the stream is taken as dead "
+                                    "and opened again")
+                        keepalives += 1
+                        asked_at = life["acks"]
+                        empty = pa.RecordBatch.from_pylist([], schema=wire)
+                        writer.write_with_metadata(empty, pa.py_buffer(metadata_for(0, [], asking=True,
+                                                                                    keepalive=keepalives)))
+                        self.keepalives_sent += 1
+                        life["keepalives"] = keepalives
+                        asked_since = time.monotonic()
+                        continue
+                    ended.wait(self._poll_seconds) if closing else self._closing.wait(self._poll_seconds)
+                if not ended.is_set() and self._sends_end and not (self._end_unknown and self._rank_end is None):
+                    # The sender's own close, every row sent: the rank's end, on an empty last batch before
+                    # `done_writing()` (section 9). Never on the error path, which raised before this line and
+                    # opens the stream again; nor on a stream the server ended (`ended`).
+                    life["end_sent"] = True
+                    empty = pa.RecordBatch.from_pylist([], schema=wire)
+                    ending = self._rank_end if self._rank_end is not None else CLOSED_END
+                    writer.write_with_metadata(empty, pa.py_buffer(metadata_for(sent, [], ending=ending)))
+                if not ended.is_set():
+                    life["done_writing"] = True  # from here an ending is the sender's own close
+                    writer.done_writing()  # the server stores what it holds and sends the last ack
+                    # Until the server ends the call, or every batch is confirmed and every row of them accounted for: a
+                    # server that holds the call open after its last answer is not waited on to the deadline.
+                    while not ended.wait(self._poll_seconds):
+                        if time.monotonic() >= self._deadline:
+                            break
+                        if (not life.get("end_sent") and self._acked >= sent and self._rows_acked == self._accounted
+                                and not self._held and not self._batch_rows):
+                            break  # after the rank's end the server's own end of the call is waited for, as before
+            except BaseException:
+                handed = True
+                if self._end_call(writer, client, life, bool(life.get("done_writing")))[0]:
+                    ended.wait(ACK_DRAIN_SECONDS)  # the answers sent before the status are taken first
+                raise
+            handed = True
+            error = self._end_call(writer, client, life, bool(life.get("done_writing")))[1]
+            if error is not None:
+                ended.wait(ACK_DRAIN_SECONDS)
+                raise error
+            if failure:
+                raise failure[0]
+            if self._acked < sent or not self._closing.is_set():
+                raise ConnectionError("the server ended the stream before confirming every batch")
+        finally:
+            if not handed:
+                _close_quietly(client)
+
+    def _end_call(self, writer: Any, client: Any, life: dict[str, Any], wrote_done: bool) -> tuple[bool, Any]:
+        """End a stream's call: `done_writing()` unless `wrote_done`, `writer.close()` and `client.close()`, on a daemon
+        thread of their own (`tensorquill-flight-closer`), waiting `CALL_END_SECONDS` at most (less at a close, to its
+        deadline). Returns whether they ended in that time, and what `writer.close()` raised (the server's status).
+
+        `writer.close()` waits for the server to end the call, and a server can hold a call open after the sender ends
+        its side: the sender waited in it for as long as the server held it, one call in 65 s (the review of e6309675,
+        Apple M1 Pro, Dec 5, 2026, pyarrow 26.0.1), and pyarrow has no way to cancel a call. Past the bound the call is
+        abandoned: its closer stays parked in `writer.close()` and its ack reader in `reader.read()` until the server
+        ends the call, both daemon threads: two threads for each such call (counted by name with `threading.enumerate`
+        after three runs of a stream let go by its keep-alives and a close, two parked calls and four threads each run,
+        Apple M1 Pro, Dec 5, 2026; `parked_calls` counts the calls), and the next stream opens. An answer read on it later changes
+        nothing (`_stream_no`)."""
+        finished = threading.Event()
+        errors: list[BaseException] = []
+
+        def end() -> None:
+            try:
+                if not wrote_done:
+                    try:
+                        writer.done_writing()
+                    except BaseException:  # noqa: BLE001  the close below says what the call ended with
+                        pass
+                writer.close()
+            except BaseException as error:  # noqa: BLE001  the server's status, read by the stream
+                errors.append(_without_traceback(error))
+            finally:
+                _close_quietly(client)
+                finished.set()
+
+        threading.Thread(target=end, name="tensorquill-flight-closer", daemon=True).start()
+        bound = CALL_END_SECONDS
+        if self._closing.is_set():
+            bound = min(bound, max(0.05, self._deadline - time.monotonic()))
+        if not finished.wait(bound):
+            life["parked"] = True
+            self.parked_calls += 1
+            return False, None
+        if errors:
+            life["close_error"] = self._brief(errors[0])
+        return True, (errors[0] if errors else None)
+
+
+def _over_the_servers_limits(rank: Any, world_size: Any, attempt: Any) -> list[str]:
+    """What of a session the server would refuse (`attach`): each number over its limit, in words."""
+    def number(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    limit = MAX_EXPECTED_RANKS
+    over = []
+    if number(rank) and rank >= limit:
+        over.append(f"rank {rank} is over the server's limit of {limit} ranks a run (ranks 0 to {limit - 1})")
+    if number(world_size) and world_size > limit:
+        over.append(f"world size {world_size} is over the server's limit of {limit} ranks a run")
+    bound = BOUNDS["attempt"][0]
+    if number(attempt) and attempt > bound:
+        over.append(f"this session's attempt {attempt} is past Int64 ({bound}), the most the server's attempt "
+                    "column holds")
+    return over

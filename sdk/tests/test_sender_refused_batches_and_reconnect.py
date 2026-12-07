@@ -38,7 +38,7 @@ import pytest
 
 pytest.importorskip("pyarrow.flight")
 
-from tensorquill import flight, flight_proof  # noqa: E402
+from tensorquill import flight, flight_proof, flight_sender  # noqa: E402
 from tensorquill.flight import FlightSender, offset_path, read_binding  # noqa: E402
 
 from test_flight import append, record, wait_for  # noqa: E402
@@ -105,7 +105,7 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
 
     monkeypatch.setattr(FlightSender, "_ack", heard_ack)
     monkeypatch.setattr(FlightSender, "_refusal", heard_refusal)
-    monkeypatch.setattr(flight, "write_offset", recorded_write)
+    monkeypatch.setattr(flight_sender, "write_offset", recorded_write)
 
     def add(steps: range) -> tuple[int, int]:
         start = path.stat().st_size if path.exists() else 0
@@ -124,7 +124,7 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
         _, seen["after_a"] = add(range(0, 3))                                               # A
         assert sender(server.endpoint).close(timeout=10.0) is True and saved() == seen["after_a"]
 
-        monkeypatch.setattr(flight, "flight_schema", lambda: text)                          # B1 ...: refused
+        monkeypatch.setattr(flight_sender, "flight_schema", lambda: text)                   # B1 ...: refused
         monkeypatch.setattr(flight_proof, "flight_schema", lambda: text)
         monkeypatch.setattr(flight_proof, "rows_to_send", text_rows)
         refusing = sender(server.endpoint)
@@ -155,7 +155,7 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
         wait_for(lambda: counted() == (refusals, {"step": refusals}), timeout=20.0)         # counted once each by the server
         server.terminate()                                                                  # the server goes down
 
-        monkeypatch.setattr(flight, "flight_schema", good_schema)                           # C: valid, and nothing confirms it yet
+        monkeypatch.setattr(flight_sender, "flight_schema", good_schema)                    # C: valid, and nothing confirms it yet
         monkeypatch.setattr(flight_proof, "flight_schema", good_schema)
         monkeypatch.setattr(flight_proof, "rows_to_send", good_rows)
         _, seen["after_c"] = add(range(1 + 2 * (refusals + 1), 4 + 2 * (refusals + 1)))

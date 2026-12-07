@@ -23,7 +23,7 @@ pa_flight = pytest.importorskip("pyarrow.flight")
 pq = pytest.importorskip("pyarrow.parquet")
 
 from flight_fake_server import ProofServer, tiling_problem  # noqa: E402
-from tensorquill import flight, sink  # noqa: E402
+from tensorquill import flight, flight_sender, sink  # noqa: E402
 
 RUN = "r"
 BIG = 1 << 30
@@ -411,7 +411,7 @@ def test_a_batch_that_does_not_tile_is_refused_for_good_as_the_server_refuses_it
         proof = real(units, run_id, schema)
         return proof._replace(skipped_units=proof.skipped_units[1:])
 
-    monkeypatch.setattr(flight, "prove_batch", without_a_skipped_entry)
+    monkeypatch.setattr(flight_sender, "prove_batch", without_a_skipped_entry)
     path = tmp_path / "r.rank0.jsonl"
     path.write_bytes(b"\n" + step(0))
     with _Serving(ProofServer()) as server:

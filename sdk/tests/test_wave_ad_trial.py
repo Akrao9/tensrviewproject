@@ -26,7 +26,7 @@ import pytest
 pytest.importorskip("pyarrow.flight")
 
 from tensorquill import evidence as ev  # noqa: E402
-from tensorquill import flight, flight_proof  # noqa: E402
+from tensorquill import flight, flight_proof, flight_sender  # noqa: E402
 from tensorquill.flight import FlightSender, offset_path, read_binding, send_file  # noqa: E402
 
 from test_flight import append, record as sender_record, wait_for  # noqa: E402
@@ -103,7 +103,7 @@ def test_rs10_joined_the_real_server_refuses_and_the_production_sender_resumes_a
     try:
         append(path, [sender_record(step) for step in range(0, 3)])                       # A
         assert sender().close(timeout=10.0) is True and saved() == path.stat().st_size
-        monkeypatch.setattr(flight, "flight_schema", lambda: text)                         # B, from a sender that returned
+        monkeypatch.setattr(flight_sender, "flight_schema", lambda: text)                  # B, from a sender that returned
         monkeypatch.setattr(flight_proof, "flight_schema", lambda: text)
         monkeypatch.setattr(flight_proof, "rows_to_send", text_rows)
         append(path, [sender_record(step) for step in range(3, 5)])
@@ -118,7 +118,7 @@ def test_rs10_joined_the_real_server_refuses_and_the_production_sender_resumes_a
         finally:
             second.close(timeout=2.0)
         assert second.refused_batches == 1 and saved() == after_b
-        monkeypatch.setattr(flight, "flight_schema", good_schema)                          # C, from a sender that returned again
+        monkeypatch.setattr(flight_sender, "flight_schema", good_schema)                   # C, from a sender that returned again
         monkeypatch.setattr(flight_proof, "flight_schema", good_schema)
         monkeypatch.setattr(flight_proof, "rows_to_send", good_rows)
         append(path, [sender_record(step) for step in range(5, 8)])
@@ -178,7 +178,7 @@ def across_a_server_restart(tmp_path_factory, request):
             getattr(server, request.param)()                                                # the server itself restarts
             seen["stored_at_restart"] = sorted(int(r["step"]) for r in stored_records(store, "run-a"))
             server = Server(store, 0, *FAST)
-            patch.setattr(flight, "flight_schema", lambda: text)                            # B, from a sender that returned
+            patch.setattr(flight_sender, "flight_schema", lambda: text)                     # B, from a sender that returned
             patch.setattr(flight_proof, "flight_schema", lambda: text)
             patch.setattr(flight_proof, "rows_to_send", text_rows)
             append(path, [sender_record(step) for step in range(3, 5)])
@@ -189,7 +189,7 @@ def across_a_server_restart(tmp_path_factory, request):
             finally:
                 second.close(timeout=2.0)
             seen.update(named=list(named), counted_by_sender=second.refused_batches, saved_after_b=saved())
-            patch.setattr(flight, "flight_schema", good_schema)                             # C, from a sender that returned again
+            patch.setattr(flight_sender, "flight_schema", good_schema)                      # C, from a sender that returned again
             patch.setattr(flight_proof, "flight_schema", good_schema)
             patch.setattr(flight_proof, "rows_to_send", good_rows)
             append(path, [sender_record(step) for step in range(5, 8)])
@@ -242,7 +242,7 @@ def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_say
     try:
         append(path, [sender_record(step) for step in range(0, 3)])                       # A
         assert sender().close(timeout=10.0) is True
-        monkeypatch.setattr(flight, "flight_schema", lambda: text)                         # B: refused
+        monkeypatch.setattr(flight_sender, "flight_schema", lambda: text)                  # B: refused
         monkeypatch.setattr(flight_proof, "flight_schema", lambda: text)
         monkeypatch.setattr(flight_proof, "rows_to_send", text_rows)
         append(path, [sender_record(step) for step in range(3, 5)])
@@ -251,7 +251,7 @@ def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_say
             wait_for(lambda: second.refused_batches == 1, timeout=15.0)
         finally:
             second.close(timeout=2.0)
-        monkeypatch.setattr(flight, "flight_schema", good_schema)                          # C: stored
+        monkeypatch.setattr(flight_sender, "flight_schema", good_schema)                   # C: stored
         monkeypatch.setattr(flight_proof, "flight_schema", good_schema)
         monkeypatch.setattr(flight_proof, "rows_to_send", good_rows)
         append(path, [sender_record(step) for step in range(5, 8)])
@@ -266,7 +266,7 @@ def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_say
             path.rename(moved)
             path = moved
         assert read_binding(offset_path(path)) == {"offset": 0}
-        monkeypatch.setattr(flight, "flight_schema", lambda: text)                         # the same sender's bug, again
+        monkeypatch.setattr(flight_sender, "flight_schema", lambda: text)                  # the same sender's bug, again
         monkeypatch.setattr(flight_proof, "flight_schema", lambda: text)
         monkeypatch.setattr(flight_proof, "rows_to_send", text_rows)
         capfd.readouterr()
