@@ -1,5 +1,5 @@
 //! The review of lane S1 at 32549234 (Dec 5, 2026) and the changes it asked for. A checkpoint holds receipts,
-//! unplaced ranges, findings and the totals whole, but only the files listed since the previous checkpoint, with
+//! findings and the totals whole, but only the files listed since the previous checkpoint, with
 //! `prev` naming that one, so that the bytes written grow with the run and not with its square (20,000 one-part
 //! appends wrote 100.8 MB for a state of 2.4 MB before); every file is read on demand by walking `prev`
 //! (`Ledger::all_files`). An entry number with no room after it is an error, not a panic. Entries that are not
@@ -469,8 +469,8 @@ async fn a_missing_prev_found_by_the_walk_is_an_error_naming_it() {
     assert!(error.contains(entry_path(prev).as_ref()), "{error}");
 }
 
-/// A part of a store from before the ledger, and an orphan, are marked adopted and make no receipt or unplaced
-/// range; a file written through an entry carries no mark.
+/// A part of a store from before the ledger, and an orphan, are marked adopted and make no receipt; a file written
+/// through an entry carries no mark.
 #[tokio::test]
 async fn files_taken_from_the_store_are_adopted_and_make_no_receipt() {
     let double = Double::memory();
@@ -506,7 +506,6 @@ async fn files_taken_from_the_store_are_adopted_and_make_no_receipt() {
         serde_json::json!({"source": [[10000, 10100]]}),
         "the adopted part makes no receipt"
     );
-    assert_eq!(one["unplaced"], serde_json::json!([]));
     storage
         .write_part("r", 0, 1, &[part_batch(1, &[2, 3], &[1.0, 2.0])], 2, 3)
         .await

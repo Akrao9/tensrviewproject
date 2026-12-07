@@ -183,7 +183,7 @@ async fn a_ledger_whose_checkpoints_hold_every_finding_still_dedupes() {
         let entry = serde_json::json!({"ledger": 1, "n": n, "kind": "checkpoint", "folds": n - 1, "prev": prev,
             "writer": writer_json, "at_ms": 0, "totals": {"part": {"files": 0, "rows": 0, "bytes": 0, "first": null,
             "last": null}, "scalars": {"files": 0, "rows": 0, "bytes": 0, "first": null, "last": null}},
-            "files": [], "receipts": {}, "unplaced": [], "findings": findings});
+            "files": [], "receipts": {}, "findings": findings});
         double
             .put(
                 &object_store::path::Path::from(format!("root/runs/r/rank=0/attempt=1/ledger/{n:020}.json")),

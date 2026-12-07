@@ -77,7 +77,6 @@ async fn entries_are_numbered_objects_and_a_reopened_ledger_holds_what_was_appen
         }
     );
     let mut second = receipt("s1", 100, 250);
-    second.unplaced.push([0, 50]);
     second.findings.push(Finding {
         kind: FindingKind::Late,
         source_id: Some("s1".into()),
@@ -129,7 +128,6 @@ async fn entries_are_numbered_objects_and_a_reopened_ledger_holds_what_was_appen
     assert_eq!(state.last, 2);
     assert_eq!(state.last_writer, Some(writer("a")));
     assert_eq!(state.receipts["s1"], vec![[0, 250]]);
-    assert_eq!(state.unplaced, vec![[0, 50]]);
     assert_eq!(state.findings.len(), 1);
     assert_eq!(state.files.len(), 20);
     assert_eq!(state, ledger.state());
@@ -301,15 +299,14 @@ async fn an_attempt_stored_before_the_ledger_is_listed_by_its_first_entry_a_chec
     );
     let one = entry(double.inner.as_ref(), 1).await;
     assert_eq!(one["files"].as_array().unwrap().len(), 3);
-    // Taken from the store, so marked adopted, with no receipt and no unplaced range (the coordinator's word of
-    // Dec 5, 2026, in place of the contract's "source ranges unplaced").
+    // Taken from the store, so marked adopted, with no receipt (the coordinator's word of Dec 5, 2026, in place of the
+    // contract's "source ranges unplaced").
     assert!(one["files"]
         .as_array()
         .unwrap()
         .iter()
         .all(|file| file["adopted"] == true));
     assert_eq!(one["receipts"], serde_json::json!({}));
-    assert_eq!(one["unplaced"], serde_json::json!([]));
     let state = open(&storage, "b").await.state().clone();
     assert_eq!(state.files.len(), 3);
     assert!(state.adopt.is_empty());
