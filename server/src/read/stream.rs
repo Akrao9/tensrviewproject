@@ -16,7 +16,8 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use super::digest::{Digest, StreamRead, DOCUMENT_BUFFER};
 use super::hold::RESERVE_FLOOR_BYTES;
 use super::json::Json;
-use super::{blocking, integer_of, possible_run_id, under_a_file, ReadError, StoreReader};
+use super::runs::integer_of;
+use super::{blocking, possible_run_id, under_a_file, ReadError, StoreReader};
 
 // --- documents written as they are read ------------------------------------------------------------
 
