@@ -420,6 +420,12 @@ pub fn inside(ranges: &[[i64; 2]], start: i64, end: i64) -> bool {
     at > 0 && ranges[at - 1][1] >= end
 }
 
+/// Whether `text` is a `source_id` as the proof requires one: 64 lowercase hex digits (the SHA-256 of the source's
+/// first unit).
+pub fn is_source_id(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// `hash` as 64 lowercase hex digits, as `hashlib.sha256(data).hexdigest()` writes it.
 pub fn hex(hash: &[u8; 32]) -> String {
     ::hex::encode(hash)

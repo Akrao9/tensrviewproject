@@ -309,6 +309,9 @@ const HEARTBEAT_STALE_INTERVALS: f64 = 3.0;
 const HEARTBEAT_MIN_STALE: f64 = 30.0;
 const GAPS_KEPT: usize = 8;
 
+/// The most places a rank remembers of the batches it refused, by column and source (`Progress::refused_at`).
+pub const REFUSALS_KEPT: usize = 16;
+
 /// The most phases a rank's pauses, and the run's, are kept under their own names: a sender names its phase, and
 /// a sender that names a new one at every beat would otherwise grow the status without bound. The pauses of any
 /// further phase are added under [`OTHER_PHASES`].
@@ -526,9 +529,14 @@ pub struct Progress {
     dropped_rows: BTreeMap<String, u64>,
     /// Batches refused because a key column was missing or of another type (RS10), by the column.
     refused_batches: BTreeMap<String, u64>,
-    /// By the column refused, then per source (`source_id`), where the furthest batch of the rank refused for that column
-    /// begins: the place (start, line) of its first row. A refused batch that begins at or before it, of the same
-    /// column and source, is those bytes sent
+    /// By the column refused, then per source (`source_id`, or the empty key for a batch that names none the proof can
+    /// read: absent, or not 64 lowercase hex digits), where the furthest batch of the rank refused for that column
+    /// begins: the lowest place (start, line) of its rows. At most [`REFUSALS_KEPT`] places, over every column and
+    /// source (since Dec 6, 2026: a sender that named a new made-up source in each refused batch grew this, the
+    /// status's carry and the let-go copy without bound); a refusal of a column and source not among them is counted
+    /// and not remembered, so past the bound the count can be over, never under. Two batches with unreadable sources
+    /// share the empty key: the later one at or before the furthest place of the earlier is not counted. A refused
+    /// batch that begins at or before it, of the same column and source, is those bytes sent
     /// again (a sender, or a folder's reader, that starts again from an offset before it; the folder reader's put of
     /// a line alone after its batch was refused, from the same first line) and is not counted again, also after a
     /// restart or a letting go, which read it back from the status's `restart` carry (round 7 of lane FR-4;
@@ -1750,16 +1758,25 @@ impl Watchdog {
 
     /// A batch of the rank none of whose rows could be read was refused (RS10), for its key `column`.
     ///
-    /// `at` is where the batch begins in its `source`, the place (start, line) of its first row: a batch that begins
+    /// `at` is where the batch begins in its `source`, the lowest place (start, line) of its rows: a batch that begins
     /// at or before the furthest one refused for `column` of that source is the same bytes sent again, and is not
-    /// counted (`Progress::refused_at`). Returns whether it was.
+    /// counted (`Progress::refused_at`, at most [`REFUSALS_KEPT`] places; past them a refusal is counted and not
+    /// remembered). Returns whether it was.
     pub fn refused(&self, key: &Key, column: &str, source: &str, at: [i64; 2], now: Instant) -> bool {
         self.with(key, now, |p| {
-            let furthest = p.refused_at.entry(column.to_string()).or_default();
-            if furthest.get(source).is_some_and(|furthest| at <= *furthest) {
-                return false;
+            let kept: usize = p.refused_at.values().map(BTreeMap::len).sum();
+            match p.refused_at.get_mut(column).and_then(|sources| sources.get_mut(source)) {
+                Some(furthest) if at <= *furthest => return false,
+                Some(furthest) => *furthest = at,
+                // Past the bound a refusal is counted and not remembered: the same bytes again are counted again.
+                None if kept >= REFUSALS_KEPT => {}
+                None => {
+                    p.refused_at
+                        .entry(column.to_string())
+                        .or_default()
+                        .insert(source.to_string(), at);
+                }
             }
-            furthest.insert(source.to_string(), at);
             let held = p.refused_batches.entry(column.to_string()).or_default();
             *held = held.saturating_add(1);
             true
@@ -2339,13 +2356,25 @@ impl LetGo {
     }
 }
 
+/// By column and source, where the rank's furthest batch refused for that column begins, from its `restart` carry
+/// (`Progress::refused_at`); none where the carry has none it can read. At most [`REFUSALS_KEPT`] places, the first in
+/// the carry's order: a carry written before the bound may hold more, and the rest are counted again if refused again.
+fn refusals(carry: &Value) -> BTreeMap<String, BTreeMap<String, [i64; 2]>> {
+    let mut read: BTreeMap<String, BTreeMap<String, [i64; 2]>> =
+        serde_json::from_value(carry["refused_at"].clone()).unwrap_or_default();
+    let mut kept = 0;
+    for sources in read.values_mut() {
+        sources.retain(|_, _| {
+            kept += 1;
+            kept <= REFUSALS_KEPT
+        });
+    }
+    read.retain(|_, sources| !sources.is_empty());
+    read
+}
+
 /// Each rank's [`LetGo`] in `status`, by rank; none when the status is not of a settled run (finished or
 /// abandoned): such a run is taken up again by a restarted server, and every look at it is news.
-/// By column and source, where the rank's furthest batch refused for that column begins, from its `restart` carry
-/// (`Progress::refused_at`); none where the carry has none it can read.
-fn refusals(carry: &Value) -> BTreeMap<String, BTreeMap<String, [i64; 2]>> {
-    serde_json::from_value(carry["refused_at"].clone()).unwrap_or_default()
-}
 
 pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
     if !(status["summary"] == "finished" || status["abandoned"] == true) {
@@ -4161,6 +4190,49 @@ mod tests {
         assert_eq!(states(&fresh, at(now, 1801)), ["lost"]);
         assert_eq!(rank_field(&fresh, at(now, 2699), "severity"), "warning");
         assert_eq!(rank_field(&fresh, at(now, 2701), "severity"), "critical");
+    }
+
+    /// What a rank remembers of its refusals is bounded (from the review of Dec 6, 2026: 50 batches each naming another
+    /// source left 50 entries in memory, in watchdog.json's restart carry and in the let-go copy): at most
+    /// `REFUSALS_KEPT` places by column and source. A refusal of a column and source not among them, past the bound, is
+    /// counted and not remembered, so the same bytes refused again are counted again: past the bound the count can be
+    /// over, never under. The carry stays small at the bound, and a restart and a letting go keep the same places.
+    #[test]
+    fn a_rank_remembers_at_most_refusals_kept_places_and_counts_every_refusal_past_them() {
+        let t0 = Instant::now();
+        let dog = Watchdog::new(WatchdogConfig::default());
+        dog.stream_opened(&key(0), t0);
+        let source = |n: usize| format!("{n:064x}");
+        for n in 0..50 {
+            assert!(dog.refused(&key(0), "step", &source(n), [i64::MAX, i64::from(i32::MAX)], t0));
+        }
+        // Remembered: the same bytes again are not counted. Past the bound: counted again.
+        assert!(!dog.refused(&key(0), "step", &source(0), [0, 0], t0));
+        assert!(dog.refused(&key(0), "step", &source(49), [0, 0], t0));
+        // Another column of a remembered source is a new place, past the bound: counted, not remembered.
+        assert!(dog.refused(&key(0), "attempt", &source(0), [0, 0], t0));
+        assert!(dog.refused(&key(0), "attempt", &source(0), [0, 0], t0));
+        let status = dog.statuses(t0, true)["run"].clone();
+        assert_eq!(status["ranks"][0]["refused_batches"], 53);
+        let carried = &status["restart"][0]["refused_at"];
+        let kept: usize = carried
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|sources| sources.as_object().unwrap().len())
+            .sum();
+        assert_eq!(kept, REFUSALS_KEPT, "{carried}");
+        let bytes = carried.to_string().len();
+        assert!(bytes <= REFUSALS_KEPT * 110, "the carry's refused_at is {bytes} bytes");
+        let fresh = Watchdog::new(WatchdogConfig::default());
+        assert_eq!(fresh.restore("run", &as_file(&status), t0), Ok(true));
+        assert!(!fresh.refused(&key(0), "step", &source(0), [0, 0], t0));
+        assert!(fresh.refused(&key(0), "step", &source(49), [0, 0], t0));
+        let mut settled = status;
+        settled["summary"] = json!("finished");
+        let ranks = let_go_ranks(&settled).unwrap();
+        assert!(ranks[&0].refused_before("step", &source(0), [0, 0]));
+        assert!(!ranks[&0].refused_before("step", &source(49), [0, 0]));
     }
 
     /// A refused batch is counted by where it begins in its source (Dec 6, 2026): one that begins at or before the

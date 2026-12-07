@@ -177,7 +177,7 @@ pub(super) fn batch_proof(
         .map_err(|said| refuse("skipped", format!("{said}; the batch is refused"), false))?;
     let rows = batch.num_rows();
     if let Some(source_id) = &metadata.source_id {
-        if source_id.len() != 64 || !source_id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        if !proof::is_source_id(source_id) {
             return Err(refuse(
                 "source_id",
                 "source_id is not 64 lowercase hex digits (the SHA-256 of the source's first unit); the batch is \

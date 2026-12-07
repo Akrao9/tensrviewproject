@@ -176,9 +176,12 @@ batch answered `UNAVAILABLE` records nothing (round 2 of lane S3). The limits:
   that step `unproven`, not stored.
 - `refused_batches` in the status counts a resend that was held back with an empty range, which the sender does
   not count, when it is the first refusal of those bytes the server saw. A refused batch is counted by where it begins
-  in its source (its first row's place): one that begins at or before the furthest the rank refused of that source is
-  taken as those bytes sent again, so a rewritten file that keeps its first line (its `source_id`) and is refused at
-  an earlier place is not counted (Dec 6, 2026).
+  in its source (the lowest place of its rows): one that begins at or before the furthest the rank refused of that
+  source, for the same column, is taken as those bytes sent again, so a rewritten file that keeps its first line (its
+  `source_id`) and is refused at an earlier place is not counted (Dec 6, 2026). A rank remembers at most 16 such
+  places (column and source); a refusal past them is counted and not remembered, so the same bytes refused again are
+  counted again: the count can be over, never under. A `source_id` that is not 64 lowercase hex digits is remembered
+  under one empty key, not its text, so two batches with such sources are counted as one source.
 - A refused row is named in the ledger (a finding `refused`: its place, hash and the refusal's sentence) only under
   an attempt the rank or its sender already named: a file whose first lines are refused before any row of the rank
   is taken, with no beat or sender naming its attempt, leaves them counted in `refused_batches` and the lines left

@@ -72,3 +72,47 @@ async fn a_refused_batch_sent_again_with_its_rows_out_of_order_is_counted_once()
     refused(&server, text_steps(&source, &[3, 2]), &source.metadata(2, 4, &[])).await;
     assert_eq!(refused_batches(&server), json!(2));
 }
+
+/// The rank's places of refused batches in the status's restart carry.
+fn carried_refusals(server: &lane_aa3_support::TestServer) -> Value {
+    let statuses = server.ingest.watchdog_statuses();
+    statuses[RUN]["restart"][0]["refused_at"].clone()
+}
+
+/// A source_id that is not the 64 hexadecimal digits the proof requires is remembered under one fixed key, the empty
+/// one, never its text: 50 batches refused for an unreadable `skipped`, each naming another 200-byte made-up source,
+/// leave one place (before the fix, 50 held in memory, in the carry and in the let-go copy). They share that key, so
+/// those at or before its place are not counted: one here, as the doc of `Progress::refused_at` says. 40 batches of
+/// well-formed distinct sources are each counted, and at most `REFUSALS_KEPT` of them remembered.
+#[tokio::test]
+async fn refusals_of_made_up_or_many_sources_leave_a_bounded_carry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    for n in 0..50 {
+        let mut metadata: Value = serde_json::from_str(&source.metadata(0, 2, &[])).unwrap();
+        metadata["skipped"] = json!("not a list");
+        metadata["source_id"] = json!(format!("{n:0>200}"));
+        let status = refused(&server, batch(&source.rows(0..2)), &metadata.to_string()).await;
+        assert!(status.message().contains("skipped"), "{}", status.message());
+    }
+    assert_eq!(refused_batches(&server), json!(1));
+    assert_eq!(
+        carried_refusals(&server),
+        json!({"skipped": {"": [source.starts[0], 0]}})
+    );
+    for n in 0..40 {
+        let mut metadata: Value = serde_json::from_str(&source.metadata(0, 2, &[])).unwrap();
+        metadata["source_id"] = json!(format!("{n:064x}"));
+        refused(&server, text_steps(&source, &[0, 1]), &metadata.to_string()).await;
+    }
+    assert_eq!(refused_batches(&server), json!(41));
+    let carried = carried_refusals(&server);
+    let kept: usize = carried
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|sources| sources.as_object().unwrap().len())
+        .sum();
+    assert_eq!(kept, tensorquill_server::watchdog::REFUSALS_KEPT, "{carried}");
+}

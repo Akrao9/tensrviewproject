@@ -3851,7 +3851,8 @@ pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];
 pub const UNSUPPORTED_SCHEMA_VERSION: &str = "unsupported_schema_version";
 
 /// Where a refused batch begins, as the rank's count of refused batches reads it (`Watchdog::refused`): its
-/// `source_id` and the lowest place (start, line) of its rows, whatever their order, else the start it claims (or its
+/// `source_id`, or the empty key for one the proof cannot read (absent, or not 64 lowercase hex digits: never its
+/// text, which a sender chooses; since Dec 6, 2026), and the lowest place (start, line) of its rows, whatever their order, else the start it claims (or its
 /// end). Until Dec 6, 2026 its first row's place: the same rows sent again in another order were counted again.
 fn refused_at(batch: &RecordBatch, metadata: &BatchMetadata) -> (String, [i64; 2]) {
     let lowest = crate::proof::proof_columns(batch).ok().flatten().and_then(|columns| {
@@ -3861,7 +3862,12 @@ fn refused_at(batch: &RecordBatch, metadata: &BatchMetadata) -> (String, [i64; 2
             .min()
     });
     let at = lowest.unwrap_or([metadata.start_byte_offset.unwrap_or(metadata.end_byte_offset), 0]);
-    (metadata.source_id.clone().unwrap_or_default(), at)
+    let source = metadata
+        .source_id
+        .clone()
+        .filter(|source| crate::proof::is_source_id(source))
+        .unwrap_or_default();
+    (source, at)
 }
 
 /// A batch none of whose rows can be stored: the key column it lacks or holds in another type (none
