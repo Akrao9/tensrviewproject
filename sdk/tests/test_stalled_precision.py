@@ -524,7 +524,7 @@ def test_through_a_real_server_and_judge_a_float32_stall_whose_onset_row_could_n
 def _unreadable_step(monkeypatch, step: int) -> None:
     """The sender stores the row of `step` with its `extra_json` as text that does not parse, as a sender other than
     this SDK's can."""
-    from tensorquill import flight
+    from tensorquill import flight, flight_rows
 
     made = flight._row
 
@@ -534,7 +534,7 @@ def _unreadable_step(monkeypatch, step: int) -> None:
             found["extra_json"] = "{bad json"
         return found
 
-    monkeypatch.setattr(flight, "_row", row)
+    monkeypatch.setattr(flight_rows, "_row", row)
 
 
 def _until(what: str, check, seconds: float = 30.0):
