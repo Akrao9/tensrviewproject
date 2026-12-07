@@ -33,7 +33,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Channel;
 use tonic::Status;
 
-use super::test_support::{schema, serve_in_process, stored_steps, Server};
+use super::test_support::{proved, schema, serve_in_process, stored_steps, v3_metadata, Server};
 use super::{IngestConfig, StreamTally};
 
 /// The longest a stream's replies are waited for.
@@ -76,16 +76,18 @@ fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     reader.next().unwrap().unwrap()
 }
 
-/// The record batch message of `steps`, with the `app_metadata` the SDK's sender gives a batch
-/// ending at `end_byte_offset`, a world of one rank and a run manifest.
+/// The record batch message of `steps`, the bytes `[0, end_byte_offset)` of the source, with the `app_metadata` the
+/// SDK's sender gives it (version 3), a world of one rank and a run manifest.
 async fn messages(run: &str, steps: std::ops::Range<i64>, end_byte_offset: i64) -> Vec<FlightData> {
-    let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": null,
-                          "max_step": null, "end_byte_offset": end_byte_offset, "sender_attempt": 1,
-                          "world_size": 1, "run_manifest": {"run_id": run, "project": "lane_an_t"}})
-    .to_string();
+    let batch = proved(&batch(run, steps), 0, end_byte_offset);
+    let mut metadata = v3_metadata(run, 0, 0, end_byte_offset, batch.num_rows());
+    metadata["sender_attempt"] = json!(1);
+    metadata["world_size"] = json!(1);
+    metadata["run_manifest"] = json!({"run_id": run, "project": "lane_an_t"});
+    let metadata = metadata.to_string();
     let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_max_flight_data_size(usize::MAX)
-        .build(futures::stream::iter([Ok(batch(run, steps))]))
+        .build(futures::stream::iter([Ok(batch)]))
         .try_collect()
         .await
         .unwrap();
@@ -131,7 +133,7 @@ async fn put(
     let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), "rank=0".into()]);
     let opening: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_flight_descriptor(Some(descriptor))
-        .with_schema(schema())
+        .with_schema(proved(&RecordBatch::new_empty(schema()), 0, 0).schema())
         .build(futures::stream::empty())
         .try_collect()
         .await

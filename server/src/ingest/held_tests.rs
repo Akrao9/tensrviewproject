@@ -11,7 +11,7 @@ use object_store::local::LocalFileSystem;
 use serde_json::json;
 
 use super::injected::{self, Point};
-use super::test_support::schema;
+use super::test_support::{proved, schema, v3_metadata};
 use super::{Held, Ingest, IngestConfig};
 use crate::storage::Storage;
 
@@ -31,11 +31,12 @@ fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     reader.next().unwrap().unwrap()
 }
 
-fn metadata(run: &str, steps: &std::ops::Range<i64>, end: i64) -> Vec<u8> {
-    json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": steps.start, "max_step": steps.end - 1,
-           "end_byte_offset": end})
-    .to_string()
-    .into_bytes()
+/// The metadata of `steps` sent as the bytes `[start, end)` of the source (version 3).
+fn metadata(run: &str, steps: &std::ops::Range<i64>, start: i64, end: i64) -> Vec<u8> {
+    let mut metadata = v3_metadata(run, 0, start, end, (steps.end - steps.start) as usize);
+    metadata["min_step"] = json!(steps.start);
+    metadata["max_step"] = json!(steps.end - 1);
+    metadata.to_string().into_bytes()
 }
 
 fn holding(root: &std::path::Path) -> Arc<Ingest> {
@@ -54,7 +55,9 @@ async fn what_is_held_is_read_while_the_rank_buffer_lock_is_held() {
     let ingest = holding(dir.path());
     let run = "fr4-held-lock";
     let mut rows = ingest.folder_rows(run, 0).unwrap();
-    rows.put(batch(run, 0..3), &metadata(run, &(0..3), 30)).await.unwrap();
+    rows.put(proved(&batch(run, 0..3), 0, 30), &metadata(run, &(0..3), 0, 30))
+        .await
+        .unwrap();
     let want = Some(Held {
         rows: 3,
         first_step: 0,
@@ -85,14 +88,17 @@ async fn a_panic_s_reset_of_the_buffer_leaves_nothing_held() {
     let ingest = holding(dir.path());
     let run = "fr4-held-panic";
     let mut rows = ingest.folder_rows(run, 0).unwrap();
-    rows.put(batch(run, 0..3), &metadata(run, &(0..3), 30)).await.unwrap();
+    rows.put(proved(&batch(run, 0..3), 0, 30), &metadata(run, &(0..3), 0, 30))
+        .await
+        .unwrap();
     assert_eq!(ingest.held(run, 0).map(|held| held.rows), Some(3));
     injected::arm(run, Point::Accept);
     let put = {
         let ingest = ingest.clone();
         tokio::spawn(async move {
             let mut rows = ingest.folder_rows(run, 0).unwrap();
-            rows.put(batch(run, 3..5), &metadata(run, &(3..5), 50)).await
+            rows.put(proved(&batch(run, 3..5), 30, 50), &metadata(run, &(3..5), 30, 50))
+                .await
         })
     };
     assert!(put.await.unwrap_err().is_panic());
@@ -100,7 +106,10 @@ async fn a_panic_s_reset_of_the_buffer_leaves_nothing_held() {
     assert_eq!(ingest.held(run, 0), None);
     // And the buffer's copy is the one the server reads: rows taken after the reset are seen.
     let mut again = ingest.folder_rows(run, 0).unwrap();
-    again.put(batch(run, 0..4), &metadata(run, &(0..4), 40)).await.unwrap();
+    again
+        .put(proved(&batch(run, 0..4), 0, 40), &metadata(run, &(0..4), 0, 40))
+        .await
+        .unwrap();
     assert_eq!(
         ingest.held(run, 0),
         Some(Held {

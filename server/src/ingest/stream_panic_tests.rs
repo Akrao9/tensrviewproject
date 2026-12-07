@@ -28,7 +28,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Channel;
 
 use super::injected::{self, Point};
-use super::test_support::{schema, serve_in_process, stored_steps, Server};
+use super::test_support::{proved, schema, serve_in_process, stored_steps, v3_metadata, Server};
 use super::{Ingest, IngestConfig};
 
 /// The longest any condition here is waited for.
@@ -53,15 +53,16 @@ fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     reader.next().unwrap().unwrap()
 }
 
-/// The record batch message of `steps`, with the `app_metadata` the SDK's sender gives a batch
-/// ending at `end_byte_offset`.
-async fn messages(run: &str, steps: std::ops::Range<i64>, end_byte_offset: i64) -> Vec<FlightData> {
-    let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": null,
-                          "max_step": null, "end_byte_offset": end_byte_offset, "sender_attempt": 1})
-    .to_string();
+/// The record batch message of `steps`, the bytes `[start, end_byte_offset)` of the source, with the `app_metadata`
+/// the SDK's sender gives it (version 3).
+async fn messages(run: &str, steps: std::ops::Range<i64>, start: i64, end_byte_offset: i64) -> Vec<FlightData> {
+    let batch = proved(&batch(run, steps), start, end_byte_offset);
+    let mut metadata = v3_metadata(run, 0, start, end_byte_offset, batch.num_rows());
+    metadata["sender_attempt"] = json!(1);
+    let metadata = metadata.to_string();
     let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_max_flight_data_size(usize::MAX)
-        .build(futures::stream::iter([Ok(batch(run, steps))]))
+        .build(futures::stream::iter([Ok(batch)]))
         .try_collect()
         .await
         .unwrap();
@@ -114,7 +115,7 @@ async fn open(address: &str, run: &str) -> Put {
     let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run.into(), "rank=0".into()]);
     let opening: Vec<FlightData> = FlightDataEncoderBuilder::new()
         .with_flight_descriptor(Some(descriptor))
-        .with_schema(schema())
+        .with_schema(proved(&RecordBatch::new_empty(schema()), 0, 0).schema())
         .build(futures::stream::empty())
         .try_collect()
         .await
@@ -253,14 +254,14 @@ async fn a_panic_inside_accept_ends_the_call_drops_what_was_held_and_the_rows_se
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
     let mut put = open(&server.address, run).await;
-    put.send(messages(run, 0..3, 10).await);
+    put.send(messages(run, 0..3, 0, 10).await);
     let deadline = tokio::time::Instant::now() + BOUND;
     while server.ingest.buffered_bytes() == 0 {
         assert!(tokio::time::Instant::now() < deadline, "the first batch was never held");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     injected::arm(run, Point::Accept);
-    put.send(messages(run, 3..6, 20).await);
+    put.send(messages(run, 3..6, 10, 20).await);
     let (first, after, seen) = after_the_panic(&mut put, &server.ingest, run).await;
     let (stream, held, stored_then) = (
         stream_state(&server.ingest, run),
@@ -269,8 +270,8 @@ async fn a_panic_inside_accept_ends_the_call_drops_what_was_held_and_the_rows_se
     );
     // The sender sends again from the offset it last had acknowledged, 0: every row is stored.
     let again = open(&server.address, run).await;
-    again.send(messages(run, 0..3, 10).await);
-    again.send(messages(run, 3..6, 20).await);
+    again.send(messages(run, 0..3, 0, 10).await);
+    again.send(messages(run, 3..6, 10, 20).await);
     let replies = again.finish().await;
     let (stored, steps) = (parts(dir.path(), run), stored_steps(dir.path(), run));
     let seen = format!(
@@ -294,7 +295,7 @@ async fn another_open_stream_of_the_rank_is_ended_after_the_panic_and_nothing_it
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
     let mut other = open(&server.address, run).await;
-    other.send(messages(run, 0..3, 10).await);
+    other.send(messages(run, 0..3, 0, 10).await);
     let deadline = tokio::time::Instant::now() + BOUND;
     while server.ingest.buffered_bytes() == 0 {
         assert!(tokio::time::Instant::now() < deadline, "the first batch was never held");
@@ -302,11 +303,11 @@ async fn another_open_stream_of_the_rank_is_ended_after_the_panic_and_nothing_it
     }
     let mut put = open(&server.address, run).await;
     injected::arm(run, Point::Accept);
-    put.send(messages(run, 3..6, 20).await);
+    put.send(messages(run, 3..6, 10, 20).await);
     let (first, _, seen) = after_the_panic(&mut put, &server.ingest, run).await;
     assert_the_server_failed(&first, &seen);
     assert_eq!(server.ingest.buffered_bytes(), 0, "{seen}");
-    other.send(messages(run, 6..9, 30).await);
+    other.send(messages(run, 6..9, 20, 30).await);
     let ended = other.reply(PROMPT).await;
     let Reply::Error(status) = &ended else {
         panic!("wanted UNAVAILABLE on the other stream, got {ended:?}; {seen}");
@@ -318,7 +319,7 @@ async fn another_open_stream_of_the_rank_is_ended_after_the_panic_and_nothing_it
     );
     assert!(matches!(other.reply(PROMPT).await, Reply::Ended));
     let again = open(&server.address, run).await;
-    again.send(messages(run, 0..9, 30).await);
+    again.send(messages(run, 0..9, 0, 30).await);
     let replies = again.finish().await;
     let (stored, steps) = (parts(dir.path(), run), stored_steps(dir.path(), run));
     assert_eq!(
@@ -338,14 +339,14 @@ async fn a_panic_holding_the_streams_mutex_ends_the_call_and_the_server_goes_on(
     let server = start(dir.path()).await;
     injected::arm(run, Point::HoldingStreams);
     let mut put = open(&server.address, run).await;
-    put.send(messages(run, 0..3, 10).await);
+    put.send(messages(run, 0..3, 0, 10).await);
     let (first, after, seen) = after_the_panic(&mut put, &server.ingest, run).await;
     assert_the_server_failed(&first, &seen);
     assert!(matches!(after, Reply::Ended), "the call ends after its status: {seen}");
     assert_eq!(stream_state(&server.ingest, run), "dropped", "{seen}");
     for run in [run, "ar4_panic_streams_next"] {
         let again = open(&server.address, run).await;
-        again.send(messages(run, 0..3, 10).await);
+        again.send(messages(run, 0..3, 0, 10).await);
         let replies = again.finish().await;
         assert!(
             matches!(replies.as_slice(), [Reply::Ack(10)]),
