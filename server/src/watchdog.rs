@@ -184,17 +184,21 @@
 //! 2, 4, 6 after three restarts, in the review of Nov 29). At most `REFUSALS_KEPT` places a rank: a refusal past them
 //! is counted and not remembered, so the count can be over, never under. A rank that dropped or refused none has none
 //! of these keys, so its entry is as before. The counts survive a restart (in `restart`). They are a count only:
-//! no state, severity, incident or run state comes of them. A batch whose acknowledgement was lost
-//! and that is sent again is counted again, so a count is at most the rows dropped (decided
-//! Nov 20, 2026; until then the count reached only stderr).
+//! no state, severity, incident or run state comes of them. A row dropped and sent again before the
+//! server acknowledged it is not counted again; one sent again after (an acknowledgement lost on the
+//! way, a restart) is, so the count can be over, never under (decided Nov 20, 2026; until then the
+//! count reached only stderr; rows sent again told by the upload proof since Dec 7, 2026,
+//! `ingest/proving.rs`).
 //!
 //! # Rows not stored because their step was not newer (L30, wave AE)
 //!
 //! A row whose step is not above the highest step kept for its attempt is not stored (the rule
 //! that drops a replayed row). Two counts say so, each on the rank's entry and in `restart` only
 //! when above zero, so a status that counted none is byte for byte as before (contract section 6):
-//! `rows_not_newer`, every such row, counted on arrival, a row sent again counted again, with no
-//! telling a replay from a step that arrived late; and `late_steps_confirmed`, the distinct steps
+//! `rows_not_newer`, every such row, counted on arrival, but for a row the server received and has
+//! not acknowledged sent again (the same line at the same place, told by the upload proof,
+//! `ingest/proving.rs`, since Dec 7, 2026); a row sent again after its acknowledgement or a restart is
+//! counted again, and a step that arrived late is not told from it; and `late_steps_confirmed`, the distinct steps
 //! among them that the server can prove arrived out of order inside one part: above the highest
 //! step kept when that part began, not kept, and not counted before in the part, each counted
 //! once, when the part is stored. It is a lower bound: a late step that crosses a part's edge is
@@ -205,7 +209,7 @@
 //! A scalar-only row (one whose `seq` is not null) is deduplicated by `(run_id, rank, attempt, seq)`:
 //! one at or below the highest `seq` kept for its attempt is not stored. `scalars_not_newer` counts
 //! them, on the rank's entry and in `restart` only when above zero, as `rows_not_newer` is counted:
-//! on arrival, a row sent again counted again. Such a row is never progress and never in
+//! on arrival, a row sent again after its acknowledgement counted again. Such a row is never progress and never in
 //! `rows_not_newer`, which counts step rows only.
 //!
 //! # A rank's end on its stream (the folder route's page, section 9)
@@ -479,14 +483,14 @@ pub struct Progress {
     refused_at: BTreeMap<String, BTreeMap<String, [i64; 2]>>,
     /// Rows received with their keys readable and not stored because their step was not above the
     /// highest step kept for their attempt (L30, wave AE): replays and late steps alike, a row sent
-    /// again counted again.
+    /// again before its acknowledgement not counted again (`ingest/proving.rs`), one sent after it counted again.
     rows_not_newer: u64,
     /// Distinct steps confirmed to have arrived out of order inside one stored part and not stored
     /// (L30, wave AE): a lower bound on the late steps, counted when their part is stored.
     late_steps_confirmed: u64,
     /// Scalar-only rows received with their keys readable and not stored because their `seq` was not
     /// above the highest `seq` kept for their attempt (`WAVE_AL_CONTRACT.md` section 4.5): a replay,
-    /// a row sent again counted again.
+    /// a row sent again after its acknowledgement counted again.
     scalars_not_newer: u64,
     /// The owner attempt's capture stopped (contract 3), its reason, since when the server saw
     /// it, and the last step committed before it stopped as the beat said it ([`StoppedAt`]).
