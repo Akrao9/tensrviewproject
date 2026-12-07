@@ -58,6 +58,10 @@ use parquet::arrow::ArrowWriter;
 #[cfg(test)]
 use parquet::file::properties::WriterProperties;
 
+mod documents;
+
+pub use documents::{INCIDENTS_FILE, MANIFEST_FILE, STATUS_FILE};
+
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Why a store with no `store.json` whose backend cannot create one atomically gets none, and the
@@ -134,10 +138,6 @@ pub struct RankObject {
 /// by the first server to find none, and returned with every acknowledgement, so a sender can tell
 /// a store wiped and recreated behind the same address from the one its offset was saved against.
 pub const STORE_FILE: &str = "store.json";
-
-/// The rank's report: `runs/<run_id>/rank=<rank>/incidents.json`, what the judge found (through the judge's
-/// intake), or, in a store written before Nov 30, 2026, what the server's own detectors found.
-pub const INCIDENTS_FILE: &str = "incidents.json";
 
 /// What the server asks of a cloud store besides its URL.
 #[derive(Clone, Debug)]
@@ -404,24 +404,6 @@ impl Storage {
         self.root.clone().join(STORE_FILE)
     }
 
-    /// Replaces `runs/<run_id>/watchdog.json`, the run's progress status. One `PUT`: a reader
-    /// sees the old document or the new one, never a mixture, on local disk (`object_store`
-    /// writes a temporary file and renames it), S3 and GCS alike.
-    pub async fn write_status(&self, run_id: &str, document: &serde_json::Value) -> Result<(), Error> {
-        let path = self.status_path(run_id);
-        let bytes = Bytes::from(serde_json::to_vec_pretty(document)?);
-        self.store.put(&path, PutPayload::from(bytes.clone())).await?;
-        self.offer(|| CatalogEvent::Status {
-            run_id: run_id.to_string(),
-            document: bytes,
-        });
-        Ok(())
-    }
-
-    fn status_path(&self, run_id: &str) -> Path {
-        self.root.clone().join("runs").join(run_id).join(STATUS_FILE)
-    }
-
     /// The run IDs under `runs/`: one delimiter listing (a request per 1,000 runs on S3), not
     /// a walk of every part.
     pub async fn list_runs(&self) -> Result<Vec<String>, Error> {
@@ -432,27 +414,6 @@ impl Storage {
             .iter()
             .filter_map(|prefix| prefix.filename().map(String::from))
             .collect())
-    }
-
-    /// `runs/<run_id>/watchdog.json` as it was last written, or none if it was never written or
-    /// is not JSON.
-    pub async fn read_status(&self, run_id: &str) -> Result<Option<serde_json::Value>, Error> {
-        match self.store.get(&self.status_path(run_id)).await {
-            Ok(response) => Ok(serde_json::from_slice(&response.bytes().await?).ok()),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// The rank's `incidents.json` as it was last written, or none if it was never written or is not
-    /// JSON. Only tests read it.
-    #[cfg(test)]
-    pub async fn read_incidents(&self, run_id: &str, rank: i32) -> Result<Option<serde_json::Value>, Error> {
-        match self.store.get(&self.rank_dir(run_id, rank).join(INCIDENTS_FILE)).await {
-            Ok(response) => Ok(serde_json::from_slice(&response.bytes().await?).ok()),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
     }
 
     /// The ranks of a run, from its `rank=<rank>` folders: one delimiter listing of the run's folder,
@@ -493,60 +454,6 @@ impl Storage {
             .collect();
         found.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
         Ok(found)
-    }
-
-    /// Replaces `runs/<run_id>/run.json`, the run's manifest: its project, name and setup, as
-    /// rank 0's sender gave it.
-    pub async fn write_manifest(&self, run_id: &str, document: &serde_json::Value) -> Result<(), Error> {
-        let path = self.manifest_path(run_id);
-        let bytes = Bytes::from(serde_json::to_vec_pretty(document)?);
-        self.store.put(&path, PutPayload::from(bytes.clone())).await?;
-        self.offer(|| CatalogEvent::Manifest {
-            run_id: run_id.to_string(),
-            document: bytes,
-        });
-        Ok(())
-    }
-
-    fn manifest_path(&self, run_id: &str) -> Path {
-        self.root.clone().join("runs").join(run_id).join(MANIFEST_FILE)
-    }
-
-    /// The rank's `incidents.json` as the text stored, or none if it was never written. For the judge's intake,
-    /// which reads a report without building a tree of it (`judge::read_report`).
-    pub async fn read_incidents_text(&self, run_id: &str, rank: i32) -> Result<Option<Bytes>, Error> {
-        match self.store.get(&self.rank_dir(run_id, rank).join(INCIDENTS_FILE)).await {
-            Ok(response) => Ok(Some(response.bytes().await?)),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// Replaces `runs/<run_id>/rank=<rank>/incidents.json` with `text` as it is (a judge's report, one JSON object
-    /// checked by the intake), one `PUT` as [`Storage::write_incidents`], and offers it to the catalog.
-    pub async fn write_incidents_text(&self, run_id: &str, rank: i32, text: Bytes) -> Result<(), Error> {
-        let path = self.rank_dir(run_id, rank).join(INCIDENTS_FILE);
-        self.store.put(&path, PutPayload::from(text.clone())).await?;
-        self.offer(|| CatalogEvent::Report {
-            run_id: run_id.to_string(),
-            rank,
-            document: text,
-        });
-        Ok(())
-    }
-
-    /// Replaces `runs/<run_id>/rank=<rank>/incidents.json` with `document`, written as pretty JSON. The judge's
-    /// reports are written as their text (`write_incidents_text`); this one is for tests and tools.
-    pub async fn write_incidents(&self, run_id: &str, rank: i32, document: &serde_json::Value) -> Result<(), Error> {
-        let path = self.rank_dir(run_id, rank).join(INCIDENTS_FILE);
-        let bytes = Bytes::from(serde_json::to_vec_pretty(document)?);
-        self.store.put(&path, PutPayload::from(bytes.clone())).await?;
-        self.offer(|| CatalogEvent::Report {
-            run_id: run_id.to_string(),
-            rank,
-            document: bytes,
-        });
-        Ok(())
     }
 
     fn rank_dir(&self, run_id: &str, rank: i32) -> Path {
@@ -703,10 +610,6 @@ pub const SCALARS_PREFIX: &str = "scalars-";
 
 /// The column that numbers a scalar-only row within its attempt.
 const SEQ: &str = "seq";
-
-/// The run's status, `runs/<run_id>/watchdog.json`, and its manifest, `runs/<run_id>/run.json`.
-pub const STATUS_FILE: &str = "watchdog.json";
-pub const MANIFEST_FILE: &str = "run.json";
 
 #[cfg(test)]
 mod staging_tests;
