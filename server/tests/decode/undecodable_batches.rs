@@ -5,7 +5,9 @@
 //! Nov 30, 2026, when it went with the server's detectors) in `tensorquill-server detect`. Its look at what a client then sees was one probe, run once and
 //! deleted. These tests are that probe kept, on a live server and a real Flight client, and they hold
 //! the rule the author set: the stream ends with an error the client sees (`INVALID_ARGUMENT`, naming
-//! a malformed batch), and the stream's clean-up runs as for any stream that ends in an error.
+//! a malformed batch), and the stream's clean-up runs as for any stream that ends in an error. Since
+//! Dec 6, 2026 `arrow-ipc` 60.2.0 returns an error for such a message, where 60.1.0 panicked, and the stream
+//! ends with the same status.
 //!
 //! What each test looked for on the base commit (`ce9da4a`), where the decode was not guarded, is
 //! written above it. Every wait is for a condition, with a deadline.
@@ -484,8 +486,8 @@ fn the_cut_short_stream_is_an_error_of_arrow_s_own_reader() {
 
 // --- a column Parquet cannot write (AUDIT.md A-8, Dec 6, 2026) ---------------------------------------------------
 
-/// A batch with a union column, which `parquet` 60.1.0 cannot write (`unimplemented!` at
-/// `arrow/schema/mod.rs:980`), plain or as a dictionary's values, is refused (since B-6 the second as a dictionary), and the timed flushes of
+/// A batch with a union column, which `parquet` 60.2.0 cannot write (`unimplemented!` at
+/// `arrow/schema/mod.rs:967`), plain or as a dictionary's values, is refused (since B-6 the second as a dictionary), and the timed flushes of
 /// every other rank go on. Until Dec 6, 2026 the batch was kept, the first timed flush of it panicked the flusher's
 /// task, and from then on no rank was stored by the timer: a held-open stream's rows waited for its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -672,7 +674,7 @@ async fn a_protocol_4_json_column_is_refused_naming_it_and_nothing_of_its_batch_
 
 /// A dictionary batch message ends its stream with `INVALID_ARGUMENT`. The SDK sends none, and a dictionary, a delta
 /// most of all, is state Arrow's decoder keeps for the stream's life outside the ingest quota (`update_dictionaries`
-/// in `arrow-ipc` 60.1.0 concatenates each delta to what it holds). Until Dec 6, 2026 every one was taken: here a
+/// in `arrow-ipc` 60.2.0 concatenates each delta to what it holds). Until Dec 6, 2026 every one was taken: here a
 /// first dictionary and fifteen deltas of 64 KiB each, 1 MiB held by the decoder beside a quota of 256 KiB, and the
 /// stream ended cleanly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

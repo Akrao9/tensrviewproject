@@ -1389,7 +1389,7 @@ impl Storage {
         // The default PageIndexPolicy::Skip: the row-group statistics in the footer hold
         // the step range, so the page indexes, stored before the footer, are never fetched.
         // (Loading them after a suffix read sliced the wrong bytes before parquet 60.0,
-        // arrow-rs#11207, fixed by #11208; the pinned 60.1.0 has the fix.)
+        // arrow-rs#11207, fixed by #11208; the pinned 60.2.0 has the fix.)
         let metadata = ParquetMetaDataReader::new()
             .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
             .load_via_suffix_and_finish(FooterSuffixFetch {
