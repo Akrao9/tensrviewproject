@@ -213,10 +213,10 @@ fn a_page_of_rows_reserves_within_twice_what_it_holds() {
             let prepared = reader.rows_estimate(RUN, 0, &query).await.unwrap();
             let estimate = prepared.cost();
             let body = reader.rows_prepared(RUN, 0, &query, None, prepared).await.unwrap();
-            (estimate, body.into_strings().concat())
+            (estimate, body.into_pieces().concat())
         });
         let held = PEAK.load(Ordering::Relaxed) - before;
-        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let step = page["rows"][0]["step"].as_i64().unwrap();
         if step >= 100 {
             println!("TOKEN page at step {step}: estimate {estimate} held {held}");

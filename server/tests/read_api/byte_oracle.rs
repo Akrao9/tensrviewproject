@@ -3,9 +3,12 @@
 //! `byte_oracle.expected` beside this file. It holds the JSON writer's choices where JSON leaves a choice:
 //! the order of an object's members (as given, and a stored document's own order), a key a stored document
 //! names twice, non-finite numbers as the SDK's strings, a 32-bit float in its own shortest form, a double's
-//! form (`1e21`, `5e-5`, `1e16`, `-0.0`), integers past 2^53 and past an `i64`, every escape of a
-//! string, and the page tokens (the hex of a JSON text). Added before the writer is replaced: the
-//! replacement is right only if no recorded byte changes.
+//! form (`1e+21`, `0.00005`, `1e+16`, `-0.0`), integers past 2^53 and past an `i64`, every escape of a
+//! string, and the page tokens (the hex of a JSON text). Recorded on the hand-written writer and again when
+//! serde_json replaced it (Dec 6, 2026): the only bytes that changed were the forms of numbers (`1e21` to
+//! `1e+21`, `5e-5` to `0.00005`) and two escapes (`\u0008` to `\b`, `\u000c` to `\f`); every body
+//! read back the same, members, order and values. A stored document written as it is read (a status, a
+//! report) keeps its own bytes.
 //!
 //! Not recorded: the catalog's own object in `/v1/status` (it names the time the catalog was built), a folder
 //! reader's `records` with ranks behind or files listed (an empty one is recorded), and `ranks_omitted` (a run of

@@ -15,10 +15,14 @@
 //! - [`HeldRows`]: the rows a rank's stream holds and has not written (section 4), which lane FR-4 adds
 //!   to `ingest.rs`; until then no source is given and every answer carries `held: null`.
 //!
-//! JSON is written by hand ([`Json`]): this crate's `serde_json` has no `preserve_order` feature, so its
-//! `Value` sorts the keys of an object. [`Json`] keeps the order it is given and reads stored documents
-//! in their own order. A document the catalog holds was written there through `Value`, so its keys come
-//! back sorted (`catalog/writer.rs`, `text`); the same document read from the store keeps its own order.
+//! JSON is written by `serde_json`, from [`Json`] (a value whose objects keep the order they are given and
+//! read stored documents in their own order) and, for a page of rows, from each Parquet cell (`Cell`).
+//! [`Json`] stays a type of its own rather than `serde_json::Value`: a `Value` holds neither a non-finite
+//! number, which this debugger exists to show (serde_json writes it as null), nor a 32-bit float as one (it
+//! widens `0.1` to `0.10000000149011612`), and its objects sort their keys unless the `preserve_order`
+//! feature is on for every `Value` of the crate. Both serialize non-finite numbers as the SDK writes them,
+//! `"nan"`, `"inf"` and `"-inf"` (section 3.1), and a 32-bit float through `serialize_f32`, which
+//! serde_json writes in its own shortest form.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -40,6 +44,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::ParquetMetaDataReader;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, Serializer};
 
 use crate::catalog::read::{
     FirstIncident, RankIncident, RankSummary, RanksPage, ReportSummary, RunDetail, RunSummary, RunsCursor,
@@ -81,8 +86,7 @@ pub const MAX_RUN_ID_BYTES: usize = 255;
 
 // --- JSON, written in the order given ---------------------------------------------------------
 
-/// A JSON value whose objects keep their members' order. Non-finite numbers are written as the SDK
-/// writes them, `"nan"`, `"inf"` and `"-inf"` (section 3.1).
+/// A JSON value whose objects keep their members' order, written by serde_json (its `Serialize`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
     Null,
@@ -164,52 +168,9 @@ impl Json {
         matches!(self, Json::Null)
     }
 
-    /// The value as JSON text.
+    /// The value as JSON text, written by serde_json.
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        self.write(&mut out);
-        out
-    }
-
-    pub fn write<O: Out + ?Sized>(&self, out: &mut O) {
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-            Json::Int(value) => {
-                let _ = std::fmt::Write::write_fmt(out, format_args!("{value}"));
-            }
-            Json::UInt(value) => {
-                let _ = std::fmt::Write::write_fmt(out, format_args!("{value}"));
-            }
-            Json::Float(value) => write_float(out, *value),
-            Json::Float32(value) if value.is_finite() => {
-                let _ = std::fmt::Write::write_fmt(out, format_args!("{value:?}"));
-            }
-            Json::Float32(value) => write_float(out, f64::from(*value)),
-            Json::Str(text) => write_str(out, text),
-            Json::Arr(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    item.write(out);
-                }
-                out.push(']');
-            }
-            Json::Obj(members) => {
-                out.push('{');
-                for (index, (key, value)) in members.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write_str(out, key);
-                    out.push(':');
-                    value.write(out);
-                }
-                out.push('}');
-            }
-        }
+        serde_json::to_string(self).expect(ALWAYS_WRITTEN)
     }
 
     /// A stored JSON document, its objects in their stored order. None when it is not JSON.
@@ -218,18 +179,45 @@ impl Json {
     }
 }
 
-/// Where JSON text is written: a `String`, or a body in pieces (`Pieces`).
-pub trait Out: std::fmt::Write {
-    fn push_str(&mut self, text: &str);
-    fn push(&mut self, c: char);
+impl Serialize for Json {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Json::Null => serializer.serialize_unit(),
+            Json::Bool(value) => serializer.serialize_bool(*value),
+            Json::Int(value) => serializer.serialize_i64(*value),
+            Json::UInt(value) => serializer.serialize_u64(*value),
+            Json::Float(value) => serialize_f64(serializer, *value),
+            Json::Float32(value) => serialize_f32(serializer, *value),
+            Json::Str(text) => serializer.serialize_str(text),
+            Json::Arr(items) => serializer.collect_seq(items),
+            Json::Obj(members) => serializer.collect_map(members.iter().map(|(key, value)| (key, value))),
+        }
+    }
 }
 
-impl Out for String {
-    fn push_str(&mut self, text: &str) {
-        String::push_str(self, text);
+/// Why writing JSON here cannot fail: serde_json fails only on a key that is not a string or on a failed
+/// write, and every key here is a string and every write is to memory.
+const ALWAYS_WRITTEN: &str = "JSON written to memory with string keys";
+
+/// A double, or a non-finite number as the SDK's string (`"nan"`, `"inf"`, `"-inf"`): serde_json writes a
+/// non-finite number as null, which would read as a value never recorded.
+fn serialize_f64<S: Serializer>(serializer: S, value: f64) -> Result<S::Ok, S::Error> {
+    if value.is_nan() {
+        serializer.serialize_str("nan")
+    } else if value.is_infinite() {
+        serializer.serialize_str(if value > 0.0 { "inf" } else { "-inf" })
+    } else {
+        serializer.serialize_f64(value)
     }
-    fn push(&mut self, c: char) {
-        String::push(self, c);
+}
+
+/// A 32-bit float as one, which serde_json writes in its own shortest form (`0.1`, not the
+/// `0.10000000149011612` of its widening to a double); a non-finite one as `serialize_f64` writes it.
+fn serialize_f32<S: Serializer>(serializer: S, value: f32) -> Result<S::Ok, S::Error> {
+    if value.is_finite() {
+        serializer.serialize_f32(value)
+    } else {
+        serialize_f64(serializer, value.into())
     }
 }
 
@@ -240,8 +228,8 @@ impl Out for String {
 /// blocks, reused by the next body.
 #[derive(Default)]
 pub struct Pieces {
-    done: Vec<String>,
-    current: String,
+    done: Vec<Vec<u8>>,
+    current: Vec<u8>,
     len: usize,
 }
 
@@ -261,8 +249,26 @@ impl Pieces {
         self.len == 0
     }
 
+    /// Adds bytes, cut across pieces where a piece fills.
+    pub fn push(&mut self, mut bytes: &[u8]) {
+        self.len += bytes.len();
+        while !bytes.is_empty() {
+            if self.current.capacity() == 0 {
+                self.current.reserve_exact(PIECE);
+            }
+            let room = PIECE.saturating_sub(self.current.len());
+            if bytes.len() <= room {
+                self.current.extend_from_slice(bytes);
+                return;
+            }
+            self.current.extend_from_slice(&bytes[..room]);
+            bytes = &bytes[room..];
+            self.done.push(std::mem::take(&mut self.current));
+        }
+    }
+
     /// The pieces, in order.
-    pub fn into_strings(mut self) -> Vec<String> {
+    pub fn into_pieces(mut self) -> Vec<Vec<u8>> {
         if !self.current.is_empty() {
             self.done.push(std::mem::take(&mut self.current));
         }
@@ -275,83 +281,21 @@ impl From<String> for Pieces {
         Self {
             len: text.len(),
             done: Vec::new(),
-            current: text,
+            current: text.into_bytes(),
         }
     }
 }
 
-impl Out for Pieces {
-    fn push_str(&mut self, mut text: &str) {
-        self.len += text.len();
-        while !text.is_empty() {
-            if self.current.capacity() == 0 {
-                self.current.reserve_exact(PIECE);
-            }
-            let room = PIECE.saturating_sub(self.current.len());
-            if text.len() <= room {
-                self.current.push_str(text);
-                return;
-            }
-            let mut cut = room;
-            while cut > 0 && !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            self.current.push_str(&text[..cut]);
-            text = &text[cut..];
-            self.done.push(std::mem::take(&mut self.current));
-        }
+/// Where serde_json writes a body.
+impl std::io::Write for Pieces {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.push(bytes);
+        Ok(bytes.len())
     }
 
-    fn push(&mut self, c: char) {
-        let mut buf = [0u8; 4];
-        Out::push_str(self, c.encode_utf8(&mut buf));
-    }
-}
-
-impl std::fmt::Write for Pieces {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        Out::push_str(self, text);
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-/// A finite number in Rust's shortest form that reads back as the same number (`{:?}`: `1.0`, `0.1`,
-/// `1e21`), written in place with no allocation; a non-finite one as the SDK's string.
-fn write_float<O: Out + ?Sized>(out: &mut O, value: f64) {
-    if value.is_nan() {
-        out.push_str("\"nan\"");
-    } else if value.is_infinite() {
-        out.push_str(if value > 0.0 { "\"inf\"" } else { "\"-inf\"" });
-    } else {
-        let _ = write!(out, "{value:?}");
-    }
-}
-
-/// A JSON string, escaped in place (`"`, `\\`, and every control character), its runs of plain
-/// characters written whole.
-fn write_str<O: Out + ?Sized>(out: &mut O, text: &str) {
-    out.push('"');
-    let mut plain = 0usize;
-    for (at, c) in text.char_indices() {
-        let escaped = match c {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            c if (c as u32) < 0x20 => "",
-            _ => continue,
-        };
-        out.push_str(&text[plain..at]);
-        if escaped.is_empty() {
-            let _ = write!(out, "\\u{:04x}", c as u32);
-        } else {
-            out.push_str(escaped);
-        }
-        plain = at + c.len_utf8();
-    }
-    out.push_str(&text[plain..]);
-    out.push('"');
 }
 
 impl From<bool> for Json {
@@ -2736,81 +2680,73 @@ fn json_number(value: &serde_json::Value) -> Option<f64> {
     }
 }
 
-/// A cell of a Parquet column as JSON: maps and structs as objects in their stored order (D1), lists as
-/// arrays, non-finite floats as the SDK's strings. A type with no JSON form of its own is written as the
-/// text Arrow displays for it.
-fn cell(array: &dyn Array, row: usize) -> Json {
-    if row >= array.len() || array.is_null(row) {
-        return Json::Null;
-    }
-    match array.data_type() {
-        DataType::Boolean => Json::Bool(array.as_boolean().value(row)),
-        DataType::Int8 => Json::Int(array.as_primitive::<Int8Type>().value(row).into()),
-        DataType::Int16 => Json::Int(array.as_primitive::<Int16Type>().value(row).into()),
-        DataType::Int32 => Json::Int(array.as_primitive::<Int32Type>().value(row).into()),
-        DataType::Int64 => Json::Int(array.as_primitive::<Int64Type>().value(row)),
-        DataType::UInt8 => Json::Int(array.as_primitive::<UInt8Type>().value(row).into()),
-        DataType::UInt16 => Json::Int(array.as_primitive::<UInt16Type>().value(row).into()),
-        DataType::UInt32 => Json::Int(array.as_primitive::<UInt32Type>().value(row).into()),
-        DataType::UInt64 => Json::UInt(array.as_primitive::<UInt64Type>().value(row)),
-        DataType::Float32 => Json::Float32(array.as_primitive::<Float32Type>().value(row)),
-        DataType::Float64 => Json::Float(array.as_primitive::<Float64Type>().value(row)),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            text(array, row).map_or(Json::Null, |text| Json::Str(text.to_string()))
-        }
-        DataType::List(_) => list(&array.as_list::<i32>().value(row)),
-        DataType::LargeList(_) => list(&array.as_list::<i64>().value(row)),
-        DataType::FixedSizeList(_, _) => list(&array.as_fixed_size_list().value(row)),
-        DataType::Struct(_) => {
-            let fields = array.as_struct();
-            Json::Obj(
-                fields
-                    .fields()
-                    .iter()
-                    .zip(fields.columns())
-                    .map(|(field, column)| (field.name().clone(), cell(column.as_ref(), row)))
-                    .collect(),
-            )
-        }
-        DataType::Map(_, _) => {
-            let map = array.as_map();
-            let offsets = map.value_offsets();
-            let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-            let (keys, values) = (map.keys(), map.values());
-            if matches!(
-                keys.data_type(),
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) {
-                Json::Obj(
-                    (start..end)
-                        .map(|at| {
-                            (
-                                text(keys.as_ref(), at).unwrap_or_default().to_string(),
-                                cell(values.as_ref(), at),
-                            )
-                        })
-                        .collect(),
-                )
-            } else {
-                Json::Arr(
-                    (start..end)
-                        .map(|at| Json::Arr(vec![cell(keys.as_ref(), at), cell(values.as_ref(), at)]))
-                        .collect(),
-                )
-            }
-        }
-        _ => {
-            let options = arrow::util::display::FormatOptions::default();
-            match arrow::util::display::ArrayFormatter::try_new(array, &options) {
-                Ok(formatter) => Json::Str(formatter.value(row).to_string()),
-                Err(_) => Json::Null,
-            }
-        }
-    }
-}
+/// A cell of a Parquet column, written by serde_json: maps and structs as objects in their stored order
+/// (D1), lists as arrays, non-finite floats as the SDK's strings. A type with no JSON form of its own is
+/// written as the text Arrow displays for it.
+struct Cell<'a>(&'a dyn Array, usize);
 
-fn list(values: &ArrayRef) -> Json {
-    Json::Arr((0..values.len()).map(|at| cell(values.as_ref(), at)).collect())
+impl Serialize for Cell<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        fn list<S: Serializer>(serializer: S, values: &dyn Array) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq((0..values.len()).map(|at| Cell(values, at)))
+        }
+        let Cell(array, row) = *self;
+        if row >= array.len() || array.is_null(row) {
+            return serializer.serialize_unit();
+        }
+        match array.data_type() {
+            DataType::Boolean => serializer.serialize_bool(array.as_boolean().value(row)),
+            DataType::Int8 => serializer.serialize_i8(array.as_primitive::<Int8Type>().value(row)),
+            DataType::Int16 => serializer.serialize_i16(array.as_primitive::<Int16Type>().value(row)),
+            DataType::Int32 => serializer.serialize_i32(array.as_primitive::<Int32Type>().value(row)),
+            DataType::Int64 => serializer.serialize_i64(array.as_primitive::<Int64Type>().value(row)),
+            DataType::UInt8 => serializer.serialize_u8(array.as_primitive::<UInt8Type>().value(row)),
+            DataType::UInt16 => serializer.serialize_u16(array.as_primitive::<UInt16Type>().value(row)),
+            DataType::UInt32 => serializer.serialize_u32(array.as_primitive::<UInt32Type>().value(row)),
+            DataType::UInt64 => serializer.serialize_u64(array.as_primitive::<UInt64Type>().value(row)),
+            DataType::Float32 => serialize_f32(serializer, array.as_primitive::<Float32Type>().value(row)),
+            DataType::Float64 => serialize_f64(serializer, array.as_primitive::<Float64Type>().value(row)),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => match text(array, row) {
+                Some(text) => serializer.serialize_str(text),
+                None => serializer.serialize_unit(),
+            },
+            DataType::List(_) => list(serializer, array.as_list::<i32>().value(row).as_ref()),
+            DataType::LargeList(_) => list(serializer, array.as_list::<i64>().value(row).as_ref()),
+            DataType::FixedSizeList(_, _) => list(serializer, array.as_fixed_size_list().value(row).as_ref()),
+            DataType::Struct(_) => {
+                let fields = array.as_struct();
+                serializer.collect_map(
+                    fields
+                        .fields()
+                        .iter()
+                        .zip(fields.columns())
+                        .map(|(field, column)| (field.name(), Cell(column.as_ref(), row))),
+                )
+            }
+            DataType::Map(_, _) => {
+                let map = array.as_map();
+                let offsets = map.value_offsets();
+                let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+                let (keys, values) = (map.keys().as_ref(), map.values().as_ref());
+                if matches!(
+                    keys.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) {
+                    serializer
+                        .collect_map((start..end).map(|at| (text(keys, at).unwrap_or_default(), Cell(values, at))))
+                } else {
+                    serializer.collect_seq((start..end).map(|at| [Cell(keys, at), Cell(values, at)]))
+                }
+            }
+            _ => {
+                let options = arrow::util::display::FormatOptions::default();
+                match arrow::util::display::ArrayFormatter::try_new(array, &options) {
+                    Ok(formatter) => serializer.collect_str(&formatter.value(row)),
+                    Err(_) => serializer.serialize_unit(),
+                }
+            }
+        }
+    }
 }
 
 /// What a series reads (section 3.1): `kind`, and `name` where the kind needs one.
@@ -3236,7 +3172,7 @@ struct ScanRow {
     key: (usize, i64),
     attempt: i64,
     step: i64,
-    text: String,
+    text: Vec<u8>,
 }
 
 impl ScanRow {
@@ -3315,7 +3251,7 @@ impl Plan {
             && self.after.is_none_or(|after| self.key(attempt, step) > after)
     }
 
-    /// The rows of one part this page can use, each written as JSON into a string of its own, in the
+    /// The rows of one part this page can use, each written as JSON into a text of its own, in the
     /// part's order, at most a page of them (rows and bytes) while the part's rows come in order; added
     /// to `scanned`. Gives the part's columns.
     fn scan(&self, source: Source, attempt: i64, scanned: &mut Scanned) -> Result<Vec<String>, String> {
@@ -3344,31 +3280,27 @@ impl Plan {
                 if bound.is_some_and(|bound| key > bound) {
                     continue;
                 }
-                // Sized from the row before, so a row's string is one allocation.
-                let mut text = String::with_capacity(last_len + last_len / 8);
-                text.push_str("{\"run_id\":");
-                write_str(
-                    &mut text,
-                    runs.and_then(|runs| text_of_array(runs.as_ref(), row))
-                        .unwrap_or(&self.run_id),
-                );
+                // Sized from the row before, so a row's text is one allocation.
+                let mut text = Vec::with_capacity(last_len + last_len / 8);
+                let run_id = runs
+                    .and_then(|runs| text_of_array(runs.as_ref(), row))
+                    .unwrap_or(&self.run_id);
                 let rank = ranks
                     .and_then(|ranks| integer(ranks.as_ref(), row))
                     .unwrap_or(self.rank.into());
-                let _ = std::fmt::Write::write_fmt(
-                    &mut text,
-                    format_args!(",\"rank\":{rank},\"attempt\":{attempt},\"step\":{step}"),
-                );
-                for (name, column) in self.columns.iter().zip(&named) {
-                    text.push(',');
-                    write_str(&mut text, name);
-                    text.push(':');
-                    match column {
-                        Some(column) => write_cell(column.as_ref(), row, &mut text),
-                        None => text.push_str("null"),
+                let mut writer = serde_json::Serializer::new(&mut text);
+                let written = (|| {
+                    let mut object = writer.serialize_map(None)?;
+                    object.serialize_entry("run_id", run_id)?;
+                    object.serialize_entry("rank", &rank)?;
+                    object.serialize_entry("attempt", &attempt)?;
+                    object.serialize_entry("step", &step)?;
+                    for (name, column) in self.columns.iter().zip(&named) {
+                        object.serialize_entry(name, &column.map(|column| Cell(column.as_ref(), row)))?;
                     }
-                }
-                text.push('}');
+                    object.end()
+                })();
+                written.expect(ALWAYS_WRITTEN);
                 last_len = text.len();
                 size += text.len() + 1;
                 rows.push(ScanRow {
@@ -3389,76 +3321,6 @@ impl Plan {
         })?;
         scanned.rows.extend(rows);
         Ok(names)
-    }
-}
-
-/// A cell written as JSON in place, as [`cell`] gives it: maps and structs as objects in their stored
-/// order, lists as arrays, non-finite floats as the SDK's strings; the rest through [`cell`].
-fn write_cell(array: &dyn Array, row: usize, out: &mut String) {
-    if row >= array.len() || array.is_null(row) {
-        out.push_str("null");
-        return;
-    }
-    let write_list = |values: &ArrayRef, out: &mut String| {
-        out.push('[');
-        for at in 0..values.len() {
-            if at > 0 {
-                out.push(',');
-            }
-            write_cell(values.as_ref(), at, out);
-        }
-        out.push(']');
-    };
-    match array.data_type() {
-        DataType::Float64 => write_float(out, array.as_primitive::<Float64Type>().value(row)),
-        DataType::Float32 => Json::Float32(array.as_primitive::<Float32Type>().value(row)).write(out),
-        DataType::Int64 => {
-            let _ = std::fmt::Write::write_fmt(out, format_args!("{}", array.as_primitive::<Int64Type>().value(row)));
-        }
-        DataType::Int32 => {
-            let _ = std::fmt::Write::write_fmt(out, format_args!("{}", array.as_primitive::<Int32Type>().value(row)));
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => match text(array, row) {
-            Some(text) => write_str(out, text),
-            None => out.push_str("null"),
-        },
-        DataType::List(_) => write_list(&array.as_list::<i32>().value(row), out),
-        DataType::LargeList(_) => write_list(&array.as_list::<i64>().value(row), out),
-        DataType::Struct(_) => {
-            let fields = array.as_struct();
-            out.push('{');
-            for (at, (field, column)) in fields.fields().iter().zip(fields.columns()).enumerate() {
-                if at > 0 {
-                    out.push(',');
-                }
-                write_str(out, field.name());
-                out.push(':');
-                write_cell(column.as_ref(), row, out);
-            }
-            out.push('}');
-        }
-        DataType::Map(_, _)
-            if matches!(
-                array.as_map().keys().data_type(),
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) =>
-        {
-            let map = array.as_map();
-            let offsets = map.value_offsets();
-            let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-            let (keys, values) = (map.keys(), map.values());
-            out.push('{');
-            for at in start..end {
-                if at > start {
-                    out.push(',');
-                }
-                write_str(out, text(keys.as_ref(), at).unwrap_or_default());
-                out.push(':');
-                write_cell(values.as_ref(), at, out);
-            }
-            out.push('}');
-        }
-        _ => cell(array, row).write(out),
     }
 }
 
@@ -3898,11 +3760,8 @@ impl StoreReader {
         held: Option<Held>,
     ) -> Result<String, ReadError> {
         let prepared = self.rows_estimate(run_id, rank, query).await?;
-        Ok(self
-            .rows_prepared(run_id, rank, query, held, prepared)
-            .await?
-            .into_strings()
-            .concat())
+        let body = self.rows_prepared(run_id, rank, query, held, prepared).await?;
+        String::from_utf8(body.into_pieces().concat()).map_err(ReadError::internal)
     }
 
     /// What a page of rows will hold, from the rank's listing and the footers of the parts it reads, before
@@ -4196,11 +4055,12 @@ impl StoreReader {
         let all = query.all;
         let stored_through = view.stored_through();
         blocking(move || {
-            // Written in pieces, each row's own string given back once written: the rows and the body
-            // together hold about a page.
+            // Written in pieces, each row's own text (written by serde_json in `scan`) given back once
+            // written: the rows and the body together hold about a page. The page's own keys around them
+            // are fixed text; its values are written by serde_json.
             let mut body = Pieces::new();
             let total = scanned.rows.len();
-            body.push_str("{\"rows\":[");
+            body.push(b"{\"rows\":[");
             let mut size = 0usize;
             let mut written = 0usize;
             let mut last: Option<(i64, i64)> = None;
@@ -4209,14 +4069,14 @@ impl StoreReader {
                     break;
                 }
                 if written > 0 {
-                    body.push(',');
+                    body.push(b",");
                 }
                 size += row.len();
-                body.push_str(&std::mem::take(&mut row.text));
+                body.push(&std::mem::take(&mut row.text));
                 written += 1;
                 last = Some((row.attempt, row.step));
             }
-            body.push(']');
+            body.push(b"]");
             if let (true, Some((attempt, step))) = (total > written, last) {
                 let view_now = if all {
                     view.view_all(attempt).unwrap_or(Json::Null)
@@ -4231,14 +4091,14 @@ impl StoreReader {
                         .with("s", step)
                         .with("view", view_now),
                 );
-                body.push_str(",\"next_page_token\":");
-                Json::Str(token).write(&mut body);
+                body.push(b",\"next_page_token\":");
+                serde_json::to_writer(&mut body, &token).expect(ALWAYS_WRITTEN);
             }
-            body.push_str(",\"stored_through\":");
-            stored_through.write(&mut body);
-            body.push_str(",\"held\":");
-            held_json(held).write(&mut body);
-            body.push('}');
+            body.push(b",\"stored_through\":");
+            serde_json::to_writer(&mut body, &stored_through).expect(ALWAYS_WRITTEN);
+            body.push(b",\"held\":");
+            serde_json::to_writer(&mut body, &held_json(held)).expect(ALWAYS_WRITTEN);
+            body.push(b"}");
             drop(scanned);
             body
         })

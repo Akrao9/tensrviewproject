@@ -141,7 +141,7 @@
 //! before.
 //!
 //! The stack is axum 0.8.9 with `http1` and `tokio` only (D9): one fallback handler routes every request
-//! by its path, the query string is read with `url::form_urlencoded` and JSON is written by `read::Json`.
+//! by its path, the query string is read with `url::form_urlencoded` and JSON is written by serde_json (`read::Json`).
 //! A request hyper cannot parse at all is answered by hyper itself, without the JSON error or the framing
 //! headers.
 
@@ -1019,11 +1019,11 @@ fn refusal() -> Vec<u8> {
         "every read was in use for 0.0 s",
         "every connection of the read API is in use",
     );
-    raw_answer("503 Service Unavailable", "application/json", &body, true)
+    raw_answer("503 Service Unavailable", "application/json", body.as_bytes(), true)
 }
 
 /// An answer written by hand, with the framing headers, closing the connection.
-fn raw_answer(status: &str, content_type: &str, body: &str, retry: bool) -> Vec<u8> {
+fn raw_answer(status: &str, content_type: &str, body: &[u8], retry: bool) -> Vec<u8> {
     let mut head = format!(
         "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\nconnection: close\r\ncontent-length: {}\r\n",
         body.len()
@@ -1036,7 +1036,7 @@ fn raw_answer(status: &str, content_type: &str, body: &str, retry: bool) -> Vec<
     }
     head.push_str("\r\n");
     let mut bytes = head.into_bytes();
-    bytes.extend(body.as_bytes());
+    bytes.extend(body);
     bytes
 }
 
@@ -1077,10 +1077,15 @@ async fn refuse(mut stream: TcpStream, api: Arc<Api>, health: Arc<std::sync::ato
             Ok(answer) => raw_answer(
                 "200 OK",
                 answer.content_type,
-                &answer.body.into_strings().concat(),
+                &answer.body.into_pieces().concat(),
                 false,
             ),
-            Err(error) => raw_answer("503 Service Unavailable", "application/json", &error.body(), false),
+            Err(error) => raw_answer(
+                "503 Service Unavailable",
+                "application/json",
+                error.body().as_bytes(),
+                false,
+            ),
         }
     } else {
         refusal()
@@ -1777,7 +1782,7 @@ impl Answer {
         }
         let pieces: Vec<Bytes> = match self.bytes {
             Some(bytes) => vec![Bytes::from_static(bytes)],
-            None => self.body.into_strings().into_iter().map(Bytes::from).collect(),
+            None => self.body.into_pieces().into_iter().map(Bytes::from).collect(),
         };
         let length: usize = pieces.iter().map(Bytes::len).sum();
         let mut chunks = VecDeque::new();
