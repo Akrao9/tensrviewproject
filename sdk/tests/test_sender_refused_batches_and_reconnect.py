@@ -38,7 +38,7 @@ import pytest
 
 pytest.importorskip("pyarrow.flight")
 
-from tensorquill import flight  # noqa: E402
+from tensorquill import flight, flight_proof  # noqa: E402
 from tensorquill.flight import FlightSender, offset_path, read_binding  # noqa: E402
 
 from test_flight import append, record, wait_for  # noqa: E402
@@ -125,7 +125,8 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
         assert sender(server.endpoint).close(timeout=10.0) is True and saved() == seen["after_a"]
 
         monkeypatch.setattr(flight, "flight_schema", lambda: text)                          # B1 ...: refused
-        monkeypatch.setattr(flight, "rows_to_send", text_rows)
+        monkeypatch.setattr(flight_proof, "flight_schema", lambda: text)
+        monkeypatch.setattr(flight_proof, "rows_to_send", text_rows)
         refusing = sender(server.endpoint)
         seen["ends"] = []
         try:
@@ -155,7 +156,8 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
         server.terminate()                                                                  # the server goes down
 
         monkeypatch.setattr(flight, "flight_schema", good_schema)                           # C: valid, and nothing confirms it yet
-        monkeypatch.setattr(flight, "rows_to_send", good_rows)
+        monkeypatch.setattr(flight_proof, "flight_schema", good_schema)
+        monkeypatch.setattr(flight_proof, "rows_to_send", good_rows)
         _, seen["after_c"] = add(range(1 + 2 * (refusals + 1), 4 + 2 * (refusals + 1)))
         returning = sender(f"grpc://127.0.0.1:{port}")
         try:
