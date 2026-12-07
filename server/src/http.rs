@@ -148,12 +148,10 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method};
@@ -167,9 +165,8 @@ use tokio::time::Instant;
 
 use crate::judge::{JudgeIntake, JudgeToken, BODY_CAP};
 use crate::read::{
-    parse_rank, possible_run_id, ranks_token, text_off_the_workers, DocumentStream, Held, HeldRows, Index, Json,
-    NoIndex, Pieces, Query, ReadError, RouterQuery, RowsQuery, RunsQuery, SeriesQuery, StoreReader, READ_API,
-    STREAM_COST,
+    parse_rank, possible_run_id, ranks_token, text_off_the_workers, Held, HeldRows, Index, Json, NoIndex, Pieces,
+    Query, ReadError, RouterQuery, RowsQuery, RunsQuery, SeriesQuery, StoreReader, READ_API, STREAM_COST,
 };
 
 mod budget;
@@ -187,6 +184,13 @@ mod connection;
 use connection::Shared;
 pub use connection::{Connection, TimedIo};
 
+mod answer;
+
+use answer::Answer;
+use answer::HeldBody;
+use answer::InFlight;
+pub use answer::SMALL_BODY;
+
 /// The `Host` names that pass with any port or none, compared without regard to case (Q23).
 pub const ALLOWED_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
@@ -201,13 +205,6 @@ pub const FRAME_HEADERS: [(&str, &str); 2] = [
     ("x-frame-options", "DENY"),
     ("content-security-policy", "frame-ancestors 'none'"),
 ];
-
-/// The pieces a body is handed to the connection in.
-const BODY_CHUNK: usize = 64 * 1024;
-
-/// A body at most this long holds no share of the bodies' budget once built (the formula's
-/// `max_connections × SMALL_BODY`): listings, statuses, small reports, errors.
-pub const SMALL_BODY: usize = 1024 * 1024;
 
 /// hyper's read and write buffers of one connection at most: its default `max_buf_size` (hyper 1.12,
 /// `DEFAULT_MAX_BUFFER_SIZE`, 417,792 bytes) each.
@@ -728,143 +725,6 @@ struct Timeouts {
     header: Duration,
     idle: Duration,
     write: Duration,
-}
-
-/// A body handed out in pieces. It holds the request's place on its connection and, for a large body, its
-/// share of the bodies' budget, both given up when it is dropped: when hyper has taken its last piece, or
-/// the connection is gone. The budget is given back then; the request ends at the connection's next
-/// flush (`Shared::taken`), which makes the connection idle.
-struct HeldBody {
-    chunks: VecDeque<Bytes>,
-    _budget: Option<Grant>,
-    _request: Option<InFlight>,
-}
-
-impl futures::Stream for HeldBody {
-    type Item = Result<Bytes, std::convert::Infallible>;
-
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.chunks.pop_front().map(Ok))
-    }
-}
-
-/// A request in progress on its connection; when dropped (with its body), it ends at the next flush.
-struct InFlight(Arc<Shared>);
-
-impl InFlight {
-    fn begin(connection: &Connection) -> Self {
-        connection.0.begin();
-        Self(Arc::clone(&connection.0))
-    }
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.0.taken();
-    }
-}
-
-/// An answer: its status, its content type and its body, and its share of the bodies' budget when it is
-/// large.
-struct Answer {
-    status: u16,
-    content_type: &'static str,
-    body: Pieces,
-    /// A body compiled into the binary (a file of the page), sent in place of `body`.
-    bytes: Option<&'static [u8]>,
-    /// Headers of its own beside the content type and length (the page's).
-    headers: Vec<(&'static str, String)>,
-    /// A body written as it is read from the store (a status, a report): sent in chunks, with no
-    /// `Content-Length`, its share of the budget a few pieces.
-    stream: Option<(DocumentStream, u64)>,
-    budget: Option<Grant>,
-}
-
-impl Answer {
-    fn json(body: impl Into<Pieces>) -> Self {
-        Self {
-            status: 200,
-            content_type: "application/json",
-            body: body.into(),
-            bytes: None,
-            headers: Vec::new(),
-            stream: None,
-            budget: None,
-        }
-    }
-
-    fn streamed(stream: (DocumentStream, u64)) -> Self {
-        Self {
-            stream: Some(stream),
-            ..Self::json(String::new())
-        }
-    }
-
-    fn response(self, request: Option<InFlight>) -> Response {
-        if let Some((stream, length)) = self.stream {
-            if let (Some(grant), Some(request)) = (&self.budget, &request) {
-                grant.hold_on(&request.0, Some(length as usize));
-            }
-            let body = Body::from_stream(HeldStream {
-                stream,
-                _budget: self.budget,
-                _request: request,
-            });
-            // The length is the compact text's, counted by the first read of the same version.
-            return Response::builder()
-                .status(self.status)
-                .header(header::CONTENT_TYPE, self.content_type)
-                .header(header::CONTENT_LENGTH, length)
-                .body(body)
-                .unwrap_or_else(|_| Response::new(Body::empty()));
-        }
-        let pieces: Vec<Bytes> = match self.bytes {
-            Some(bytes) => vec![Bytes::from_static(bytes)],
-            None => self.body.into_pieces().into_iter().map(Bytes::from).collect(),
-        };
-        let length: usize = pieces.iter().map(Bytes::len).sum();
-        let mut chunks = VecDeque::new();
-        for bytes in pieces {
-            for at in (0..bytes.len()).step_by(BODY_CHUNK) {
-                chunks.push_back(bytes.slice(at..(at + BODY_CHUNK).min(bytes.len())));
-            }
-        }
-        if let (Some(grant), Some(request)) = (&self.budget, &request) {
-            grant.hold_on(&request.0, Some(length));
-        }
-        let body = Body::from_stream(HeldBody {
-            chunks,
-            _budget: self.budget,
-            _request: request,
-        });
-        let mut builder = Response::builder()
-            .status(self.status)
-            .header(header::CONTENT_TYPE, self.content_type);
-        // A 304 has no body, and a length there would name the file's (RFC 9110, section 8.6): none is sent.
-        if self.status != 304 {
-            builder = builder.header(header::CONTENT_LENGTH, length);
-        }
-        for (name, value) in self.headers {
-            builder = builder.header(name, value);
-        }
-        builder.body(body).unwrap_or_else(|_| Response::new(Body::empty()))
-    }
-}
-
-/// A body written as it is read, holding its share and its request's place until it ends; a failure
-/// of the store midway ends the body short, and hyper closes the connection.
-struct HeldStream {
-    stream: DocumentStream,
-    _budget: Option<Grant>,
-    _request: Option<InFlight>,
-}
-
-impl futures::Stream for HeldStream {
-    type Item = Result<Bytes, std::io::Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.stream.poll_recv(cx)
-    }
 }
 
 async fn handle(
