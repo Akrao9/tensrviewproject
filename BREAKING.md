@@ -46,7 +46,7 @@ Against the development builds of protocol 5 (Nov 24, 2026). [CHANGELOG.unreleas
 - **A gzip records member whose header checksum does not match is read as a cut member** by the SDK's readers; no writer of TensorQuill's makes one.
 - **The read API's layer and router series give no points for parts in protocol 4's layout** (`layers_json`, `moe_stats_json`), which no released sender wrote.
 - **A batch with a union inside a struct, list or map is refused naming its top-level column.**
-- **The catalog keeps no attempts table and no file columns that nothing read.** Its schema number stays 1, since no release made a catalog file: delete a catalog file an earlier build of this repository made (`catalog-<store_id>-v1.sqlite3` in the state folder), and the server builds it again from the store.
+- **The catalog keeps no attempts table and no file columns that nothing read.** The catalog file's name is now `catalog-<store_id>-v2.sqlite3` (schema 2), which the server builds from the store; the old `catalog-<store_id>-v1.sqlite3` in the state folder is left unused and may be deleted.
 - **The server's token, no-detect and max-streams-per-connection flags are gone** (a usage error, exit status 2). The senders' token is set in `TENSORQUILL_TOKEN` only, so it never shows in a process listing; a connection holds at most 100 streams.
 - **The SDK reads protocol 5's row layout only.** A stored part in protocol 4's layout (`layers_json`, `moe_stats_json`), which no released sender wrote, is read without its layers and MoE statistics.
 - **`detectors=` on `build_evidence` and `watch`, and `--detectors`, are gone**: they took one value. Passing one raises `TypeError` or is a usage error (exit status 2).

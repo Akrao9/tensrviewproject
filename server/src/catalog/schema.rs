@@ -1,9 +1,12 @@
-//! Schema 1 of the catalog (`WAVE_AN_CONTRACT.md` section 1.3, Q34's answer), how its file is opened,
+//! Schema 2 of the catalog (`WAVE_AN_CONTRACT.md` section 1.3, Q34's answer), how its file is opened,
 //! and what a server does with the file it finds at start (section 1.5).
 //!
 //! Every column is derived from an object already in the store; none is the only copy of anything.
-//! Schema 1 holds `catalog`, `runs`, `ranks`, `files`, `reports`, `incidents` and `kind_checks`;
-//! `files.family` is `part` or `scalars`. The columns `listed_in` and `retired_in` and
+//! Schema 2 holds `catalog`, `runs`, `ranks`, `files`, `reports`, `incidents` and `kind_checks`;
+//! `files.family` is `part` or `scalars`. Schema 1 (until Dec 6, 2026) also held an `attempts` table and six
+//! `files` columns that nothing read; a server of schema 2 opening its file (the same name then) kept those and
+//! served, but a server of schema 1 opening a file of schema 2 could not apply a part's event ("no such table:
+//! attempts"), measured that day, so the number was raised. The columns `listed_in` and `retired_in` and
 //! the tables `manifests` and `snapshots` are 0.2.0's, which raises the number.
 //!
 //! **A schema change, with no migration crate:** any change to a table or to what a column means
@@ -16,9 +19,9 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 /// The catalog's schema number, held in `PRAGMA user_version` and in the file's name.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
-/// The tables of schema 1.
+/// The tables of schema 2.
 pub(crate) const TABLES: &str = "
 CREATE TABLE catalog (
     key TEXT PRIMARY KEY NOT NULL,
@@ -90,7 +93,7 @@ CREATE TABLE kind_checks (
 );
 ";
 
-/// The table names of schema 1, in the order [`TABLES`] makes them.
+/// The table names of schema 2, in the order [`TABLES`] makes them.
 pub const TABLE_NAMES: [&str; 7] = [
     "catalog",
     "runs",
@@ -397,7 +400,7 @@ pub(crate) fn mark_running(connection: &Connection, why: &str) -> rusqlite::Resu
     })
 }
 
-/// Every table of the file dropped and schema 1 made, in one transaction, with the catalog's keys.
+/// Every table of the file dropped and schema 2 made, in one transaction, with the catalog's keys.
 pub(crate) fn make_schema(connection: &mut Connection, store_id: &str, why: &str) -> rusqlite::Result<()> {
     let names: Vec<(String, String)> = {
         let mut statement = connection.prepare(
@@ -530,7 +533,9 @@ mod tests {
             start_action(&read_facts(&connection, true, "s").unwrap()),
             StartAction::Open
         );
-        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::from(SCHEMA) + 1)
+            .unwrap();
         assert_eq!(
             start_action(&read_facts(&connection, true, "s").unwrap()),
             StartAction::Build(BuildWhy::Version)

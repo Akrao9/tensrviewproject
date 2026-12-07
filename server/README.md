@@ -740,7 +740,7 @@ as before, and so it is with the token for every path but the two. The judge is 
 ## The catalog
 
 The read API answers what it can from the catalog, a small SQLite index of the store on this
-machine's own disk: `catalog-<store_id>-v1.sqlite3` in the state folder,
+machine's own disk: `catalog-<store_id>-v2.sqlite3` in the state folder,
 `$XDG_STATE_HOME/tensorquill/` or `~/.local/state/tensorquill/`. If that folder is on a network
 filesystem (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, 9P, FUSE mounts and others), or its type
 cannot be read, the file goes in `$TMPDIR/tensorquill-<uid>/` (`/tmp/tensorquill-<uid>/` without
