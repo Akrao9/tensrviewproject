@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
-from tensorquill import evidence_records
+from tensorquill import evidence_records, evidence_status
 from test_mcp_server import report
 
 RUN = "r"
@@ -33,7 +33,7 @@ def parts_are_never_read(monkeypatch):
     def refuse(path):
         raise AssertionError(f"a watcher with a current report read {path}")
 
-    for module in (ev, evidence_records): monkeypatch.setattr(module, "_read_part", refuse)
+    for module in (ev, evidence_records, evidence_status): monkeypatch.setattr(module, "_read_part", refuse)
 
 
 def write_report(folder: Path, rank: int, last_step: int) -> None:
@@ -86,7 +86,7 @@ def test_one_ranks_file_written_inside_the_wait_is_rewritten_when_the_same_repor
             (rank / "incidents.json").write_text(good)
         return real(path)
 
-    monkeypatch.setattr(ev, "read_watchdog", between_looks)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "read_watchdog", between_looks)
     written: list[dict] = []
     out = ev.watch(rank, tmp_path / "rank0.json", interval=0.0, polls=4, report_grace=3600.0,
                    on_update=lambda evidence, path: written.append(evidence))

@@ -977,7 +977,7 @@ def test_watch_follows_a_growing_jsonl_file_and_new_parquet_parts(tmp_path):
 
 def test_reading_one_rank_leaves_the_other_ranks_parts_unread(tmp_path, monkeypatch):
     from tensorquill import evidence
-    from tensorquill import evidence_records
+    from tensorquill import evidence_records, evidence_status
 
     pq = pytest.importorskip("pyarrow.parquet")
     import pyarrow as pa
@@ -989,7 +989,7 @@ def test_reading_one_rank_leaves_the_other_ranks_parts_unread(tmp_path, monkeypa
     _write_parts(run_dir, [record for group in ranks.values() for record in group], rows_per_part=10)
     read = []
     real = evidence._read_part
-    for module in (evidence, evidence_records):
+    for module in (evidence, evidence_records, evidence_status):
         monkeypatch.setattr(module, "_read_part", lambda path: (read.append(path), real(path))[1])
 
     def steps_of(records):

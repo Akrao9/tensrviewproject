@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
+from tensorquill import evidence_status
 from tensorquill import runs as runs_module
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -113,7 +114,7 @@ def test_a_live_server_is_live_whatever_this_readers_clock(tmp_path, monkeypatch
     clock = _Clock(offset)
     run = _run_folder(tmp_path, clock, refresh=3.0)
     clock.writes = [(1.2, _rewrite(run, clock))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert "status_old" not in _codes(view), view["run_state"]
     said = _reason(view, "clocks_disagree")
@@ -134,7 +135,7 @@ def test_a_dead_server_is_old_whatever_this_readers_clock(tmp_path, monkeypatch,
     behind reads that time ahead of its own (the mirror case): before, the status read current."""
     clock = _Clock(offset)
     run = _run_folder(tmp_path, clock, refresh=3.0, age=300.0)
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert view["run_state"]["state"] == "unknown" and "clocks_disagree" not in _codes(view)
     old = _reason(view, "status_old")
@@ -153,7 +154,7 @@ def test_a_dead_server_is_old_whatever_this_readers_clock(tmp_path, monkeypatch,
 def test_a_status_that_looks_current_is_never_waited_for(tmp_path, monkeypatch):
     clock = _Clock(0.0)
     run = _run_folder(tmp_path, clock, refresh=3.0, age=1.0)
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert clock.slept == [] and not {"status_old", "clocks_disagree"} & set(_codes(view))
     assert "status_clock" not in view["watchdog"]
@@ -174,7 +175,7 @@ def test_a_large_refresh_period_is_not_waited_for_and_says_what_is_known(tmp_pat
     this large, is not called old."""
     clock = _Clock(offset)
     run = _run_folder(tmp_path, clock, refresh=30.0, age=0.0)
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert clock.slept == []
     if offset > 0:
@@ -193,7 +194,7 @@ def test_a_large_refresh_period_is_not_waited_for_and_says_what_is_known(tmp_pat
 def test_small_refresh_periods_are_watched_within_the_bound(tmp_path, monkeypatch, refresh):
     clock = _Clock(TEN_MINUTES)
     run = _run_folder(tmp_path, clock, refresh=refresh)
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert _reason(view, "status_old")["clock"]["found"] == "not_rewritten"
     assert sum(clock.slept) == pytest.approx(ev._recheck_seconds(refresh)) and sum(clock.slept) <= ev.STATUS_RECHECK_SECONDS
@@ -203,7 +204,7 @@ def test_a_status_that_changes_between_two_reads_is_live_and_a_second_look_does_
     clock = _Clock(TEN_MINUTES)
     run = _run_folder(tmp_path, clock, refresh=1.0)
     clock.writes = [(0.5, _rewrite(run, clock))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     assert _reason(ev.all_ranks_evidence(run), "clocks_disagree")["clock"]["found"] == "rewritten"
     waited = sum(clock.slept)
     # Another look in the same process (the MCP server's next call, compare's second read): no new wait.
@@ -229,7 +230,7 @@ def test_two_looks_under_the_default_refresh_period_decide_without_a_wait(tmp_pa
     than the server rewrites it (45.25 s), old."""
     clock = _Clock(TEN_MINUTES)
     run = _run_folder(tmp_path, clock, refresh=30.0)
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     first = ev.all_ranks_evidence(run)
     assert _reason(first, "status_old")["clock"]["found"] == "not_rechecked" and clock.slept == []
     clock.mono += 40.0 if written else 50.0  # time passes between the calls, outside any look
@@ -245,7 +246,7 @@ def test_two_looks_under_the_default_refresh_period_decide_without_a_wait(tmp_pa
 
 def test_a_listing_waits_within_its_budget(tmp_path, monkeypatch):
     clock = _Clock(TEN_MINUTES)
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     found = []
     with ev.status_wait_budget(2.0):
         for name in ("a", "b"):
@@ -260,7 +261,7 @@ def test_a_file_that_goes_or_is_torn_while_watched_never_raises(tmp_path, monkey
     run = _run_folder(tmp_path, clock, refresh=1.0)
     path = run / "watchdog.json"
     clock.writes = [(0.3, lambda: path.write_text("{\"schema_version\": 1, \"ra")), (0.6, path.unlink)]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert _reason(view, "status_old")["clock"]["found"] == "not_rewritten"
 
@@ -268,7 +269,7 @@ def test_a_file_that_goes_or_is_torn_while_watched_never_raises(tmp_path, monkey
         raise RuntimeError("boom")
 
     run2 = _run_folder(tmp_path / "2", clock, refresh=1.0)
-    monkeypatch.setattr(ev, "_looked", broken)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "_looked", broken)
     assert ev.read_status_once(run2 / "watchdog.json")["run_id"] == RUN  # the status as read, with no clock
     assert ev.read_status_once(tmp_path / "nothing.json") is None and ev.read_status_once(None) is None
 
@@ -276,7 +277,7 @@ def test_a_file_that_goes_or_is_torn_while_watched_never_raises(tmp_path, monkey
 def test_a_plain_status_reads_as_it_did(tmp_path, monkeypatch):
     """`_status_age` and `run_state` of a status not read by a single look are what they were."""
     clock = _Clock(TEN_MINUTES)
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     status = _status([0], refresh_seconds=3.0, written_at_ms=int(clock.server() * 1000))
     assert ev._status_age(status) == pytest.approx(TEN_MINUTES, abs=1)
     found = ev.run_state(incidents=[], steps_judged=True, status=status, status_age=ev._status_age(status))
@@ -292,7 +293,7 @@ def test_the_command_line_all_ranks_view(tmp_path, monkeypatch):
     clock = _Clock(TEN_MINUTES)
     run = _run_folder(tmp_path, clock, refresh=1.0)
     clock.writes = [(0.4, _rewrite(run, clock))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     out = _cli(monkeypatch, str(run), "--rank", "all", "-o", str(tmp_path / "all.json"))
     written = json.loads((tmp_path / "all.json").read_text())
     assert "status_old" not in _codes(written) and _reason(written, "clocks_disagree")["state"] == "healthy"
@@ -316,7 +317,7 @@ def test_the_command_line_one_rank_file(tmp_path, monkeypatch):
               "missing_ranks": [], "incidents": []}
     (folder / "watchdog.json").write_text(json.dumps(status))
     clock.writes = [(0.4, _rewrite(folder, clock))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     out = _cli(monkeypatch, str(folder), "-o", str(tmp_path / "e.json"))
     written = json.loads((tmp_path / "e.json").read_text())
     assert "status_old" not in _codes(written) and written["watchdog"]["status_clock"]["found"] == "rewritten"
@@ -327,7 +328,7 @@ def test_runs_text_and_json(tmp_path, monkeypatch):
     clock = _Clock(TEN_MINUTES)
     run = _run_folder(tmp_path, clock, refresh=1.0)
     clock.writes = [(0.4, _rewrite(run, clock))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     [row] = runs_module.list_runs(run.parent.parent)
     assert row["status_clock"]["found"] == "rewritten" and row["status_clock"]["code"] == "clocks_disagree"
     assert row["run_state"] != "unknown"
@@ -349,7 +350,7 @@ def test_compare(tmp_path, monkeypatch):
     second = _run_folder(tmp_path / "b", clock, refresh=1.0)
     # The second run's status is first read once the first's look has ended, 0.4 s in.
     clock.writes = [(0.4, _rewrite(first, clock)), (0.8, _rewrite(second, clock))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     result = compare.compare_runs(first, second)
     assert [run["run_state"] for run in result["runs"]] == ["healthy", "healthy"], result["summary"]
     assert [run["status_clock"]["found"] for run in result["runs"]] == ["rewritten", "rewritten"]
@@ -362,7 +363,7 @@ def test_the_mcp_server(tmp_path, monkeypatch):
     clock = _Clock(TEN_MINUTES)
     run = _run_folder(tmp_path, clock, refresh=1.0)
     clock.writes = [(0.4, _rewrite(run, clock))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     answer = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})
     text = json.dumps(answer)
     assert "status_old" not in text and "clocks_disagree" in text, text[:3000]
@@ -396,7 +397,7 @@ def test_a_real_server_read_by_a_reader_ten_minutes_ahead(tmp_path, monkeypatch)
     run = twa.Run(tmp_path, *twa.FAST, *QUICK_STATUS)
     sender = run.keep_open(0, twa.steady(60))
     try:
-        monkeypatch.setattr(ev, "time", _Skewed(TEN_MINUTES))
+        for module in (ev, evidence_status): monkeypatch.setattr(module, "time", _Skewed(TEN_MINUTES))
         view = ev.all_ranks_evidence(run.folder)
         assert "status_old" not in _codes(view), view["run_state"]
         said = _reason(view, "clocks_disagree")
@@ -428,7 +429,7 @@ def test_a_status_merely_late_and_written_again_says_so_and_not_that_the_clocks_
     clock = _Clock(0.0)
     run = _run_folder(tmp_path, clock, refresh=3.0, age=10.0)
     clock.writes = [(1.2, _rewrite(run, clock))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert not {"clocks_disagree", "status_old"} & set(_codes(view)), view["run_state"]
     said = _reason(view, "status_rewritten")
@@ -443,7 +444,7 @@ def test_a_server_that_stops_cleanly_while_watched_reads_stopped_and_nothing_of_
     run = _run_folder(tmp_path, clock, refresh=1.0)
     clock.writes = [(0.4, lambda: _write(run, summary="server_stopped", server_running=False,
                                          written_at_ms=int(clock.server() * 1000))())]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert "server_stopped" in _codes(view) and view["run_state"]["state"] == "unknown"
     assert not {"clocks_disagree", "status_rewritten", "status_old"} & set(_codes(view)), view["run_state"]
@@ -456,7 +457,7 @@ def test_a_rewrite_whose_time_went_back_says_that_and_no_offset(tmp_path, monkey
     run = _run_folder(tmp_path, clock, refresh=1.0)
     before = json.loads((run / "watchdog.json").read_text())["written_at_ms"]
     clock.writes = [(0.4, _write(run, written_at_ms=before - 60_000))]
-    monkeypatch.setattr(ev, "time", clock)
+    for module in (ev, evidence_status): monkeypatch.setattr(module, "time", clock)
     view = ev.all_ranks_evidence(run)
     assert not {"clocks_disagree", "status_old"} & set(_codes(view)), view["run_state"]
     said = _reason(view, "status_rewritten")

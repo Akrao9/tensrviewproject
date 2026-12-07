@@ -25,7 +25,7 @@ pytest.importorskip("pyarrow.flight")
 
 import tensorquill  # noqa: E402
 from tensorquill import evidence as ev  # noqa: E402
-from tensorquill import evidence_records
+from tensorquill import evidence_records, evidence_status
 from tensorquill.evidence import incident_summary, read_server_report, watch  # noqa: E402
 from tensorquill.flight import FlightSender, send_file  # noqa: E402
 
@@ -73,7 +73,7 @@ def no_part_is_read(monkeypatch) -> None:
     def refuse(path):
         raise AssertionError(f"a watcher with a current report read {path}")
 
-    for module in (ev, evidence_records): monkeypatch.setattr(module, "_read_part", refuse)
+    for module in (ev, evidence_records, evidence_status): monkeypatch.setattr(module, "_read_part", refuse)
 
 
 def test_a_current_report_with_no_incidents_is_said_to_be_current(tmp_path, monkeypatch):
@@ -147,7 +147,7 @@ def test_the_incidents_of_a_current_report_are_python_s_and_the_summary_shows_th
     records = everything()
     stream = Stream(tmp_path, *FAST, *QUICK_STATUS)
     stream.send(records)
-    for module in (ev, evidence_records):
+    for module in (ev, evidence_records, evidence_status):
         monkeypatch.setattr(module, "_read_part", lambda path: pytest.fail("a part was read"))
     evidence, summary = look(stream, tmp_path)
     assert evidence["detection"]["source"] == "server"
@@ -314,7 +314,7 @@ def test_after_a_kill_the_report_stands_and_the_status_is_called_old(tmp_path, m
         stream.server.kill()
         # Every stored step was judged before the kill, so the report is still the store's.
         with monkeypatch.context() as at_the_kill:
-            at_the_kill.setattr(ev, "time", _ClockAt(killed_at))
+            for module in (ev, evidence_status): at_the_kill.setattr(module, "time", _ClockAt(killed_at))
             evidence, summary = look(stream, tmp_path)
         assert (evidence["detection"]["source"], evidence["detection"]["state"]) == ("server", "current")
         assert differences(reference(records[:200]), evidence["incidents"]) == []

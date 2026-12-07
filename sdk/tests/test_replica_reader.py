@@ -26,7 +26,7 @@ import pytest
 
 from tensorquill import evidence
 from tensorquill import evidence as ev
-from tensorquill import evidence_records
+from tensorquill import evidence_records, evidence_status
 
 
 CASES = Path(__file__).parent / "fixtures" / "replica"
@@ -348,7 +348,7 @@ def nothing_is_judged_here(monkeypatch):
     """The all-ranks view of a store opens no part and runs no comparison of its own."""
     def refuse(*_args, **_kwargs):
         raise AssertionError("the store's view must take the server's result, not compute one")
-    for module in (ev, evidence_records): monkeypatch.setattr(module, "_read_part", refuse)
+    for module in (ev, evidence_records, evidence_status): monkeypatch.setattr(module, "_read_part", refuse)
     monkeypatch.setattr(ev, "_replica_judged", refuse)
 
 
