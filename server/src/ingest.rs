@@ -4979,4 +4979,66 @@ mod tests {
         assert!(status_refresh_due(Duration::from_millis(140), short));
         assert!(status_refresh_due(Duration::from_millis(200), short));
     }
+    /// Note 7c of the review of Dec 6, 2026, the ingest side: rows a folder's `FolderRows` put and a panic's reset of the
+    /// rank's buffer dropped are not stored, and another `FolderRows` made after the reset is acknowledged for its own
+    /// rows (an acknowledgement covers every row held for the rank, and none of the dropped ones is held). The first
+    /// rows would have been told (their next put is `UNAVAILABLE`, `after_a_fault`); the folder reader drops them at a
+    /// typed refusal and keeps their pending batches for the next rows (`folder/follow.rs`, `put`), so a reset in
+    /// that window would let the next rows' acknowledgement save the offset past rows never stored. Here the refusal
+    /// names no column (a negative step), so nothing was stored before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_dropped_by_a_reset_are_not_covered_by_a_later_rows_acknowledgement() {
+        use super::injected::{self, Point};
+        use super::test_support::{proved, schema, stored_steps, v3_metadata};
+        let run = "review-7c-reset";
+        let rows_of = |steps: std::ops::Range<i64>| {
+            let text: String = steps
+                .clone()
+                .map(|step| {
+                    let row = serde_json::json!({"schema_version": 2, "run_id": run, "rank": 0, "attempt": 1,
+                                                 "step": step, "ts": step as f64, "grad_norm": 1.0});
+                    format!("{row}\n")
+                })
+                .collect();
+            let mut reader = arrow::json::ReaderBuilder::new(schema())
+                .with_batch_size(steps.clone().count())
+                .build(std::io::Cursor::new(text))
+                .unwrap();
+            reader.next().unwrap().unwrap()
+        };
+        let put = |steps: std::ops::Range<i64>, start: i64, end: i64| {
+            let rows = rows_of(steps.clone());
+            let metadata = v3_metadata(run, 0, start, end, rows.num_rows())
+                .to_string()
+                .into_bytes();
+            (proved(&rows, start, end), metadata)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let config = IngestConfig {
+            flush_steps: 1000,
+            flush_interval: Duration::from_secs(3600),
+            ..IngestConfig::default()
+        };
+        let ingest = Ingest::new(crate::storage::Storage::new(store, "".into()), config);
+        let mut first = ingest.folder_rows(run, 0).unwrap();
+        let (batch, metadata) = put(0..3, 0, 30);
+        first.put(batch, &metadata).await.unwrap();
+        let (batch, metadata) = put(-1..1, 30, 50);
+        let refused = first.put(batch, &metadata).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+        drop(first);
+        injected::arm(run, Point::Accept);
+        let panicked = {
+            let ingest = ingest.clone();
+            let (batch, metadata) = put(3..5, 50, 70);
+            tokio::spawn(async move { ingest.folder_rows(run, 0).unwrap().put(batch, &metadata).await })
+        };
+        assert!(panicked.await.unwrap_err().is_panic());
+        let mut next = ingest.folder_rows(run, 0).unwrap();
+        let (batch, metadata) = put(3..5, 50, 70);
+        next.put(batch, &metadata).await.unwrap();
+        assert_eq!(next.flush().await.unwrap(), Some(70));
+        assert_eq!(stored_steps(dir.path(), run), vec![3, 4]);
+    }
 }
