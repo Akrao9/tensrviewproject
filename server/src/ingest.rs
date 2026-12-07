@@ -1088,9 +1088,10 @@ impl Ingest {
     /// A batch of `key` that no row of can be read, for its key `column`, was refused (RS10): counted
     /// in the rank's status (`refused_batches`, `refused_batch_keys`). Its stream ends with the
     /// status that names the column, and its sender, which keeps the rows, sends them again from its
-    /// offset; a refused batch that begins (`refused_at`: its source and its first row's place) at or before the
+    /// offset; a refused batch that begins (`refused_at`: its source and the lowest place of its rows) at or before the
     /// furthest one the rank refused for the same column of that source is those bytes sent again and is not counted again
-    /// (`Watchdog::refused`), so the count is of batches, not of retries.
+    /// (`Watchdog::refused`, which remembers at most `REFUSALS_KEPT` places and counts every refusal past them), so the
+    /// count is of batches, not of retries.
     async fn batch_refused(&self, key: &Key, column: &'static str, (source, at): (String, [i64; 2])) {
         // Refused before, of a run let go of: the same bytes sent again (a reader that started again from an offset
         // before them), which is nothing new, and brings nothing back (round 7 of lane FR-4). What the batch made

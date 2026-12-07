@@ -1338,8 +1338,9 @@ impl Ingest {
                     file: None,
                     // The refusal's sentence, which is built from the server's words, the batch's schema (column and
                     // field names and types, which the sender chose: schema, not values) and at most a step or `seq`
-                    // number, a key the finding names in its own field too; never a cell's value (no refusal of the
-                    // row path formats one, held by `tests/ingest/proof/refused_rows.rs`).
+                    // number, the key of a row of the batch (not always this row's: every row of the batch gets the
+                    // one sentence); never a cell's value (no refusal of the row path formats one, held by
+                    // `tests/ingest/proof/refused_rows.rs`).
                     reason: Some(said.message().to_string()),
                 }),
             );

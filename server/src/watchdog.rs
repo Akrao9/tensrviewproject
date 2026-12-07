@@ -175,13 +175,14 @@
 //! not one the server reads under `unsupported_schema_version` (from Nov 20, 2026), and the rows of
 //! a version 2 record (`record_version` 2) with no `seq` under `seq` (from wave AO). Batches refused
 //! whole, because a key column was missing or of another type, are counted beside them:
-//! `refused_batches`, the total, and `refused_batch_keys`, by the column; a refused batch that begins (its first
-//! row's place) at or before the furthest one refused for the same column of its source is the same bytes sent again
+//! `refused_batches`, the total, and `refused_batch_keys`, by the column; a refused batch that begins (the lowest
+//! place of its rows) at or before the furthest one refused for the same column of its source is the same bytes sent again
 //! and is not counted again, also after a restart or once its run was let go of and remembered (by column and source,
 //! that place is
 //! carried in `restart` as `refused_at`, since Dec 6, 2026; until then only the rank's last refusal, its column and
 //! claimed end, was, and two different refused batches sent again in turn after a restart were each counted again:
-//! 2, 4, 6 after three restarts, in the review of Nov 29). A rank that dropped or refused none has none
+//! 2, 4, 6 after three restarts, in the review of Nov 29). At most `REFUSALS_KEPT` places a rank: a refusal past them
+//! is counted and not remembered, so the count can be over, never under. A rank that dropped or refused none has none
 //! of these keys, so its entry is as before. The counts survive a restart (in `restart`). They are a count only:
 //! no state, severity, incident or run state comes of them. A batch whose acknowledgement was lost
 //! and that is sent again is counted again, so a count is at most the rows dropped (decided

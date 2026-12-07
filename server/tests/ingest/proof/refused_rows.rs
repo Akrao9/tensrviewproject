@@ -117,8 +117,18 @@ async fn refusals_of_made_up_or_many_sources_leave_a_bounded_carry() {
     assert_eq!(kept, tensorquill_server::watchdog::REFUSALS_KEPT, "{carried}");
 }
 
+/// A server process, killed when dropped, so a test that fails leaves none running.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The binary over the store `root`, writing `watchdog.json` every 50 ms, its standard error kept; and its address.
-fn binary(root: &std::path::Path, state: &std::path::Path) -> (std::process::Child, String) {
+fn binary(root: &std::path::Path, state: &std::path::Path) -> (Running, String) {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
@@ -136,7 +146,7 @@ fn binary(root: &std::path::Path, state: &std::path::Path) -> (std::process::Chi
         .unwrap();
     let address = line.trim().strip_prefix("tensorquill-server listening on ").unwrap();
     let address = format!("http://{address}");
-    (child, address)
+    (Running(child), address)
 }
 
 /// `batch` sent with `metadata` to the server at `address`, on a stream of its own, to the status that ends it.
@@ -173,11 +183,10 @@ async fn an_unreadable_place_in_the_restart_carry_is_passed_over_and_the_rest_ke
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     };
-    let (mut first, address) = binary(dir.path(), state.path());
+    let (first, address) = binary(dir.path(), state.path());
     refused_by(&address, text_steps(&source, &[0, 1]), &source.metadata(0, 2, &[])).await;
     let mut status = written(json!(1));
-    let _ = first.kill();
-    let _ = first.wait();
+    drop(first);
     let carried = &mut status["restart"][0]["refused_at"];
     carried["step"]["made-up"] = json!("not a place");
     carried["attempt"] = json!(5);
@@ -187,10 +196,10 @@ async fn an_unreadable_place_in_the_restart_carry_is_passed_over_and_the_rest_ke
     refused_by(&address, text_steps(&source, &[0, 1]), &source.metadata(0, 2, &[])).await;
     refused_by(&address, text_steps(&source, &[2, 3]), &source.metadata(2, 4, &[])).await;
     let status = written(json!(2));
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.0.kill();
+    let _ = child.0.wait();
     let mut stderr = String::new();
-    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    child.0.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
     assert_eq!(status["ranks"][0]["refused_batch_keys"], json!({"step": 2}), "{status}");
     let said: Vec<&str> = stderr.lines().filter(|line| line.contains("refused_at")).collect();
     assert_eq!(said.len(), 1, "{stderr}");
