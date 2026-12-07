@@ -991,12 +991,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         })
     }
 
-    /// A version 3 batch's metadata (lane S2): `metadata`'s, with the record proof's `source_id`, `skipped` and
-    /// `source_base`, the base the positions have over the file's offsets, which the places are (`position`).
-    fn proof_metadata(&self, start: u64, end: u64, steps: &[i64], source_id: &str, skipped: Value) -> Value {
+    /// A version 3 batch's metadata (lane S2): `metadata`'s, with the record proof's `skipped`, `source_base`, the
+    /// base the positions have over the file's offsets, which the places are (`position`), and `source_id`, which a
+    /// batch with rows names (one with none may leave it out).
+    fn proof_metadata(&self, start: u64, end: u64, steps: &[i64], source_id: Option<&str>, skipped: Value) -> Value {
         let mut metadata = self.metadata(start, end, steps);
         metadata["schema_version"] = json!(PROOF_SCHEMA_VERSION);
-        metadata["source_id"] = json!(source_id);
+        if let Some(source_id) = source_id {
+            metadata["source_id"] = json!(source_id);
+        }
         metadata["skipped"] = skipped;
         metadata["source_base"] = json!(self.base);
         metadata
@@ -1508,7 +1511,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             chunk.converted.training_steps
         };
         let budget = self.budget(data.len()).await?;
-        let metadata = self.proof_metadata(start, end, &steps, &source_id, skipped);
+        let metadata = self.proof_metadata(start, end, &steps, Some(&source_id), skipped);
         if let Err(error) = self.put(batch, metadata).await {
             return Ok(Err(error));
         }
@@ -1583,7 +1586,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.note(Some(format!(
             "the line at byte {start} is left out: ingest refuses its rows ({why})"
         )));
-        let metadata = self.metadata(end, end, &[]);
+        // A batch of no row that claims no byte (its start is its end): the line itself is in no batch.
+        let metadata = self.proof_metadata(end, end, &[], None, json!([]));
         let empty = RecordBatch::new_empty(crate::convert::schema());
         match self.put(empty, metadata).await {
             Ok(()) => {}
@@ -1654,7 +1658,12 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 );
                 self.left_out += 1;
                 return self
-                    .pass_over(end, fingerprint, "a line longer than the reader takes")
+                    .pass_over(
+                        end,
+                        fingerprint,
+                        json!([[offset, end]]),
+                        "a line longer than the reader takes",
+                    )
                     .await;
             }
             Read::Lines(data) => data,
@@ -1731,7 +1740,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
         if data.is_empty() {
             self.left_out += long;
-            return self.pass_over(end, fingerprint, "gzip members that hold no line").await;
+            let skipped: Vec<Value> = read.units.iter().map(|unit| json!([unit.start, unit.end])).collect();
+            return self
+                .pass_over(
+                    end,
+                    fingerprint,
+                    Value::Array(skipped),
+                    "gzip members that hold no line",
+                )
+                .await;
         }
         let count = data.iter().filter(|byte| **byte == b'\n').count();
         let (chunk, data) = self.convert(data, count.max(1)).await?;
@@ -1763,7 +1780,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             chunk.converted.training_steps
         };
         let budget = self.budget(data.len()).await?;
-        let metadata = self.proof_metadata(start, end, &steps, &source_id, skipped);
+        let metadata = self.proof_metadata(start, end, &steps, Some(&source_id), skipped);
         match self.put(batch, metadata).await {
             Ok(()) => {}
             Err(SinkError::Refused(why)) => {
@@ -1930,13 +1947,19 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
     }
 
-    /// Moves the offset past bytes that send no row (a line left out): a batch of no row at their end, stored at
-    /// once.
-    async fn pass_over(&mut self, end: u64, fingerprint: Fingerprint, why: &str) -> Result<Step, String> {
+    /// Moves the offset past bytes that send no row (a line left out): a batch of no row over them, each of their
+    /// units skipped whole (`skipped`, as the SDK's sender names a unit with no row), stored at once.
+    async fn pass_over(
+        &mut self,
+        end: u64,
+        fingerprint: Fingerprint,
+        skipped: Value,
+        why: &str,
+    ) -> Result<Step, String> {
         let start = self.read_to;
         self.flush_now().await?;
         let empty = RecordBatch::new_empty(crate::convert::schema());
-        let metadata = self.metadata(start, end, &[]);
+        let metadata = self.proof_metadata(start, end, &[], None, skipped);
         if let Err(error) = self.put(empty, metadata).await {
             return Err(error.to_string());
         }

@@ -449,6 +449,62 @@ fn the_converter_takes_a_member_s_text_as_it_takes_the_plain_lines() {
     assert_eq!(steps.as_any().downcast_ref::<Int64Array>().unwrap().len(), 30);
 }
 
+// --- Bytes that send no row, through real ingest ---------------------------------------------------------------------
+
+/// A line past the cap and a member of no text send no row: the follower passes over them on a batch of no row that
+/// skips each of their units whole (metadata version 3, as the SDK's sender names a unit with no row), and real ingest
+/// takes it, so the offset moves past them. In both forms, the steps around them are stored, the line is left out and
+/// counted, and the offset is saved at the file's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bytes_that_send_no_row_are_passed_over_on_a_batch_ingest_takes_in_both_forms() {
+    let long = format!(
+        "{{\"schema_version\":1,\"run_id\":\"pass\",\"rank\":0,\"attempt\":1,\"step\":2,\"ts\":1.5,\"pad\":\"{}\"}}\n",
+        "x".repeat(4096)
+    );
+    for file in ["pass.rank0.jsonl", "pass.rank0.jsonl.gz"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+        std::fs::create_dir_all(&records).unwrap();
+        let path = records.join(file);
+        if file.ends_with(".gz") {
+            append(&path, &member(lines("pass", 0..2).as_bytes()));
+            append(&path, &member(long.as_bytes()));
+            append(&path, &member(b""));
+            append(&path, &member(lines("pass", 3..5).as_bytes()));
+        } else {
+            append(
+                &path,
+                format!("{}{long}{}", lines("pass", 0..2), lines("pass", 3..5)).as_bytes(),
+            );
+        }
+        let ingest = ingest_on(&store);
+        let mut f = Follower::new(
+            RankKey {
+                run_id: "pass".into(),
+                rank: 0,
+            },
+            records_name(file).unwrap(),
+            records.clone(),
+            Arc::new(Fr4Sink::new(ingest.clone())),
+            Arc::new(OffsetStore::local(&store).unwrap()),
+            Shared::new(1, u32::MAX as usize, 4),
+            ReadConfig {
+                batch_lines: 1,
+                batch_bytes: 1024,
+                max_line_bytes: 1024,
+                ..read_config()
+            },
+            Progress::default(),
+            None,
+        );
+        to_the_end(&mut f, &path).await;
+        let saved = OffsetStore::local(&store).unwrap().read(file).await.unwrap().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert_eq!((saved.offset, saved.lines_left_out), (size, 1), "{file}");
+        assert_eq!(steps_stored(&store, "pass"), [0, 1, 3, 4], "{file}");
+    }
+}
+
 // --- A typed refusal inside a gzip batch ------------------------------------------------------------------
 
 /// A sink that refuses, with a typed refusal (`SinkError::Refused`: these rows would be refused again unchanged),
