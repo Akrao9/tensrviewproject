@@ -4,7 +4,6 @@
 
 pub mod catalog;
 pub mod convert;
-pub mod decode_guard;
 pub mod folder;
 pub mod http;
 pub mod ingest;

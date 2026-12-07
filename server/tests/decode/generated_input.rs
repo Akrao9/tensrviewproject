@@ -353,21 +353,17 @@ fn mutated_put(rng: &mut Rng, _: u64) -> (Vec<FlightData>, String) {
 /// How a check ended without a panic: the kind, counted by `never_panics`.
 type Outcome = Result<&'static str, String>;
 
-/// The status `decode_put` (the live `run_stream` path) gives for a batch Arrow's reader panicked on.
+/// The status `decode_put` (the live `run_stream` path) gives for a record batch Arrow's reader refuses.
 fn is_malformed(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::InvalidArgument && status.message().starts_with("a malformed record batch")
 }
 
-/// The decode of a `DoPut` stream. A panic in the decode that was not raised in Arrow comes back as an
-/// `INTERNAL` status (the guard ends the stream with it): that is an `Err` here, and fails the test as a
-/// panic does.
+/// The decode of a `DoPut` stream. A panic in it, Arrow's own too since nothing guards the decode, is caught
+/// by `run` and fails the test.
 fn put_decode(messages: Vec<FlightData>) -> Outcome {
     match decode_put(messages) {
         Ok(_) => Ok("decoded"),
         Err(status) if is_malformed(&status) => Ok("refused as a malformed record batch"),
-        Err(status) if status.code() == tonic::Code::Internal && status.message().contains("panicked") => {
-            Err(format!("the decode panicked outside Arrow: {status:?}"))
-        }
         Err(_) => Ok("refused"),
     }
 }
@@ -386,9 +382,9 @@ fn run<T>(check: &impl Fn(T) -> Outcome, input: T) -> Outcome {
 }
 
 /// Runs `check` on each input `make` gives for `iterations()` iterations. Every input must give an
-/// outcome; a panic, or a panic the guard caught outside Arrow, fails the test naming its seed and
-/// iteration. Until wave AR (lane AR-4) the panics of AQ5-R1 and AQ5-R2 were counted here by their
-/// message and let pass; since then the decode never panics on them. The outcomes are printed with
+/// outcome; a panic fails the test naming its seed and iteration. Until wave AR (lane AR-4) the panics of
+/// AQ5-R1 and AQ5-R2 were counted here by their message and let pass; from then until Dec 6, 2026 a guard
+/// turned them into the malformed-batch status, and since `arrow-ipc` 60.2.0 Arrow returns an error for them. The outcomes are printed with
 /// their counts.
 fn never_panics<T>(
     test: &str,

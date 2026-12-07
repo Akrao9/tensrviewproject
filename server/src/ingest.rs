@@ -4252,15 +4252,16 @@ fn stream_error(error: FlightError) -> Status {
 const MALFORMED_BATCH: &str = "a malformed record batch, which the Arrow IPC reader cannot decode (its header names \
                                bytes or a layout its body does not hold); nothing of it is stored and the stream ends here";
 
-/// Arrow Flight's decoder, given a stream's messages one at a time and each decode guarded (lane AR-4,
-/// AQ5-R1 and AQ5-R2). `run_stream` and `decode_put` both decode through it.
+/// Arrow Flight's decoder, given a stream's messages one at a time. `run_stream` and `decode_put` both decode
+/// through it.
 ///
 /// The decoder reads from a channel this holds the sending end of: [`Decoder::decode`] puts one message
-/// in and polls the decoder once, synchronously, inside [`crate::decode_guard::guard`]. The poll reaches
-/// the message at once, so it runs Arrow's reader and nothing of the transport, and the guard's flag
-/// never spans an `.await`. A message that only changes the decoder's state (a dictionary batch) is refused: the SDK
+/// in and polls the decoder once, synchronously. The poll reaches the message at once, so it runs Arrow's reader
+/// and nothing of the transport. A message that only changes the decoder's state (a dictionary batch) is refused: the SDK
 /// sends none, and what the decoder keeps of one, a delta most of all, is outside the quota (AUDIT.md B-6, Dec 6,
-/// 2026).
+/// 2026). Until Dec 6, 2026 the poll ran under a guard that caught a panic of Arrow's reader (`decode_guard`, lane
+/// AR-4, AQ5-R1 and AQ5-R2); `arrow-ipc` 60.2.0 returns an error for those messages, and a panic left anywhere in a
+/// stream's task is caught by `do_put`'s own `catch_unwind`.
 struct Decoder {
     feed: futures::channel::mpsc::UnboundedSender<Result<FlightData, FlightError>>,
     decoder: FlightDataDecoder,
@@ -4275,30 +4276,19 @@ impl Decoder {
         }
     }
 
-    /// `data` decoded, or the status the stream ends with: `INVALID_ARGUMENT` for a dictionary batch, the
-    /// decoder's own error (`stream_error`: `MALFORMED_BATCH` for a record batch Arrow refuses),
-    /// `MALFORMED_BATCH` for a panic raised in Arrow, and `INTERNAL` for any other panic, which the panic
-    /// hook prints.
+    /// `data` decoded, or the status the stream ends with: `INVALID_ARGUMENT` for a dictionary batch, or the
+    /// decoder's own error (`stream_error`: `MALFORMED_BATCH` for a record batch Arrow refuses).
     fn decode(&mut self, data: FlightData) -> Result<DecodedFlightData, Status> {
         if self.feed.unbounded_send(Ok(data)).is_err() {
             return Err(Status::internal("the stream's decoder has ended"));
         }
-        let decoder = &mut self.decoder;
-        // Sound to catch (`AssertUnwindSafe`): the poll touches only this stream's decoder, its
-        // channel and the message's own buffers; it holds no lock and changes nothing of `Ingest`. After
-        // a panic the caller ends the stream with the error and drops the decoder unpolled.
-        let polled = crate::decode_guard::guard(std::panic::AssertUnwindSafe(|| decoder.next().now_or_never()));
-        match polled {
-            Ok(Some(Some(decoded))) => decoded.map_err(stream_error),
+        match self.decoder.next().now_or_never() {
+            Some(Some(decoded)) => decoded.map_err(stream_error),
             // Waiting for the next message (a dictionary batch was read), or, which cannot be while this
             // holds the channel, the decoder's end.
-            Ok(Some(None) | None) => Err(Status::invalid_argument(
+            Some(None) | None => Err(Status::invalid_argument(
                 "a dictionary batch, which this server does not take; send columns without dictionary encoding",
             )),
-            Err(crate::decode_guard::Caught::Arrow(_)) => Err(Status::invalid_argument(MALFORMED_BATCH)),
-            Err(crate::decode_guard::Caught::Other(_)) => {
-                Err(Status::internal("the decode of a message of the stream panicked"))
-            }
         }
     }
 }
@@ -4769,9 +4759,8 @@ impl FlightService for IngestService {
                 said: false,
             };
             let stream_id = ingest.next_stream.fetch_add(1, Ordering::SeqCst);
-            // A panic anywhere in the stream's task, outside the decode too (the decode's own is
-            // caught there, `Decoder`), is caught here (lane AR-4), so the clean-up below runs as for
-            // any stream that ends in an error, and the client's call ends. The panic hook has
+            // A panic anywhere in the stream's task, the decode's too, is caught here (lane AR-4), so the
+            // clean-up below runs as for any stream that ends in an error, and the client's call ends. The panic hook has
             // printed it, a fault of the server. Sound to catch (`AssertUnwindSafe`): what the task
             // may have left half changed is the rank's buffer, which `HeldBuffer` set back to what a
             // restart leaves as the panic unwound, before its lock was let go; the stream, its
