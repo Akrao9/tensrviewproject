@@ -571,6 +571,224 @@ async fn a_line_refused_alone_inside_a_member_is_left_out_and_the_rest_taken() {
     assert_eq!(sink.counted.lock().unwrap().last().copied(), Some((0, 1)));
 }
 
+// --- A per-line pass given up after a timed flush ---------------------------------------------------------------
+
+/// What [`Fencing`] holds for one rank: the rows taken and not yet stored, the rows stored, each connection's highest
+/// claim and the offset acknowledged to it (the highest claim it had made when a flush stored its rows, as ingest's
+/// `FolderRows` acknowledges), and the offsets the follower saved, each checked against what is stored.
+#[derive(Default)]
+struct FenceState {
+    buffered: Vec<i64>,
+    stored: std::collections::BTreeSet<i64>,
+    claims: std::collections::HashMap<u64, u64>,
+    acked: std::collections::HashMap<u64, u64>,
+    connections: u64,
+    /// A batch of more than one row holding this step is refused once, with a typed refusal: the members go line
+    /// by line.
+    refuse_once: Option<i64>,
+    /// When the one-row batch of this step is taken: a timed flush, then the next conversion fails (the stop set with
+    /// the only conversion permit held), which gives the per-line pass up through the `?` on `convert`.
+    flush_at: Option<i64>,
+    held: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Each member's end and the steps of its lines.
+    members: Vec<(u64, Vec<i64>)>,
+    saved: Option<tensorquill_server::folder::offset::Saved>,
+    /// Offsets saved past a row not stored.
+    violations: Vec<String>,
+}
+
+impl FenceState {
+    /// A flush: every row taken is stored, and each connection is acknowledged the highest claim it has made.
+    fn store_all(&mut self) {
+        self.stored.extend(self.buffered.drain(..));
+        let claims: Vec<(u64, u64)> = self.claims.iter().map(|(id, claim)| (*id, *claim)).collect();
+        self.acked.extend(claims);
+    }
+}
+
+/// A sink that holds rows until a flush stores them, as ingest does, and acknowledges each connection (each
+/// `rows()`) on its own; see [`FenceState`].
+struct Fencing {
+    state: Arc<std::sync::Mutex<FenceState>>,
+    stop: Arc<tokio::sync::watch::Sender<bool>>,
+    conversion: Arc<tokio::sync::Semaphore>,
+}
+
+struct FencingRows {
+    id: u64,
+    state: Arc<std::sync::Mutex<FenceState>>,
+    stop: Arc<tokio::sync::watch::Sender<bool>>,
+    conversion: Arc<tokio::sync::Semaphore>,
+}
+
+impl RankRows for FencingRows {
+    async fn put(&mut self, batch: arrow::record_batch::RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        let steps: Vec<i64> = batch
+            .column_by_name("step")
+            .and_then(|steps| steps.as_any().downcast_ref::<Int64Array>())
+            .map(|steps| steps.values().to_vec())
+            .unwrap_or_default();
+        let mut state = self.state.lock().unwrap();
+        if steps.len() > 1 && state.refuse_once.is_some_and(|step| steps.contains(&step)) {
+            state.refuse_once = None;
+            return Err(SinkError::Refused(
+                "InvalidArgument: a row this sink does not take".to_string(),
+            ));
+        }
+        state.buffered.extend(&steps);
+        let end = metadata["end_byte_offset"].as_u64().unwrap();
+        let claim = state.claims.entry(self.id).or_default();
+        *claim = (*claim).max(end);
+        if steps.len() == 1 && state.flush_at == Some(steps[0]) {
+            state.flush_at = None;
+            state.store_all();
+            state.held = Some(self.conversion.clone().try_acquire_owned().unwrap());
+            self.stop.send_replace(true);
+        }
+        Ok(())
+    }
+
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        Ok(self.state.lock().unwrap().acked.get(&self.id).copied())
+    }
+
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        let mut state = self.state.lock().unwrap();
+        state.store_all();
+        Ok(state.acked.get(&self.id).copied())
+    }
+
+    async fn close(mut self) -> Result<Option<u64>, SinkError> {
+        self.flush().await
+    }
+}
+
+impl FolderSink for Fencing {
+    type Rows = FencingRows;
+
+    async fn rows(&self, _key: &RankKey) -> Result<FencingRows, SinkError> {
+        let mut state = self.state.lock().unwrap();
+        state.connections += 1;
+        Ok(FencingRows {
+            id: state.connections,
+            state: self.state.clone(),
+            stop: self.stop.clone(),
+            conversion: self.conversion.clone(),
+        })
+    }
+
+    async fn beat(&self, _key: &RankKey, _bytes: &[u8]) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn end(&self, _key: &RankKey, end: Option<&Value>, _attempt: Option<i64>) -> Result<bool, String> {
+        Ok(end.is_some())
+    }
+
+    async fn liveness(&self, _key: &RankKey, _not_checked: Option<&str>) {}
+
+    async fn lines_counted(&self, _key: &RankKey, _skipped: u64, _left_out: u64) {}
+
+    fn writers(&self, _key: &RankKey, _files: &[String]) {}
+}
+
+/// The follower's offsets, each one written checked: every row of the members before it must be stored.
+struct CheckedOffsets(Arc<std::sync::Mutex<FenceState>>);
+
+impl Offsets for CheckedOffsets {
+    async fn read(&self, _records_file: &str) -> Result<Option<tensorquill_server::folder::offset::Saved>, String> {
+        Ok(self.0.lock().unwrap().saved.clone())
+    }
+
+    async fn write(&self, saved: &tensorquill_server::folder::offset::Saved) -> Result<(), String> {
+        let mut state = self.0.lock().unwrap();
+        let missing: Vec<i64> = state
+            .members
+            .iter()
+            .filter(|(end, _)| *end <= saved.offset)
+            .flat_map(|(_, steps)| steps.iter().copied())
+            .filter(|step| !state.stored.contains(step))
+            .collect();
+        if !missing.is_empty() {
+            let line = format!("offset {} saved with steps {missing:?} not stored", saved.offset);
+            state.violations.push(line);
+        }
+        state.saved = Some(saved.clone());
+        Ok(())
+    }
+}
+
+/// The saved offset after a per-line pass given up (the case of the design of Dec 6, 2026, "Checked against other
+/// systems", found by reading): the members' batch is refused, so their lines go one at a time; a timed flush
+/// acknowledges the last line taken, in the last member; the pass is given up through the `?` on `convert` (here the
+/// stop, set while the only conversion permit is held, so the conversion cannot win the race); the next pass reads the
+/// members again on the same connection and its batch is taken, only held. No offset may be saved past a row that is
+/// not stored: the acknowledgement of the pass given up covers none of the rows sent after it.
+#[tokio::test]
+async fn a_per_line_pass_given_up_after_a_timed_flush_saves_no_offset_past_rows_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gz-fence.rank0.jsonl.gz");
+    let first = member(lines("gz-fence", 0..5).as_bytes());
+    let second = member(lines("gz-fence", 5..10).as_bytes());
+    append(&path, &first);
+    append(&path, &second);
+    let size = (first.len() + second.len()) as u64;
+    let state = Arc::new(std::sync::Mutex::new(FenceState {
+        refuse_once: Some(2),
+        flush_at: Some(7),
+        members: vec![(first.len() as u64, (0..5).collect()), (size, (5..10).collect())],
+        ..FenceState::default()
+    }));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let stop = Arc::new(stop);
+    let shared = Shared::new(1, u32::MAX as usize, 4);
+    let sink = Arc::new(Fencing {
+        state: state.clone(),
+        stop: stop.clone(),
+        conversion: shared.conversion.clone(),
+    });
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "gz-fence".into(),
+            rank: 0,
+        },
+        records_name("gz-fence.rank0.jsonl.gz").unwrap(),
+        dir.path().to_path_buf(),
+        sink,
+        Arc::new(CheckedOffsets(state.clone())),
+        shared,
+        ReadConfig {
+            batch_lines: 500,
+            ..read_config()
+        },
+        Progress::default(),
+        None,
+    )
+    .with_stop(stopped);
+    let mut gave_up = 0;
+    for _ in 0..400 {
+        match f.pass().await {
+            Err(_) => {
+                gave_up += 1;
+                state.lock().unwrap().held = None;
+                stop.send_replace(false);
+            }
+            Ok(Step::CaughtUp) if f.read_to() == size => break,
+            Ok(Step::Read(_)) => {}
+            Ok(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert_eq!(gave_up, 1, "the per-line pass was given up once");
+    assert_eq!(f.read_to(), size);
+    // Everything held is stored now: the offset moves to the end.
+    state.lock().unwrap().store_all();
+    f.take_acks().await;
+    let state = state.lock().unwrap();
+    assert_eq!(state.violations, Vec::<String>::new());
+    assert_eq!(state.stored, (0..10).collect());
+    assert_eq!(state.saved.as_ref().map(|saved| saved.offset), Some(size));
+}
+
 // --- Round 2: a rank whose file gains a twin while it is followed ---------------------------------------------
 
 fn ingest_timed(store: &Path) -> Arc<Ingest> {
