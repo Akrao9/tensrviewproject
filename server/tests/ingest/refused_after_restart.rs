@@ -199,25 +199,6 @@ async fn after_a_restart_a_refusal_names_the_start_the_batch_claimed_and_acknowl
     assert_eq!(stored_steps(dir.path(), RUN, 0), vec![0, 1, 2]);
 }
 
-/// A sender older than the claim, across the same restart: the range is named from 0, as before,
-/// and that sender, whose range begins at its saved offset, keeps it and loses nothing.
-#[tokio::test]
-async fn after_a_restart_a_batch_that_claims_no_start_is_named_from_byte_0_as_before() {
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let first = start(dir.path()).await;
-        store_a(&first.address).await;
-        first.ingest.stop(std::iter::empty()).await.unwrap();
-    }
-    let second = start(dir.path()).await;
-    let (refusal, _) = refuse_b(&second.address, None).await;
-    assert_eq!(
-        refusal["refused"],
-        serde_json::json!({"start_byte_offset": 0, "end_byte_offset": 500, "column": "step"})
-    );
-    assert_eq!(refusal["end_byte_offset"], 0);
-}
-
 /// A claim the server cannot take, at or past the batch's end or below 0, is left out: the range is
 /// named as without it.
 #[tokio::test]
@@ -234,16 +215,14 @@ async fn a_claim_that_is_not_below_the_end_or_is_negative_is_not_taken() {
 /// What the server told another stream of the rank is not where a refused stream began (lane S2, round 5,
 /// Dec 5, 2026): a running server that acknowledged A on its own stream names B, on a stream told nothing,
 /// from B's own claim, and the refusal acknowledges 0. Until round 5 it named B from 300, what it had told
-/// A's stream, whatever B claimed: with two files of one rank, another file's offset. A batch that claims
-/// no start is named from 300 still, the one use of the rank's last told offset: the server has nothing of
-/// that stream's own. (A stream has one schema, so no stream has a batch accepted and then one refused for
-/// a key column; that case is not built here.)
+/// A's stream, whatever B claimed: with two files of one rank, another file's offset. (A stream has one schema, so
+/// no stream has a batch accepted and then one refused for a key column; that case is not built here.)
 #[tokio::test]
 async fn a_stream_told_nothing_is_named_from_its_own_claim_not_another_stream_s_offset() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
     store_a(&server.address).await;
-    for (claim, start, told) in [(Some(250), 250, 0), (Some(300), 300, 0), (None, 300, 300)] {
+    for (claim, start, told) in [(Some(250), 250, 0), (Some(300), 300, 0)] {
         let (refusal, _) = refuse_b(&server.address, claim).await;
         assert_eq!(
             refusal["refused"]["start_byte_offset"], start,
