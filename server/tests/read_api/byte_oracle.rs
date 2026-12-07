@@ -11,7 +11,7 @@
 //! reader's `records` with ranks behind or files listed (an empty one is recorded), and `ranks_omitted` (a run of
 //! more than 1,000 ranks).
 //!
-//! `TENSORQUILL_WRITE_ORACLE=1 cargo test --test read_api byte_oracle` writes the file again; read its diff
+//! `WRITE_BYTE_ORACLE=1 cargo test --test read_api byte_oracle` writes the file again; read its diff
 //! before keeping it.
 
 use std::fmt::Write as _;
@@ -600,12 +600,12 @@ async fn every_route_gives_the_recorded_bytes() {
     catalog.stop().await;
 
     let file = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/read_api/byte_oracle.expected");
-    if std::env::var_os("TENSORQUILL_WRITE_ORACLE").is_some() {
+    if std::env::var_os("WRITE_BYTE_ORACLE").is_some() {
         std::fs::write(&file, &got).unwrap();
         return;
     }
     let wanted =
-        std::fs::read_to_string(&file).expect("byte_oracle.expected: write it with TENSORQUILL_WRITE_ORACLE=1");
+        std::fs::read_to_string(&file).expect("byte_oracle.expected: write it with WRITE_BYTE_ORACLE=1");
     for (line, (got, wanted)) in got.lines().zip(wanted.lines()).enumerate() {
         assert_eq!(got, wanted, "line {} of byte_oracle.expected", line + 1);
     }
