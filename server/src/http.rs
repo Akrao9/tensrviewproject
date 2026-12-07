@@ -160,44 +160,34 @@ use tokio::time::Instant;
 use crate::judge::{JudgeIntake, JudgeToken};
 use crate::read::{Held, HeldRows, Index, NoIndex, ReadError, StoreReader};
 
+mod answer;
 mod budget;
+mod connection;
+mod host;
+mod intake;
+mod listener;
+mod routes;
 
-use budget::Budget;
+pub use answer::SMALL_BODY;
 pub use budget::BudgetSeen;
 pub(crate) use budget::Grant;
-
-mod listener;
-use listener::Limited;
-
-mod connection;
-
-use connection::Shared;
 pub use connection::{Connection, TimedIo};
-
-mod answer;
+pub use host::{allow_host_name, host_name, origin_name, ALLOWED_HOSTS};
+pub use intake::{JUDGE_BODY_IDLE, JUDGE_BODY_WHOLE};
+pub use routes::RECORDS_NAMED;
 
 use answer::Answer;
-pub use answer::SMALL_BODY;
-
-mod intake;
-
+use budget::Budget;
+use connection::Shared;
+use host::{check_host, check_origin};
 use intake::Judge;
-pub use intake::{JUDGE_BODY_IDLE, JUDGE_BODY_WHOLE};
-
-mod host;
-
-use host::check_host;
-use host::check_origin;
-pub use host::{allow_host_name, host_name, origin_name, ALLOWED_HOSTS};
-
-mod routes;
+use listener::Limited;
+use routes::handle;
 
 #[cfg(test)]
 use budget::SortCharge;
 #[cfg(test)]
 use routes::decode_segment;
-use routes::handle;
-pub use routes::RECORDS_NAMED;
 
 /// The read API's port (D16): the address `--ui` turns on when no address is given (step 4).
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:50052";
