@@ -15,7 +15,7 @@ import pytest
 from tensorquill import compare as cmp
 from tensorquill import evidence as ev
 from tensorquill import runs as runs_module
-from tensorquill import runs_scan
+from tensorquill import runs_ranks, runs_scan
 
 from _reader_helpers import only_row
 
@@ -121,7 +121,7 @@ def test_l21_a_resume_whose_attempt_is_also_in_the_last_megabyte_is_not_read_who
     path = write(tmp_path / f"{RUN}.rank0.jsonl", rows)
     manifest(tmp_path, world_size=1)
     assert path.stat().st_size > 3 * runs_module._TAIL_BYTES
-    monkeypatch.setattr(runs_module, "_rank_across_files", lambda *a, **k: pytest.fail("the file was read whole"))
+    monkeypatch.setattr(runs_ranks, "_rank_across_files", lambda *a, **k: pytest.fail("the file was read whole"))
     assert only_row(tmp_path)["last_step"] == 159
 
 
@@ -139,7 +139,7 @@ def test_l21_a_large_file_of_one_attempt_is_not_parsed_whole(tmp_path, monkeypat
         return found
 
     monkeypatch.setattr(runs_module.json, "loads", counting)
-    monkeypatch.setattr(runs_module, "_rank_across_files", lambda *a, **k: pytest.fail("the file was read whole"))
+    monkeypatch.setattr(runs_ranks, "_rank_across_files", lambda *a, **k: pytest.fail("the file was read whole"))
     assert only_row(tmp_path)["last_step"] == 199
     # The first record, and the last megabyte twice at most (the row and the count read it): never
     # the 200 records.

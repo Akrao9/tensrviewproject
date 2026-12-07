@@ -17,7 +17,7 @@ from tensorquill import compare as cmp
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
 from tensorquill import runs as runs_module
-from tensorquill import runs_scan
+from tensorquill import runs_ranks, runs_scan
 
 from _reader_helpers import only_row, write
 
@@ -185,7 +185,7 @@ def test_l21_the_count_costs_no_read_beyond_the_scan(tmp_path, monkeypatch):
         return real(file, start, before, found)
 
     monkeypatch.setattr(runs_scan, "_scan_lines", watched)
-    monkeypatch.setattr(runs_module, "_file_lines", lambda *a, **k: pytest.fail("the file was parsed whole"))
+    monkeypatch.setattr(runs_ranks, "_file_lines", lambda *a, **k: pytest.fail("the file was parsed whole"))
     only_row(tmp_path)
     assert starts == [0]
 
@@ -203,7 +203,7 @@ def test_l21_a_split_ranks_file_of_its_own_name_is_not_scanned(tmp_path, monkeyp
         scanned.append(Path(path).name)
         return real(path, before)
 
-    monkeypatch.setattr(runs_module, "_scan_file", watched)
+    monkeypatch.setattr(runs_ranks, "_scan_file", watched)
     runs_module._SCANNED.clear()
     found = only_row(tmp_path)
     assert other.name not in scanned and named.name in scanned

@@ -16,6 +16,7 @@ import pytest
 from tensorquill import compare as cmp
 from tensorquill import evidence as ev
 from tensorquill import runs as runs_module
+from tensorquill import runs_ranks
 
 from _reader_helpers import only_row, write
 
@@ -129,14 +130,14 @@ def test_xc4_a_resume_that_fills_the_last_megabyte_is_not_read_again(tmp_path, m
     rows += [row(step, attempt=2, ts=3_000.0 + step, pad=True) for step in range(5, 125)]
     path = write(tmp_path / f"{RUN}.rank0.jsonl", rows)
     assert path.stat().st_size > 2 * runs_module._TAIL_BYTES
-    monkeypatch.setattr(runs_module, "_rank_across_files", lambda *a, **k: pytest.fail("the file was read whole"))
+    monkeypatch.setattr(runs_ranks, "_rank_across_files", lambda *a, **k: pytest.fail("the file was read whole"))
     manifest(tmp_path, world_size=1)
     assert only_row(tmp_path)["last_step"] == 124
 
 
 def test_xc4_a_file_of_one_attempt_is_still_read_from_its_ends_only(tmp_path, monkeypatch):
     path = write(tmp_path / f"{RUN}.rank0.jsonl", [row(step) for step in range(20)])
-    monkeypatch.setattr(runs_module, "_rank_across_files", lambda *a, **k: pytest.fail("the file was read whole"))
+    monkeypatch.setattr(runs_ranks, "_rank_across_files", lambda *a, **k: pytest.fail("the file was read whole"))
     assert only_row(tmp_path)["last_step"] == 19
     assert path.exists()
 
