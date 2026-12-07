@@ -1276,7 +1276,8 @@ impl Ingest {
     /// column), never its values. A dead letter by reference: Kafka Connect's errant record reporter (KIP-610) names a
     /// failed record's topic, partition and offset with the exception's class and message, and Logstash's dead-letter
     /// entry its reason, the plugin and the time; here the entry's `at_ms` and `writer` say when and by whom. Written
-    /// with the attempt's next entry, before the next acknowledgement (`confirm_refusal` flushes at once). Only rows
+    /// before the refusal is answered: `confirm_refusal` flushes for a refusal that names a column, and `accept` for one that
+    /// names none (since Dec 7, 2026; until then such rows waited for the attempt's next entry). Only rows
     /// that will not come again in another cut are recorded: every row of a stream's batch (its sender takes the refused
     /// range as its own and moves past it, `flight.refusal_outcome`), and a folder's batch of one row (`folder`: the
     /// reader halves a refused batch of more, or puts its gzip members' lines alone, and leaves out the line refused

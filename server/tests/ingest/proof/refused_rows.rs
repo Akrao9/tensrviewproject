@@ -268,8 +268,9 @@ async fn a_batch_whose_proof_columns_cannot_be_read_records_no_finding() {
     assert_eq!(refused_findings(dir.path()), Vec::<Value>::new());
 }
 
-/// A batch refused for a negative step (a refusal that names no column, so nothing is stored or acknowledged first)
-/// still has its rows recorded, with the attempt's next entry.
+/// A batch refused for a negative step (a refusal that names no column, so no refused range is confirmed) has its rows
+/// recorded before its refusal is answered, with no later batch: until Dec 7, 2026 they waited for the attempt's next
+/// entry, and with none they stayed in memory and were lost at a restart.
 #[tokio::test]
 async fn the_rows_of_a_batch_refused_for_a_negative_step_are_recorded() {
     let dir = tempfile::tempdir().unwrap();
@@ -279,10 +280,6 @@ async fn the_rows_of_a_batch_refused_for_a_negative_step_are_recorded() {
     let negative = replaced(&rows, "step", Arc::new(arrow::array::Int64Array::from(vec![-7, 1])));
     let status = refused(&server, negative, &with_attempt(&source.metadata(0, 2, &[]))).await;
     assert!(status.message().contains("negative"), "{}", status.message());
-    let mut put = open(&server, true).await;
-    put.send_meta(batch(&source.rows(2..4)), &with_attempt(&source.metadata(2, 4, &[])))
-        .await;
-    put.reply().await.expect("an acknowledgement");
     let found = refused_findings(dir.path());
     assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!(found[0]["step"], json!(-7), "{found:?}");

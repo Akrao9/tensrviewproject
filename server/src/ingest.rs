@@ -1442,6 +1442,14 @@ impl Ingest {
                         self.batch_refused(key, column, refused_at(&sent_batch, metadata)).await;
                         self.confirm_refusal(key, column, end_byte_offset, metadata.source_id.as_deref(), ack)
                             .await;
+                    } else if refused.status.code() == tonic::Code::InvalidArgument {
+                        // A refusal naming no column (a negative step, `seq` or attempt) is not confirmed, but its rows'
+                        // findings are written now, as `confirm_refusal`'s flush writes them: until Dec 7, 2026 they
+                        // waited for the attempt's next entry, and with none they were lost at a restart. A flush that
+                        // fails is said by the next one; the refusal stands.
+                        let buffer = self.buffer(key);
+                        let mut buffer = self.hold(&buffer).await;
+                        let _ = self.flush(key, &mut buffer).await;
                     }
                     return Err(rows_refused(refused));
                 }
