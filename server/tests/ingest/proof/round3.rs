@@ -4,8 +4,11 @@
 //! dropped findings go under the rank's real attempt; and the cases the review did not run (a lost race with
 //! replays held, scalar replays held, settlement on the folder route).
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::array::{Float64Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema};
 use serde_json::{json, Value};
 use tensorquill_server::ingest::IngestConfig;
 use tensorquill_server::proof::{hex, sha256, Place};
@@ -17,31 +20,48 @@ fn five() -> Source {
     Source::plain((0..5).map(|n| step(n, 0.5)).collect())
 }
 
-/// The stored or sent form of five rows: protocol 5's or 4's layout, with or without the hash.
+/// The stored or sent form of five rows: protocol 5's columns alone, or with a column the other form lacks holding a
+/// value (`lr`, as a sender with a typed column the other keeps elsewhere sends it), so that the two cannot be compared;
+/// with or without the hash.
 #[derive(Clone, Copy, Debug)]
 struct Form {
-    layout5: bool,
+    comparable: bool,
     hashed: bool,
+}
+
+/// `rows` with a column `lr` of 0.1 in every row.
+fn with_lr(rows: RecordBatch) -> RecordBatch {
+    let mut fields: Vec<Field> = rows
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.push(Field::new("lr", DataType::Float64, true));
+    let mut columns = rows.columns().to_vec();
+    columns.push(Arc::new(Float64Array::from(vec![0.1; rows.num_rows()])));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
 /// Opens a stream for `form` and sends the five rows of `source` in it.
 async fn send_form(server: &lane_aa3_support::TestServer, source: &Source, form: Form) -> Put {
     let rows = source.rows(0..5);
-    let (batch_of, metadata) = match (form.layout5, form.hashed) {
-        (true, true) => (batch(&rows), source.metadata(0, 5, &[])),
-        (true, false) => (plain_batch(&source.recs), v2_metadata(0, source.starts[5])),
-        (false, true) => (protocol_4_rows(&source.recs, Some(&rows)), source.metadata(0, 5, &[])),
-        (false, false) => (protocol_4_rows(&source.recs, None), v1_metadata(source.starts[5])),
+    let (batch_of, metadata) = if form.hashed {
+        (batch(&rows), source.metadata(0, 5, &[]))
+    } else {
+        (plain_batch(&source.recs), v2_metadata(0, source.starts[5]))
     };
+    let batch_of = if form.comparable { batch_of } else { with_lr(batch_of) };
     let mut put = lane_aa3_support::open(&server.address, RUN, 0, batch_of.schema()).await;
     put.send_meta(batch_of, &metadata).await;
     put
 }
 
-/// One row, one verdict (decided Dec 5, 2026): for each cell of (sent hashed?, stored hashed?, same layout?), the
+/// One row, one verdict (decided Dec 5, 2026): for each cell of (sent hashed?, stored hashed?, rows comparable?), the
 /// same rows sent again are judged the same against a part and against the buffer. Since lane S3 (Dec 5, 2026) the
-/// rows are compared in every cell, hashed or not: replayed in one layout, unproven across two. Until then both
-/// hashed was replayed on the hashes and places alone, whatever the layouts.
+/// rows are compared in every cell, hashed or not: replayed when they can be compared, unproven when they cannot.
+/// Until then both hashed was replayed on the hashes and places alone. (Until Dec 6, 2026 the rows that could not be
+/// compared were of protocol 4's layout, which the server no longer takes.)
 #[tokio::test]
 async fn each_cell_of_the_verdict_table_is_the_same_against_a_part_and_against_the_buffer() {
     let source = five();
@@ -50,11 +70,11 @@ async fn each_cell_of_the_verdict_table_is_the_same_against_a_part_and_against_t
         for stored_hash in [true, false] {
             for same in [true, false] {
                 let stored = Form {
-                    layout5: true,
+                    comparable: true,
                     hashed: stored_hash,
                 };
                 let sent = Form {
-                    layout5: same,
+                    comparable: same,
                     hashed: sent_hash,
                 };
                 let expected = if same { [0, 5, 0, 0, 0, 0] } else { [0, 0, 0, 0, 0, 5] };
@@ -83,7 +103,7 @@ async fn each_cell_of_the_verdict_table_is_the_same_against_a_part_and_against_t
         .collect();
     assert!(
         wrong.is_empty(),
-        "(sent hashed, stored hashed, same layout), part, buffer, expected: {wrong:#?}"
+        "(sent hashed, stored hashed, comparable), part, buffer, expected: {wrong:#?}"
     );
 }
 

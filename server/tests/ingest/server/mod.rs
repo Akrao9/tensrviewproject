@@ -85,11 +85,12 @@ fn schema() -> Arc<Schema> {
         Field::new("rank", DataType::Int32, false),
         Field::new("step", DataType::Int64, false),
         Field::new("ts", DataType::Float64, true),
-        Field::new("layers_json", DataType::Utf8, true),
+        Field::new("extra_json", DataType::Utf8, true),
     ]))
 }
 
-fn batch_with(rank: i32, steps: impl IntoIterator<Item = i64>, layers_json: &str) -> RecordBatch {
+/// Rows of `rank` at `steps`, each with `extra_json` as given: a test that needs wide rows gives a long text.
+fn batch_with(rank: i32, steps: impl IntoIterator<Item = i64>, extra_json: &str) -> RecordBatch {
     let steps: Vec<i64> = steps.into_iter().collect();
     let n = steps.len();
     RecordBatch::try_new(
@@ -102,7 +103,7 @@ fn batch_with(rank: i32, steps: impl IntoIterator<Item = i64>, layers_json: &str
             Arc::new(Float64Array::from(
                 steps.iter().map(|step| *step as f64 + 0.5).collect::<Vec<_>>(),
             )),
-            Arc::new(StringArray::from(vec![layers_json; n])),
+            Arc::new(StringArray::from(vec![extra_json; n])),
         ],
     )
     .unwrap()

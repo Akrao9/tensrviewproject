@@ -10,8 +10,8 @@
 //! there is dropped and counted as unsupported_schema_version, with the stderr line other dropped
 //! rows get, and the rest of the batch is stored."
 //!
-//! The batches here are what a protocol 4 sender sends: protocol 4's row layout (the JSON columns, no
-//! `seq`, no `record_version`), batch metadata 1. The stderr line is shown by the Python test through
+//! The batches here are what such a sender sends, less its JSON-text `layers_json` and `moe_stats_json`,
+//! which these tests do not need: no `seq`, no `record_version`, batch metadata 1. The stderr line is shown by the Python test through
 //! a real server (`sdk/tests/test_server_scalar_rows.py`); here the count is read from the
 //! server's own counter and the rank's entry.
 
@@ -54,8 +54,8 @@ fn scalars_map() -> DataType {
     )
 }
 
-/// Protocol 4's row layout, the columns these tests need:
-/// the keys not nullable, `scalars` as a map, the statistics as JSON text, no `seq`.
+/// A metadata 1 batch's rows, the columns these tests need:
+/// the keys not nullable, `scalars` as a map, no `seq`, no `record_version`.
 fn schema_v4() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("schema_version", DataType::Int32, false),
@@ -66,14 +66,12 @@ fn schema_v4() -> Arc<Schema> {
         Field::new("ts", DataType::Float64, true),
         Field::new("grad_norm", DataType::Float64, true),
         Field::new("scalars", scalars_map(), true),
-        Field::new("layers_json", DataType::Utf8, true),
-        Field::new("moe_stats_json", DataType::Utf8, true),
         Field::new("probe_json", DataType::Utf8, true),
         Field::new("extra_json", DataType::Utf8, true),
     ]))
 }
 
-/// Protocol 4's layout with a `seq` column added (case (c)).
+/// The same with a `seq` column added (case (c)).
 fn schema_v4_with_seq() -> Arc<Schema> {
     let mut fields: Vec<Field> = schema_v4()
         .fields()

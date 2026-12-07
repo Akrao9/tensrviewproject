@@ -266,8 +266,8 @@ def test_a_batch_without_a_seq_column_is_handled_as_before(tmp_path):
 # under `unsupported_schema_version` with the stderr line every dropped row gets, acknowledge the
 # sender to the end, and judge steps 0 to 29. The owner's words: "Drop and count."
 #
-# The batches are protocol 4's row layout built here with pyarrow (the columns of it
-# these tests need). Needs pyarrow and the server binary
+# The batches are built here with pyarrow: a metadata 1 batch's rows, the columns these tests need (no
+# `layers_json` or `moe_stats_json`: protocol 4's JSON-text columns are no input of these tests). Needs pyarrow and the server binary
 # (`TENSORQUILL_SERVER_BIN`, or one beside the interpreter); each test is skipped without either.
 
 ATTEMPT = 1_732_460_000_000
@@ -275,7 +275,7 @@ DROPPED_LINE = "dropped rows that cannot be stored: 1 of a schema_version this s
 
 
 def schema_v4():
-    """Protocol 4's row layout: the keys not nullable, `scalars` a map, the statistics JSON text."""
+    """A metadata 1 batch's rows: the keys not nullable, `scalars` a map, no `seq` or `record_version`."""
     return pa.schema([
         pa.field("schema_version", pa.int32(), nullable=False),
         pa.field("run_id", pa.string(), nullable=False),
@@ -285,8 +285,6 @@ def schema_v4():
         pa.field("ts", pa.float64()),
         pa.field("grad_norm", pa.float64()),
         pa.field("scalars", pa.map_(pa.string(), pa.float64())),
-        pa.field("layers_json", pa.string()),
-        pa.field("moe_stats_json", pa.string()),
         pa.field("probe_json", pa.string()),
         pa.field("extra_json", pa.string()),
     ])
@@ -312,7 +310,7 @@ def scenario(run_id: str) -> list[dict]:
 
 
 def send(server: Server, run_id: str, batches: list[list[dict]]) -> list[int]:
-    """Sends each list of rows as one batch of protocol 4's layout on one stream, metadata version 1,
+    """Sends each list of rows as one batch of `schema_v4()` on one stream, metadata version 1,
     each batch's end offset its place in the file (one line a row); returns the offsets acknowledged."""
     client = flight.FlightClient(server.endpoint)
     acked, end = [], 0
