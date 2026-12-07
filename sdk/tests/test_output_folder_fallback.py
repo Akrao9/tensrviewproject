@@ -39,7 +39,7 @@ import torch
 from torch import nn
 
 import tensorquill
-from tensorquill import capture
+from tensorquill import capture, capture_files
 from tensorquill import sink as _sink
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX modes and owners only")
@@ -346,7 +346,7 @@ def test_a_fall_back_folder_made_again_between_its_check_and_the_open_is_not_wri
         folder.rmdir()
         return folder, made
 
-    monkeypatch.setattr(capture, "fallback_folder", removed_after_the_check)
+    monkeypatch.setattr(capture_files, "fallback_folder", removed_after_the_check)
     old = os.umask(0o022)
     try:
         with denied(work, 0o555):
