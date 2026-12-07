@@ -32,8 +32,12 @@ def _rows(rows: list[dict]) -> list[dict]:
 
 
 OVER_RECORDS = [(name, body) for name, body in BEHAVIOUR.items() if body["status"] == "new" and "records" in body["given"]]
-DETECTORS = {"stalled_weights": "detect_stalled_weights", "loss_scale_trouble": "detect_loss_scale_trouble",
-             "grad_spike": "detect_grad_spikes"}  # the kinds that still have a batch-form function
+DETECTORS = {"stalled_weights": "detect_stalled_weights", "grad_spike": "detect_grad_spikes"}  # the kinds that still have a batch-form function
+
+
+def _loss_scale(rows: list[dict]) -> dict | None:
+    """The evidence's loss_scale_trouble incident, or None."""
+    return next((i for i in ev.build_evidence(rows)["incidents"] if i["kind"] == "loss_scale_trouble"), None)
 
 
 def test_every_case_over_records_is_built_and_none_keeps_today():
@@ -98,11 +102,11 @@ def test_a_stall_is_held_across_a_skip_and_raised_at_the_next_applied_check():
 
 
 def test_caller_skips_do_not_count_toward_loss_scale_trouble_but_their_scale_does():
-    caller = ev.detect_loss_scale_trouble(_rows(BEHAVIOUR["ten_skips_only_the_caller_reported"]["given"]["records"]))
+    caller = _loss_scale(_rows(BEHAVIOUR["ten_skips_only_the_caller_reported"]["given"]["records"]))
     assert caller is None
-    inside = ev.detect_loss_scale_trouble(_rows(BEHAVIOUR["caller_skips_inside_a_run_of_scaler_skips"]["given"]["records"]))
+    inside = _loss_scale(_rows(BEHAVIOUR["caller_skips_inside_a_run_of_scaler_skips"]["given"]["records"]))
     assert (inside["step"], inside["consecutive_skips"], inside["skipped_steps"], inside["recorded_steps"]) == (14, 10, 10, 12)
-    low = ev.detect_loss_scale_trouble(_rows([{"step": 3, "step_skipped": True, "step_skipped_by": "caller", "grad_scale": 0.5}]))
+    low = _loss_scale(_rows([{"step": 3, "step_skipped": True, "step_skipped_by": "caller", "grad_scale": 0.5}]))
     assert low["reason"] == "scale" and low["skipped_steps"] == 0 and low["recorded_steps"] == 0
 
 
@@ -358,7 +362,7 @@ def test_one_ranks_evidence_from_a_server_report_carries_its_own_dropped_rows(tm
 
 
 def test_the_loss_scale_streak_is_worded_as_scaler_confirmed_skips():
-    found = ev.detect_loss_scale_trouble(_rows(BEHAVIOUR["caller_skips_inside_a_run_of_scaler_skips"]["given"]["records"]))
+    found = _loss_scale(_rows(BEHAVIOUR["caller_skips_inside_a_run_of_scaler_skips"]["given"]["records"]))
     text = ev._describe(found)
     assert "10 consecutive scaler-confirmed skips among observations judged by this rule" in text
     assert "10 of 12 steps skipped in all" in text
@@ -368,15 +372,15 @@ def test_a_caller_skip_the_scaler_applied_ends_the_streak_and_is_a_recorded_obse
     """The author's amended rule 2: with `scaler_applied: true` the caller's skip ends the scaler's
     streak and counts in `recorded_steps` (signed off by the author); with the outcome
     unknown it is passed over."""
-    unknown = ev.detect_loss_scale_trouble(_rows(BEHAVIOUR["a_caller_skip_of_unknown_scaler_outcome_inside_scaler_skips"]["given"]["records"]))
+    unknown = _loss_scale(_rows(BEHAVIOUR["a_caller_skip_of_unknown_scaler_outcome_inside_scaler_skips"]["given"]["records"]))
     assert (unknown["step"], unknown["consecutive_skips"], unknown["skipped_steps"], unknown["recorded_steps"]) == (10, 10, 10, 10)
     applied = _rows(BEHAVIOUR["a_caller_skip_the_scaler_applied_inside_scaler_skips"]["given"]["records"])
-    assert ev.detect_loss_scale_trouble(applied) is None
-    after = ev.detect_loss_scale_trouble(_rows(BEHAVIOUR["ten_scaler_skips_after_a_caller_skip_the_scaler_applied"]["given"]["records"]))
+    assert _loss_scale(applied) is None
+    after = _loss_scale(_rows(BEHAVIOUR["ten_scaler_skips_after_a_caller_skip_the_scaler_applied"]["given"]["records"]))
     assert (after["step"], after["consecutive_skips"], after["skipped_steps"], after["recorded_steps"]) == (17, 10, 15, 18)
     # The low-scale floor is read on either kind of caller's skip.
     for extra in ({}, {"scaler_applied": True}):
-        low = ev.detect_loss_scale_trouble(_rows([{"step": 3, "step_skipped": True, "step_skipped_by": "caller",
+        low = _loss_scale(_rows([{"step": 3, "step_skipped": True, "step_skipped_by": "caller",
                                                    "grad_scale": 0.5, **extra}]))
         assert low["reason"] == "scale" and low["consecutive_skips"] == 0 and low["skipped_steps"] == 0
     # As input: a caller's skip the scaler applied is an observation; one of unknown outcome is not.

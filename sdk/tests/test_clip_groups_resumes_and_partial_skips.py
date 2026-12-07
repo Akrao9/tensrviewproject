@@ -253,12 +253,12 @@ def test_the_counters_carry_partial_steps_only_when_above_zero():
     assert with_part == {"recorded_steps": 11, "skipped_steps": 10, "streak": 5, "partial_steps": 1}
     _, without = ev._loss_scale_judged(_records("eleven_full_skips_with_one_optimizer"))
     assert without == {"recorded_steps": 11, "skipped_steps": 11, "streak": 11}
-    hit = ev.detect_loss_scale_trouble(_records("eleven_full_skips_with_one_optimizer"))
+    hit = _incident(_evidence("eleven_full_skips_with_one_optimizer"), "loss_scale_trouble")
     assert "partial_steps" not in hit
 
 
 def test_the_incident_carries_partial_steps_after_the_counts():
-    hit = ev.detect_loss_scale_trouble(_records("a_partial_step_then_ten_full_skips"))
+    hit = _incident(_evidence("a_partial_step_then_ten_full_skips"), "loss_scale_trouble")
     assert list(hit)[-3:] == ["skipped_steps", "recorded_steps", "partial_steps"] and hit["partial_steps"] == 1
 
 
@@ -271,7 +271,7 @@ def test_the_summary_says_a_partial_step_in_the_page_s_words():
 
 
 def test_a_low_scale_on_a_partial_step_carries_the_partial_count():
-    hit = ev.detect_loss_scale_trouble(_records("a_low_loss_scale_on_a_partial_step"))
+    hit = _incident(_evidence("a_low_loss_scale_on_a_partial_step"), "loss_scale_trouble")
     assert hit["reason"] == "scale" and hit["partial_steps"] == 1 and hit["skipped_steps"] == 3
 
 

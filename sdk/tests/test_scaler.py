@@ -44,18 +44,22 @@ def test_manual_steps_still_get_the_scaler_fields():
     assert [r["step_skipped"] for r in records] == [True, False, False]
 
 
+def _loss_scale(records):
+    return next((i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "loss_scale_trouble"), None)
+
+
 def test_loss_scale_trouble_detector():
     base = [{"run_id": "s", "step": s, "step_skipped": False, "grad_scale": 512.0} for s in range(30)]
-    assert tensorquill.detect_loss_scale_trouble(base) is None
+    assert _loss_scale(base) is None
     for r in base[5:8]:  # a short run of skips is normal
         r["step_skipped"] = True
-    assert tensorquill.detect_loss_scale_trouble(base) is None
+    assert _loss_scale(base) is None
     for r in base[10:22]:
         r["step_skipped"] = True
-    hit = tensorquill.detect_loss_scale_trouble(base)
+    hit = _loss_scale(base)
     assert hit["step"] == 19 and hit["reason"] == "skips" and hit["skipped_steps"] == 15
     collapsed = [{"run_id": "s", "step": 0, "step_skipped": False, "grad_scale": 0.5}]
-    assert tensorquill.detect_loss_scale_trouble(collapsed)["reason"] == "scale"
+    assert _loss_scale(collapsed)["reason"] == "scale"
     summary = tensorquill.incident_summary(tensorquill.build_evidence(base))
     assert "Loss scaling in trouble at step 19" in summary
 

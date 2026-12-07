@@ -3274,12 +3274,15 @@ class _AttentionAnomalies:
         return [found[kind] for kind in ATTN_KINDS if kind in found]
 
 
-def detect_loss_scale_trouble(
-    records: list[dict[str, Any]], *, run: int = SCALE_SKIP_RUN, floor: float = SCALE_FLOOR
-) -> dict[str, Any] | None:
-    """Return the first step where mixed-precision loss scaling is in trouble, or None:
-    `run` or more consecutive scaler-confirmed skips among observations judged by this rule, or
-    the loss scale below `floor`. Needs `step_skipped` and `grad_scale`, recorded with
+def _loss_scale_judged(records: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, dict[str, int]]:
+    """The `loss_scale_trouble` rule over `records` in step order: its incident, and the rule's own counters
+    after the last record: `{"recorded_steps", "skipped_steps", "streak"}`, as the behaviour cases'
+    `counters_at_end` states them whether or not anything was raised, and `partial_steps` after them only
+    when it is above zero (WAVE_AE_CONTRACT.md, section 4). `RankJudge` feeds `_LossScale` itself.
+
+    The incident is the first step where mixed-precision loss scaling is in trouble:
+    SCALE_SKIP_RUN or more consecutive scaler-confirmed skips among observations judged by this rule,
+    or the loss scale below SCALE_FLOOR. Needs `step_skipped` and `grad_scale`, recorded with
     `init(..., scaler=)`.
 
     Only a skip the scaler confirmed counts (`step_skipped_by` `scaler` or `both`, or no such
@@ -3288,7 +3291,7 @@ def detect_loss_scale_trouble(
     it is passed over: it neither adds to the streak nor ends it, and is in neither
     `skipped_steps` nor `recorded_steps`, so a streak can span more training steps than it
     counts. Where the SDK observed the scaler apply that update (`scaler_applied: true`) it ends
-    the streak, as a recorded applied update does, and counts in `recorded_steps`. A loss scale recorded on a caller's skip is still read against `floor`,
+    the streak, as a recorded applied update does, and counts in `recorded_steps`. A loss scale recorded on a caller's skip is still read against SCALE_FLOOR,
     and raises with reason `scale` and the skip counts unchanged.
 
     A step on which the scaler skipped some optimizers and applied others (`partial_step`,
@@ -3296,32 +3299,21 @@ def detect_loss_scale_trouble(
     author's word) is counted once in `recorded_steps`, not in `skipped_steps`, and apart as
     `partial_steps`; an update occurred, so it ends the streak of fully skipped updates. The
     incident carries `partial_steps` only when it is above zero."""
-    return _loss_scale_judged(records, run=run, floor=floor)[0]
-
-
-def _loss_scale_judged(
-    records: list[dict[str, Any]], *, run: int = SCALE_SKIP_RUN, floor: float = SCALE_FLOOR
-) -> tuple[dict[str, Any] | None, dict[str, int]]:
-    """`detect_loss_scale_trouble`'s incident, and the rule's own counters after the last record:
-    `{"recorded_steps", "skipped_steps", "streak"}`, as the behaviour cases' `counters_at_end`
-    states them whether or not anything was raised, and `partial_steps` after them only when it
-    is above zero (WAVE_AE_CONTRACT.md, section 4)."""
-    return _LossScale(run, floor).feed(sorted(records, key=lambda r: r["step"])).result()
+    return _LossScale().feed(sorted(records, key=lambda r: r["step"])).result()
 
 
 class _LossScale:
     """`_loss_scale_judged`'s state, fed records in step order: the streak and counts so far and
     the first incident."""
 
-    __slots__ = ("run", "floor", "streak", "skipped", "total", "partial", "first")
+    __slots__ = ("streak", "skipped", "total", "partial", "first")
 
-    def __init__(self, run: int = SCALE_SKIP_RUN, floor: float = SCALE_FLOOR) -> None:
-        self.run, self.floor = run, floor
+    def __init__(self) -> None:
         self.streak, self.skipped, self.total, self.partial = 0, 0, 0, 0
         self.first: dict[str, Any] | None = None
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LossScale":
-        run, floor = self.run, self.floor
+        run, floor = SCALE_SKIP_RUN, SCALE_FLOOR
         for record in records:
             if "step_skipped" not in record:
                 continue
@@ -5249,7 +5241,7 @@ class _InputCounts:
             counts["update"] += total and _held_update_sizes(record) and not record.get("step_skipped")
             counts["weight_check"] += _unchanged_names(record) is not None and norms
             # A skip only the caller reported is not the loss scale's to judge unless the scaler was seen
-            # to apply that update (`detect_loss_scale_trouble`).
+            # to apply that update (`_LossScale`).
             counts["loss_scale"] += record.get("step_skipped") is not None and (
                 skipped_by(record) != "caller" or record.get("scaler_applied") is True)
             counts["lr"] += _lr_values(record) is not None

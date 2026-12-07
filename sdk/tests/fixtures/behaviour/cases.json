@@ -639,7 +639,8 @@
    "section": 1,
    "status": "pin",
    "says": "A capture written before `step_skipped_by`: ten skipped updates in a row, no loss scale, and nothing that says who reported them. They are read as a scaler's, and the streak is raised as before.",
-   "detector": "detect_loss_scale_trouble",
+   "detector": "build_evidence",
+   "kind": "loss_scale_trouble",
    "records": [
     {
      "step": 0,
@@ -1242,7 +1243,8 @@
    "section": 1,
    "status": "pin",
    "says": "Ten skipped updates in a row that the scaler reported, on a capture that says so. Raised.",
-   "detector": "detect_loss_scale_trouble",
+   "detector": "build_evidence",
+   "kind": "loss_scale_trouble",
    "records": [
     {
      "step": 0,
@@ -1327,7 +1329,8 @@
    "section": 1,
    "status": "pin",
    "says": "Ten skipped updates in a row that the caller and the scaler both reported. The scaler confirmed each, so the streak is raised.",
-   "detector": "detect_loss_scale_trouble",
+   "detector": "build_evidence",
+   "kind": "loss_scale_trouble",
    "records": [
     {
      "step": 0,
@@ -1506,7 +1509,8 @@
    "section": 1,
    "status": "pin",
    "says": "A loss scale below the floor is recorded on a step whose skip only the caller reported. The scale is still read: it is the scale's own reading, not the skip's.",
-   "detector": "detect_loss_scale_trouble",
+   "detector": "build_evidence",
+   "kind": "loss_scale_trouble",
    "records": [
     {
      "step": 3,
