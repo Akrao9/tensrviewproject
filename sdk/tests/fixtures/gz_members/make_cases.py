@@ -2,7 +2,7 @@
 gives for it (`sink.read_members`), read live (a reader that waits at a member not complete) and
 whole (`final`). pytest (`tests/test_lane_gz_records.py`) and `cargo test`
 (`server/tests/lane_gz_members_test.rs`) both read this file, so the SDK's reader and the server's folder
-reader keep one rule. Run from `sdk/`: `python tests/fixtures/gz_members/make_cases.py`.
+reader keep one rule, a header's CRC-16 included (checked by both since Dec 6, 2026). Run from `sdk/`: `python tests/fixtures/gz_members/make_cases.py`.
 
 The bytes are made here once and kept: a member's deflate data depends on the zlib that made it, so
 the file is the case, not this script's output on another machine. Expected values are this package's
@@ -33,10 +33,14 @@ def lines(a: int, b: int, width: int = 0) -> bytes:
     return b"".join(line(n, width) for n in range(a, b))
 
 
-def foreign(text: bytes, name: bytes | None = None) -> bytes:
-    """A member as a gzip tool writes one: no TQ field, a file name when given."""
-    flags = 0x08 if name else 0
+def foreign(text: bytes, name: bytes | None = None, header_crc: int | None = None) -> bytes:
+    """A member as a gzip tool writes one: no TQ field, a file name when given, and with `header_crc` a header CRC-16
+    (FHCRC, RFC 1952 section 2.3.1): the low 16 bits of the CRC-32 of the header before it, xor `header_crc` (0 for
+    the right one)."""
+    flags = (0x08 if name else 0) | (0x02 if header_crc is not None else 0)
     header = b"\x1f\x8b\x08" + bytes([flags]) + b"\x00\x00\x00\x00\x00\x03" + ((name + b"\x00") if name else b"")
+    if header_crc is not None:
+        header += struct.pack("<H", (zlib.crc32(header) & 0xFFFF) ^ header_crc)
     compressor = zlib.compressobj(6, zlib.DEFLATED, -15)
     body = compressor.compress(text) + compressor.flush()
     return header + body + struct.pack("<II", zlib.crc32(text), len(text))
@@ -75,6 +79,12 @@ def cases() -> list[dict]:
         note="with a bound of 400 bytes of text, the second member (over it) is cut")
     add("python_gzip_module", gzip.compress(lines(60, 63), mtime=0) + gzip.compress(lines(63, 64), mtime=0),
         note="members of Python's gzip module, no TQ field")
+    add("header_crc_member", foreign(lines(70, 73), b"x.rank0.jsonl", header_crc=0) + a,
+        note="a gzip tool's member with a header CRC-16 that matches, then the sink's: both read")
+    add("bad_header_crc_then_member", foreign(lines(70, 73), b"x.rank0.jsonl", header_crc=0x5A5A) + a,
+        note="a header CRC-16 that does not match: cut, the next member read")
+    add("bad_header_crc_last", a + foreign(lines(70, 73), header_crc=0x0001),
+        note="a header CRC-16 that does not match, last: not complete")
     return out
 
 

@@ -57,3 +57,4 @@ Against the development builds of protocol 5 (Nov 24, 2026). [CHANGELOG.unreleas
 - **`scalar_context` no longer takes `window=`**; the median is over the previous 50 records.
 - **The sender uses a saved offset only when the server's first answer names the store it was saved for**; there is no binding to the server's address any more.
 - **The server refuses a batch with protocol 4's `layers_json` or `moe_stats_json` column** (`INVALID_ARGUMENT`, naming the column, nothing of the batch stored), which no released sender wrote: no reader read those columns, so their rows were judged without layers or MoE statistics. Send protocol 5's typed `layers` and `moe_stats`, as the SDK's sender and the folder route do.
+- **The server's folder reader reads a gzip records member whose header checksum does not match as a cut member**, as the SDK's readers do; no writer of TensorQuill's makes one.

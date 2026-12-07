@@ -541,6 +541,66 @@
     "members": 2,
     "waiting": false
    }
+  },
+  {
+   "name": "header_crc_member",
+   "note": "a gzip tool's member with a header CRC-16 that matches, then the sink's: both read",
+   "most": 268435456,
+   "bytes": "H4sICgAAAAAAA3gucmFuazAuanNvbmwAiaerVioqzYvPTFGyUipS0lEqSszLVrIy0FFKLClJzS0oUbIy1FEqLkktULIyN6jlqiZetSFJqo1quQArxZNGigAAAB+LCAQAAAAAAP8IAFRRBABrAAAAq1YqKs2Lz0xRslIqUtJRKkrMy1ayMtBRSiwpSc0tKFGyMtRRKi5JLQAK1nJVE63YkBTFRqQoNiZFsQkpik1JUWxGimJzUhRbkKLYspYLAMOfi+HCAQAA",
+   "live": {
+    "text": "eyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NzB9CnsicnVuX2lkIjoiciIsInJhbmsiOjAsImF0dGVtcHQiOjEsInN0ZXAiOjcxfQp7InJ1bl9pZCI6InIiLCJyYW5rIjowLCJhdHRlbXB0IjoxLCJzdGVwIjo3Mn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Mn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6M30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Nn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6N30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OX0K",
+    "end": 198,
+    "cut": 0,
+    "members": 2,
+    "waiting": false
+   },
+   "whole": {
+    "text": "eyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NzB9CnsicnVuX2lkIjoiciIsInJhbmsiOjAsImF0dGVtcHQiOjEsInN0ZXAiOjcxfQp7InJ1bl9pZCI6InIiLCJyYW5rIjowLCJhdHRlbXB0IjoxLCJzdGVwIjo3Mn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Mn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6M30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Nn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6N30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OX0K",
+    "end": 198,
+    "cut": 0,
+    "members": 2,
+    "waiting": false
+   }
+  },
+  {
+   "name": "bad_header_crc_then_member",
+   "note": "a header CRC-16 that does not match: cut, the next member read",
+   "most": 268435456,
+   "bytes": "H4sICgAAAAAAA3gucmFuazAuanNvbmwA0/2rVioqzYvPTFGyUipS0lEqSszLVrIy0FFKLClJzS0oUbIy1FEqLkktULIyN6jlqiZetSFJqo1quQArxZNGigAAAB+LCAQAAAAAAP8IAFRRBABrAAAAq1YqKs2Lz0xRslIqUtJRKkrMy1ayMtBRSiwpSc0tKFGyMtRRKi5JLQAK1nJVE63YkBTFRqQoNiZFsQkpik1JUWxGimJzUhRbkKLYspYLAMOfi+HCAQAA",
+   "live": {
+    "text": "dGVuc29ycXVpbGw6IGEgZ3ppcCBtZW1iZXIgY3V0IHNob3J0IChhIGtpbGxlZCB3cml0ZSkgd2FzIHBhc3NlZCBvdmVyIGhlcmUKeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Mn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6M30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Nn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6N30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OX0K",
+    "end": 198,
+    "cut": 1,
+    "members": 1,
+    "waiting": false
+   },
+   "whole": {
+    "text": "dGVuc29ycXVpbGw6IGEgZ3ppcCBtZW1iZXIgY3V0IHNob3J0IChhIGtpbGxlZCB3cml0ZSkgd2FzIHBhc3NlZCBvdmVyIGhlcmUKeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Mn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6M30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Nn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6N30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OX0K",
+    "end": 198,
+    "cut": 1,
+    "members": 1,
+    "waiting": false
+   }
+  },
+  {
+   "name": "bad_header_crc_last",
+   "note": "a header CRC-16 that does not match, last: not complete",
+   "most": 268435456,
+   "bytes": "H4sIBAAAAAAA/wgAVFEEAGsAAACrVioqzYvPTFGyUipS0lEqSszLVrIy0FFKLClJzS0oUbIy1FEqLkktAArWclUTrdiQFMVGpCg2JkWxCSmKTUlRbEaKYnNSFFuQotiylgsAw5+L4cIBAAAfiwgCAAAAAAADpnerVioqzYvPTFGyUipS0lEqSszLVrIy0FFKLClJzS0oUbIy1FEqLkktULIyN6jlqiZetSFJqo1quQArxZNGigAAAA==",
+   "live": {
+    "text": "eyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Mn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6M30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Nn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6N30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OX0K",
+    "end": 107,
+    "cut": 0,
+    "members": 1,
+    "waiting": true
+   },
+   "whole": {
+    "text": "eyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Mn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6M30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6Nn0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6N30KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OH0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6OX0KdGVuc29ycXVpbGw6IGEgZ3ppcCBtZW1iZXIgY3V0IHNob3J0IChhIGtpbGxlZCB3cml0ZSkgd2FzIHBhc3NlZCBvdmVyIGhlcmUK",
+    "end": 184,
+    "cut": 1,
+    "members": 1,
+    "waiting": false
+   }
   }
  ]
 }

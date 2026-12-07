@@ -1,12 +1,13 @@
 //! The gzip form of a records file (lane GZ, the owner's decision of Nov 28, 2026): `<run_id>.rank<N>.jsonl.gz`,
 //! gzip members joined end to end, one for each batch the SDK's writer flushes, each holding the same JSON lines as
 //! the plain form. Read here member by member with the one reading rule the SDK reads by (`sink.read_members`),
-//! held to the same cases (`sdk/tests/fixtures/gz_members/cases.json`):
+//! held to the same cases (`sdk/tests/fixtures/gz_members/cases.json`), a header's CRC-16 included (since Dec 6, 2026):
 //!
 //! - A member starts at the file's start or where the one before it ended, and is complete when its deflate data
 //!   ends where its header's `TQ` length says (the SDK's members carry one: an extra field, RFC 1952 section
 //!   2.3.1.1, of 4 bytes, the member's whole length) or, for a member with none (a `gzip` tool's), where the
-//!   deflate data ends; and its trailer's CRC-32 and length match the text. A text longer than
+//!   deflate data ends; and its trailer's CRC-32 and length match the text (and its header's CRC-16, when it has
+//!   one). A text longer than
 //!   [`MEMBER_MOST_BYTES`] (256 MiB, the converter's largest batch) is not complete, and no more than that is
 //!   ever held. A complete member whose text does not end in a newline is read with one added.
 //! - A member that is not complete is cut when a complete member with the SDK's header starts after it: the bytes
@@ -146,10 +147,18 @@ fn header_at<R: Read + Seek>(file: &mut R, at: u64, size: u64) -> std::io::Resul
         }
     }
     if flags & 0x02 != 0 {
-        pos += 2;
-        if head.len() < pos {
+        // The header's CRC-16 (FHCRC, RFC 1952 section 2.3.1): the low 16 bits of the CRC-32 of the header before it,
+        // checked as zlib checks it (the SDK's reader) and as flate2's own header parser does (`gz/mod.rs`, 1.1.11): one
+        // that does not match is not a member.
+        if head.len() < pos + 2 {
             return Ok(short_or_bad);
         }
+        let mut check = Crc::new();
+        check.update(&head[..pos]);
+        if u16::from_le_bytes([head[pos], head[pos + 1]]) != check.sum() as u16 {
+            return Ok(Header::Bad);
+        }
+        pos += 2;
     }
     if declared.is_some_and(|length| (length as usize) < pos + 10) {
         return Ok(Header::Bad);
