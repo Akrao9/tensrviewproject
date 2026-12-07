@@ -293,9 +293,9 @@ Its limits:
 
 **Refused batches counted.** A batch refused because its key column is missing or of another type is
 counted in the rank's `refused_batches` and `refused_batch_keys`, and the same batch sent again
-after its stream ended is not counted again. Only the rank's last refused batch is carried across a
-restart or a letting go: sent again, that one is not counted again, but two different refused
-batches sent again in turn after a restart are each counted again.
+after its stream ended is not counted again. A refused batch is counted by where it begins (the lowest
+place of its rows). At most 16 places a rank are carried across a restart or a letting go; a refusal
+past them is counted again if it is sent again, so the count can be over and never under.
 
 ## Starting the server
 
