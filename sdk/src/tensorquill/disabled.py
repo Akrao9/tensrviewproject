@@ -77,10 +77,10 @@ class DisabledSession:
 
     def data(self, indices: Any = None, *, epoch: int | None = None, sampler_epoch: int | None = None,
              shuffle: bool | None = None, data_rank: int | None = None, shard: Any = None,
-             offset: int | None = None) -> None:
+             offset: int | None = None, **_: Any) -> None:
         return None
 
-    def watch_loader(self, loader: Any, *, ids: Callable[[Any], Any] | None = None, epoch: int = 0) -> Any:
+    def watch_loader(self, loader: Any, *, ids: Callable[[Any], Any] | None = None, epoch: int = 0, **_: Any) -> Any:
         """`loader` itself: iterating it is iterating the loader."""
         return loader
 

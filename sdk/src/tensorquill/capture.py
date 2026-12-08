@@ -47,8 +47,12 @@ from .data import (
     FOLDER_TENSORS,
     DataStep,
     WatchedLoader,
+    batch_reference,
+    batch_token_stats,
     checkpoint_manifest,
     data_fields,
+    dataset_info,
+    explicit_token_stats,
     files_manifest,
     load_manifest,
     optimizer_entries,
@@ -3521,43 +3525,108 @@ class Session:
         data_rank: int | None = None,
         shard: Any = None,
         offset: int | None = None,
+        batch: Any = None,
+        input_tokens: int | None = None,
+        pad_tokens: int | None = None,
+        loss_tokens: int | None = None,
+        shift_labels: bool = True,
+        ignore_index: int = -100,
+        pad_token_id: int | None = None,
+        batch_ref: bool | Mapping[str, Any] = False,
+        batch_index: int | None = None,
+        dataset_revision: str | None = None,
+        dataset_name: str | None = None,
+        dataset: Mapping[str, str] | None = None,
+        token_stats: Mapping[str, Any] | None = None,
     ) -> None:
         """Note one batch drawn for the step in progress: its sample indices (or ids), which
-        are hashed and never stored, and where the data stands.
+        are hashed (and stored as a bounded retrievable reference only when `batch_ref=True`),
+        where the data stands, and optional token and loss-mask counts.
 
         `epoch` is the pass over the data; `sampler_epoch` the sampler's own epoch (what
         `DistributedSampler.set_epoch` set); `shuffle` whether the order is meant to change
         from pass to pass (None: unknown); `data_rank` which share of the data this process
         reads (a `DistributedSampler`'s rank; ranks that are meant to read the same data, such
         as a tensor-parallel group, give the same value); `shard` and `offset` where a
-        streaming dataset stands. Call it once per batch, micro-batches included; every step
-        after the first call records how many batches it drew. Host-side and cheap: one
-        BLAKE2b over the indices. `session.watch_loader(loader)` calls it for you.
+        streaming dataset stands. Pass `batch=` (a dict with `input_ids`/`labels`/`loss_mask`)
+        or explicit `input_tokens=`/`pad_tokens=`/`loss_tokens=` to record per-microbatch token
+        and loss-mask counts; `shift_labels` follows Hugging Face's causal-LM shift convention
+        when `labels` is supplied without `shift_labels` or `loss_mask`. Call once per batch,
+        micro-batches included. `session.watch_loader(loader)` calls it for you.
         """
         if self._closed_call("data()"):
             return
         if self._data_step is None:
             self._data_step = DataStep()
+        stats = token_stats
+        if stats is None:
+            if input_tokens is not None or pad_tokens is not None or loss_tokens is not None:
+                stats = explicit_token_stats(
+                    input_tokens=input_tokens, pad_tokens=pad_tokens, loss_tokens=loss_tokens
+                )
+            elif batch is not None:
+                stats = batch_token_stats(
+                    batch, shift_labels=shift_labels, ignore_index=ignore_index, pad_token_id=pad_token_id
+                )
+        ref: Mapping[str, Any] | None = None
+        if isinstance(batch_ref, Mapping):
+            ref = dict(batch_ref)
+        elif batch_ref:
+            ref = batch_reference(indices, batch_index=batch_index, shard=shard, offset=offset)
+        ds = dataset if isinstance(dataset, Mapping) else (
+            dataset_info(None, revision=dataset_revision, name=dataset_name)
+            if (dataset_revision is not None or dataset_name is not None)
+            else None
+        )
         self._data_step.add(
             indices,
             data_fields(epoch=epoch, sampler_epoch=sampler_epoch, shuffle=shuffle, data_rank=data_rank,
                         shard=shard, offset=offset),
+            token_stats=stats,
+            batch_ref=ref,
+            dataset=ds,
+            world_size=_world_size() if stats is not None else None,
         )
 
-    def watch_loader(self, loader: Any, *, ids: Callable[[Any], Any] | None = None, epoch: int = 0) -> WatchedLoader:
+    def watch_loader(
+        self,
+        loader: Any,
+        *,
+        ids: Callable[[Any], Any] | None = None,
+        epoch: int = 0,
+        batch_stats: bool = False,
+        batch_refs: bool = False,
+        shift_labels: bool = True,
+        ignore_index: int = -100,
+        pad_token_id: int | None = None,
+        dataset_revision: str | None = None,
+        dataset_name: str | None = None,
+    ) -> WatchedLoader:
         """Iterate `loader` through this instead, and each batch is noted with `session.data`.
 
         For a map-style dataset the sample indices are the ones the loader's batch sampler
         yields, read as it yields them (in order, with or without worker processes). An
         `IterableDataset` has no indices: pass `ids`, a callable that takes a batch and returns
-        its sample ids (CPU values). Each `iter()` is one pass, counted from `epoch`; the
-        sampler's own epoch, whether it shuffles and its rank are read from a
-        `DistributedSampler`, `RandomSampler` or `SequentialSampler`. On a closed session it
-        returns `loader` itself, untouched.
+        its sample ids (CPU values). Pass `batch_stats=True` to record per-microbatch input,
+        padding, and loss-bearing token counts (CPU-side, no device sync); pass `batch_refs=True`
+        to keep bounded retrievable sample references beside the hash fingerprint. On a closed
+        session it returns `loader` itself, untouched.
         """
         if self._closed_call("watch_loader()"):
             return loader
-        return WatchedLoader(self, loader, ids=ids, epoch=epoch)
+        return WatchedLoader(
+            self,
+            loader,
+            ids=ids,
+            epoch=epoch,
+            batch_stats=batch_stats,
+            batch_refs=batch_refs,
+            shift_labels=shift_labels,
+            ignore_index=ignore_index,
+            pad_token_id=pad_token_id,
+            dataset_revision=dataset_revision,
+            dataset_name=dataset_name,
+        )
 
     def checkpoint(self, state: Mapping[str, Any], *, event: str = "save", model_state: Any = None) -> None:
         """Record what a checkpoint holds: call it with the dict passed to `torch.save`

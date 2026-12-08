@@ -140,8 +140,284 @@ def _identity(values: Any) -> tuple[bytes | None, bool]:
     return _ITEMS + b"".join(_item_bytes(v) for v in values), _mixed(values)
 
 
+MAX_REF_IDS = 128
+MAX_REF_ID_CHARS = 128
+MAX_MICROBATCHES_RECORDED = 16
+
+
+def _short_text(value: Any, limit: int = MAX_REF_ID_CHARS) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return text[:limit]
+
+
+def dataset_info(dataset: Any, *, revision: Any = None, name: Any = None) -> dict[str, str] | None:
+    """Extract a compact, JSON-safe dataset identity (revision/fingerprint, name, config, split)
+    by duck-typing common dataset objects (Hugging Face `datasets.Dataset`/`IterableDataset`,
+    PyTorch `Subset`, or custom `.dataset_revision`/`.revision`/`.fingerprint`) without importing
+    `datasets`. Explicit `revision` and `name` override auto-detected values."""
+    rev = _short_text(revision)
+    ds_name = _short_text(name)
+    config: str | None = None
+    split: str | None = None
+    cur = dataset
+    seen: set[int] = set()
+    for _ in range(8):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        info = getattr(cur, "info", None)
+        if rev is None:
+            for attr in ("dataset_revision", "_fingerprint", "revision", "fingerprint"):
+                val = getattr(cur, attr, None)
+                if isinstance(val, (str, int)) and not isinstance(val, bool):
+                    rev = _short_text(val)
+                    if rev is not None:
+                        break
+            if rev is None and info is not None:
+                ver = getattr(info, "version", None)
+                if ver is not None:
+                    rev = _short_text(ver)
+            if rev is None:
+                ver = getattr(cur, "version", None)
+                if isinstance(ver, (str, int)) and not isinstance(ver, bool):
+                    rev = _short_text(ver)
+        if ds_name is None:
+            if info is not None:
+                ds_name = _short_text(getattr(info, "dataset_name", None)) or _short_text(getattr(info, "builder_name", None))
+            if ds_name is None:
+                for attr in ("dataset_name", "name"):
+                    val = getattr(cur, attr, None)
+                    if isinstance(val, str):
+                        ds_name = _short_text(val)
+                        if ds_name is not None:
+                            break
+        if config is None and info is not None:
+            config = _short_text(getattr(info, "config_name", None))
+        if split is None:
+            raw_split = getattr(cur, "split", None)
+            if raw_split is not None:
+                split = _short_text(raw_split)
+        nxt = getattr(cur, "dataset", None)
+        if nxt is None:
+            nxt = getattr(cur, "data_source", None)
+        if nxt is cur:
+            break
+        cur = nxt
+    out: dict[str, str] = {}
+    if rev is not None:
+        out["revision"] = rev
+    if ds_name is not None:
+        out["name"] = ds_name
+    if config is not None:
+        out["config"] = config
+    if split is not None:
+        out["split"] = split
+    return out or None
+
+
+def batch_reference(
+    values: Any, *, batch_index: Any = None, shard: Any = None, offset: Any = None,
+) -> dict[str, Any] | None:
+    """A bounded, retrievable reference to one microbatch's samples (only recorded when
+    `batch_refs=True`). Never stores raw text or token payloads: only sample indices/IDs and
+    optional batch/shard/offset coordinates."""
+    ref: dict[str, Any] = {}
+    if values is not None:
+        if isinstance(values, torch.Tensor):
+            items: list[Any] = values.detach().reshape(-1).tolist()
+        elif isinstance(values, (str, bytes, bytearray, memoryview)) or not isinstance(values, Iterable):
+            items = [values]
+        else:
+            items = [v.item() if isinstance(v, torch.Tensor) and v.numel() == 1 else v for v in values]
+        if items and not any(v is None for v in items):
+            total = len(items)
+            head = items[:MAX_REF_IDS]
+            if all(isinstance(v, numbers.Integral) and not isinstance(v, bool) for v in head):
+                ref["indices"] = [int(v) for v in head]
+                if total > MAX_REF_IDS:
+                    ref["indices_truncated"] = total
+            else:
+                safe: list[Any] = []
+                for v in head:
+                    if isinstance(v, numbers.Integral) and not isinstance(v, bool):
+                        safe.append(int(v))
+                    elif isinstance(v, (bytes, bytearray, memoryview)):
+                        safe.append(bytes(v).decode("utf-8", "replace")[:MAX_REF_ID_CHARS])
+                    else:
+                        safe.append(str(v)[:MAX_REF_ID_CHARS])
+                ref["ids"] = safe
+                if total > MAX_REF_IDS:
+                    ref["ids_truncated"] = total
+    idx = _int_or_none(batch_index)
+    if idx is not None:
+        ref["batch_index"] = idx
+    if shard is not None:
+        ref["shard"] = shard if isinstance(shard, (int, str)) and not isinstance(shard, bool) else str(shard)
+    off = _int_or_none(offset)
+    if off is not None:
+        ref["offset"] = off
+    return ref or None
+
+
+def _maybe_tensor(value: Any) -> torch.Tensor | None:
+    return value if isinstance(value, torch.Tensor) else None
+
+
+def batch_token_stats(
+    batch: Any,
+    *,
+    shift_labels: bool = True,
+    ignore_index: int = -100,
+    pad_token_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Count input, padding, and effective loss-bearing tokens in a single microbatch.
+
+    Follows the loss function's actual target alignment:
+    - Explicit `loss_mask`: counts entries `> 0` (float) or `!= 0` (int/bool), unshifted.
+    - Explicit `shift_labels`: counts `shift_labels != ignore_index`, unshifted.
+    - Standard `labels`: shifts `labels[..., 1:]` when `shift_labels=True` (Hugging Face
+      `ForCausalLMLoss` convention, where position 0 is never a prediction target), or counts
+      `labels != ignore_index` when `shift_labels=False` (encoder-decoder / MLM / unshifted).
+    - Padding: counts `attention_mask == 0` only for 2D `(B, S)` masks (never misreads 4D packed
+      block-diagonal masks), falling back to `input_ids == pad_token_id` when `pad_token_id` is
+      given, and leaving `pad_tokens` omitted when padding cannot be observed.
+    """
+    if not isinstance(batch, Mapping):
+        return None
+    input_ids = _maybe_tensor(batch.get("input_ids"))
+    if input_ids is None:
+        input_ids = _maybe_tensor(batch.get("tokens"))
+    labels = _maybe_tensor(batch.get("labels"))
+    shift_labels_t = _maybe_tensor(batch.get("shift_labels"))
+    loss_mask = _maybe_tensor(batch.get("loss_mask"))
+    attention_mask = _maybe_tensor(batch.get("attention_mask"))
+
+    if input_ids is None and labels is None and shift_labels_t is None and loss_mask is None:
+        return None
+
+    with torch.no_grad():
+        if input_ids is not None:
+            input_tokens = int(input_ids.numel())
+        elif labels is not None:
+            input_tokens = int(labels.numel())
+        elif shift_labels_t is not None:
+            input_tokens = int(shift_labels_t.numel())
+        else:
+            assert loss_mask is not None
+            input_tokens = int(loss_mask.numel())
+
+        pad_tokens: int | None = None
+        if (
+            attention_mask is not None
+            and attention_mask.ndim == 2
+            and (
+                (input_ids is not None and attention_mask.shape == input_ids.shape)
+                or attention_mask.numel() == input_tokens
+            )
+        ):
+            pad_tokens = int((attention_mask == 0).sum().item())
+        elif pad_token_id is not None and input_ids is not None:
+            pad_tokens = int((input_ids == pad_token_id).sum().item())
+
+        non_pad_tokens = max(0, input_tokens - pad_tokens) if pad_tokens is not None else None
+
+        loss_tokens: int | None = None
+        convention: str | None = None
+        if loss_mask is not None:
+            if loss_mask.is_floating_point():
+                loss_tokens = int((loss_mask > 0).sum().item())
+            else:
+                loss_tokens = int((loss_mask != 0).sum().item())
+            convention = "loss_mask"
+        elif shift_labels_t is not None:
+            loss_tokens = int((shift_labels_t != ignore_index).sum().item())
+            convention = "shift_labels"
+        elif labels is not None:
+            if shift_labels:
+                shifted = labels[..., 1:] if (labels.ndim >= 1 and labels.shape[-1] > 0) else labels.new_empty(0)
+                loss_tokens = int((shifted != ignore_index).sum().item())
+                convention = "causal_lm_shifted"
+            else:
+                loss_tokens = int((labels != ignore_index).sum().item())
+                convention = "unshifted"
+
+    return _finalize_token_stats(
+        input_tokens=input_tokens,
+        pad_tokens=pad_tokens,
+        non_pad_tokens=non_pad_tokens,
+        loss_tokens=loss_tokens,
+        convention=convention,
+    )
+
+
+def explicit_token_stats(
+    *,
+    input_tokens: Any = None,
+    pad_tokens: Any = None,
+    loss_tokens: Any = None,
+    convention: str | None = None,
+) -> dict[str, Any] | None:
+    """Build normalized microbatch token stats from caller-supplied counts."""
+    inp = _int_or_none(input_tokens)
+    pad = _int_or_none(pad_tokens)
+    loss = _int_or_none(loss_tokens)
+    if inp is None and pad is None and loss is None:
+        return None
+    if inp is not None:
+        inp = max(0, inp)
+    if pad is not None:
+        pad = max(0, pad)
+    if loss is not None:
+        loss = max(0, loss)
+    non_pad = max(0, inp - pad) if (inp is not None and pad is not None) else None
+    return _finalize_token_stats(
+        input_tokens=inp,
+        pad_tokens=pad,
+        non_pad_tokens=non_pad,
+        loss_tokens=loss,
+        convention=convention or ("explicit" if loss is not None else None),
+    )
+
+
+def _finalize_token_stats(
+    *,
+    input_tokens: int | None,
+    pad_tokens: int | None,
+    non_pad_tokens: int | None,
+    loss_tokens: int | None,
+    convention: str | None,
+) -> dict[str, Any]:
+    denom = non_pad_tokens if non_pad_tokens is not None else input_tokens
+    loss_frac = (loss_tokens / denom) if (loss_tokens is not None and denom is not None and denom > 0) else None
+    padding_only = bool(
+        pad_tokens is not None and non_pad_tokens == 0 and input_tokens is not None and input_tokens > 0
+    )
+    empty = bool(loss_tokens == 0 and denom is not None and denom > 0)
+    out: dict[str, Any] = {}
+    if input_tokens is not None:
+        out["input_tokens"] = input_tokens
+    if pad_tokens is not None:
+        out["pad_tokens"] = pad_tokens
+    if non_pad_tokens is not None:
+        out["non_pad_tokens"] = non_pad_tokens
+    if loss_tokens is not None:
+        out["loss_tokens"] = loss_tokens
+    if loss_frac is not None:
+        out["loss_frac"] = loss_frac
+    if convention is not None:
+        out["convention"] = convention
+    out["padding_only"] = padding_only
+    out["empty"] = empty
+    return out
+
+
 class DataStep:
-    """What one step drew: the batches noted since the previous step, hashed in order."""
+    """What one step drew: the batches noted since the previous step, hashed in order, plus
+    optional per-microbatch token/loss-mask counts, dataset revision, and retrievable references."""
 
     def __init__(self) -> None:
         self.batches = 0
@@ -149,8 +425,35 @@ class DataStep:
         self._known = True
         self._mixed = False
         self.fields: dict[str, Any] = {}
+        self._batches_counted = 0
+        self._input_tokens: int | None = None
+        self._pad_tokens: int | None = None
+        self._pad_known = True
+        self._non_pad_tokens: int | None = None
+        self._loss_tokens: int = 0
+        self._min_loss_tokens: int | None = None
+        self._max_loss_tokens: int | None = None
+        self._min_loss_frac: float | None = None
+        self._max_loss_frac: float | None = None
+        self._zero_loss_batches = 0
+        self._padding_only_batches = 0
+        self._conventions: set[str] = set()
+        self._microbatches: list[dict[str, Any]] = []
+        self._microbatches_truncated = False
+        self._dataset: dict[str, str] | None = None
+        self._world_size: int | None = None
 
-    def add(self, values: Any, fields: Mapping[str, Any]) -> None:
+    def add(
+        self,
+        values: Any,
+        fields: Mapping[str, Any],
+        *,
+        token_stats: Mapping[str, Any] | None = None,
+        batch_ref: Mapping[str, Any] | None = None,
+        dataset: Mapping[str, str] | None = None,
+        world_size: int | None = None,
+    ) -> None:
+        mb = self.batches
         raw, mixed = _identity(values)
         self._mixed |= mixed
         if raw is None:
@@ -161,12 +464,110 @@ class DataStep:
             self._hash.update(raw)
         self.batches += 1
         self.fields.update((k, v) for k, v in fields.items() if v is not None)
+        if dataset:
+            self._dataset = dict(dataset)
+        if world_size is not None and not isinstance(world_size, bool) and int(world_size) > 0:
+            self._world_size = int(world_size)
+        if token_stats is None and batch_ref is None:
+            return
+        entry: dict[str, Any] = {"mb": mb}
+        is_empty = False
+        if token_stats is not None:
+            inp = token_stats.get("input_tokens")
+            pad = token_stats.get("pad_tokens")
+            non_pad = token_stats.get("non_pad_tokens")
+            loss = token_stats.get("loss_tokens")
+            frac = token_stats.get("loss_frac")
+            conv = token_stats.get("convention")
+            is_empty = bool(token_stats.get("empty"))
+            is_pad_only = bool(token_stats.get("padding_only"))
+            if inp is not None:
+                self._input_tokens = (self._input_tokens or 0) + inp
+                entry["input_tokens"] = inp
+            if pad is not None and self._pad_known:
+                self._pad_tokens = (self._pad_tokens or 0) + pad
+                self._non_pad_tokens = (self._non_pad_tokens or 0) + (non_pad or 0)
+                entry["pad_tokens"] = pad
+                entry["non_pad_tokens"] = non_pad
+            elif pad is not None:
+                entry["pad_tokens"] = pad
+                entry["non_pad_tokens"] = non_pad
+            else:
+                self._pad_known = False
+                self._pad_tokens = None
+                self._non_pad_tokens = None
+            if loss is not None:
+                self._batches_counted += 1
+                self._loss_tokens += loss
+                self._min_loss_tokens = loss if self._min_loss_tokens is None else min(self._min_loss_tokens, loss)
+                self._max_loss_tokens = loss if self._max_loss_tokens is None else max(self._max_loss_tokens, loss)
+                entry["loss_tokens"] = loss
+            if frac is not None:
+                self._min_loss_frac = frac if self._min_loss_frac is None else min(self._min_loss_frac, frac)
+                self._max_loss_frac = frac if self._max_loss_frac is None else max(self._max_loss_frac, frac)
+                entry["loss_frac"] = frac
+            if is_empty:
+                self._zero_loss_batches += 1
+                entry["empty"] = True
+            if is_pad_only:
+                self._padding_only_batches += 1
+                entry["padding_only"] = True
+            if isinstance(conv, str) and conv:
+                self._conventions.add(conv)
+                entry["convention"] = conv
+        if batch_ref is not None:
+            entry["ref"] = dict(batch_ref)
+        if len(self._microbatches) < MAX_MICROBATCHES_RECORDED:
+            self._microbatches.append(entry)
+        else:
+            self._microbatches_truncated = True
+            if is_empty:
+                # Never drop an empty microbatch in favor of a healthy one in the same step.
+                for idx in range(len(self._microbatches) - 1, -1, -1):
+                    if not self._microbatches[idx].get("empty"):
+                        self._microbatches[idx] = entry
+                        break
 
     def record(self) -> dict[str, Any]:
         out: dict[str, Any] = {"batches": self.batches}
         if self.batches and self._known:
             out["batch_hash"] = (MIXED_PREFIX if self._mixed else HASH_PREFIX) + self._hash.hexdigest()
         out.update(self.fields)
+        if self._dataset:
+            out["dataset"] = dict(self._dataset)
+            if "revision" in self._dataset:
+                out["dataset_revision"] = self._dataset["revision"]
+        if self._batches_counted > 0 or self._input_tokens is not None:
+            out["batches_counted"] = self._batches_counted
+            if self._input_tokens is not None:
+                out["input_tokens"] = self._input_tokens
+            if self._pad_tokens is not None:
+                out["pad_tokens"] = self._pad_tokens
+                out["non_pad_tokens"] = self._non_pad_tokens
+            if self._batches_counted > 0:
+                out["loss_tokens"] = self._loss_tokens
+                denom = self._non_pad_tokens if self._non_pad_tokens is not None else self._input_tokens
+                if denom is not None and denom > 0:
+                    out["loss_frac"] = self._loss_tokens / denom
+                out["min_loss_tokens"] = self._min_loss_tokens
+                out["max_loss_tokens"] = self._max_loss_tokens
+                if self._min_loss_frac is not None:
+                    out["min_loss_frac"] = self._min_loss_frac
+                if self._max_loss_frac is not None:
+                    out["max_loss_frac"] = self._max_loss_frac
+                out["zero_loss_batches"] = self._zero_loss_batches
+                if self._padding_only_batches > 0:
+                    out["padding_only_batches"] = self._padding_only_batches
+                if self._conventions:
+                    out["label_convention"] = (
+                        next(iter(self._conventions)) if len(self._conventions) == 1 else "mixed"
+                    )
+                if self._world_size is not None:
+                    out["world_size"] = self._world_size
+        if self._microbatches:
+            out["microbatches"] = list(self._microbatches)
+            if self._microbatches_truncated:
+                out["microbatches_truncated"] = self.batches
         return out
 
 
@@ -359,12 +760,36 @@ class WatchedLoader:
     wrapper yields the loader's batches and notes nothing.
     """
 
-    def __init__(self, session: Any, loader: Any, *, ids: Callable[[Any], Any] | None = None, epoch: int = 0) -> None:
+    def __init__(
+        self,
+        session: Any,
+        loader: Any,
+        *,
+        ids: Callable[[Any], Any] | None = None,
+        epoch: int = 0,
+        batch_stats: bool = False,
+        batch_refs: bool = False,
+        shift_labels: bool = True,
+        ignore_index: int = -100,
+        pad_token_id: int | None = None,
+        dataset_revision: str | None = None,
+        dataset_name: str | None = None,
+    ) -> None:
         self._session = session
         self._loader = loader
         self._ids = ids
         self._epoch = epoch - 1  # incremented at the start of each pass
         self._warned = False
+        self._batch_stats = bool(batch_stats)
+        self._batch_refs = bool(batch_refs)
+        self._shift_labels = bool(shift_labels)
+        self._ignore_index = int(ignore_index)
+        self._pad_token_id = pad_token_id
+        self._dataset = (
+            dataset_info(getattr(loader, "dataset", None), revision=dataset_revision, name=dataset_name)
+            if (batch_stats or batch_refs or dataset_revision is not None or dataset_name is not None)
+            else None
+        )
         self._sampler, self._shuffle, self._data_rank = _sampler_info(loader)
         self._target: Any = None
         if ids is None and getattr(loader, "in_order", True) is not False:
@@ -391,15 +816,17 @@ class WatchedLoader:
         if done:
             return
         batch = first
+        batch_index = 0
         while True:
             if not self._session_closed():
                 try:
-                    self._note(batch, fifo)
+                    self._note(batch, fifo, batch_index)
                 except Exception as error:  # noqa: BLE001 - bookkeeping never stops training
                     if not self._warned:
                         self._warned = True
                         _report(f"TensorQuill could not note a batch: {error!r}")
             yield batch
+            batch_index += 1
             try:
                 batch = next(iterator)
             except StopIteration:
@@ -426,7 +853,7 @@ class WatchedLoader:
                 _claim.target, _claim.fifo = previous
                 _swap_out(target)
 
-    def _note(self, batch: Any, fifo: _Fifo | None) -> None:
+    def _note(self, batch: Any, fifo: _Fifo | None, batch_index: int) -> None:
         if self._ids is not None:
             values = self._ids(batch)
         elif fifo is not None and fifo.items:
@@ -434,13 +861,23 @@ class WatchedLoader:
         else:
             values = None
         sampler = self._sampler
-        self._session.data(
-            values,
-            epoch=self._epoch,
-            sampler_epoch=getattr(sampler, "epoch", None) if sampler is not None else None,
-            shuffle=self._shuffle,
-            data_rank=self._data_rank,
-        )
+        kwargs: dict[str, Any] = {
+            "epoch": self._epoch,
+            "sampler_epoch": getattr(sampler, "epoch", None) if sampler is not None else None,
+            "shuffle": self._shuffle,
+            "data_rank": self._data_rank,
+        }
+        if self._batch_stats:
+            kwargs["batch"] = batch
+            kwargs["shift_labels"] = self._shift_labels
+            kwargs["ignore_index"] = self._ignore_index
+            kwargs["pad_token_id"] = self._pad_token_id
+        if self._batch_refs:
+            kwargs["batch_ref"] = True
+            kwargs["batch_index"] = batch_index
+        if self._dataset is not None:
+            kwargs["dataset"] = self._dataset
+        self._session.data(values, **kwargs)
 
 
 # --- checkpoint manifests --------------------------------------------------------------------
