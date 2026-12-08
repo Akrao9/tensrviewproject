@@ -46,10 +46,12 @@ use std::fmt::Write as _;
 ///   comprehension costs a frame of its own each level (before 3.12, PEP 709), and from `d` = 992 with
 ///   no `NaN` (`json.dumps`): the line is left out there.
 ///
-/// So no one depth agrees with every Python. 900 is under each limit but 3.9.6's for a `NaN` (497); the
-/// differences this leaves are listed for the owner in lane FR-1's round 2 report. How much of the sender
-/// thread's own stack is in use when it parses was not measured: the depths above are a main thread's.
-/// Aligned with Python's `jsontext.DEPTH_LIMIT` (100), so `--records` and `send_file` accept the same nesting depth.
+/// So no one depth agrees with every Python's own parser. Until Dec 8, 2026 the limit here was 900, under each
+/// of those limits but 3.9.6's for a `NaN` (497). Since then it is 100, the SDK's `jsontext.DEPTH_LIMIT`: the
+/// SDK's JSON reader refuses a text nested deeper than that before it parses it, whatever the interpreter, so
+/// the folder route and the SDK read the same lines. The record's own object is one level here
+/// (`tests/folder/convert.rs`): 100 levels in all are read and 101 are skipped, as `jsontext.loads` reads 100
+/// nested arrays and refuses 101 (run on Dec 8, 2026, Python 3.12, an Apple M1 Pro).
 pub const MAX_DEPTH: usize = 100;
 
 /// The most digits an integer may have (CPython's `int` limit, `sys.get_int_max_str_digits()`, 4,300 by

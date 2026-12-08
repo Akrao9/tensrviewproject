@@ -71,3 +71,5 @@ With a coding agent, through the read-only MCP server over standard input and ou
 ## License
 
 Apache-2.0 OR MIT, at your option. Each package carries both license files (`sdk/` and `server/`).
+
+Running multi-node Slurm or Kubernetes clusters and want automated bad-run kill/rollback, Slack/PagerDuty alerts, or a multi-team VPC deployment? Reach out.

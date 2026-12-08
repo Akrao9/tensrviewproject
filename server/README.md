@@ -487,7 +487,8 @@ longer than 64 MiB are left out and counted (`lines_left_out`); a value its colu
 travels in `extra_json`. A last line with no newline waits until its newline is written. JSON is
 read as Python reads it (`NaN` and `Infinity`, integers of up to 4,300 digits, a key given twice
 keeping its first place and its last value), with these differences among others: a line nested more
-than 900 levels deep is skipped and counted, where Python 3.12 and later send some such lines, and
+than 100 levels deep is skipped and counted (900 until Dec 8, 2026), the depth past which the SDK's
+JSON reader refuses a text (`jsontext.DEPTH_LIMIT`), and
 on Python 3.10.0 to 3.10.6, which have no limit on an integer's digits, the sender sends a longer
 integer that is skipped here. One thread converted 156 to 295 MB of lines a second on seven recorded
 captures (release build, Apple M1 Pro under other load, Nov 28, 2026).
