@@ -538,11 +538,6 @@ NOT_WRITABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 FALLBACK_ERRNOS = NOT_WRITABLE_ERRNOS | {errno.ENOENT, errno.ENOTDIR, errno.EEXIST}
 
 
-def not_writable(error: BaseException) -> bool:
-    """Whether `error` says a place cannot be written for a permission or a read-only file system."""
-    return isinstance(error, OSError) and error.errno in NOT_WRITABLE_ERRNOS
-
-
 def falls_back(error: BaseException) -> bool:
     """Whether `init` answers `error`, raised making or opening its default records file in the working folder,
     with the fall back folder (`FALLBACK_ERRNOS`)."""

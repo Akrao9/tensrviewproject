@@ -107,10 +107,16 @@ export function makeShell(options) {
     token.timer = setTimeout(() => refresh(token), wait);
   }
 
-  // One read at a time for a view: a refresh asked while one runs (the tab shown again, a timer) is dropped.
+  // One read at a time for a view: a refresh asked while one runs (e.g. tab shown again) is queued once so live
+  // polling never stalls if the in-flight read skipped scheduling while the tab was hidden.
   async function refresh(token) {
-    if (!token.alive || token.reading) return;
+    if (!token.alive) return;
+    if (token.reading) {
+      token.pendingRefresh = true;
+      return;
+    }
     token.reading = true;
+    token.pendingRefresh = false;
     // A read again rebuilds the view when what it read changed, or after a failure: the focus is given back.
     const mark = focusMark();
     token.answered = false;
@@ -124,6 +130,10 @@ export function makeShell(options) {
     } finally {
       token.reading = false;
       if (token.alive) focusBack(mark);
+      if (token.alive && token.pendingRefresh) {
+        token.pendingRefresh = false;
+        if (visible() && (token.live || token.failures)) refresh(token);
+      }
     }
   }
 

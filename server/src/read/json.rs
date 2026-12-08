@@ -65,6 +65,29 @@ impl Json {
         }
     }
 
+    /// An integer only (never a float), matching `serde_json::Value::as_i64`.
+    pub fn as_exact_i64(&self) -> Option<i64> {
+        match self {
+            Json::Int(value) => Some(*value),
+            Json::UInt(value) => i64::try_from(*value).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(members) => Some(members),
+            _ => None,
+        }
+    }
+
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Json::Int(value) => Some(*value as f64),

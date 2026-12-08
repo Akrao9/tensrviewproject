@@ -25,8 +25,6 @@ and both started from the same step.
 
 from __future__ import annotations
 
-import json
-
 from .jsontext import loads as _json_loads
 from pathlib import Path
 from typing import Any

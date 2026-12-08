@@ -3293,7 +3293,10 @@ class Session:
         row = self._newest_scalars()
         if row is None:
             return self._no_step_for(values, "log")
-        self._ring_scalars[-1] = {**row, **values}
+        try:
+            self._ring_scalars[-1] = {**row, **values}
+        except IndexError:  # a signal handler's close() or flush() took the ring since
+            return self._no_step_for(values, "log")
         self._mark_held("scalars")
         return None
 
@@ -3400,7 +3403,13 @@ class Session:
                      "the last step already carries a load recorded before it"), stacklevel=3)
             return
         load["after_step"] = self._next_step - 1
-        self._ring_checkpoint[-1] = {**row, "load": load}
+        try:
+            self._ring_checkpoint[-1] = {**row, "load": load}
+        except IndexError:  # a signal handler's close() or flush() took the ring since
+            del self._pending_checkpoint["load"]
+            _warn("TensorQuill: a checkpoint load recorded after the last step was left out of the records: "
+                  "no step in memory to carry it (none since the last flush)", stacklevel=3)
+            return
         del self._pending_checkpoint["load"]
         self._snapshot_due = False
 
@@ -3423,8 +3432,12 @@ class Session:
                 else:
                     added = {name: value for name, value in pending.items() if name not in row}
                     if added:
-                        self._ring_scalars[-1] = {**row, **added}
-                        self._mark_held("scalars")
+                        try:
+                            self._ring_scalars[-1] = {**row, **added}
+                        except IndexError:  # a signal handler's close() or flush() took the ring since
+                            said = self._no_step_for(pending, "close")
+                        else:
+                            self._mark_held("scalars")
                 self._pending_scalars = {}
         finally:
             if locked:

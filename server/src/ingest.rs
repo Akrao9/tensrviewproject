@@ -308,7 +308,7 @@ struct BatchMetadata {
     /// This struct must never refuse unknown keys: a key added here later is how a newer
     /// sender keeps working with this server.
     #[serde(default)]
-    run_manifest: Option<serde_json::Value>,
+    run_manifest: Option<Box<serde_json::value::RawValue>>,
     /// The attempt of the session whose process sends this stream (contract 1, senders from
     /// Nov 19, 2026 on): a claim, as a heartbeat's `attempt` is. It attributes the stream to that
     /// attempt, and an attempt first seen in this stream's rows is placed just before it.
@@ -328,7 +328,7 @@ struct BatchMetadata {
     /// The keep-alive (lane S2, contract point 9): on an empty batch, an integer the answer gives back. A batch with
     /// rows, or a value that is not an integer, is no keep-alive.
     #[serde(default)]
-    keepalive: Option<serde_json::Value>,
+    keepalive: Option<metadata::KeepaliveValue>,
     // The end message's keys (`end_version`, `rank_end`) are not read here: this pass reads the metadata
     // as a server older than them does, so nothing in them can refuse a batch. [`end_keys`] reads them.
 }

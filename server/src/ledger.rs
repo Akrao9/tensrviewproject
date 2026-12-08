@@ -1127,15 +1127,37 @@ impl Ledger {
             )
             .into());
         };
-        let version: Version = serde_json::from_slice(&bytes).map_err(|error| said(&error))?;
-        if version.ledger != LEDGER_VERSION {
+        if bytes.len() > crate::judge::BODY_CAP {
             return Err(format!(
-                "ledger entry {path} is of version {}, which this server does not read (it reads {LEDGER_VERSION})",
-                version.ledger
+                "ledger entry {path} is {} bytes, over the {} byte limit",
+                bytes.len(),
+                crate::judge::BODY_CAP
             )
             .into());
         }
-        let entry: Entry = serde_json::from_slice(&bytes).map_err(|error| said(&error))?;
+        // Single-pass parse on the happy path; only inspect `Version` when `Entry` fails or mismatches version.
+        let entry: Entry = match serde_json::from_slice(&bytes) {
+            Ok(entry) => entry,
+            Err(error) => {
+                if let Ok(version) = serde_json::from_slice::<Version>(&bytes) {
+                    if version.ledger != LEDGER_VERSION {
+                        return Err(format!(
+                            "ledger entry {path} is of version {}, which this server does not read (it reads {LEDGER_VERSION})",
+                            version.ledger
+                        )
+                        .into());
+                    }
+                }
+                return Err(said(&error).into());
+            }
+        };
+        if entry.ledger != LEDGER_VERSION {
+            return Err(format!(
+                "ledger entry {path} is of version {}, which this server does not read (it reads {LEDGER_VERSION})",
+                entry.ledger
+            )
+            .into());
+        }
         if entry.n != n {
             return Err(format!("ledger entry {path} holds the number {}", entry.n).into());
         }

@@ -362,26 +362,25 @@ def _sdk_server(source: Source) -> Any:
 
     import mcp.types as types
     from mcp.server.lowlevel import Server
+    import queue
     from mcp.shared.exceptions import MCPError
     from mcp_types import SERVER_INFO_META_KEY
     from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
     tools = [types.Tool.model_validate(tool) for tool in TOOLS]
-    one_at_a_time = threading.Lock()
     envelope: list[int] = []
+    work_queue: queue.Queue[tuple[asyncio.AbstractEventLoop, asyncio.Future[Any], tuple[Any, ...]]] = queue.Queue()
 
-    async def on_a_daemon_thread(*args: Any) -> dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
+    def _worker() -> None:
+        while True:
+            loop, future, args = work_queue.get()
 
-        def settle(outcome: tuple[bool, Any]) -> None:
-            if not future.done():
-                future.set_result(outcome[1]) if outcome[0] else future.set_exception(outcome[1])
+            def settle(outcome: tuple[bool, Any], fut: asyncio.Future[Any] = future) -> None:
+                if not fut.done():
+                    fut.set_result(outcome[1]) if outcome[0] else fut.set_exception(outcome[1])
 
-        def work() -> None:
             try:
-                with one_at_a_time:
-                    outcome: tuple[bool, Any] = (True, call_tool(*args))
+                outcome: tuple[bool, Any] = (True, call_tool(*args))
             except KeyboardInterrupt:  # inside a tool: the process ends, as at Ctrl-C
                 _stop_now()
             except BaseException as error:
@@ -391,7 +390,12 @@ def _sdk_server(source: Source) -> Any:
             except RuntimeError:
                 pass  # the event loop has ended: nothing waits for this call any more
 
-        threading.Thread(target=work, name="tensorquill-mcp tool call", daemon=True).start()
+    threading.Thread(target=_worker, name="tensorquill-mcp tool call", daemon=True).start()
+
+    async def on_a_daemon_thread(*args: Any) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Any] = loop.create_future()
+        work_queue.put((loop, future, args))
         return await future
 
     async def list_tools(ctx: Any, params: Any) -> Any:

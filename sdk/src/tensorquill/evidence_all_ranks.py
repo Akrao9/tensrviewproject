@@ -1359,8 +1359,8 @@ def _all_ranks_freshness(evidence: Mapping[str, Any], looks: Mapping[int, Mappin
     entries in `ranks` (a rank inside its wait, or judged under thresholds not in force). Other
     unjudged ranks beside judged ones give no block: they are unknown by their state."""
     blocks = [look["freshness"] for look in looks.values() if isinstance(look.get("freshness"), Mapping)]
-    judged = [b["judged_to_step"] for b in blocks if isinstance(b.get("judged_to_step"), int)]
-    stored = [b["records_to_step"] for b in blocks if isinstance(b.get("records_to_step"), int)]
+    judged = [b["judged_to_step"] for b in blocks if type(b.get("judged_to_step")) is int]
+    stored = [b["records_to_step"] for b in blocks if type(b.get("records_to_step")) is int]
     if any(b.get("why") == "thresholds_changed" for b in blocks):
         return freshness_block(min(judged, default=None), max(stored, default=None), "thresholds_changed")
     if not evidence.get("judged_ranks") and not evidence.get("judged_to_stop_ranks"):

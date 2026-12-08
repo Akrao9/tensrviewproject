@@ -767,4 +767,30 @@ export const tests = {
     const hits = DECISIONS.filter((pattern) => pattern.test(bad));
     if (hits.length < 2) throw new Error("the check missed a decision");
   },
+
+  async "a visibility refresh asked while a read is in flight runs once that read ends"() {
+    let isVisible = false;
+    let release;
+    let renders = 0;
+    const view = {
+      async render(target, route, ctx) {
+        renders += 1;
+        if (renders === 1) {
+          await new Promise((resolve) => { release = resolve; });
+        }
+        ctx.read(true);
+      },
+    };
+    const shell = makeShell({ main: element("main"), crumbs: element("ol"), forRoute: () => view, visible: () => isVisible });
+    const shown = shell.show({ view: "run", run: "r" });
+    while (!release) await Promise.resolve();
+    isVisible = true;
+    // Refresh asked while render #1 is still running: must queue and run render #2 once #1 finishes.
+    shell.refresh();
+    release();
+    await shown;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    check(renders === 2, "queued visibility refresh ran once in-flight read ended: " + renders);
+    shell.leave();
+  },
 };

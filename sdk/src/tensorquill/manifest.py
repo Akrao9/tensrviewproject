@@ -804,9 +804,16 @@ def manifest_to_send(manifest: Mapping[str, Any] | None) -> tuple[dict[str, Any]
                   "for this run")
 
 
+def _safe_run_id_component(run_id: str) -> str:
+    """Validate that `run_id` is a single path component that cannot escape a directory."""
+    if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or "\x00" in run_id or os.path.basename(run_id) != run_id or run_id in (".", ".."):
+        raise ValueError(f"invalid run_id for local path: {run_id!r}")
+    return run_id
+
+
 def local_manifest_path(records_file: str | Path, run_id: str) -> Path:
     """`<run_id>.run.json` in the folder of a rank's `.jsonl` file, whatever that file is named."""
-    return Path(records_file).parent / f"{run_id}{MANIFEST_SUFFIX}"
+    return Path(records_file).parent / f"{_safe_run_id_component(run_id)}{MANIFEST_SUFFIX}"
 
 
 def read_manifest(path: str | Path) -> dict[str, Any] | None:
@@ -881,7 +888,13 @@ def manifest_candidates(source: str | Path, run_id: str | None = None) -> list[P
             folder = folder.parent
         return [folder / STORE_MANIFEST]
     ids = [i for i in (run_id, run_id_of_file(source)) if i]
-    return [local_manifest_path(source, i) for i in dict.fromkeys(str(i) for i in ids)]
+    paths: list[Path] = []
+    for candidate in dict.fromkeys(str(i) for i in ids):
+        try:
+            paths.append(local_manifest_path(source, candidate))
+        except ValueError:
+            continue
+    return paths
 
 
 def find_manifest(source: Any, run_id: Any = None) -> dict[str, Any] | None:
@@ -934,6 +947,7 @@ def rank_settings_path(records_file: str | Path, run_id: str, rank: int) -> Path
     with `.settings.json` for `.jsonl` when it is that rank's file of the run (`<run_id>.rank<N>.jsonl`
     or a second writer's `<run_id>.rank<N>.<pid>.jsonl`), and `<run_id>.rank<N>.settings.json` in its
     folder for a file of another name."""
+    run_id = _safe_run_id_component(run_id)
     records_file = Path(records_file)
     found = _RANK_FILE.fullmatch(records_file.name)
     name = records_file.name

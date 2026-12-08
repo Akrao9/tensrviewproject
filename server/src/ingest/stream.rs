@@ -359,7 +359,20 @@ impl Ingest {
     /// stream's descriptor, never from the manifest. One that is not an object, names another
     /// run or is too large is left out with a line on stderr, and so is a failed write, which
     /// the next stream's first batch tries again.
-    async fn store_manifest(&self, run_id: &str, manifest: serde_json::Value) {
+    async fn store_manifest(&self, run_id: &str, raw: Box<serde_json::value::RawValue>) {
+        let raw_text = raw.get();
+        // Reject oversized raw JSON before allocating a DOM tree (allow generous whitespace headroom up to 4x).
+        if raw_text.len() > MANIFEST_MAX_BYTES * 4 {
+            crate::say_err!(
+                "tensorquill-server: the run manifest of {run_id} is {} bytes (limit {MANIFEST_MAX_BYTES}); not stored",
+                raw_text.len()
+            );
+            return;
+        }
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(raw_text) else {
+            crate::say_err!("tensorquill-server: the run manifest of {run_id} is not valid JSON; not stored");
+            return;
+        };
         let Some(object) = manifest.as_object() else {
             crate::say_err!("tensorquill-server: the run manifest of {run_id} is not a JSON object; not stored");
             return;

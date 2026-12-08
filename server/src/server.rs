@@ -25,12 +25,22 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// the operator says otherwise.
 pub fn check_bind(address: &SocketAddr, token: Option<&str>, allow_unauthenticated: bool) -> Result<(), String> {
     let minimum = crate::judge::TOKEN_MIN;
-    if let Some(short) = token.filter(|token| !address.ip().is_loopback() && token.chars().count() < minimum) {
-        return Err(format!(
-            "refusing to listen on {address} with a token of {} characters: beyond loopback TENSORQUILL_TOKEN needs at \
-             least {minimum}",
-            short.chars().count()
-        ));
+    if !address.ip().is_loopback() {
+        if let Some(tok) = token {
+            if !tok.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err(format!(
+                    "refusing to listen on {address} with a token holding a character that is not printable ASCII \
+                     (a space or a control character among them)"
+                ));
+            }
+            if tok.len() < minimum {
+                return Err(format!(
+                    "refusing to listen on {address} with a token of {} characters: beyond loopback TENSORQUILL_TOKEN needs at \
+                     least {minimum}",
+                    tok.len()
+                ));
+            }
+        }
     }
     if address.ip().is_loopback() || token.is_some() || allow_unauthenticated {
         return Ok(());
@@ -229,6 +239,11 @@ mod tests {
         assert!(check_bind(&loopback, Some("x"), false).is_ok());
         // --allow-unauthenticated does not let a short token through: a token given is checked.
         assert!(check_bind(&public, Some(&short), true).is_err());
+        // Whitespace or control characters are refused beyond loopback even at TOKEN_MIN length.
+        let spaces = " ".repeat(crate::judge::TOKEN_MIN);
+        assert!(check_bind(&public, Some(&spaces), false).is_err());
+        let with_tab = format!("{}\t", "t".repeat(crate::judge::TOKEN_MIN - 1));
+        assert!(check_bind(&public, Some(&with_tab), false).is_err());
     }
 
     #[test]

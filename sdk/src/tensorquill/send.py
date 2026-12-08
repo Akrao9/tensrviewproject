@@ -241,7 +241,11 @@ def _manifest_of(file: _File) -> dict[str, Any] | None:
     run; None when there is none."""
     from . import manifest as _manifest
 
-    return _manifest.find_manifest(_manifest.local_manifest_path(file.path, file.run_id), file.run_id)
+    try:
+        manifest_path = _manifest.local_manifest_path(file.path, file.run_id)
+    except ValueError:
+        return None
+    return _manifest.find_manifest(manifest_path, file.run_id)
 
 
 def _end_options(told: dict[str, Any] | None) -> dict[str, Any]:

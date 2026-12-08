@@ -49,7 +49,8 @@ use std::fmt::Write as _;
 /// So no one depth agrees with every Python. 900 is under each limit but 3.9.6's for a `NaN` (497); the
 /// differences this leaves are listed for the owner in lane FR-1's round 2 report. How much of the sender
 /// thread's own stack is in use when it parses was not measured: the depths above are a main thread's.
-pub const MAX_DEPTH: usize = 900;
+/// Aligned with Python's `jsontext.DEPTH_LIMIT` (100), so `--records` and `send_file` accept the same nesting depth.
+pub const MAX_DEPTH: usize = 100;
 
 /// The most digits an integer may have (CPython's `int` limit, `sys.get_int_max_str_digits()`, 4,300 by
 /// default since 3.10.7 and 3.11): 4,300 digits are read, 4,301 refuse the line. The sign is not counted.

@@ -436,16 +436,26 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
         except Exception as error:  # noqa: BLE001  said below
             store, failed = None, error
         if store is not None:
-            try:
-                store.set(mark, "1")
-            except Exception:  # noqa: BLE001  the run ID's `set` below fails the same way, and says so
-                pass
-            for name, value in pairs:
+            wait = _store_wait_seconds(store)
+
+            def _publish() -> BaseException | None:
+                err: BaseException | None = None
                 try:
-                    store.set(name, value)
-                except Exception as error:  # noqa: BLE001  a launch not set: the others record null
-                    if name in (key, scoped and scoped[0]) and failed is None:
-                        failed = error
+                    store.set(mark, "1")
+                except Exception:  # noqa: BLE001  the run ID's `set` below fails the same way, and says so
+                    pass
+                for name, value in pairs:
+                    try:
+                        store.set(name, value)
+                    except Exception as error:  # noqa: BLE001  a launch not set: the others record null
+                        if name in (key, scoped and scoped[0]) and err is None:
+                            err = error
+                return err
+
+            try:
+                failed = _call_bounded(_publish, wait)
+            except Exception as error:  # noqa: BLE001  said below
+                failed = error
         if failed is not None:  # nothing here may stop a run
             _say(
                 f"tensorquill.init on rank 0 of {world} could not share its run ID {found[0]!r} through the process "
@@ -454,37 +464,42 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
                 stacklevel=4,
             )
         return RunInfo(found[0], found[1], rank, launch)
-    try:
-        wait = max(float(RUN_ID_WAIT_SECONDS), 0.0)
-    except (TypeError, ValueError):  # set to something that is not a number
-        wait = 300.0
+    wait = _store_wait_seconds()
+    stop = threading.Event()
     try:
         store = dist.distributed_c10d._get_default_store()
-        try:
-            own = store.timeout.total_seconds()
-        except Exception:  # noqa: BLE001  a store with no timeout of its own
-            own = 0.0
-        if 0 < own < wait:
-            wait = own
-        deadline, pause = time.monotonic() + wait, 0.01
-        while True:
-            if scoped is None:
-                if store.check([key]):
+        wait = _store_wait_seconds(store)
+        deadline = time.monotonic() + wait
+
+        def _fetch() -> tuple[str, str, str, str]:
+            chosen_key, chosen_launch = key, launch_key
+            pause = 0.01
+            while not stop.is_set():
+                if scoped is None:
+                    if store.check([chosen_key]):
+                        break
+                elif store.check([scoped[0]]):
+                    chosen_key, chosen_launch = scoped
                     break
-            elif store.check([scoped[0]]):
-                key, launch_key = scoped
-                break
-            # Today's entry with no mark beside it: an older rank 0, which never sets a scoped key.
-            # The mark is set before today's entry, so one written by this TensorQuill always has it.
-            elif store.check([key]) and not store.check([mark]):
-                break
-            left = deadline - time.monotonic()
-            if left <= 0:
+                # Today's entry with no mark beside it: an older rank 0, which never sets a scoped key.
+                # The mark is set before today's entry, so one written by this TensorQuill always has it.
+                elif store.check([chosen_key]) and not store.check([mark]):
+                    break
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("rank 0 has put nothing in the process group's store")
+                stop.wait(min(pause, left))
+                pause = min(pause * 2, 1.0)
+            else:
                 raise TimeoutError("rank 0 has put nothing in the process group's store")
-            time.sleep(min(pause, left))
-            pause = min(pause * 2, 1.0)
-        # Only once the key is there: `get` on a missing key waits the group's whole timeout.
-        shared_id, source = json.loads(store.get(key))
+            # Only once the key is there: `get` on a missing key waits the group's whole timeout.
+            got_id, got_source = json.loads(store.get(chosen_key))
+            return got_id, got_source, chosen_key, chosen_launch
+
+        try:
+            shared_id, source, key, launch_key = _call_bounded(_fetch, wait)
+        finally:
+            stop.set()
         if not shared_id or not isinstance(source, str):
             raise ValueError(f"unreadable entry {shared_id!r}, {source!r}")
     except Exception as error:  # noqa: BLE001  nothing here may stop a run
@@ -507,6 +522,42 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
             stacklevel=4,
         )
     return RunInfo(shared_id, source, rank, launch, (store, launch_key))
+
+
+def _store_wait_seconds(store: Any | None = None) -> float:
+    try:
+        wait = max(float(RUN_ID_WAIT_SECONDS), 0.0)
+    except (TypeError, ValueError):  # set to something that is not a number
+        wait = 300.0
+    if store is not None:
+        try:
+            own = store.timeout.total_seconds()
+        except Exception:  # noqa: BLE001  a store with no timeout of its own
+            own = 0.0
+        if 0 < own < wait:
+            wait = own
+    return wait
+
+
+def _call_bounded(fn: Any, timeout: float) -> Any:
+    """Run a potentially blocking store RPC on a daemon thread, raising TimeoutError if it exceeds `timeout`."""
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, fn()))
+        except BaseException as error:  # noqa: BLE001
+            outcome.append((False, error))
+
+    worker = threading.Thread(target=run, name="tensorquill-store-rpc", daemon=True)
+    worker.start()
+    worker.join(max(timeout, 0.0))
+    if not outcome:
+        raise TimeoutError("the process group's store did not answer in time")
+    ok, value = outcome[0]
+    if not ok:
+        raise value
+    return value
 
 
 def _brief(error: BaseException) -> str:

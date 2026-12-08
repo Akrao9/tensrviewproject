@@ -276,7 +276,21 @@ pub fn write_source(store: &DefaultStore) -> Result<(), String> {
         .map_err(|error| {
             let _ = std::fs::remove_file(&scratch);
             format!("cannot write {}: {error}", path.display())
-        })
+        })?;
+    // Best-effort sweep of stale `.source.json.<pid>.tmp` files left by a killed earlier server.
+    if let Ok(entries) = std::fs::read_dir(&store.folder) {
+        let prefix = format!(".{SOURCE_FILE}.");
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(pid) = name.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix(".tmp")) {
+                if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The check `main.rs` makes when both `--records` and `--store` name folders: the store is not the records folder
@@ -330,4 +344,29 @@ pub fn host_name() -> Result<String, String> {
 #[cfg(not(unix))]
 pub fn host_name() -> Result<String, String> {
     std::env::var("COMPUTERNAME").map_err(|_| "COMPUTERNAME is not set".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_source_sweeps_stale_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join(".source.json.99999.tmp");
+        let keep = dir.path().join(".source.json.note.tmp");
+        std::fs::write(&stale, "partial").unwrap();
+        std::fs::write(&keep, "keep").unwrap();
+        let store = DefaultStore {
+            records: dir.path().to_path_buf(),
+            folder: dir.path().to_path_buf(),
+            key: "k".to_string(),
+            cache: FsKind::Local,
+            host: None,
+        };
+        write_source(&store).unwrap();
+        assert!(!stale.exists(), "numeric pid tmp file should be swept");
+        assert!(keep.exists(), "non-pid file should be left alone");
+        assert!(dir.path().join(SOURCE_FILE).exists());
+    }
 }

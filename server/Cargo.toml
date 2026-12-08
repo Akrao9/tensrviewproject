@@ -46,7 +46,7 @@ serde = { version = "1", features = ["derive"] }
 # out again must be the value that was written: a series the read API reads from a part's JSON
 # columns (`read.rs`), the judge's cross-rank object written into every status, a status taken up at a
 # start. (Until Nov 30, 2026 the server's detectors read the JSON columns with it too.)
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14", features = ["tls-aws-lc"] }

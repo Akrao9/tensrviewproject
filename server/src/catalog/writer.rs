@@ -24,13 +24,13 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use super::build::{sweep, Doc, RunSnapshot, Sweep};
 use super::events::{now_ms, CatalogEvent, CatalogState, Message, Shared};
 use super::schema::{self, Found, StartAction};
 use crate::lock::locked;
+use crate::read::Json;
 use crate::storage::{ObjectFamily, Storage};
 
 /// What the thread reports once its file is open.
@@ -479,25 +479,20 @@ impl Writer {
     }
 }
 
-/// A document as the catalog keeps it: compact JSON of what the store holds.
-fn text(value: &Value) -> String {
-    value.to_string()
+fn integer(value: Option<&Json>) -> Option<i64> {
+    value.and_then(Json::as_exact_i64)
 }
 
-fn integer(value: &Value) -> Option<i64> {
-    value.as_i64()
-}
-
-fn string(value: &Value) -> Option<String> {
-    value.as_str().map(str::to_string)
+fn string(value: Option<&Json>) -> Option<String> {
+    value.and_then(Json::as_str).map(str::to_string)
 }
 
 /// A value kept as text: a string as it is, anything else but null as JSON.
-fn as_text(value: &Value) -> Option<String> {
+fn as_text(value: Option<&Json>) -> Option<String> {
     match value {
-        Value::Null => None,
-        Value::String(text) => Some(text.clone()),
-        other => Some(other.to_string()),
+        None | Some(Json::Null) => None,
+        Some(Json::Str(text)) => Some(text.clone()),
+        Some(other) => Some(other.text()),
     }
 }
 
@@ -640,7 +635,7 @@ fn put_manifest(
     document: &Doc,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
-    let manifest = &document.value;
+    let manifest = &document.json;
     if !memo.admit(Held::Manifest(run_id.to_string()), stamp.seq) {
         return Ok(());
     }
@@ -656,10 +651,10 @@ fn put_manifest(
         )?
         .execute(params![
             run_id,
-            string(&manifest["project"]),
-            string(&manifest["name"]),
-            string(&manifest["run_id_source"]),
-            integer(&manifest["world_size"]),
+            string(manifest.get("project")),
+            string(manifest.get("name")),
+            string(manifest.get("run_id_source")),
+            integer(manifest.get("world_size")),
             document.text()
         ])?;
     Ok(())
@@ -675,13 +670,16 @@ fn put_status(
     document: &Doc,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
-    let status = &document.value;
+    let status = &document.json;
     if !memo.admit(Held::Status(run_id.to_string()), stamp.seq) {
         return Ok(());
     }
-    let written = integer(&status["written_at_ms"]);
-    let ranks = status["ranks"].as_array().map_or(&[][..], Vec::as_slice);
-    let last_step = ranks.iter().filter_map(|rank| rank["last_step"].as_i64()).max();
+    let written = integer(status.get("written_at_ms"));
+    let ranks = status.get("ranks").and_then(Json::as_array).unwrap_or(&[]);
+    let last_step = ranks
+        .iter()
+        .filter_map(|rank| rank.get("last_step").and_then(Json::as_exact_i64))
+        .max();
     transaction
         .prepare_cached(
             "INSERT INTO runs (run_id, world_size, state, last_step, status_written_ms) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -693,8 +691,8 @@ fn put_status(
         )?
         .execute(params![
             run_id,
-            integer(&status["world_size"]),
-            string(&status["summary"]),
+            integer(status.get("world_size")),
+            string(status.get("summary")),
             last_step,
             written
         ])?;
@@ -708,19 +706,23 @@ fn put_status(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?;
     for (at, entry) in ranks.iter().enumerate() {
-        let Some(rank) = entry["rank"].as_i64().and_then(|rank| i32::try_from(rank).ok()) else {
+        let Some(rank) = entry
+            .get("rank")
+            .and_then(Json::as_exact_i64)
+            .and_then(|rank| i32::try_from(rank).ok())
+        else {
             continue;
         };
         statement.execute(params![
             run_id,
             rank,
-            string(&entry["state"]),
-            string(&entry["severity"]),
-            integer(&entry["attempt"]),
-            integer(&entry["last_step"]),
-            as_text(&entry["end_state"]),
-            string(&entry["host"]),
-            document.entry_text("ranks", at).unwrap_or_else(|| text(entry))
+            string(entry.get("state")),
+            string(entry.get("severity")),
+            integer(entry.get("attempt")),
+            integer(entry.get("last_step")),
+            as_text(entry.get("end_state")),
+            string(entry.get("host")),
+            document.entry_text("ranks", at).unwrap_or_else(|| entry.text())
         ])?;
     }
     Ok(())
@@ -736,7 +738,7 @@ fn put_report(
     document: &Doc,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
-    let report = &document.value;
+    let report = &document.json;
     if !memo.admit(Held::Report(run_id.to_string(), rank), stamp.seq) {
         return Ok(());
     }
@@ -748,10 +750,10 @@ fn put_report(
         .execute(params![
             run_id,
             rank,
-            integer(&report["attempt"]),
-            integer(&report["last_step"]),
-            integer(&report["steps"]),
-            integer(&report["rebuilds"]),
+            integer(report.get("attempt")),
+            integer(report.get("last_step")),
+            integer(report.get("steps")),
+            integer(report.get("rebuilds")),
             stamp.ms,
             document.text()
         ])?;
@@ -766,39 +768,40 @@ fn put_report(
         "INSERT OR IGNORE INTO incidents (run_id, rank, kind, class, step, reportable_step, entry_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    for (at, entry) in report["incidents"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice)
+    for (at, entry) in report
+        .get("incidents")
+        .and_then(Json::as_array)
+        .unwrap_or(&[])
         .iter()
         .enumerate()
     {
-        let Some(kind) = entry["kind"].as_str() else {
+        let Some(kind) = entry.get("kind").and_then(Json::as_str) else {
             continue;
         };
         incidents.execute(params![
             run_id,
             rank,
             kind,
-            string(&entry["class"]),
-            integer(&entry["step"]),
-            integer(&entry["reportable_step"]),
-            document.entry_text("incidents", at).unwrap_or_else(|| text(entry))
+            string(entry.get("class")),
+            integer(entry.get("step")),
+            integer(entry.get("reportable_step")),
+            document.entry_text("incidents", at).unwrap_or_else(|| entry.text())
         ])?;
     }
     let mut checks = transaction.prepare_cached(
         "INSERT OR REPLACE INTO kind_checks (run_id, rank, kind, state, records, records_needed, enough_history)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    if let Some(entries) = report["kind_checks"].as_object() {
+    if let Some(entries) = report.get("kind_checks").and_then(Json::as_object) {
         for (kind, entry) in entries {
             checks.execute(params![
                 run_id,
                 rank,
                 kind,
-                string(&entry["value"]),
-                integer(&entry["records"]),
-                integer(&entry["records_needed"]),
-                entry["enough_history"].as_bool().map(i64::from)
+                string(entry.get("value")),
+                integer(entry.get("records")),
+                integer(entry.get("records_needed")),
+                entry.get("enough_history").and_then(Json::as_bool).map(i64::from)
             ])?;
         }
     }

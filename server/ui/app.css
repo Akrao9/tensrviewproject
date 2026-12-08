@@ -244,7 +244,7 @@ section.part > h2 .count { color: var(--soft); font-weight: 400; margin-left: 6p
   text-decoration: none;
 }
 .incident-row:hover { background: var(--surface); }
-.incident-row .sentence { max-width: var(--measure); }
+.incident-row .sentence { max-width: var(--measure); overflow-wrap: anywhere; }
 .incident-row .where { color: var(--soft); overflow-wrap: break-word; font-size: var(--s-small); }
 .incident-row .steps, .incident-row .rank { color: var(--soft); font-size: var(--s-small); white-space: nowrap; }
 .incident-row .rank { text-align: right; }
@@ -371,7 +371,7 @@ table.runs .failed-read { color: var(--anomaly); }
 .error .code { overflow-wrap: anywhere; }
 
 .copy { font-size: var(--s-small); color: var(--soft); padding: 0 8px; }
-.rerun-notes { margin-top: 10px; max-width: var(--measure); }
+.rerun-notes { margin-top: 10px; max-width: var(--measure); overflow-wrap: anywhere; }
 .rerun-notes p + p { margin-top: 6px; }
 
 /* A narrow window: the ribbon stays, tables turn into stacked rows. */

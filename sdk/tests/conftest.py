@@ -110,6 +110,7 @@ name_built_server()
 
 STATE_HOME_ENV = "XDG_STATE_HOME"
 CACHE_HOME_ENV = "XDG_CACHE_HOME"
+_PROXY_ENVS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -117,10 +118,14 @@ def _state_home_of_the_session(tmp_path_factory):
     """A state folder and a cache folder of the session's own, in the environment every child process inherits:
     a server a test starts without `--catalog` keeps its catalog under `$XDG_STATE_HOME/tensorquill`, and one
     started with `--records` and no `--store` its default store under `$XDG_CACHE_HOME/tensorquill/stores` (on
-    macOS too); without this they would be the user's own. Set before any test runs, restored after."""
-    before = {name: os.environ.get(name) for name in (STATE_HOME_ENV, CACHE_HOME_ENV)}
+    macOS too); without this they would be the user's own. Also clears ambient proxy variables so loopback test
+    servers are never routed through an external proxy (explicit proxy tests set them via monkeypatch). Set before
+    any test runs, restored after."""
+    before = {name: os.environ.get(name) for name in (STATE_HOME_ENV, CACHE_HOME_ENV, *_PROXY_ENVS)}
     os.environ[STATE_HOME_ENV] = str(tmp_path_factory.mktemp("state-home"))
     os.environ[CACHE_HOME_ENV] = str(tmp_path_factory.mktemp("cache-home"))
+    for name in _PROXY_ENVS:
+        os.environ.pop(name, None)
     yield
     for name, value in before.items():
         if value is None:

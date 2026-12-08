@@ -542,20 +542,20 @@ def _all_ranks_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
         said = []
         for key in ("not_raised", "not_compared"):
             block = withheld.get(key)
-            if not (isinstance(block, Mapping) and isinstance(block.get("count"), int)):
+            if not (isinstance(block, Mapping) and isinstance(block.get("count"), int) and not isinstance(block.get("count"), bool)):
                 continue
             steps = (f"step {block['first_step']}" if block.get("first_step") == block.get("last_step")
                      else f"steps {block.get('first_step')} to {block.get('last_step')}")
             if key == "not_compared":
                 said.append(f"{block['count']} step{'s' if block['count'] != 1 else ''} left not compared ({steps})")
                 continue
-            spreads = block.get("spreads") if isinstance(block.get("spreads"), int) else 0
+            spreads = block.get("spreads") if isinstance(block.get("spreads"), int) and not isinstance(block.get("spreads"), bool) else 0
             parts = [f"{n} {one if n == 1 else many}" for n, one, many in (
                 (block["count"] - spreads, "difference between ranks", "differences between ranks"),
                 (spreads, "gathered spread over the tolerance", "gathered spreads over the tolerance")) if n]
             said.append(f"{' and '.join(parts)} seen and not raised ({steps})")
         extra = withheld.get("spread_rows_more")
-        if isinstance(extra, Mapping) and isinstance(extra.get("rows"), int) and extra["rows"] > 0:
+        if isinstance(extra, Mapping) and isinstance(extra.get("rows"), int) and not isinstance(extra.get("rows"), bool) and extra["rows"] > 0:
             # A rank's rows with such a spread past the steps the status lists (`evidence.UNREAD_SPREAD_STEPS_KEPT`):
             # counted in rows, not steps.
             n = extra["rows"]

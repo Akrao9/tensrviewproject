@@ -353,6 +353,69 @@ def wire_safe(value: Any) -> Any:
     return wire_safe(str(value))
 
 
+def _bounded_report(made: Mapping[str, Any], cap: int) -> tuple[dict[str, Any], bytes, int]:
+    """`made`, trimmed so its JSON body fits inside `cap` bytes: keeps at least one incident per `(kind, class)`
+    (preserving every fired failure kind and severity class), then as many earliest incidents as fit, recording
+    the omitted count in `not_checked` so readers never read healthier than the data."""
+    incidents = made.get("incidents")
+    if not isinstance(incidents, list) or not incidents:
+        return dict(made), report_body(made), 0
+    total = len(incidents)
+    seen: set[tuple[Any, Any]] = set()
+    essential_idx: list[int] = []
+    extra_idx: list[int] = []
+    for idx, item in enumerate(incidents):
+        key = (item.get("kind"), item.get("class")) if isinstance(item, Mapping) else (None, None)
+        if key not in seen:
+            seen.add(key)
+            essential_idx.append(idx)
+        else:
+            extra_idx.append(idx)
+    base_not_checked = [dict(item) for item in (made.get("not_checked") or ()) if isinstance(item, Mapping)]
+
+    def build(keep_indices: list[int]) -> tuple[dict[str, Any], bytes]:
+        kept_set = set(keep_indices)
+        kept = [incidents[i] for i in range(total) if i in kept_set]
+        omitted = total - len(kept)
+        not_checked = [*base_not_checked]
+        if omitted > 0:
+            not_checked.append({
+                "check": "report_size",
+                "reason": "report_over_cap",
+                "detail": f"{omitted} of {total} incidents omitted to fit the intake's {cap} byte limit",
+            })
+        doc = {**made, "incidents": kept, "not_checked": not_checked}
+        if omitted > 0:
+            doc["incidents_omitted"] = omitted
+        return doc, report_body(doc)
+
+    # Binary search how many extra incidents fit alongside the essential per-(kind, class) representatives.
+    lo, hi = 0, len(extra_idx)
+    best_doc, best_body = build(essential_idx)
+    if len(best_body) > cap:
+        # Even one per (kind, class) exceeds cap: binary search essential_idx.
+        elo, ehi = 0, len(essential_idx)
+        best_doc, best_body = build([])
+        while elo <= ehi:
+            mid = (elo + ehi) // 2
+            doc, body = build(essential_idx[:mid])
+            if len(body) <= cap:
+                best_doc, best_body = doc, body
+                elo = mid + 1
+            else:
+                ehi = mid - 1
+        return best_doc, best_body, total - len(best_doc["incidents"])
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        doc, body = build(essential_idx + extra_idx[:mid])
+        if len(body) <= cap:
+            best_doc, best_body = doc, body
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_doc, best_body, total - len(best_doc["incidents"])
+
+
 def report_body(document: Mapping[str, Any]) -> bytes:
     """A report or a cross-rank object as the bytes of one PUT: strict JSON in UTF-8, made safe by `wire_safe`."""
     return json.dumps(wire_safe(document), ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -1482,7 +1545,25 @@ class Judge:
             state.pending = False
             return
         path = f"/v1/judge/runs/{_quote(run)}/ranks/{rank}/report"
-        status, code, message = self.put(path, report_body(made))
+        body = report_body(made)
+        omitted = 0
+        if len(body) > INTAKE_CAP:
+            made, body, omitted = _bounded_report(made, INTAKE_CAP)
+            if omitted:
+                self._say(("report_cap", run, rank), f"{where}: its report exceeded {INTAKE_CAP} bytes; "
+                          f"omitted {omitted} incidents so the server can store it")
+        status, code, message = self.put(path, body)
+        if status == 413:
+            # Server refused size even if under our cap constant (e.g. smaller intake cap): trim once or stop retrying.
+            if omitted == 0 and isinstance(made.get("incidents"), list) and made["incidents"]:
+                target_cap = max(len(body) // 2, 4096)
+                made, body, omitted = _bounded_report(made, target_cap)
+                status, code, message = self.put(path, body)
+            if status == 413:
+                state.pending = False
+                self._say(("put", run, rank), f"{where}: the report was refused as too large ({status} {code}: "
+                          f"{message}); not retried until new records arrive")
+                return
         if status == 204:
             state.pending = False
             self._said.pop(("put", run, rank), None)
