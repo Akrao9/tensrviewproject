@@ -63,8 +63,8 @@ has no such key.
 Rows the server received and did not store because their step was not above the highest step
 it had kept for their attempt (`rows_not_newer`, and beside it `late_steps_confirmed`, on a rank's
 entry, L30, WAVE_AE_CONTRACT.md, section 6) are `rows_not_newer` on the row, in all and by rank,
-with the page's sentence as its note and in the listing: a row sent again is counted again, so it
-is not a number of steps lost, and the confirmed late steps are a lower bound. Never added to the
+with the page's sentence as its note and in the listing: a row sent again after acknowledgement (or a
+restart) is counted again, so it is not a number of steps lost, and the confirmed late steps are a lower bound. Never added to the
 rows dropped. A run with neither key has no such key.
 
 A records file of which a rank holds more than one run ID (two jobs that wrote one file) is not

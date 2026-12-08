@@ -310,7 +310,9 @@ def main() -> None:
 
         losses = [[], []]
         for chunk in range(0, total, FLUSH_EVERY):
-            order = (0, 1) if (chunk // FLUSH_EVERY) % 2 == 0 else (1, 0)
+            # Step the captured model first in chunk 0 (still alternating every chunk) so `session` records steps
+            # before `optimizers[0]` runs 50 foreign steps and triggers the no-steps warning.
+            order = (1, 0) if (chunk // FLUSH_EVERY) % 2 == 0 else (0, 1)
             for index in order:
                 for step in range(chunk, chunk + FLUSH_EVERY):
                     if step == args.seed_step:

@@ -349,15 +349,11 @@ async fn refuse_from(ingest: &Arc<Ingest>, run: &str, source: usize) -> bool {
         .is_err_and(|status| status.code() == tonic::Code::InvalidArgument)
 }
 
-/// A rank remembers where it refused batches of at most `REFUSALS_KEPT` (16) sources; a refusal of a source past them
-/// is counted and not remembered, so the same bytes refused again are counted again: over, never under. For a run let
-/// go of, that count is news like any other: the run comes back, its status is written with the new count, and it is
-/// let go of again once settled, so a crafted sender that refuses 17 sources makes one come-back a resend while the
-/// run is let go of (none while it is held). The rule was chosen in the review of Dec 7, 2026: a count kept without
-/// bringing the run back would not reach its status on the store, and one not kept could be under. A refusal of a
-/// source remembered, sent again, is nothing new and brings nothing back.
+/// A rank remembers where it refused batches of at most `REFUSALS_KEPT` (16) sources; while held, a refusal past
+/// them is counted and not remembered. Once the run settles and is let go of with all `REFUSALS_KEPT` places filled,
+/// a re-sent refusal of a source past the cap does NOT bring the settled run back or churn its status on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refusal_past_the_places_remembered_is_counted_again_and_brings_a_run_let_go_of_back() {
+async fn a_refusal_past_the_places_remembered_does_not_wake_a_run_let_go_of() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), let_go_config()).await;
     let ingest = &server.ingest;
@@ -393,23 +389,14 @@ async fn a_refusal_past_the_places_remembered_is_counted_again_and_brings_a_run_
         "came back for a refusal remembered"
     );
     assert_eq!(status_text(dir.path(), run), before);
-    // The source past the places remembered: back, counted again, written, let go of again; each time.
-    for again in 1..=3 {
+    // The source past the places remembered: settled run already saturated at REFUSALS_KEPT, so it stays let go of.
+    for _ in 1..=3 {
         assert!(refuse_from(ingest, run, past).await);
-        let entry = &ingest.watchdog_statuses()[run]["ranks"][0];
-        assert_eq!(
-            entry["refused_batch_keys"],
-            json!({"step": past + 1 + again}),
-            "{entry}"
-        );
-        assert_eq!(entry["state"], json!("finished"), "{entry}");
-        ingest.write_watchdog().await;
         ingest.write_watchdog().await;
         assert!(
             !ingest.watchdog_statuses().contains_key(run),
-            "{run} not let go of again"
+            "{run} should not wake on a re-sent refusal past REFUSALS_KEPT"
         );
-        let written = status_text(dir.path(), run);
-        assert_eq!(counted(&written), json!({"step": past + 1 + again}), "{written}");
+        assert_eq!(status_text(dir.path(), run), before);
     }
 }

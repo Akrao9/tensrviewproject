@@ -466,35 +466,49 @@ pub(super) struct Proofs {
     /// ([`UNACKNOWLEDGED_MAX`]) forgets them. A panic's reset, a restart and a run let go of (its rank buffers dropped)
     /// forget them all. Every row forgotten is one whose sending again is counted: over, never under.
     unacknowledged: Received,
+    /// Bytes currently charged to `Ingest::used` for `unacknowledged`.
+    unacknowledged_charged: usize,
 }
 
 /// Rows received, by source and place (`[start, end, line]`): each one's hash, whether it was kept, and the stream
 /// (`AckSender::id`) whose batch it came in (`Proofs`'s `unacknowledged`).
 type Received = HashMap<(Arc<str>, [i64; 3]), ([u8; 32], bool, u64)>;
 
-/// The most rows received and not acknowledged a rank holds (`Proofs`'s `unacknowledged`): 4,000, eight times the
-/// default `flush_steps` (500, `DEFAULT_FLUSH_STEPS`). Between two acknowledgements an honest rank holds at most a
-/// part's rows kept (step rows and the rows held against them count toward `flush_steps` together), the scalar-only
-/// rows and the rows counted not newer of the same window, and, after a failed flush or a reconnect, the rows of the
-/// stream that ended unacknowledged beside its reconnect's: four parts' worth at the defaults, held twice over. At the
-/// bound, the rows of the stream opened first (the lowest `AckSender::id`) are forgotten, then the next stream's, until
-/// at most half the bound remain, so a rank forgets once in every 2,000 rows received at most. An entry is 88 bytes
-/// (`size_of`, Apple M1 Pro, Dec 7, 2026: a source's `Arc<str>` and a place, 40; a hash, the kept flag and a stream,
-/// 48; the source's text is shared) and one control byte of the map's; 4,000 entries fill a table of 8,192 slots,
-/// 729,088 bytes, which the bound keeps it from passing. Not charged to the ingest quota.
+/// Per-entry charge of `Proofs::unacknowledged` against the ingest quota (entry size plus one control byte).
+pub(super) const UNACKNOWLEDGED_ENTRY_BYTES: usize =
+    std::mem::size_of::<((Arc<str>, [i64; 3]), ([u8; 32], bool, u64))>() + 1;
+
+/// The default bound on rows received and not acknowledged a rank holds (`Proofs`'s `unacknowledged`): 4,000, eight
+/// times the default `flush_steps` (500, `DEFAULT_FLUSH_STEPS`). Scaled up when `IngestConfig::flush_steps` is
+/// configured higher (bounded by a quarter of `quota_bytes`), and charged to the ingest quota (`Ingest::used`).
 pub(super) const UNACKNOWLEDGED_MAX: usize = 8 * super::DEFAULT_FLUSH_STEPS;
 
+/// Per-rank bound on `Proofs::unacknowledged` for the server's configured `flush_steps` and `quota_bytes`.
+pub(super) fn unacknowledged_limit(flush_steps: usize, quota_bytes: usize) -> usize {
+    if flush_steps == usize::MAX {
+        return UNACKNOWLEDGED_MAX;
+    }
+    let wanted = 8usize.saturating_mul(flush_steps).max(UNACKNOWLEDGED_MAX);
+    let by_quota = (quota_bytes / (4 * UNACKNOWLEDGED_ENTRY_BYTES)).max(UNACKNOWLEDGED_MAX);
+    wanted.min(by_quota)
+}
+
 /// Puts a row among the rows received and not acknowledged, in place of what its place held when `replace`, else only
-/// when its place held nothing; at the bound, first forgets the rows of the streams opened first
-/// ([`UNACKNOWLEDGED_MAX`]).
-fn receive(received: &mut Received, key: (Arc<str>, [i64; 3]), row: ([u8; 32], bool, u64), replace: bool) {
+/// when its place held nothing; at `limit`, first forgets the rows of the streams opened first.
+fn receive(
+    received: &mut Received,
+    key: (Arc<str>, [i64; 3]),
+    row: ([u8; 32], bool, u64),
+    replace: bool,
+    limit: usize,
+) {
     if let Some(held) = received.get_mut(&key) {
         if replace {
             *held = row;
         }
         return;
     }
-    if received.len() >= UNACKNOWLEDGED_MAX {
+    if received.len() >= limit {
         let mut by_stream: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
         for (_, _, stream) in received.values() {
             *by_stream.entry(*stream).or_default() += 1;
@@ -502,7 +516,7 @@ fn receive(received: &mut Received, key: (Arc<str>, [i64; 3]), row: ([u8; 32], b
         let mut left = received.len();
         let mut forgotten = HashSet::new();
         for (stream, rows) in by_stream {
-            if left <= UNACKNOWLEDGED_MAX / 2 {
+            if left <= limit / 2 {
                 break;
             }
             left -= rows;
@@ -515,7 +529,7 @@ fn receive(received: &mut Received, key: (Arc<str>, [i64; 3]), row: ([u8; 32], b
     // room, which the standard map's growth would double past it.
     if received.len() >= received.capacity() {
         let rows = std::mem::take(received);
-        *received = HashMap::with_capacity((2 * rows.len()).clamp(16, UNACKNOWLEDGED_MAX));
+        *received = HashMap::with_capacity((2 * rows.len()).clamp(16, limit));
         received.extend(rows);
     }
     received.insert(key, row);
@@ -531,7 +545,13 @@ impl Proofs {
     }
 
     /// The batch being taken was taken whole: its counts join the acknowledgement's.
+    #[cfg(test)]
     pub(super) fn commit(&mut self) {
+        self.commit_with_limit(UNACKNOWLEDGED_MAX);
+    }
+
+    /// The batch being taken was taken whole, bounding `unacknowledged` by `limit`.
+    pub(super) fn commit_with_limit(&mut self, limit: usize) {
         let Proofs {
             attempts,
             recent,
@@ -541,7 +561,7 @@ impl Proofs {
         } = self;
         for (attempt, found) in std::mem::take(staged) {
             if let Staged::Counted(source, place, hash, stream) = found {
-                receive(unacknowledged, (source, place), (hash, false, stream), false);
+                receive(unacknowledged, (source, place), (hash, false, stream), false, limit);
                 continue;
             }
             let Some(held) = attempts.get_mut(&attempt) else {
@@ -659,6 +679,39 @@ impl Proofs {
         self.unacknowledged.retain(|(of, place), (_, _, sender)| {
             !((*sender == stream || source == Some(&**of)) && place[1] <= offset)
         });
+    }
+
+    /// Bytes of `unacknowledged` currently charged to `Ingest::used`.
+    pub(super) fn unacknowledged_charged(&self) -> usize {
+        self.unacknowledged_charged
+    }
+
+    /// Reconciles `Ingest::used` with the current size of `unacknowledged`.
+    pub(super) fn reconcile_unacknowledged(&mut self, used: &std::sync::atomic::AtomicUsize) {
+        let now = self.unacknowledged.len().saturating_mul(UNACKNOWLEDGED_ENTRY_BYTES);
+        let prev = self.unacknowledged_charged;
+        if now > prev {
+            used.fetch_add(now - prev, std::sync::atomic::Ordering::SeqCst);
+        } else if prev > now {
+            let _ = used.try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |cur| Some(cur.saturating_sub(prev - now)),
+            );
+        }
+        self.unacknowledged_charged = now;
+    }
+
+    /// Releases any quota charge held for `unacknowledged` (when a rank buffer is evicted).
+    pub(super) fn release_unacknowledged(&mut self, used: &std::sync::atomic::AtomicUsize) {
+        let prev = std::mem::take(&mut self.unacknowledged_charged);
+        if prev > 0 {
+            let _ = used.try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |cur| Some(cur.saturating_sub(prev)),
+            );
+        }
     }
 
     #[cfg(test)]
@@ -1311,6 +1364,7 @@ impl Ingest {
     /// `stored` and its receipts to be recorded, once their object is created; and each row with a place and a hash
     /// among the rows received and not acknowledged (`Proofs::unacknowledged`), at once.
     pub(super) fn note_kept(
+        &self,
         proofs: &mut Proofs,
         buffered: &mut Buffered,
         attempt: i64,
@@ -1324,6 +1378,7 @@ impl Ingest {
             source: checked.source_id.clone(),
         });
         let stream = stream_of(proofs);
+        let limit = unacknowledged_limit(self.config.flush_steps, self.config.quota_bytes);
         if let (Some(source), Some(columns)) = (&checked.source_id, proof::proof_columns(batch).ok().flatten()) {
             // The kept rows' places: one walk of the place columns, ranges joined where they meet.
             let mut run: Option<[i64; 2]> = None;
@@ -1335,6 +1390,7 @@ impl Ingest {
                         (source.clone(), place.triple()),
                         (hash, true, stream),
                         true,
+                        limit,
                     );
                 }
                 if place.lines > 1 {

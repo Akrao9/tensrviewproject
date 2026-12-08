@@ -554,6 +554,25 @@ def _read_one(read: Any, keep_warning: bool = True) -> dict[str, Any]:
         return {"not_read": _cut(f"reading it raised {type(error).__name__}: {error}", _ERROR_TEXT_MAX)}
 
 
+def _tf32_from_fp32_precision(torch: Any, path: tuple[str, ...]) -> bool | None:
+    """When PyTorch 2.9+ refuses a legacy `allow_tf32` read because the caller set TF32 through
+    the new `fp32_precision` API (`torch.backends.fp32_precision = 'tf32'`, as `transformers`
+    `TrainingArguments` does for `bf16`), read the equivalent boolean from `fp32_precision` without
+    mutating any state. Returns None when no single unambiguous `fp32_precision` value applies."""
+    if path == ("backends", "cuda", "matmul", "allow_tf32"):
+        matmul = getattr(getattr(getattr(torch, "backends", None), "cuda", None), "matmul", None)
+        mode = getattr(matmul, "fp32_precision", None)
+        if mode in ("tf32", "ieee"):
+            return mode == "tf32"
+    elif path == ("backends", "cudnn", "allow_tf32"):
+        cudnn = getattr(getattr(torch, "backends", None), "cudnn", None)
+        conv = getattr(getattr(cudnn, "conv", None), "fp32_precision", None)
+        rnn = getattr(getattr(cudnn, "rnn", None), "fp32_precision", None)
+        if conv == rnn and conv in ("tf32", "ieee"):
+            return conv == "tf32"
+    return None
+
+
 def _torch_reader(torch: Any, path: tuple[str, ...], call: bool) -> Any:
     def read() -> Any:
         found = torch
@@ -564,6 +583,12 @@ def _torch_reader(torch: Any, path: tuple[str, ...], call: bool) -> Any:
                 version = getattr(torch, "__version__", None)
                 raise _Missing(f"this PyTorch{f' ({version})' if version else ''} has no "
                                f"torch.{'.'.join(path[: depth + 1])}") from None
+            except RuntimeError:
+                if not call and depth == len(path) - 1:
+                    resolved = _tf32_from_fp32_precision(torch, path)
+                    if resolved is not None:
+                        return resolved
+                raise
         return found() if call else found
 
     return read

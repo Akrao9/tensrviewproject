@@ -10,7 +10,7 @@
 //! (Until Nov 30, 2026 it also wrote `<folder>/detect_stream/seed-*`, Arrow IPC streams as
 //! `tensorquill-server detect` read them, for a target that went with the server's detectors.)
 //!
-//! The rows follow `flight.py`'s protocol 5 layout, as `tests/decode/generated_input.rs` builds
+//! The rows follow `flight_rows.py`'s protocol 5 layout, as `tests/decode/generated_input.rs` builds
 //! them, with no randomness: a seed is the same bytes on every run.
 
 use std::io::Cursor;
@@ -45,7 +45,7 @@ fn list_of(value: DataType) -> DataType {
     DataType::List(Arc::new(Field::new_list_field(value, true)))
 }
 
-/// `flight.py`'s `flight_schema()`: protocol 5's row layout, every column.
+/// `flight_rows.py`'s `flight_schema()`: protocol 5's row layout, every column.
 fn schema() -> Arc<Schema> {
     let f64s = |names: &[&str]| -> Vec<Field> {
         names
@@ -167,9 +167,10 @@ fn batch(rows: &[Value]) -> RecordBatch {
     batch
 }
 
-fn metadata(end: i64) -> Vec<u8> {
+fn metadata(start: i64, end: i64) -> Vec<u8> {
+    let source = "0".repeat(64);
     format!(
-        "{{\"schema_version\":2,\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":{end},\"sender_attempt\":1,\"world_size\":1}}"
+        "{{\"schema_version\":3,\"run_id\":\"{RUN}\",\"rank\":0,\"start_byte_offset\":{start},\"end_byte_offset\":{end},\"source_id\":\"{source}\",\"sender_attempt\":1,\"world_size\":1}}"
     )
     .into_bytes()
 }
@@ -194,7 +195,8 @@ fn put_messages(batches: &[RecordBatch]) -> Vec<FlightData> {
                 .await
                 .expect("a batch's messages");
             for mut message in encoded.into_iter().skip(1) {
-                message.app_metadata = metadata(1000 * (at as i64 + 1)).into();
+                let start = 1000 * at as i64;
+                message.app_metadata = metadata(start, start + 1000).into();
                 out.push(message);
             }
         }

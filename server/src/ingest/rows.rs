@@ -156,15 +156,16 @@ pub(super) fn begins_at(batch: &RecordBatch, metadata: &BatchMetadata) -> [i64; 
 }
 
 /// Where a refused batch begins, as the rank's count of refused batches reads it (`Watchdog::refused`): its
-/// `source_id`, or the empty key for one the proof cannot read (absent, or not 64 lowercase hex digits: never its
-/// text, which a sender chooses; since Dec 6, 2026), and where it begins (`begins_at`). Until Dec 6, 2026 its first
-/// row's place: the same rows sent again in another order were counted again.
+/// `source_id` when valid (64 lowercase hex digits), the empty key when absent/empty, or `"~" + sha256(source_id)`
+/// for a non-empty invalid `source_id` (fixed 65 ASCII bytes: never stores sender-chosen raw text, cannot collide with
+/// valid 64-hex IDs or `""`, and keeps distinct invalid sources from collapsing into one key), paired with
+/// `begins_at`.
 pub(super) fn refused_at(batch: &RecordBatch, metadata: &BatchMetadata) -> (String, [i64; 2]) {
-    let source = metadata
-        .source_id
-        .clone()
-        .filter(|source| crate::proof::is_source_id(source))
-        .unwrap_or_default();
+    let source = match metadata.source_id.as_deref() {
+        None | Some("") => String::new(),
+        Some(source) if crate::proof::is_source_id(source) => source.to_string(),
+        Some(source) => format!("~{}", crate::proof::hex(&crate::proof::sha256(source.as_bytes()))),
+    };
     (source, begins_at(batch, metadata))
 }
 

@@ -239,7 +239,11 @@ impl Ingest {
             }
             return Err(status);
         }
-        buffer.proofs.commit();
+        buffer.proofs.commit_with_limit(proving::unacknowledged_limit(
+            self.config.flush_steps,
+            self.config.quota_bytes,
+        ));
+        buffer.proofs.reconcile_unacknowledged(&self.used);
         let attempt = taken.attempt(owner, buffer.attempt);
         let Taken {
             progressed,
@@ -504,7 +508,8 @@ impl Ingest {
             buffer.bytes += bytes;
             #[cfg(test)]
             injected::here(&key.0, injected::Point::Accept);
-            Self::note_kept(&mut buffer.proofs, &mut buffer.buffered, attempt, &batch, checked);
+            self.note_kept(&mut buffer.proofs, &mut buffer.buffered, attempt, &batch, checked);
+            buffer.proofs.reconcile_unacknowledged(&self.used);
             buffer.batches.push(batch);
             buffer.note_held();
             // The rows not kept are judged once the kept ones are held, so that a row sent twice in one batch is
@@ -625,13 +630,14 @@ impl Ingest {
             // The timed flush writes the rank once its oldest row has waited, of either kind.
             buffer.since.get_or_insert_with(Instant::now);
         }
-        Self::note_kept(
+        self.note_kept(
             &mut buffer.proofs,
             &mut buffer.scalars.buffered,
             attempt,
             &batch,
             checked,
         );
+        buffer.proofs.reconcile_unacknowledged(&self.used);
         let scalars = &mut buffer.scalars;
         scalars.attempt = attempt;
         scalars.last_seq = last;

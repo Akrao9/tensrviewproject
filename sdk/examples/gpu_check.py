@@ -349,7 +349,8 @@ def measure_overhead(args: argparse.Namespace, device: torch.device) -> None:
         base, base_opt, _ = build(capture=False)
         on, on_opt, session = build(capture=True)
         x = torch.randn(args.batch, args.dim, device=device)
-        for compiled, opt in ((base, base_opt), (on, on_opt)):
+        # Warm up the captured model first so `session` records steps before `base_opt` runs 20 foreign steps.
+        for compiled, opt in ((on, on_opt), (base, base_opt)):
             for _ in range(args.warmup):
                 train_step(compiled, opt, x)
         sync(device)

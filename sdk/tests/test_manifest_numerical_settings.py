@@ -584,3 +584,23 @@ def test_a_streamed_run_started_again_keeps_both_starts_in_the_servers_run_json(
     assert stored[KEY] == local[KEY]
     assert stored[KEY]["settings"][NAMES[9]] == {"value": "1"}
     assert [e["settings"][NAMES[9]] for e in stored[KEY]["earlier_starts"]] == [{"value": None}]
+
+
+def test_tf32_set_through_fp32_precision_reads_allow_tf32_cleanly():
+    """On PyTorch 2.9+, setting `torch.backends.fp32_precision = 'tf32'` (as `transformers.Trainer` does for bf16)
+    causes reading legacy `torch.backends.cuda.matmul.allow_tf32` to raise RuntimeError. The manifest must read
+    the equivalent boolean from `fp32_precision` instead of recording `not_read`."""
+    if not HAS_FP32_PRECISION or not hasattr(torch.backends, "fp32_precision"):
+        pytest.skip("PyTorch < 2.9 has no torch.backends.fp32_precision")
+    prev_global = torch.backends.fp32_precision
+    prev_matmul = torch.backends.cuda.matmul.fp32_precision
+    try:
+        torch.backends.fp32_precision = "tf32"
+        settings = manifest()[KEY]["settings"]
+        assert settings[NAMES[4]] == {"value": True}
+        assert settings[NAMES[6]] == {"value": "tf32"}
+        assert settings[NAMES[7]] == {"value": True}
+    finally:
+        torch.backends.fp32_precision = prev_global
+        torch.backends.cuda.matmul.fp32_precision = prev_matmul
+

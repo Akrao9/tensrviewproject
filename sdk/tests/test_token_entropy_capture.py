@@ -138,14 +138,18 @@ def test_the_mean_equals_a_float64_reference_under_inductor(tmp_path, monkeypatc
 
 
 def test_a_masked_expert_adds_nothing_and_a_nan_logit_makes_the_mean_nan():
-    buffer = torch.zeros(3, dtype=torch.float64)
+    buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
     logits = torch.tensor([[0.0, 0.0, -math.inf, -math.inf], [1.0, 2.0, 3.0, 4.0]])
     capture._token_entropy(logits, buffer)
     lp = torch.log_softmax(torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.float64), -1)
     expected = math.log(2) + float(-(lp.exp() * lp).sum())
-    assert math.isclose(float(buffer[0]), expected, rel_tol=1e-6) and buffer[1:].tolist() == [2.0, 0.0]
+    expected_z = math.log(2) ** 2 + float(torch.logsumexp(torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float64), -1) ** 2)
+    assert math.isclose(float(buffer[0]), expected, rel_tol=1e-6) and buffer[1:3].tolist() == [2.0, 0.0]
+    assert math.isclose(float(buffer[3]), expected_z, rel_tol=1e-6)
+    assert math.isclose(float(buffer[4]), 4.0, rel_tol=1e-6)  # -inf masked experts excluded from max(|logit|)
+    assert float(buffer[5]) == 1.0
     capture._token_entropy(torch.tensor([[math.nan, 0.0, 0.0, 0.0]]), buffer)
-    assert math.isnan(float(buffer[0])) and float(buffer[1]) == 3.0
+    assert math.isnan(float(buffer[0])) and float(buffer[1]) == 3.0 and math.isnan(float(buffer[4]))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -156,11 +160,11 @@ def test_a_softmax_rounded_to_the_outputs_dtype_reads_as_probabilities_and_logit
     tolerance follows the dtype (`_probabilities_tolerance`): every row of such a softmax reads as probabilities, and
     no row of logits centred on 0 does, at any spread."""
     torch.manual_seed(0)
-    buffer = torch.zeros(3, dtype=torch.float64)
+    buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
     capture._token_entropy((torch.randn(4096, experts) * 3).softmax(-1).to(dtype), buffer)
-    assert buffer[1:].tolist() == [4096.0, 4096.0]
+    assert buffer[1:3].tolist() == [4096.0, 4096.0]
     for scale in (1e-3, 0.1, 1.0, 5.0):
-        logits = torch.zeros(3, dtype=torch.float64)
+        logits = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
         capture._token_entropy((torch.randn(4096, experts) * scale).to(dtype), logits)
         assert logits[2].item() == 0.0, scale
     assert capture._probabilities_tolerance(torch.bfloat16) == 2**-7
@@ -234,7 +238,7 @@ def test_the_mean_is_within_its_stated_precision_of_a_float64_reference(dtype, w
     worst = 0.0
     for _ in range(20):
         logits = (torch.randn(tokens, 256) * 4).to(dtype)
-        buffer = torch.zeros(3, dtype=torch.float64)
+        buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
         capture._token_entropy(logits, buffer)
         lp = torch.log_softmax(logits.double(), -1)
         reference = float(-(lp.exp() * lp).sum(-1).mean())
@@ -243,14 +247,14 @@ def test_the_mean_is_within_its_stated_precision_of_a_float64_reference(dtype, w
 
 
 def test_rows_that_read_as_probabilities_are_counted_and_logits_are_not():
-    buffer = torch.zeros(3, dtype=torch.float64)
+    buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
     probabilities = torch.tensor([[0.5, 0.25, 0.25, 0.0], [0.1, 0.2, 0.3, 0.4005]])  # the second sums to 1.0005
     capture._token_entropy(probabilities, buffer)
-    assert buffer[1:].tolist() == [2.0, 2.0]
+    assert buffer[1:3].tolist() == [2.0, 2.0]
     # A row with a negative entry, one summing to 1.002, and logits summing to 1 with a negative entry are not.
     others = torch.tensor([[0.6, 0.6, -0.2, 0.0], [0.1, 0.2, 0.3, 0.402], [2.0, -1.0, 0.5, -0.5]])
     capture._token_entropy(others, buffer)
-    assert buffer[1:].tolist() == [5.0, 2.0]
+    assert buffer[1:3].tolist() == [5.0, 2.0]
 
 
 # --- the compiled graph ---------------------------------------------------------------------------------
@@ -516,16 +520,17 @@ def test_a_router_whose_loads_are_not_counted_is_refused_for_its_entropy_too(tmp
         "router": "its expert loads are not counted (moe_refused says why), so its logits are not read either"}
 
 
-def test_routers_auto_reads_a_linear_gate_and_refuses_the_indices_form_by_name():
+def test_routers_auto_reads_a_linear_gate_and_refuses_indices_without_logits():
     from tensorquill.router_registry import INDICES, Layout
 
     layout = Layout("layers.{i}.mlp.gate", "transformers.models.mixtral.modeling_mixtral.MixtralTopKRouter", INDICES, "")
     auto = type("Auto", (), {"entry": type("Entry", (), {"family": "Mixtral"})(), "layout": layout})()
     assert capture._entropy_refusal("g", tensorquill.Router(E, 2), auto) is None
-    why = capture._entropy_refusal("g", tensorquill.Router(E, 2, indices=capture._AutoIndices("Mixtral")), auto)
-    assert why.startswith('routers="auto" found MixtralTopKRouter, which on this version of transformers')
-    assert why.endswith("computes its logits inside its own forward and returns the chosen ids: no module's output is "
-                        "its logits, so token_entropy cannot read it") and "; " not in why and "name" not in why
+    assert capture._entropy_refusal(
+        "g", tensorquill.Router(E, 2, indices=capture._AutoIndices("Mixtral"), logits=capture._AutoLogits("Mixtral", E)), auto
+    ) is None
+    why = capture._entropy_refusal("g", tensorquill.Router(E, 2, indices=lambda out: out), auto)
+    assert why is not None and "indices=" in why and "; " not in why
 
 def test_a_router_asked_for_and_never_called_or_called_on_no_token_is_named_never_passed_over(tmp_path):
     """The capture marks a step read from no token (`{"mean": None, "tokens": 0, "called": ...}`), and the rule names
@@ -634,31 +639,32 @@ def test_asked_for_with_no_router_named_is_refused_at_init():
         tensorquill.init(Moe(), sink=tensorquill.MemorySink(), routers={}, token_entropy=True)
 
 
-def test_routers_auto_reads_the_4x_linear_gates_and_refuses_the_5x_routers_and_a_class_it_does_not_know():
-    """End to end on the registry's stand-ins (`test_routers_auto.py`): transformers 4.x's Mixtral gate is an
-    `nn.Linear` (the LOGITS form) and is read; 5.x's `MixtralTopKRouter` is read through `indices=` and refused by
-    name; a class the registry does not know finds no router and its refusal names the class."""
+def test_routers_auto_reads_4x_and_5x_routers_and_refuses_unknown_or_no_logits_routers():
+    """End to end on the registry's stand-ins (`test_routers_auto.py`): transformers 4.x's Mixtral gate (LOGITS)
+    and 5.x's MixtralTopKRouter (INDICES + `_AutoLogits` reading the returned `router_logits` tuple element) are
+    both read with `mean`, `max_abs_logit`, and `z_loss`; a class the registry does not know is refused."""
     import test_routers_auto as ra
 
     sink, _ = ra._train(ra._mixtral_4x(), routers="auto", token_entropy=True)
     names = [f"model.layers.{i}.block_sparse_moe.gate" for i in range(ra.LAYERS)]
     assert all(sorted(r["token_entropy"]) == names for r in sink.records)
     assert all(r["token_entropy"][n]["tokens"] == ra.TOKENS for r in sink.records for n in names)
+    assert all("max_abs_logit" in r["token_entropy"][n] and "z_loss" in r["token_entropy"][n]
+               for r in sink.records for n in names)
     assert "token_entropy_refused" not in sink.records[0]
 
     cls = ra._named(type("MixtralForCausalLM", (ra._ForCausalLM,), {}), f"{ra.MIXTRAL}.MixtralForCausalLM")
     torch.manual_seed(0)
-    sink, said = ra._train(cls(ra._Layer5, ra._mixtral_config()), routers="auto", token_entropy=True)
-    refused = sink.records[0]["token_entropy_refused"]
-    assert sorted(refused) == [f"model.layers.{i}.mlp.gate" for i in range(ra.LAYERS)]
-    # The version is named only when transformers is already imported (`sys.modules`), which depends on the tests
-    # run before: matched with and without it.
-    words = re.compile(r'routers="auto" found MixtralTopKRouter, which on this version of transformers( \([^)]+\))? computes '
-                       r"its logits inside its own forward and returns the chosen ids: no module's output is its logits, so "
-                       r"token_entropy cannot read it")
-    assert all(words.fullmatch(why) for why in refused.values()), refused
-    assert all("token_entropy" not in r for r in sink.records) and all(r.get("moe") for r in sink.records)
-    assert sum("not reading the token entropy" in w for w in said) == ra.LAYERS
+    sink, _ = ra._train(cls(ra._Layer5, ra._mixtral_config()), routers="auto", token_entropy=True)
+    names5 = [f"model.layers.{i}.mlp.gate" for i in range(ra.LAYERS)]
+    assert "token_entropy_refused" not in sink.records[0]
+    assert all(sorted(r["token_entropy"]) == names5 for r in sink.records)
+    assert all(r["token_entropy"][n]["tokens"] == ra.TOKENS for r in sink.records for n in names5)
+    assert all(
+        r["token_entropy"][n]["max_abs_logit"] > 0 and r["token_entropy"][n]["z_loss"] > 0
+        for r in sink.records for n in names5
+    )
+    assert all(r.get("moe") for r in sink.records)
 
     class Dense(nn.Module):
         def __init__(self) -> None:
@@ -674,6 +680,98 @@ def test_routers_auto_reads_the_4x_linear_gates_and_refuses_the_5x_routers_and_a
         key: "its expert loads are not counted (moe_refused says why), so its logits are not read either"}
     check = tensorquill.build_evidence(sink.records)["kind_checks"]["routing_entropy_collapse"]
     assert (check["value"], check["check"]) == ("unavailable", "token_entropy")
+
+
+def test_router_logits_extractor_granite_layouts_compiled_and_microbatch_max(tmp_path):
+    """Granite 5.13–5.20 `(indices, weights, logits)` and 5.21+ `(logits, weights, indices)` both work under
+    `torch.compile(fullgraph=True)` via `_AutoLogits` and user `logits=`, recording exact `mean`, `max_abs_logit`
+    (taking max across gradient-accumulation microbatches), and `z_loss`; a 2-tuple router without logits is
+    refused cleanly for `token_entropy` while keeping its `moe` counts."""
+    class GraniteRouter(nn.Module):
+        def __init__(self, order: str) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(E, DIM))
+            self.order = order
+
+        def forward(self, x):
+            logits = torch.nn.functional.linear(x, self.weight).float()
+            top_v, top_i = logits.topk(2, dim=-1)
+            weights = torch.softmax(top_v, dim=-1)
+            if self.order == "5.13":
+                return top_i, weights, logits
+            if self.order == "5.21":
+                return logits, weights, top_i
+            return top_i, weights  # 2-tuple without logits (e.g. DeepSeek-V3 4.51–4.57)
+
+    class Model(nn.Module):
+        def __init__(self, order: str) -> None:
+            super().__init__()
+            self.router = GraniteRouter(order)
+            self.out = nn.Linear(DIM, 1)
+
+        def forward(self, x):
+            out = self.router(x)
+            w = out[1]
+            return self.out(x) * (1.0 + w.sum(dim=-1, keepdim=True) * 0.01)
+
+    for order in ("5.13", "5.21"):
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+        model = Model(order)
+        sink = tensorquill.MemorySink()
+        spec = tensorquill.Router(E, 2, indices=capture._AutoIndices("Granite-MoE"), logits=capture._AutoLogits("Granite-MoE", E))
+        session = tensorquill.init(
+            model, sink=sink, every=2, routers={"router": spec}, token_entropy=True,
+            heartbeat_seconds=None, stack_seconds=None,
+        )
+        compiled = torch.compile(model, backend="aot_eager", fullgraph=True)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01)
+        x1 = torch.randn(16, DIM)
+        x2 = torch.randn(16, DIM) * 3.0  # larger magnitude in microbatch 2 to verify max accumulation
+        try:
+            with torch.no_grad():
+                l1 = torch.nn.functional.linear(x1, model.router.weight).float()
+                l2 = torch.nn.functional.linear(x2, model.router.weight).float()
+                both = torch.cat([l1, l2], dim=0).double()
+                lp = torch.log_softmax(both, dim=-1)
+                want_h = float(-(lp.exp() * lp).sum(dim=-1).mean())
+                want_z = float(torch.logsumexp(both, dim=-1).square().mean())
+                want_max = float(both.abs().amax())
+            opt.zero_grad()
+            compiled(x1).pow(2).mean().backward()
+            compiled(x2).pow(2).mean().backward()
+            opt.step()
+        finally:
+            session.close()
+        assert len(sink.records) == 1
+        rec = sink.records[0]
+        assert "token_entropy_refused" not in rec
+        got = rec["token_entropy"]["router"]
+        assert got["tokens"] == 32
+        assert abs(got["mean"] - want_h) < 1e-5
+        assert abs(got["z_loss"] - want_z) < 1e-4
+        assert abs(got["max_abs_logit"] - want_max) < 1e-5
+        assert sum(rec["moe"]["router"]) == 64
+
+    # 2-tuple without logits: refused cleanly for token_entropy, moe counts still recorded.
+    torch.manual_seed(0)
+    model2 = Model("2-tuple")
+    sink2 = tensorquill.MemorySink()
+    spec2 = tensorquill.Router(E, 2, indices=capture._AutoIndices("DeepSeek-V3"), logits=capture._AutoLogits("DeepSeek-V3", E))
+    session2 = tensorquill.init(
+        model2, sink=sink2, every=2, routers={"router": spec2}, token_entropy=True,
+        heartbeat_seconds=None, stack_seconds=None,
+    )
+    opt2 = torch.optim.SGD(model2.parameters(), lr=0.01)
+    try:
+        opt2.zero_grad()
+        model2(torch.randn(16, DIM)).pow(2).mean().backward()
+        opt2.step()
+    finally:
+        session2.close()
+    assert "router" in sink2.records[0]["token_entropy_refused"]
+    assert "token_entropy" not in sink2.records[0]
+    assert sum(sink2.records[0]["moe"]["router"]) == 32
 
 
 def test_a_refusal_is_said_once_and_never_raised_under_warnings_as_errors(tmp_path):

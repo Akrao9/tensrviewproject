@@ -81,7 +81,7 @@ export TENSORQUILL_SERVER_BIN=$PWD/server/target/release/tensorquill-server PYTH
 .venv/bin/python experiments/nanomoe/drift_measure.py balance-on=<capture> balance-off=<capture>
 ```
 
-`run.sh` runs `$ROOT/.venv/bin/python`, and a worktree has no `.venv`, so a symlink to the main checkout's was made at the worktree's root for the run and removed after it. The work copy is the main checkout's `work/` without its outputs. `fresh_compare.py` builds each capture's evidence with `build_evidence(..., detectors="python")` and `detectors="rust"`, compares the two key by key, and sets the fresh records against the first run's, step by step.
+`run.sh` runs `$ROOT/.venv/bin/python`, and a worktree has no `.venv`, so a symlink to the main checkout's was made at the worktree's root for the run and removed after it. The work copy is the main checkout's `work/` without its outputs. `fresh_compare.py` (retired after `334f3c9`, when the Rust detectors were removed) built each capture's evidence with `build_evidence(..., detectors="python")` and `detectors="rust"`, compared the two key by key, and set the fresh records against the first run's, step by step.
 
 **Training is the same.** nanoMoE's own log gives the same loss at every logged step in both arms: step 2,000 train / validation 1.3353 / 1.5994 with the balance loss and 1.2832 / 1.5498 without it. Only the timings differ. Every one of the 2,001 records of each arm equals the first run's on every key the two share, exactly, apart from the run ID, the attempt and the timestamp.
 

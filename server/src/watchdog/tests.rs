@@ -882,7 +882,8 @@ fn a_rank_remembers_at_most_refusals_kept_places_and_counts_every_refusal_past_t
     settled["summary"] = json!("finished");
     let ranks = let_go_ranks(&settled).unwrap();
     assert!(ranks[&0].refused_before("step", &source(0), [0, 0]));
-    assert!(!ranks[&0].refused_before("step", &source(49), [0, 0]));
+    // Once the settled rank already filled REFUSALS_KEPT places, an unremembered source past the cap does not wake it.
+    assert!(ranks[&0].refused_before("step", &source(49), [0, 0]));
 }
 
 /// A refused batch is counted by where it begins in its source (Dec 6, 2026): one that begins at or before the

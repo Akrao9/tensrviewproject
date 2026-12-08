@@ -38,6 +38,7 @@ from .capture_stats import (
     _short,
     _DTensor,
     _add_compiled,
+    _entropy_update_compiled,
     _Evaluating,
     _evaluating,
     _Held,
@@ -89,9 +90,13 @@ class Router:
     n_experts: int
     top_k: int = 1
     indices: Callable[[Any], torch.Tensor] | None = None
+    logits: Callable[[Any], torch.Tensor | None] | None = None
     # `top_k` is also written into every record as `moe_top_k`, because the detectors
     # need it to judge expert shares: in a top-8 router no expert can exceed 1/8 of the
     # assignments. Set it when `indices` returns top-k indices.
+    # `logits`, optional when `indices` is given, extracts the router's pre-softmax logits
+    # tensor `[..., n_experts]` from its output so `token_entropy=True` (and router logit
+    # magnitude / z-loss) can read it without recomputing the gate linear projection.
 
 
 def _detached(output: Any) -> Any:
@@ -277,6 +282,49 @@ class _AutoIndices:
         return f'<routers="auto" indices of {self.family}>'
 
 
+class _AutoLogits:
+    """The `logits=` of a router `routers="auto"` chose in the registry's `INDICES` form:
+    reads the `router_logits` tensor already returned in the router's 3-tuple output on
+    transformers 5.x (`output[0]` on Mixtral, OLMoE, Qwen2-MoE, Qwen3-MoE, DeepSeek-V3 5.13+
+    and Granite 5.21+; `output[2]` on Granite 5.13–5.20 where `output[0]` holds integer ids).
+    Returns None when the output holds no such logits tensor (e.g. DeepSeek-V3 4.51–4.57's
+    2-tuple `(indices, weights)`), so `token_entropy` refuses that router cleanly while its
+    expert counts stay unaffected. Reads types and shapes only, so it traces identically under
+    `torch.compile`."""
+
+    __slots__ = ("family", "n_experts")
+
+    def __init__(self, family: str, n_experts: int) -> None:
+        self.family = family
+        self.n_experts = n_experts
+
+    def __call__(self, output: Any) -> torch.Tensor | None:
+        if not isinstance(output, (tuple, list)) or len(output) < 3:
+            return None
+        first = output[0]
+        if (
+            isinstance(first, torch.Tensor)
+            and first.is_floating_point()
+            and first.ndim >= 1
+            and first.shape[-1] == self.n_experts
+        ):
+            return first
+        third = output[2]
+        if (
+            isinstance(first, torch.Tensor)
+            and not first.is_floating_point()
+            and isinstance(third, torch.Tensor)
+            and third.is_floating_point()
+            and third.ndim >= 1
+            and third.shape[-1] == self.n_experts
+        ):
+            return third
+        return None
+
+    def __repr__(self) -> str:
+        return f'<routers="auto" logits of {self.family}>'
+
+
 def _auto_refusal(name: str, why: str, auto: Any) -> str:
     """The `moe_refused` text of a router `routers="auto"` refused before any hook (`router_registry.resolve`):
     the registry's reason and how to count it by hand. Under the model class's own name when no router
@@ -381,47 +429,46 @@ def _probabilities_tolerance(dtype: torch.dtype) -> float:
     return max(1e-3, float(torch.finfo(dtype).eps))
 
 
+# Width of a router's per-step logit-statistics buffer (`_token_entropy`):
+# `[sum_H, tokens, prob_tokens, sum_lse_sq, max_abs_logit, logits_forwards]`.
+_ENTROPY_WIDTH = 6
+
+
 def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor) -> None:
-    """Add one forward's token entropy to a router's `entropy` buffer (`token_entropy=True`), in place, with no
-    sync: `[sum of H, tokens, tokens whose row reads as probabilities]`, where `H = -sum_e p_e log p_e` in nats
-    over the router's experts for each token. The flush writes `mean = sum of H / tokens` (`Session._decode`).
+    """Add one forward's token entropy, z-loss (`logsumexp(logits)^2`), and largest `|logit|`
+    to a router's `_ENTROPY_WIDTH`-slot `entropy` buffer (`token_entropy=True`), in place, with
+    no sync: `[sum of H, tokens, tokens whose row reads as probabilities, sum of logsumexp^2,
+    max(|logit|) ignoring -inf masks, forwards read]`.
 
-    One `log_softmax` in float32, and `p = exp(log p)` from it: no second `softmax`, so one pair of reductions over
-    the experts, not two. The product is made in place in `p`, and the sums read the one float32 view of the
-    logits, so one call holds `log p` and `p` and, for 16-bit logits, one float32 copy of them. Measured on an Apple
-    M1 Pro (6 threads, load average about 180, PyTorch 2.15.0, Dec 1, 2026) at 65,536 tokens by 128 experts: one
-    call allocated 261 MiB for bfloat16 logits and 229 MiB for float32 ones before this, 101 and 69 MiB now, and
-    took 87 and 55 ms (119 and 86 before) against 11 ms for the counting's top-2.
-    PyTorch issue 179697 (an entropy written as `softmax` and `log_softmax` over a 32,768-wide vocabulary ran
-    about 2x slower compiled than eager on an RTX A6000) came from Inductor splitting a reduction that wide into
-    several kernels; a router's reduction is over its experts (8 to 256 in the registry's models), far below the
-    8,192 below which Inductor never splits one (`torch/_inductor/choices.py`, read in 2.6.0 and 2.15.0), and the
-    sum over tokens is the one that can be split. Inductor's settings are the user's and are not touched.
-
-    An expert whose logit is `-inf` (masked) adds 0, not `0 * -inf`. A row whose logits are all `-inf`, or that
-    holds `+inf` or NaN, has no distribution: its H is NaN, and so is the step's mean, which the rule then does not
-    judge and names as a step not judged. A row is counted as probabilities when its entries' sum and the sum of
-    their magnitudes are both within `_probabilities_tolerance` of 1 (non-negative entries summing to 1): two
-    reductions over the experts, each in float32 (`vector_norm` makes no tensor of magnitudes). Every token is summed in the buffer's dtype
-    (float64, float32 on MPS, which has no float64; its token count is then exact below 2**24 tokens a step).
-    Under `torch.compile` the write goes through `_add_compiled`, as the counts' does; the shapes come from the
-    logits alone, so a step with fewer tokens traces the same graph and the token count is a reduction, never a
-    Python number."""
-    x = logits.float()  # one float32 copy of a 16-bit output, shared by the three reductions; none of float32 logits
-    lp = torch.log_softmax(x, dim=-1)
+    One `logsumexp` in float32 gives both `log_softmax` (`x - lse`) and `z_loss` (`lse^2`),
+    avoiding a second reduction over experts. `max(|logit|)` excludes `-inf` masked experts
+    (while keeping `+inf` and `NaN`) and reduces via `maximum` across gradient-accumulation
+    microbatches; empty batches (`0` tokens) trace without data-dependent branches.
+    Under `torch.compile` the write goes through `_entropy_update_compiled`."""
+    x = logits.float()  # one float32 view/copy shared across all reductions
+    lse = torch.logsumexp(x, dim=-1)
+    lp = x - lse.unsqueeze(-1)
     p = lp.exp()
     # A masked expert's -inf becomes the lowest finite float, so its p * log p is 0 * finite = 0, and a NaN stays NaN.
     h = p.mul_(lp.clamp_min_(torch.finfo(torch.float32).min)).sum(dim=-1).neg_()
+    z = lse.square()
     near = _probabilities_tolerance(logits.dtype)
     total = x.sum(dim=-1)
     size = torch.linalg.vector_norm(x, 1, dim=-1)
     probs = ((total - 1).abs() <= near) & ((size - 1).abs() <= near)
-    rows = torch.stack((h, torch.ones_like(h), probs.to(h.dtype)), dim=-1).reshape(-1, 3)
-    added = rows.to(entropy.dtype).sum(dim=0)
+    # Exclude masked -inf entries from max(|logit|) while preserving +inf and NaN; append one 0.0 so empty batches trace.
+    row_max = torch.where(torch.isneginf(x), 0.0, x.abs()).amax(dim=-1).reshape(-1)
+    max_abs = torch.cat((row_max, x.new_zeros(1))).amax().to(entropy.dtype)
+    rows = torch.stack((h, torch.ones_like(h), probs.to(h.dtype), z), dim=-1).reshape(-1, 4)
+    sums = rows.to(entropy.dtype).sum(dim=0)
+    zero = sums.new_zeros(1)
+    one = sums.new_ones(1)
+    added = torch.cat((sums, zero, one))
     if torch.compiler.is_compiling():
-        _add_compiled(entropy, added)
+        _entropy_update_compiled(entropy, added, max_abs)
     else:
         entropy.add_(added)
+        entropy[4] = torch.maximum(entropy[4], max_abs)
 
 
 def _count_width(spec: Router) -> int:
@@ -543,6 +590,27 @@ def _router_hook(
                 # count checks above, which name their own reason.
                 refuse(lambda: f"its top_k is {spec.top_k} but it has {spec.n_experts} experts", "top_k")
                 return
+            if entropy is not None and spec.logits is not None:
+                # Read the router's pre-softmax logits tensor from its output (no extra gate matmul).
+                # Any problem here leaves expert counting intact; slot 5 of `entropy` stays 0 and
+                # `_entropy_entries` refuses token_entropy cleanly on the flush.
+                if torch.compiler.is_compiling():
+                    with torch.no_grad():
+                        extracted = spec.logits(_detached(output))
+                else:
+                    try:
+                        with torch.no_grad():
+                            extracted = spec.logits(_detached(output))
+                    except Exception:  # noqa: BLE001
+                        extracted = None
+                if (
+                    isinstance(extracted, torch.Tensor)
+                    and extracted.is_floating_point()
+                    and extracted.ndim >= 1
+                    and extracted.shape[-1] == spec.n_experts
+                    and _unusable(extracted, entropy.device, "its logits tensor") is None
+                ):
+                    _token_entropy(extracted.detach(), entropy)
         else:
             idx = _first_tensor(output, integer=True)
             if idx is not None:
@@ -736,28 +804,12 @@ def _entropy_fix(spec: Router) -> str:
 
 def _entropy_refusal(name: str, spec: Router, auto: Any) -> str | None:
     """Why a router's token entropy is not read (`token_entropy=True`), from its `Router` alone, before any hook;
-    None when it is read. Only a router whose hooked module's output is its logits is read: one given with no
-    `indices=` (by hand, or the registry's `LOGITS` form). A router read through `indices=` (the user's function,
-    or the registry's `INDICES` form, `_AutoIndices`) is refused, never guessed at from its output's shapes. A
-    router with fewer than two experts has no entropy to speak of. No "; ": the evidence joins reasons with it. The
-    registry's `INDICES` routers compute their logits inline, so their refusal says the kind cannot read them and
-    offers no module to name."""
+    None when it is read. A router is read when it has no `indices=` (hooked module's output is its logits) OR
+    when it supplies `logits=` (including `routers="auto"`'s `_AutoLogits` for transformers 5.x routers that
+    return `router_logits` alongside chosen ids). A router with fewer than two experts has no entropy to speak of."""
     if spec.n_experts < 2:
         return f"it has {spec.n_experts} expert{'s' if spec.n_experts != 1 else ''}, and a token's entropy over fewer than two says nothing"
-    if isinstance(spec.indices, _AutoIndices):
-        # Every INDICES layout of the registry is a router class that computes its logits with `F.linear` inside its
-        # own forward and returns the chosen ids (all six families on transformers 5.23.0, and DeepSeek-V3 on 4.51 to
-        # 4.57): no module's output is its logits, so there is nothing to name instead.
-        family = auto.entry.family if auto is not None and auto.entry is not None else "its model"
-        layout = getattr(auto, "layout", None)
-        router = layout.router.rsplit(".", 1)[-1] if layout is not None else f"the {family} router"
-        version = getattr(sys.modules.get("transformers"), "__version__", None)
-        return (
-            f'routers="auto" found {router}, which on this version of transformers'
-            f"{f' ({version})' if version else ''} computes its logits inside its own forward and returns the chosen "
-            "ids: no module's output is its logits, so token_entropy cannot read it"
-        )
-    if spec.indices is not None:
+    if spec.indices is not None and spec.logits is None:
         return (
             "its chosen experts are read through its indices= function, not from its logits, and token_entropy "
             f"reads only a router whose hooked module's output is its logits: {_entropy_fix(spec)}"

@@ -38,7 +38,8 @@ ROWS_1 = 7  # rank 1: rows not newer, none confirmed late
 def page_sentence(rows: int, late: int) -> str:
     """WAVE_AE_CONTRACT.md, section 6, "What a reader says", with N and M put in."""
     text = (f"The server received {rows} row(s) whose step was not above a step it had already kept for their attempt,"
-            f" and did not store them. A row sent again is counted again, so {rows} is not a number of steps lost. ")
+            f" and did not store them. A row sent again after the server acknowledged it (or after a restart) is"
+            f" counted again, so {rows} is not a number of steps lost. ")
     if late:
         text += (f"{late} distinct step(s) among them are confirmed to have arrived out of order inside one stored part,"
                  f" and are not stored. {late} is a lower bound: a late step that crosses a part boundary is not in it,"
@@ -221,7 +222,7 @@ def test_each_tool_description_says_what_each_number_is_and_is_not():
     for name in ("list_incidents", "get_all_ranks_status", "list_runs", "compare_runs"):
         said = tools[name]
         assert "rows_not_newer" in said and "late_steps_confirmed" in said, name
-        assert "a row sent again is counted again, so it is not a number of steps lost" in said, name
+        assert "a row sent again after the server acknowledged it (or after a restart) is counted again, so it is not a number of steps lost" in said, name
         assert "It is a lower bound: a late step that crosses a part boundary is not in it" in said, name
         assert "The other rows, if any, are not told apart from rows sent again." in said, name
         assert "Neither count is added to `dropped_rows`." in said, name

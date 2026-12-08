@@ -968,15 +968,22 @@ async fn the_timed_flush_tries_a_failed_scalars_write_again() {
     store.fail_scalars.store(false, Ordering::SeqCst);
     // The object is on disk before the flush gives its bytes back (`flush_scalars` writes it, then
     // subtracts them), so both are waited for in one loop with one deadline: reading the count as
-    // soon as the object appeared failed about 1 run in 6 alone.
+    // soon as the object appeared failed about 1 run in 6 alone. The stream ended unacknowledged,
+    // so the 1 unacknowledged row's proof entry (89 bytes) stays charged to the quota until
+    // acknowledged or evicted while the Arrow buffer drops to 0.
+    let unack_entry = std::mem::size_of::<((std::sync::Arc<str>, [i64; 3]), ([u8; 32], bool, u64))>() + 1;
     for _ in 0..200 {
-        if !files(root, run, "scalars-").is_empty() && server.ingest.buffered_bytes() == 0 {
+        if !files(root, run, "scalars-").is_empty() && server.ingest.buffered_bytes() <= unack_entry {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(files(root, run, "scalars-"), ["scalars-00000000-00000000.parquet"]);
-    assert_eq!(server.ingest.buffered_bytes(), 0, "nothing is held once it is stored");
+    assert_eq!(
+        server.ingest.buffered_bytes(),
+        unack_entry,
+        "only the 1 unacknowledged proof entry remains charged once the Arrow buffer is stored"
+    );
     server.ingest.shutdown().await.unwrap();
 }
 

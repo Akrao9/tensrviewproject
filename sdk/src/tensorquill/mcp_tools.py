@@ -29,8 +29,9 @@ from .mcp_other_runs import DEFAULT_RUNS, MAX_RUNS, MAX_COMPARED, list_runs, com
 # once for the tools that show dropped rows. `{where}` is where the tool puts the block.
 _NOT_NEWER_WORDS = (
     " `{where}`, only when the server received rows of {whose} and did not store them because their step was not"
-    " above a step it had already kept for their attempt: `rows` is how many such rows, and a row sent again is"
-    " counted again, so it is not a number of steps lost. `late_steps_confirmed`, beside it only when above zero,"
+    " above a step it had already kept for their attempt: `rows` is how many such rows, and a row sent again"
+    " after the server acknowledged it (or after a restart) is counted again, so it is not a number of steps"
+    " lost. `late_steps_confirmed`, beside it only when above zero,"
     " is how many distinct steps among them are confirmed to have arrived out of order inside one stored part, and"
     " are not stored. It is a lower bound: a late step that crosses a part boundary is not in it, so the same rows"
     " can give another count when the parts are cut elsewhere. With no `late_steps_confirmed`, none is confirmed"

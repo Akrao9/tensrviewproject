@@ -36,7 +36,7 @@ from . import manifest as _manifest
 from . import router_registry as _router_registry
 from .identity import BOUNDS as _BOUNDS
 from .capture_stats import LayerFilter, _DTensor, _select_layers
-from .capture_routers import Router, _AutoIndices, _check_router, _entropy_refusal
+from .capture_routers import Router, _AutoIndices, _AutoLogits, _check_router, _entropy_refusal
 
 
 # Steps between weight checks when `weights=True`. A check reads every weight once, which
@@ -251,7 +251,12 @@ def _plan_session(
         auto = resolved if resolved is not None else _router_registry.resolve(model)
         family = auto.entry.family if auto.entry is not None else auto.model_class
         routers = {
-            name: Router(n, k, indices=_AutoIndices(family) if form == _router_registry.INDICES else None)
+            name: Router(
+                n,
+                k,
+                indices=_AutoIndices(family) if form == _router_registry.INDICES else None,
+                logits=_AutoLogits(family, n) if form == _router_registry.INDICES else None,
+            )
             for name, (n, k, form) in auto.routers.items()
         }
     if auto is None:

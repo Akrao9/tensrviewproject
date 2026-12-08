@@ -637,3 +637,36 @@ async fn rows_stored_after_their_stream_ended_unacknowledged_are_not_counted_whe
     let entry = crate::support::rank_entry(ingest, RUN);
     assert!(entry.get("rows_not_newer").is_none(), "{entry}");
 }
+
+/// With a configured `flush_steps` above 4,000, the unacknowledged row map scales with `flush_steps` so 4,500
+/// unacknowledged rows are not prematurely evicted and resent rows do not over-count; and the map's memory is
+/// charged to the ingest quota (`buffered_bytes`) and released when acknowledged.
+#[tokio::test]
+async fn high_flush_steps_scales_unacknowledged_cap_and_charges_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = IngestConfig {
+        flush_steps: 5_000,
+        flush_interval: std::time::Duration::from_secs(3600),
+        ..IngestConfig::default()
+    };
+    let server = lane_aa3_support::start_with(dir.path(), config).await;
+    let mut rows = server.ingest.folder_rows(RUN, 0).unwrap();
+    let source = Source::plain((0..4500).map(|n| step(n, 0.5)).collect());
+    for from in (0..4500).step_by(500) {
+        put(&mut rows, &source, from, from + 500, &[]).await;
+    }
+    assert!(
+        server.ingest.buffered_bytes() >= 4500 * 89,
+        "unacknowledged map should be charged to quota: {}",
+        server.ingest.buffered_bytes()
+    );
+    // Resending the earliest rows before acknowledgement does NOT over-count (not evicted at 4,000).
+    put(&mut rows, &source, 0, 10, &[]).await;
+    assert_eq!(counts(&server), [0, 0, 0]);
+    rows.close().await.unwrap();
+    assert_eq!(
+        server.ingest.buffered_bytes(),
+        0,
+        "quota must return to 0 after flush and acknowledgement"
+    );
+}

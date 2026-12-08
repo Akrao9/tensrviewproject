@@ -109,14 +109,14 @@ from .disabled import DisabledSession
 from .capture_stats import (  # moved to capture_stats.py; kept importable from here
     STATS, _SEEN, _LOW_PRECISION, LayerFilter, _first_tensor, _PLAIN_TYPES, _compiled_subclass, _output_unread,
     _Traced, _stats_hook, _short, _DTensor, _real, _version_setter_takes_sequences, _VERSION_SETTER_TAKES_SEQUENCES,
-    _restore_versions, _NotRecomputed, _add_compiled, _row_max_compiled, _set_row_compiled, _mark_static,
+    _restore_versions, _NotRecomputed, _add_compiled, _entropy_update_compiled, _row_max_compiled, _set_row_compiled, _mark_static,
     _leaf_layers, _block_layers, _root_leaf, _select_layers, _recomputing, _Evaluating, _evaluating, _Held,
     _skip_forward, _add_square, _SQUARE_SPLIT, _SQUARE_SHIFT, _SQUARE_SHRINK, _SQUARE_TINY, _SQUARE_GROW_SHIFT,
     _SQUARE_GROW, _norm_of_squares, _foreach_norm,
 )
 from .capture_routers import (  # moved to capture_routers.py; kept importable from here
-    Router, _detached, _routing_map, _tokens, _index_range_problem, _refusal, _AutoIndices, _auto_refusal,
-    _not_indices, _UNCOMPARABLE, _unusable, _ids_per_token, _ids_per_token_why, _PROBABILITIES_TOKENS,
+    Router, _detached, _routing_map, _tokens, _index_range_problem, _refusal, _AutoIndices, _AutoLogits, _auto_refusal,
+    _not_indices, _UNCOMPARABLE, _unusable, _ids_per_token, _ids_per_token_why, _PROBABILITIES_TOKENS, _ENTROPY_WIDTH,
     _probabilities_tolerance, _token_entropy, _count_width, _router_hook, _check_router, _entropy_fix,
     _entropy_refusal, _router_stats,
 )
@@ -964,8 +964,8 @@ class Session:
         # None of it is made without the option, so the hooks and the flush are as they were.
         self._entropy_names = list(plan.entropy_routers)
         entropy_dtype = torch.float32 if self.device.type == "mps" else torch.float64
-        self._entropy = {name: torch.zeros(3, dtype=entropy_dtype, device=self.device) for name in self._entropy_names}
-        self._ring_entropy = {name: torch.zeros(every, 3, dtype=entropy_dtype, device=self.device)
+        self._entropy = {name: torch.zeros(_ENTROPY_WIDTH, dtype=entropy_dtype, device=self.device) for name in self._entropy_names}
+        self._ring_entropy = {name: torch.zeros(every, _ENTROPY_WIDTH, dtype=entropy_dtype, device=self.device)
                               for name in self._entropy_names}
         self._entropy_list = list(self._entropy.values())
         self._ring_entropy_list = list(self._ring_entropy.values())
@@ -5321,7 +5321,7 @@ class Session:
         if entropy is None:
             first["entropy"] = held["entropy"] = None
         else:
-            rows = entropy.view(len(self._entropy_names), n, 3)  # router by step (`_flush_ring`)
+            rows = entropy.view(len(self._entropy_names), n, _ENTROPY_WIDTH)  # router by step (`_flush_ring`)
             first["entropy"], held["entropy"] = rows[:, :-1].reshape(-1), rows[:, -1:].reshape(-1).clone()
         # What is said once for the block goes on its first record, written now (with one step, on
         # that step); the system readings on its last, as for any block.
@@ -6024,7 +6024,7 @@ class Session:
         out: list[dict[str, dict[str, Any]]] = [{} for _ in range(n)]
         if not self._entropy_names:
             return out
-        rows = entropy.reshape(len(self._entropy_names), n, 3).tolist() if entropy is not None else None
+        rows = entropy.reshape(len(self._entropy_names), n, _ENTROPY_WIDTH).tolist() if entropy is not None else None
 
         def refuse(name: str, why: str) -> None:
             self._entropy_refused[name] = why
@@ -6045,21 +6045,31 @@ class Session:
                     out[i][name] = {"mean": None, "tokens": 0, "called": True, "held": True}
                     continue
                 ids, maps, scored = not_logits[name][i]
-                if ids or maps:
-                    what = "an integer tensor, read as the chosen experts" if ids else "a routing map"
-                    refuse(name, f"its output at step {steps[i]} held {what}, not logits, and token_entropy reads only a "
-                                 f"router whose hooked module's output is its logits: {_entropy_fix(spec)}")
+                total, tokens, probabilities, z_loss_sum, max_abs_logit, logits_forwards = rows[j][i]
+                if spec.logits is None:
+                    if ids or maps:
+                        what = "an integer tensor, read as the chosen experts" if ids else "a routing map"
+                        refuse(name, f"its output at step {steps[i]} held {what}, not logits, and token_entropy reads only a "
+                                     f"router whose hooked module's output is its logits: {_entropy_fix(spec)}")
+                        break
+                elif (ids or maps or scored) and not logits_forwards > 0:
+                    refuse(name, f"its output at step {steps[i]} did not provide a usable logits tensor of width "
+                                 f"{spec.n_experts}, so token_entropy cannot read it: {_entropy_fix(spec)}")
                     break
-                total, tokens, probabilities = rows[j][i]
                 if not tokens > 0:
-                    out[i][name] = {"mean": None, "tokens": 0, "called": bool(scored)}
+                    out[i][name] = {"mean": None, "tokens": 0, "called": bool(scored or logits_forwards > 0)}
                     continue
                 if probabilities >= tokens and tokens >= _PROBABILITIES_TOKENS:
                     refuse(name, f"its output reads as probabilities, not logits: at step {steps[i]} every token's row "
                                  f"was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of "
                                  f"probabilities is near uniform whatever the router does: {_entropy_fix(spec)}")
                     break
-                out[i][name] = {"mean": total / tokens, "tokens": int(tokens)}
+                out[i][name] = {
+                    "mean": total / tokens,
+                    "tokens": int(tokens),
+                    "max_abs_logit": max_abs_logit,
+                    "z_loss": z_loss_sum / tokens,
+                }
         return out
 
     def _decode(

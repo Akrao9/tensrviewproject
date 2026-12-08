@@ -364,6 +364,22 @@ def _add_compiled(counts: torch.Tensor, hits: torch.Tensor) -> None:
 
 
 @torch.compiler.allow_in_graph
+def _entropy_update_compiled(entropy: torch.Tensor, added: torch.Tensor, max_abs: torch.Tensor) -> None:
+    """Update a router's 6-slot logit-stats buffer under `torch.compile`: add the five additive slots
+    (`[sum_H, tokens, prob_tokens, sum_lse_sq, forwards]`) and take the elementwise maximum for slot 4
+    (`max_abs_logit`), preserving the buffer's autograd version counter."""
+    if not _real(entropy):
+        with _NotRecomputed():
+            entropy.add_(added)
+            entropy[4] = torch.maximum(entropy[4], max_abs)
+    elif torch._C._current_graph_task_id() == -1:
+        version = entropy._version
+        entropy.add_(added)
+        entropy[4] = torch.maximum(entropy[4], max_abs)
+        _restore_versions((entropy,), (version,))
+
+
+@torch.compiler.allow_in_graph
 def _row_max_compiled(buf: torch.Tensor, row: int) -> torch.Tensor:
     """The largest magnitude a layer's row holds so far: the hook's one read of its buffer."""
     if not _real(buf):

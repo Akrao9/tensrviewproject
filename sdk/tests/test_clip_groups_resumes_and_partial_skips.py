@@ -383,12 +383,14 @@ def _status(ranks: list[dict]) -> dict:
 
 
 SENTENCE = ("The server received 12 row(s) whose step was not above a step it had already kept for their attempt,"
-            " and did not store them. A row sent again is counted again, so 12 is not a number of steps lost."
+            " and did not store them. A row sent again after the server acknowledged it (or after a restart) is"
+            " counted again, so 12 is not a number of steps lost."
             " 12 distinct step(s) among them are confirmed to have arrived out of order inside one stored part, and"
             " are not stored. 12 is a lower bound: a late step that crosses a part boundary is not in it, so the same"
             " rows can give another 12 when the parts are cut elsewhere.")
 ZERO = ("The server received 3 row(s) whose step was not above a step it had already kept for their attempt, and"
-        " did not store them. A row sent again is counted again, so 3 is not a number of steps lost. None is"
+        " did not store them. A row sent again after the server acknowledged it (or after a restart) is counted"
+        " again, so 3 is not a number of steps lost. None is"
         " confirmed as a step that arrived out of order. The other rows are not told apart from rows sent again.")
 
 

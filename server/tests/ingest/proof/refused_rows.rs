@@ -79,11 +79,11 @@ fn carried_refusals(server: &lane_aa3_support::TestServer) -> Value {
     statuses[RUN]["restart"][0]["refused_at"].clone()
 }
 
-/// A source_id that is not the 64 hexadecimal digits the proof requires is remembered under one fixed key, the empty
-/// one, never its text: 50 batches refused for an unreadable `skipped`, each naming another 200-byte made-up source,
-/// leave one place (before the fix, 50 held in memory, in the carry and in the let-go copy). They share that key, so
-/// those at or before its place are not counted: one here, as the doc of `Progress::refused_at` says. 40 batches of
-/// well-formed distinct sources are each counted, and at most `REFUSALS_KEPT` of them remembered.
+/// A non-empty `source_id` that is not 64 lowercase hex digits is hashed to a fixed 65-byte `"~<sha256>"` key,
+/// never stored as raw sender text: 50 batches naming distinct 200-byte invalid sources are each counted distinctly
+/// (while the same invalid source resent is deduplicated) and at most `REFUSALS_KEPT` places are remembered in the
+/// carry. 40 more batches of well-formed distinct sources are each counted as well, keeping the carry bounded at
+/// `REFUSALS_KEPT`.
 #[tokio::test]
 async fn refusals_of_made_up_or_many_sources_leave_a_bounded_carry() {
     let dir = tempfile::tempdir().unwrap();
@@ -96,17 +96,25 @@ async fn refusals_of_made_up_or_many_sources_leave_a_bounded_carry() {
         let status = refused(&server, batch(&source.rows(0..2)), &metadata.to_string()).await;
         assert!(status.message().contains("skipped"), "{}", status.message());
     }
-    assert_eq!(refused_batches(&server), json!(1));
-    assert_eq!(
-        carried_refusals(&server),
-        json!({"skipped": {"": [source.starts[0], 0]}})
+    // Sending the first invalid source again is deduplicated (remembered under its hashed key).
+    let mut again: Value = serde_json::from_str(&source.metadata(0, 2, &[])).unwrap();
+    again["skipped"] = json!("not a list");
+    again["source_id"] = json!(format!("{:0>200}", 0));
+    let _ = refused(&server, batch(&source.rows(0..2)), &again.to_string()).await;
+    assert_eq!(refused_batches(&server), json!(50));
+    let carried = carried_refusals(&server);
+    let skipped = carried["skipped"].as_object().unwrap();
+    assert_eq!(skipped.len(), tensorquill_server::watchdog::REFUSALS_KEPT, "{carried}");
+    assert!(
+        skipped.keys().all(|k| k.starts_with('~') && k.len() == 65),
+        "invalid source keys must be fixed-size hashes, not raw sender text: {carried}"
     );
     for n in 0..40 {
         let mut metadata: Value = serde_json::from_str(&source.metadata(0, 2, &[])).unwrap();
         metadata["source_id"] = json!(format!("{n:064x}"));
         refused(&server, text_steps(&source, &[0, 1]), &metadata.to_string()).await;
     }
-    assert_eq!(refused_batches(&server), json!(41));
+    assert_eq!(refused_batches(&server), json!(90));
     let carried = carried_refusals(&server);
     let kept: usize = carried
         .as_object()

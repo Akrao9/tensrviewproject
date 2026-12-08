@@ -484,7 +484,8 @@ impl Drop for HeldBuffer<'_> {
         // Saturating: the counts may be what the panic left. A panic between taking a batch's bytes
         // out of the quota and counting them in the buffer leaves them out of the quota until a
         // restart, at most one batch.
-        let held = buffer.bytes + buffer.scalars.bytes + proving::held_charge(buffer);
+        let held =
+            buffer.bytes + buffer.scalars.bytes + proving::held_charge(buffer) + buffer.proofs.unacknowledged_charged();
         let _ = self.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
             Some(used.saturating_sub(held))
         });

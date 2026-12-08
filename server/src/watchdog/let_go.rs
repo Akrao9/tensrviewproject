@@ -52,13 +52,15 @@ impl LetGo {
     }
 
     /// A batch of `source` refused for `column` that begins at `at`, at or before the furthest one the rank had
-    /// refused for it: sent again, nothing new. One of a column and source not among the places remembered is news, and
-    /// is counted again when the run comes back for it (`Ingest::batch_refused`).
+    /// refused for it: sent again, nothing new. When the settled rank already filled all [`REFUSALS_KEPT`] places,
+    /// an unremembered `(column, source)` is also treated as nothing new so a re-sent refusal past the cap does not
+    /// repeatedly wake a settled run let go of.
     pub fn refused_before(&self, column: &str, source: &str, at: [i64; 2]) -> bool {
-        self.refused
-            .get(column)
-            .and_then(|sources| sources.get(source))
-            .is_some_and(|furthest| at <= *furthest)
+        if let Some(furthest) = self.refused.get(column).and_then(|sources| sources.get(source)) {
+            return at <= *furthest;
+        }
+        let kept: usize = self.refused.values().map(BTreeMap::len).sum();
+        kept >= REFUSALS_KEPT
     }
 
     /// The same end of the same attempt (`Some`), or no end where it had none (`None`).

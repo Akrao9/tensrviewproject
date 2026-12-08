@@ -119,8 +119,8 @@ def rows_not_newer_note(rows: int, late: int) -> str:
     "(s)" kept as the page writes it. Every reader says these words: evidence.py imports them from
     here."""
     head = (f"The server received {rows} row(s) whose step was not above a step it had already kept for their"
-            f" attempt, and did not store them. A row sent again is counted again, so {rows} is not a number of"
-            " steps lost.")
+            f" attempt, and did not store them. A row sent again after the server acknowledged it (or after a"
+            f" restart) is counted again, so {rows} is not a number of steps lost.")
     if late:
         middle = (f" {late} distinct step(s) among them are confirmed to have arrived out of order inside one stored"
                   f" part, and are not stored. {late} is a lower bound: a late step that crosses a part boundary is"
@@ -140,7 +140,8 @@ def rows_not_newer(status: Mapping[str, Any] | None) -> dict[str, Any] | None:
     or None when no rank has `rows_not_newer`, so a status without the keys gives every row as
     before.
 
-    `rows` counts a row sent again again, so it is not a number of steps lost; `late_steps_confirmed`
+    `rows` counts a row sent again after acknowledgement (or a restart) again, so it is not a number of
+    steps lost; `late_steps_confirmed`
     is a lower bound of distinct steps that arrived out of order inside one stored part, and the
     rest of the rows are not classified. Summed over the ranks, a step number confirmed late on two
     ranks counts twice (each rank's step is its own). Neither is added to `dropped_rows`. Only the
