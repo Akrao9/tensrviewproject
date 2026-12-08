@@ -23,7 +23,7 @@ from . import manifest as _manifest
 from .flight import COLUMNS_NOT_READ, ColumnsNotRead
 from .identity import check as check_identity, in_list, is_scalar_record
 from .sink import is_records_path, read_end_marker, writers_block
-from .data_checks import DataStalled, EpochOrder, ResumeState, resume_state_result
+from .data_checks import DataStalled, EpochOrder, LossMaskEmpty, ResumeState, resume_state_result
 from .evidence_system import SystemIncidents, _LatestMemory, _number as _finite
 from .evidence_common import (
     DRIFT_TOLERANCE, OVERLOAD_THRESHOLD, STARVE_RATIO, STARVE_WINDOW, UPDATE_WINDOW, _ScalarContext, _carried,
@@ -444,6 +444,7 @@ class RankJudge:
         self.attention = _AttentionAnomalies()
         self.data_stalled = DataStalled()
         self.epoch_order = EpochOrder()
+        self.loss_mask_empty = LossMaskEmpty()
         self.system = SystemIncidents()
         self.replica_drift = _ReplicaDrift(options["drift_tolerance"])
         self.replica_records = 0  # records that count with an observation or a gathered spread
@@ -709,6 +710,7 @@ class RankJudge:
         self.attention.feed(records)
         self.data_stalled.feed(records)
         self.epoch_order.feed(records)
+        self.loss_mask_empty.feed(records)
         self.system.feed(records)
         self.replica_drift.feed(records)
         self.measurements.feed(records)
@@ -786,7 +788,7 @@ class RankJudge:
         incidents.extend(hit for hit in resume_state_result([self.resume_state], not_checked) if hit is not None)
         # each judged resume's `tensors` (`checkpoint_tensors`)
         tensor_entries = copy.deepcopy(self.resume_state.tensors)
-        for data_hit in (self.data_stalled.result(), self.epoch_order.result()):
+        for data_hit in (self.data_stalled.result(), self.epoch_order.result(), self.loss_mask_empty.result()):
             if data_hit is not None:
                 incidents.append(data_hit)
         incidents.extend(self.activation.result())

@@ -807,6 +807,29 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             f"Epoch {incident['epoch']} (from step {incident['step']}) draws its first {incident['batches_compared']}"
             f" batches in the same order as epoch {incident['previous_epoch']}{sampler}"
         )
+    if kind == "loss_mask_empty":
+        mbs = incident.get("microbatches") or ()
+        mb_nums = [str(m["mb"]) for m in mbs if isinstance(m, Mapping) and "mb" in m]
+        mb_text = f"microbatch {', '.join(mb_nums[:4])}" if mb_nums else f"{incident.get('zero_loss_batches', 1)} microbatch(es)"
+        conv = f" ({incident['label_convention']})" if incident.get("label_convention") else ""
+        rev = f", dataset {incident['dataset_revision']}" if incident.get("dataset_revision") else ""
+        step_loss = incident.get("step_loss_tokens")
+        if incident.get("entire_update_empty"):
+            scope_text = "entire update had zero supervised targets (complete coverage)"
+        elif incident.get("all_microbatches_empty"):
+            scope_text = "all counted microbatches on this rank had zero supervised targets"
+        else:
+            scope_text = (
+                f"step still had {step_loss} supervised tokens from other microbatches"
+                if isinstance(step_loss, int) and step_loss > 0
+                else "coverage of remaining microbatches or ranks is incomplete"
+            )
+        steps_aff = incident.get("steps_affected", 1)
+        more = f"; {steps_aff} steps affected through step {incident['through_step']}" if steps_aff > 1 else ""
+        return (
+            f"Empty loss mask at step {incident['step']} on {mb_text}{conv}{rev}: "
+            f"real input tokens had 0 effective supervised targets ({scope_text}){more}"
+        )
     if kind == "duplicate_batches":
         return (
             f"Ranks {', '.join(map(str, incident['ranks']))} drew the same batch at step {incident['step']}"

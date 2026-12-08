@@ -92,7 +92,7 @@ export function seriesFor(incident) {
   if (kind === "routing_entropy_collapse") return { none: NOT_A_SERIES.token_entropy };
   if (kind && kind.startsWith("attention_")) return { none: NOT_A_SERIES.attention };
   if (["job_stalled", "rank_silent"].includes(kind)) return { none: NOT_A_SERIES.liveness };
-  if (["repeated_steps", "epoch_order_repeated", "duplicate_batches", "resume_data_mismatch", "resume_incomplete"].includes(kind)) {
+  if (["repeated_steps", "epoch_order_repeated", "loss_mask_empty", "duplicate_batches", "resume_data_mismatch", "resume_incomplete"].includes(kind)) {
     return { none: NOT_A_SERIES.data };
   }
   if (["collective_hang", "collective_desync", "traincheck_violation"].includes(kind)) return { none: NOT_A_SERIES.collective };

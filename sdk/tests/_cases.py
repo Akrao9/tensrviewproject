@@ -97,6 +97,33 @@ def cases() -> dict[str, list[dict]]:
     out["no run id and no attempt"] = [{"step": s, "ts": float(s), "grad_norm": wobble(s)} for s in range(30)]
     # The size of the optimizer's update: each branch of its rule, and what could not be read.
     out.update(UPDATE_CASES)
+    # Empty loss mask on one microbatch of a two-microbatch accumulated step (mb 1 still has valid targets).
+    out["loss mask empty"] = [
+        {
+            "run_id": "loss-mask", "rank": 0, "attempt": 1, "step": s, "ts": float(s),
+            "data": {
+                "batches": 2, "batches_counted": 2, "batch_hash": f"v2:{s:016x}",
+                "epoch": 0, "dataset_revision": "rev-abc123",
+                "input_tokens": 12, "pad_tokens": 0, "non_pad_tokens": 12,
+                "loss_tokens": 3 if s == 2 else 6,
+                "loss_frac": 0.25 if s == 2 else 0.5,
+                "min_loss_tokens": 0 if s == 2 else 3, "max_loss_tokens": 3,
+                "min_loss_frac": 0.0 if s == 2 else 0.5, "max_loss_frac": 0.5,
+                "zero_loss_batches": 1 if s == 2 else 0,
+                "label_convention": "causal_lm_shifted", "world_size": 1,
+                "microbatches": [
+                    {"mb": 0, "input_tokens": 6, "pad_tokens": 0, "non_pad_tokens": 6,
+                     "loss_tokens": 0 if s == 2 else 3, "loss_frac": 0.0 if s == 2 else 0.5,
+                     **({"empty": True} if s == 2 else {}), "convention": "causal_lm_shifted",
+                     "ref": {"indices": [s * 2], "batch_index": s * 2}},
+                    {"mb": 1, "input_tokens": 6, "pad_tokens": 0, "non_pad_tokens": 6,
+                     "loss_tokens": 3, "loss_frac": 0.5, "convention": "causal_lm_shifted",
+                     "ref": {"indices": [s * 2 + 1], "batch_index": s * 2 + 1}},
+                ],
+            },
+        }
+        for s in range(5)
+    ]
     return out
 
 

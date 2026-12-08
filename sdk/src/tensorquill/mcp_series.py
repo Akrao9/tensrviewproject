@@ -28,7 +28,7 @@ from .evidence import (
     routers_refused,  # the judge's rule for a router whose counts hold a negative number
     merged_scalar_points,
 )
-from .mcp_source import SERIES_KINDS, RUN_LEVEL, ToolError, Source, _judged_rank, _integer
+from .mcp_source import DATA_SCALARS, SERIES_KINDS, RUN_LEVEL, ToolError, Source, _judged_rank, _integer
 from .mcp_render import _routing, _is_number, _strict_number, _too_large, _finite
 
 
@@ -248,7 +248,14 @@ def _rows(kind: str, name: str, records: Iterable[Mapping[str, Any]], expert: in
             point = _probe_point(kind, name, record.get("probe"))
         else:
             logged = record.get("scalars")
-            value = logged[name] if isinstance(logged, Mapping) and name in logged else record.get(name) if name in RUN_LEVEL else None
+            if isinstance(logged, Mapping) and name in logged:
+                value = logged[name]
+            elif name in RUN_LEVEL:
+                value = record.get(name)
+            elif name in DATA_SCALARS and isinstance(record.get("data"), Mapping):
+                value = record["data"].get(name)
+            else:
+                value = None
             point = _columns(value) if value is not None else None
         if point:
             rows.append((step, point))

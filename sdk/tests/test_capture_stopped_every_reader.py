@@ -229,7 +229,7 @@ def test_when_every_rank_stopped_its_stored_steps_are_still_judged(tmp_path, mon
     assert row["incidents"] is not None and ("rank_incidents_not_known" not in row), row
     listed = _command(monkeypatch, capsys, "runs", str(store))
     line = next(entry for entry in listed.splitlines() if entry.strip().startswith("stopped"))
-    assert " 7 " in line and " of 35 " in line, line  # its last step and kinds checked (the start time is not known)
+    assert " 7 " in line and " of 36 " in line, line  # its last step and kinds checked (the start time is not known)
     said = _command(monkeypatch, capsys, "compare", str(run), str(healthy), "-o", str(tmp_path / "c.json"))
     line = next(entry for entry in said.splitlines() if entry.startswith("  A  stopped"))
     assert f": {want['state']}, last step 7, {want['incidents']} incident" in line, line

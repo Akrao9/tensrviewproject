@@ -149,6 +149,164 @@ class DataStalled:
         self.run, self.first, self.reason, self.previous = run, first, reason, previous
         return self
 
+
+def _effective_input_tokens(entry: Mapping[str, Any]) -> int | None:
+    non_pad = _int(entry.get("non_pad_tokens"))
+    if non_pad is not None:
+        return non_pad
+    inp = _int(entry.get("input_tokens"))
+    pad = _int(entry.get("pad_tokens"))
+    if inp is not None and pad is not None:
+        return max(0, inp - pad)
+    return inp
+
+
+def has_loss_mask_stats(data: Any) -> bool:
+    """Whether a step record's `data` block carries token/loss-mask counts (`batch_stats=True`)."""
+    if not isinstance(data, Mapping):
+        return False
+    counted = _int(data.get("batches_counted"))
+    if counted is not None and counted > 0:
+        return True
+    if _int(data.get("loss_tokens")) is not None:
+        return True
+    mbs = data.get("microbatches")
+    return isinstance(mbs, list) and any(isinstance(mb, Mapping) and _int(mb.get("loss_tokens")) is not None for mb in mbs)
+
+
+def _empty_microbatches(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Microbatches on this step that held real input tokens (`non_pad_tokens > 0`, never
+    padding-only) and zero effective supervised targets (`loss_tokens == 0`)."""
+    found: list[dict[str, Any]] = []
+    mbs = data.get("microbatches")
+    if isinstance(mbs, list):
+        for entry in mbs:
+            if not isinstance(entry, Mapping):
+                continue
+            if entry.get("padding_only") is True:
+                continue
+            loss_t = _int(entry.get("loss_tokens"))
+            eff_in = _effective_input_tokens(entry)
+            is_empty = entry.get("empty") is True or (loss_t == 0 and eff_in is not None and eff_in > 0)
+            if not is_empty:
+                continue
+            item: dict[str, Any] = {}
+            mb_idx = _int(entry.get("mb"))
+            if mb_idx is not None:
+                item["mb"] = mb_idx
+            for k in ("input_tokens", "pad_tokens", "non_pad_tokens", "loss_tokens"):
+                val = _int(entry.get(k))
+                if val is not None:
+                    item[k] = val
+            if isinstance(entry.get("convention"), str) and entry["convention"]:
+                item["convention"] = entry["convention"]
+            if isinstance(entry.get("ref"), Mapping):
+                item["ref"] = dict(entry["ref"])
+            found.append(item)
+    return found
+
+
+class LossMaskEmpty:
+    """`loss_mask_empty`: one or more microbatches carried real input tokens (`non_pad_tokens > 0`)
+    with zero effective supervised targets (`loss_tokens == 0`) under the loss function's target
+    alignment.
+
+    - Preserves microbatch findings even when later microbatches in the same accumulated step
+      contain valid targets (healthy microbatches cannot hide an empty one).
+    - Padding-only microbatches (`non_pad_tokens == 0`) do not trigger this rule.
+    - Reports `entire_update_empty = True` ONLY when TensorQuill has complete coverage of the
+      relevant microbatches (`batches_counted == batches`) and ranks (`world_size == 1` on a
+      single-rank report; multi-rank update-level confirmation is evaluated in `evidence_all_ranks`).
+    """
+
+    __slots__ = ("found",)
+
+    def __init__(self) -> None:
+        self.found: dict[str, Any] | None = None
+
+    def result(self) -> dict[str, Any] | None:
+        return copy.deepcopy(self.found) if self.found is not None else None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "LossMaskEmpty":
+        for record in records:
+            data = _data(record)
+            if data is None or not has_loss_mask_stats(data):
+                continue
+            offending = _empty_microbatches(data)
+            zero_batches = _int(data.get("zero_loss_batches"))
+            if not offending and not (zero_batches is not None and zero_batches > 0):
+                continue
+            step = int(record["step"])
+            batches = _int(data.get("batches"))
+            batches_counted = _int(data.get("batches_counted"))
+            if batches_counted is None:
+                batches_counted = batches
+            empty_count = zero_batches if (zero_batches is not None and zero_batches > 0) else len(offending)
+            step_loss = _int(data.get("loss_tokens"))
+            step_input = _int(data.get("input_tokens"))
+            step_pad = _int(data.get("pad_tokens"))
+            step_non_pad = _int(data.get("non_pad_tokens"))
+            world_size = _int(data.get("world_size"))
+            coverage_complete = bool(
+                batches is not None and batches > 0 and batches_counted is not None and batches_counted == batches
+            )
+            all_microbatches_empty = bool(
+                coverage_complete and step_loss == 0 and empty_count > 0
+            )
+            entire_update_empty = bool(all_microbatches_empty and world_size == 1)
+            scope = (
+                "update" if entire_update_empty
+                else "rank_step" if all_microbatches_empty
+                else "microbatch"
+            )
+            if self.found is None:
+                incident: dict[str, Any] = {
+                    "kind": "loss_mask_empty",
+                    "step": step,
+                    "through_step": step,
+                    "steps_affected": 1,
+                    "scope": scope,
+                    "batches": batches,
+                    "batches_counted": batches_counted,
+                    "zero_loss_batches": empty_count,
+                    "total_empty_microbatches": empty_count,
+                    "coverage_complete": coverage_complete,
+                    "all_microbatches_empty": all_microbatches_empty,
+                    "entire_update_empty": entire_update_empty,
+                }
+                rank = _int(record.get("rank"))
+                if rank is not None:
+                    incident["rank"] = rank
+                if world_size is not None:
+                    incident["world_size"] = world_size
+                if step_input is not None:
+                    incident["step_input_tokens"] = step_input
+                if step_pad is not None:
+                    incident["step_pad_tokens"] = step_pad
+                if step_non_pad is not None:
+                    incident["step_non_pad_tokens"] = step_non_pad
+                if step_loss is not None:
+                    incident["step_loss_tokens"] = step_loss
+                if isinstance(data.get("label_convention"), str) and data["label_convention"]:
+                    incident["label_convention"] = data["label_convention"]
+                if isinstance(data.get("dataset_revision"), str) and data["dataset_revision"]:
+                    incident["dataset_revision"] = data["dataset_revision"]
+                if isinstance(data.get("dataset"), Mapping):
+                    incident["dataset"] = dict(data["dataset"])
+                if offending:
+                    incident["microbatches"] = offending
+                self.found = incident
+            else:
+                self.found["through_step"] = step
+                self.found["steps_affected"] += 1
+                self.found["total_empty_microbatches"] += empty_count
+                if all_microbatches_empty:
+                    self.found["any_all_microbatches_empty"] = True
+                if entire_update_empty:
+                    self.found["any_entire_update_empty"] = True
+        return self
+
+
 class EpochOrder:
     """`epoch_order_repeated`: the first pass whose first batches repeat the previous pass's order.
 

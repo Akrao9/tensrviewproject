@@ -73,6 +73,11 @@ def _where(incident: Mapping[str, Any]) -> dict[str, Any]:
             where[key] = incident[key]
     if incident.get("kind") == "replica_activation_mismatch" and isinstance(incident.get("group"), list):
         where["group"] = list(incident["group"])
+    if incident.get("kind") == "loss_mask_empty":
+        if incident.get("dataset_revision") is not None:
+            where["dataset_revision"] = incident["dataset_revision"]
+        if isinstance(incident.get("microbatches"), list):
+            where["microbatches"] = [m.get("mb") for m in incident["microbatches"][:WHERE_NAMES] if isinstance(m, Mapping) and "mb" in m]
     for key in ("overloaded", "dead", "parameters", "modules", "layers", "gradients", "experts", "ranks", "blocks",
                 "routers"):
         if key == "routers" and not (isinstance(incident.get(key), list) and len(incident[key]) > 1):

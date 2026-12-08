@@ -100,6 +100,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("GPU_RUN_SHEET.md", "| \"PASS\" for the bad and the good case | dry-run |"),
         ),
     ),
+    "loss_mask_empty": ("untested", "", ()),
     "duplicate_batches": (
         "cpu",
         "multi_host_check.py row 8 plants one batch drawn by two ranks and exits 1 unless the incident names them; every row passed in three runs, Gloo on CPU in Docker containers",

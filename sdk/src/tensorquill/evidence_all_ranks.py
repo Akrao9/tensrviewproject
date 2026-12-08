@@ -202,6 +202,8 @@ def _incident_identity(incident: Mapping[str, Any]) -> str:
         parts = [incident.get("reason")]
     elif kind == "epoch_order_repeated":
         parts = [incident.get("epoch")]
+    elif kind == "loss_mask_empty":
+        parts = [incident.get("scope"), incident.get("label_convention")]
     elif kind == "hardware_errors":
         parts = sorted(incident.get("xid") or ())
     elif kind == "gpu_throttled":
@@ -218,7 +220,13 @@ def _without_scalars(incident: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in incident.items() if k != "scalars"}
 
 
-def _group_incidents(looks: Mapping[int, Mapping[str, Any]], judged: list[int]) -> list[dict[str, Any]]:
+def _group_incidents(
+    looks: Mapping[int, Mapping[str, Any]],
+    judged: list[int],
+    *,
+    unknown_count: int = 0,
+    status: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """The incidents of the ranks whose reports are current, grouped across ranks.
 
     Incidents with the same identity are one group with the ranks that show it; those that
@@ -242,9 +250,11 @@ def _group_incidents(looks: Mapping[int, Mapping[str, Any]], judged: list[int]) 
             group = groups.get(identity)
             if group is None:
                 groups[identity] = {"kind": incident["kind"], "step": incident.get("step"), "ranks": [number],
-                                    "incident_rank": number, "numbers_differ": False, "incident": incident}
+                                    "incident_rank": number, "numbers_differ": False, "incident": incident,
+                                    "members": [incident]}
             else:
                 group["ranks"].append(number)
+                group["members"].append(incident)
                 if not group["numbers_differ"] and _without_scalars(incident) != _without_scalars(group["incident"]):
                     group["numbers_differ"] = True
     order = {kind: i for i, kind in enumerate(SERVER_KINDS)}
@@ -252,14 +262,28 @@ def _group_incidents(looks: Mapping[int, Mapping[str, Any]], judged: list[int]) 
         groups.values(),
         key=lambda g: (order.get(g["kind"], len(order)), g["step"] if isinstance(g["step"], int) else -1, g["ranks"][0]),
     )
+    status_ws = (status.get("world_size") if isinstance(status, Mapping) else None)
+    status_ws = status_ws if isinstance(status_ws, int) and not isinstance(status_ws, bool) and status_ws > 0 else None
     out = []
     for index, group in enumerate(found):
+        inc = group["incident"]
+        if group["kind"] == "loss_mask_empty":
+            members = group["members"]
+            member_ws = {m.get("world_size") for m in members if isinstance(m.get("world_size"), int) and not isinstance(m.get("world_size"), bool) and m.get("world_size") > 0}
+            expected = status_ws if status_ws is not None else (next(iter(member_ws)) if len(member_ws) == 1 else None)
+            if (
+                unknown_count == 0
+                and expected is not None
+                and len(group["ranks"]) == expected
+                and all(m.get("all_microbatches_empty") is True and m.get("coverage_complete") is True for m in members)
+            ):
+                inc = {**inc, "entire_update_empty": True, "scope": "update", "ranks_covered": expected}
         out.append({
             "id": index, "kind": group["kind"], **_class_key(group["kind"]), "step": group["step"],
             "ranks": group["ranks"], "rank_ranges": _rank_ranges(group["ranks"]),
             "on_all_judged_ranks": len(group["ranks"]) == len(judged),
             "numbers_differ": group["numbers_differ"], "incident_rank": group["incident_rank"],
-            "incident": group["incident"],
+            "incident": inc,
         })
     return out
 
@@ -677,7 +701,7 @@ def combine_rank_evidence(
     looks = {n: {"report": {"incidents": [dict(i) for i in per_rank[n].get("incidents") or ()
                                           if isinstance(i, Mapping) and not (status is not None and i.get("kind") in _STATUS_INCIDENT_KINDS)]}}
              for n in counted}
-    groups = _group_incidents(looks, counted)
+    groups = _group_incidents(looks, counted, unknown_count=len(unknown), status=status)
     readings = {n: (memory or {}).get(n, per_rank[n].get("memory")) for n in judged}
     run_incidents = [dict(i) for i in stream]
     imbalance = detect_memory_imbalance(readings)
@@ -1072,7 +1096,7 @@ def _all_ranks_evidence(
     stopped = {n: stop for n, stop in named.items() if looks[n]["state"] == CAPTURE_STOPPED_LOOK}
     counted = sorted([*judged, *stopped])  # the ranks whose incidents count
     basis = judged or sorted(stopped)  # whose stored steps give the last step and what was checked
-    groups = _group_incidents(looks, counted)
+    groups = _group_incidents(looks, counted, unknown_count=len(looks) - len(judged), status=status)
     by_rank: dict[int, list[dict[str, Any]]] = {n: [] for n in counted}
     for group in groups:
         for number in group["ranks"]:

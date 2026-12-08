@@ -61,7 +61,7 @@ PREREGISTERED_KINDS = (
 # on Dec 1, 2026), so that the prompt lists every kind the SDK can report (35). No key holds one of
 # them: every held-out fixture's kind is among the preregistered 32, so an answer naming an added
 # kind is wrong under either list, and `results_table` counts such answers apart.
-ADDED_KINDS = ("replica_activation_mismatch", "routing_entropy_collapse", "update_spike")
+ADDED_KINDS = ("loss_mask_empty", "replica_activation_mismatch", "routing_entropy_collapse", "update_spike")
 # The prompt's list: both, in one alphabetical order, so that it marks no kind as new. The list is
 # the same for every fixture and arm, so it says nothing about any one run.
 KINDS = tuple(sorted(PREREGISTERED_KINDS + ADDED_KINDS))
