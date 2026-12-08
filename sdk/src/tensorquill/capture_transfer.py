@@ -3,11 +3,12 @@ pinned-memory path of `init(pinned_flush=True)` (one staging tensor, one copy on
 host buffer, its values taken out on the writer thread). Moved out of `capture.py` as it stood, which
 re-exports every name here, so `tensorquill.capture.<name>` still resolves.
 
-- The blocking copies: `_cpu_copy`, `_scalars_to_cpu`, `_checkpoints_to_cpu`.
+- The blocking copies: `_cpu_copy`, `_scalars_to_cpu`, `_checkpoints_to_cpu`, `_data_to_cpu`.
 - The pinned path: its buffers and limits (`PINNED_BUFFERS`, `_PinnedPool`), the copier of a CUDA device
   (`_CudaCopies`, `_record_stream`, `_pinned_backend`), one flush's transfer (`_Moves`, `_Transfer`,
   `_Pending`), and each kind of value's two halves, gathered on the device and settled on the host
-  (`_scalars_gather` and `_scalars_settle`, `_checkpoints_gather` and `_checkpoints_settle`).
+  (`_scalars_gather` and `_scalars_settle`, `_checkpoints_gather` and `_checkpoints_settle`,
+  `_data_gather` and `_data_settle`).
 
 `Session` looks `_pinned_backend` up in `capture.py`'s namespace, where tests replace it; `_CudaCopies`
 looks `_record_stream` up here, where its test replaces it.
@@ -271,4 +272,66 @@ def _scalars_to_cpu(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         values = torch.stack([t.to(entries[0][2].dtype) for _, _, t in entries]).cpu().tolist()
         for (i, name, _), value in zip(entries, values):
             out[i][name] = value
+    return out
+
+
+def _data_to_cpu(rows: list[Any]) -> list[dict[str, Any] | None]:
+    """Finalize any deferred per-step batch/loss-mask token counts: one transfer per device
+    for the whole block (duck-typed via `deferred_tensors` / `finalize`)."""
+    by_device: dict[torch.device, list[tuple[int, int, str, torch.Tensor]]] = {}
+    deferred_rows: set[int] = set()
+    for i, row in enumerate(rows):
+        if row is not None and hasattr(row, "deferred_tensors") and hasattr(row, "finalize"):
+            deferred_rows.add(i)
+            for mb, field, tensor in row.deferred_tensors():
+                by_device.setdefault(tensor.device, []).append((i, mb, field, tensor))
+    if not deferred_rows:
+        return rows
+    resolved: dict[int, dict[tuple[int, str], int]] = {}
+    for entries in by_device.values():
+        values = torch.stack([t.to(torch.int64).reshape(()) for _, _, _, t in entries]).cpu().tolist()
+        for (i, mb, field, _), value in zip(entries, values):
+            resolved.setdefault(i, {})[(mb, field)] = int(value)
+    out: list[dict[str, Any] | None] = list(rows)
+    for i in deferred_rows:
+        out[i] = rows[i].finalize(resolved.get(i, {}))
+    return out
+
+
+def _data_gather(
+    rows: list[Any], moves: _Moves
+) -> tuple[list[Any], list[int], list[tuple[int, list[tuple[int, int, str]]]]]:
+    """`_data_to_cpu`'s first half, on the device: each device's deferred token-count scalars
+    stacked into one `int64` tensor and added to `moves`."""
+    by_device: dict[torch.device, list[tuple[int, int, str, torch.Tensor]]] = {}
+    deferred_rows: list[int] = []
+    for i, row in enumerate(rows):
+        if row is not None and hasattr(row, "deferred_tensors") and hasattr(row, "finalize"):
+            deferred_rows.append(i)
+            for mb, field, tensor in row.deferred_tensors():
+                by_device.setdefault(tensor.device, []).append((i, mb, field, tensor))
+    plan = [
+        (
+            moves.add(torch.stack([t.to(torch.int64).reshape(()) for _, _, _, t in entries])),
+            [(i, mb, field) for i, mb, field, _ in entries],
+        )
+        for entries in by_device.values()
+    ]
+    return list(rows), deferred_rows, plan
+
+
+def _data_settle(
+    gathered: tuple[list[Any], list[int], list[tuple[int, list[tuple[int, int, str]]]]],
+    values: list[torch.Tensor],
+) -> list[dict[str, Any] | None]:
+    rows, deferred_rows, plan = gathered
+    if not deferred_rows:
+        return rows
+    resolved: dict[int, dict[tuple[int, str], int]] = {}
+    for index, keys in plan:
+        for (i, mb, field), value in zip(keys, values[index].tolist()):
+            resolved.setdefault(i, {})[(mb, field)] = int(value)
+    out: list[dict[str, Any] | None] = list(rows)
+    for i in deferred_rows:
+        out[i] = rows[i].finalize(resolved.get(i, {}))
     return out

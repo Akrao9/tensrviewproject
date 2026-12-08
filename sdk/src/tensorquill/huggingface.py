@@ -696,15 +696,13 @@ class _TrainerBatchWatch:
             bidx = self._batch_index
             self._batch_index += 1
             stats = None
-            if self._batch_stats and isinstance(batch, Mapping) and all(
-                not hasattr(v, "device") or getattr(v.device, "type", "cpu") == "cpu"
-                for v in batch.values()
-            ):
+            if self._batch_stats and isinstance(batch, Mapping):
                 stats = batch_token_stats(
                     batch,
                     shift_labels=self._shift_labels,
                     ignore_index=self._ignore_index,
                     pad_token_id=self._pad_token_id,
+                    defer_device=True,
                 )
             key = id(batch)
             self._pending[key] = {
@@ -740,6 +738,7 @@ class _TrainerBatchWatch:
                 shift_labels=self._shift_labels,
                 ignore_index=self._ignore_index,
                 pad_token_id=self._pad_token_id,
+                defer_device=True,
             )
         self._session.data(
             indices,

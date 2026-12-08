@@ -127,7 +127,7 @@ from .capture_routers import (  # moved to capture_routers.py; kept importable f
 from .capture_transfer import (  # moved to capture_transfer.py; kept importable from here
     _cpu_copy, _checkpoints_to_cpu, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES, _record_stream, _CudaCopies,
     _pinned_backend, _PinnedPool, _Moves, _Transfer, _Pending, _scalars_gather, _scalars_settle, _checkpoints_gather,
-    _checkpoints_settle, _scalars_to_cpu,
+    _checkpoints_settle, _scalars_to_cpu, _data_to_cpu, _data_gather, _data_settle,
 )
 from .capture_files import (  # moved to capture_files.py; kept importable from here
     _undo, _open_default_sink, _open_records_file, _shown, _brief_error, _restore_file,
@@ -1070,7 +1070,7 @@ class Session:
         self._probe_off_written = False
         # Data progress (`data`): None until the first batch is noted, then every step has one.
         self._data_step: DataStep | None = None
-        self._ring_data: list[dict[str, Any] | None] = []
+        self._ring_data: list[Any] = []
         # Checkpoint manifests and the resumed optimizer's state (`checkpoint`), for the next step.
         self._pending_checkpoint: dict[str, Any] = {}
         self._ring_checkpoint: list[dict[str, Any] | None] = []
@@ -3562,11 +3562,18 @@ class Session:
         if stats is None:
             if input_tokens is not None or pad_tokens is not None or loss_tokens is not None:
                 stats = explicit_token_stats(
-                    input_tokens=input_tokens, pad_tokens=pad_tokens, loss_tokens=loss_tokens
+                    input_tokens=input_tokens,
+                    pad_tokens=pad_tokens,
+                    loss_tokens=loss_tokens,
+                    defer_device=True,
                 )
             elif batch is not None:
                 stats = batch_token_stats(
-                    batch, shift_labels=shift_labels, ignore_index=ignore_index, pad_token_id=pad_token_id
+                    batch,
+                    shift_labels=shift_labels,
+                    ignore_index=ignore_index,
+                    pad_token_id=pad_token_id,
+                    defer_device=True,
                 )
         ref: Mapping[str, Any] | None = None
         if isinstance(batch_ref, Mapping):
@@ -4403,7 +4410,7 @@ class Session:
             self._ring_wait.append(None)
         self._pending_amp = {}
         if self._data_step is not None:
-            self._ring_data.append(self._data_step.record())
+            self._ring_data.append(self._data_step.snapshot())
             self._data_step = DataStep()
         else:
             self._ring_data.append(None)
@@ -4929,7 +4936,7 @@ class Session:
         spread_seen = self._ring_spread_seen
         scalars = _scalars_to_cpu(self._ring_scalars)
         probes = self._ring_probe
-        data_rows, checkpoints = self._ring_data, _checkpoints_to_cpu(self._ring_checkpoint)
+        data_rows, checkpoints = _data_to_cpu(self._ring_data), _checkpoints_to_cpu(self._ring_checkpoint)
         self._ring_data = []
         self._ring_checkpoint = []
         steps, lrs, stamps = self._steps, self._ring_lr, self._ring_ts
@@ -5103,17 +5110,20 @@ class Session:
         clips = moves.add(self._ring_clip[:n]) if any(clip_seen) else None
         update_seen = self._ring_update_seen
         updates = moves.add(self._ring_update[:n]) if any(update_seen) else None
-        amp_rows, scalar_rows, checkpoint_rows = self._ring_amp, self._ring_scalars, self._ring_checkpoint
+        amp_rows, scalar_rows, checkpoint_rows, raw_data_rows = (
+            self._ring_amp, self._ring_scalars, self._ring_checkpoint, self._ring_data
+        )
         amps = _scalars_gather(amp_rows, moves)
         scalars = _scalars_gather(scalar_rows, moves)
         checkpoints = _checkpoints_gather(checkpoint_rows, moves)
+        data_rows = _data_gather(raw_data_rows, moves)
         # A one-step ring that is held (`every=1`) puts no block now: the scalar-only records wait for the
         # release, as they do on the blocking path.
         records = None if hold_newest and n == 1 else self._gather_scalar_records(moves)
         transfer = self._launched = self._launch(moves)  # before the ring changes below (`_ring_update[0]`)
         no_optimizer, grad_seen, weight_seen = self._ring_no_optimizer, self._ring_grad_seen, self._ring_weight_seen
-        steps, lrs, stamps, data_rows, waits, probes = (self._steps, self._ring_lr, self._ring_ts, self._ring_data,
-                                                        self._ring_wait, self._ring_probe)
+        steps, lrs, stamps, waits, probes = (self._steps, self._ring_lr, self._ring_ts,
+                                             self._ring_wait, self._ring_probe)
         act_size = self._act.numel() if has_act else 0
         data = {
             "n": n, "has_act": has_act, "act_size": act_size, "hold": hold_newest, "steps": steps, "lrs": lrs,
@@ -5142,7 +5152,7 @@ class Session:
             # they were (here also its logged tensors, which are read again only if they change).
             self._held = {"block": None, "act_size": act_size, "dirty": set(), "source": item, "row": n - 1}
             self._steps, self._ring_lr, self._ring_ts = steps[-1:], lrs[-1:], stamps[-1:]
-            self._ring_data, self._ring_wait, self._ring_no_optimizer = data_rows[-1:], waits[-1:], no_optimizer[-1:]
+            self._ring_data, self._ring_wait, self._ring_no_optimizer = raw_data_rows[-1:], waits[-1:], no_optimizer[-1:]
             self._ring_scalars, self._ring_amp = scalar_rows[-1:], amp_rows[-1:]
             self._ring_probe, self._ring_checkpoint = probes[-1:], checkpoint_rows[-1:]
             self._ring_grad_seen, self._ring_weight_seen = grad_seen[-1:], weight_seen[-1:]
@@ -5261,6 +5271,7 @@ class Session:
         amps = _scalars_settle(d["amps"], values)
         scalars = _scalars_settle(d["scalars"], values)
         checkpoints = _checkpoints_settle(d["checkpoints"], values)
+        data_rows = _data_settle(d["data_rows"], values)
         say = self._said_later.append
         refused = self._settle_refusals(counts, n, d["steps"], d["hook_refusals"])
         if counts is not None:
@@ -5276,7 +5287,7 @@ class Session:
         layers_why = self._layers_not_read(floats if d["has_act"] else None, n, firsts=d["layer_firsts"])
         block = (
             d["steps"], d["lrs"], floats, counts, spreads, clips, d["clip_seen"], d["grad_seen"], d["weight_seen"],
-            d["spread_seen"], scalars, d["probes"], d["stamps"], amps, d["data_rows"], checkpoints, d["waits"],
+            d["spread_seen"], scalars, d["probes"], d["stamps"], amps, data_rows, checkpoints, d["waits"],
             d["system"], refused, announce, updates, d["update_seen"], update_why, d["grad_why"], obs, obs_sig,
             d["obs_seen"], d["scopes"], d["param_names"], sources, layers_why, entropy,
         )

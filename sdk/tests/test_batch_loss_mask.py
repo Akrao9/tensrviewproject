@@ -541,3 +541,465 @@ def test_trainer_llama_multi_step_accumulation_attributes_exact_step_and_sample_
     assert hits[0]["step_loss_tokens"] == 4
     assert hits[0]["entire_update_empty"] is False
     assert hits[0]["dataset_revision"] == "llama-sft-v3"
+
+
+# --- 6. Min/max loss_frac reference retention past 16 microbatches ----------------------------
+
+
+def test_retention_past_max_microbatches_preserves_min_max_loss_frac_and_empty_refs():
+    # User repro: 18 microbatches where mb 16 has the highest loss_frac (0.875) and
+    # mb 17 has the lowest loss_frac (0.125). Both extrema and their refs must be kept.
+    step = DataStep()
+    for i in range(18):
+        if i == 16:
+            loss = 7  # 0.875
+        elif i == 17:
+            loss = 1  # 0.125
+        else:
+            loss = 4  # 0.5
+        stats = {
+            "input_tokens": 8, "pad_tokens": 0, "non_pad_tokens": 8, "loss_tokens": loss,
+            "loss_frac": loss / 8, "convention": "causal_lm_shifted", "padding_only": False, "empty": False,
+        }
+        step.add([i], {}, token_stats=stats, batch_ref=batch_reference([i], batch_index=i))
+
+    rec = step.record()
+    assert rec["batches"] == 18
+    assert rec["microbatches_truncated"] == 18
+    assert rec["min_loss_frac"] == pytest.approx(0.125)
+    assert rec["max_loss_frac"] == pytest.approx(0.875)
+    mbs = rec["microbatches"]
+    assert len(mbs) == MAX_MICROBATCHES_RECORDED
+    assert [m["mb"] for m in mbs] == sorted(m["mb"] for m in mbs)
+    by_mb = {m["mb"]: m for m in mbs}
+    assert 17 in by_mb and by_mb[17]["loss_frac"] == pytest.approx(0.125) and by_mb[17]["ref"]["indices"] == [17]
+    assert 16 in by_mb and by_mb[16]["loss_frac"] == pytest.approx(0.875) and by_mb[16]["ref"]["indices"] == [16]
+
+    # Combined: empty microbatch at mb 19 + max_loss_frac at mb 18 -> both kept with refs.
+    step2 = DataStep()
+    for i in range(20):
+        if i == 18:
+            loss, empty = 19, False
+        elif i == 19:
+            loss, empty = 0, True
+        else:
+            loss, empty = 10, False
+        stats = {
+            "input_tokens": 20, "pad_tokens": 0, "non_pad_tokens": 20, "loss_tokens": loss,
+            "loss_frac": loss / 20, "convention": "causal_lm_shifted", "padding_only": False, "empty": empty,
+        }
+        step2.add([i], {}, token_stats=stats, batch_ref=batch_reference([i], batch_index=i))
+
+    rec2 = step2.record()
+    assert len(rec2["microbatches"]) == MAX_MICROBATCHES_RECORDED
+    by_mb2 = {m["mb"]: m for m in rec2["microbatches"]}
+    assert 19 in by_mb2 and by_mb2[19]["empty"] is True and by_mb2[19]["ref"]["indices"] == [19]
+    assert 18 in by_mb2 and by_mb2[18]["loss_frac"] == pytest.approx(0.95) and by_mb2[18]["ref"]["indices"] == [18]
+
+
+# --- 7. Zero-sync deferred batch token counting (blocking & pinned flush) ---------------------
+
+
+def test_batch_token_stats_defers_non_cpu_meta_tensors_without_calling_item():
+    """On any non-CPU device (demonstrated with `meta`, where `.item()` raises immediately),
+    `defer_device=True` returns 0-d `int64` device tensors without touching host memory."""
+    meta_batch = {
+        "input_ids": torch.empty((2, 6), dtype=torch.long, device="meta"),
+        "attention_mask": torch.empty((2, 6), dtype=torch.long, device="meta"),
+        "labels": torch.empty((2, 6), dtype=torch.long, device="meta"),
+    }
+    stats = batch_token_stats(meta_batch, shift_labels=True, defer_device=True)
+    assert stats is not None and stats["deferred"] is True
+    assert stats["input_tokens"] == 12
+    assert isinstance(stats["pad_tokens"], torch.Tensor) and stats["pad_tokens"].device.type == "meta"
+    assert stats["pad_tokens"].dtype == torch.int64 and stats["pad_tokens"].ndim == 0
+    assert isinstance(stats["loss_tokens"], torch.Tensor) and stats["loss_tokens"].device.type == "meta"
+    assert stats["loss_tokens"].dtype == torch.int64 and stats["loss_tokens"].ndim == 0
+    assert stats["convention"] == "causal_lm_shifted"
+
+
+def test_trainer_batch_watch_defers_non_cpu_batches_on_both_paths():
+    """Both `_on_batch_samples` and the `_on_training_step` fallback defer non-CPU batches
+    without calling `.item()` (verified with `meta` tensors that crash on `.item()`)."""
+    import types
+    from tensorquill.huggingface import _TrainerBatchWatch
+
+    recorded: list[dict[str, Any]] = []
+
+    class _FakeSession:
+        def data(self, indices=None, **kwargs):
+            recorded.append({"indices": indices, **kwargs})
+
+    watch = _TrainerBatchWatch(
+        _FakeSession(),
+        types.SimpleNamespace(),
+        train_dataloader=None,
+        model=None,
+        batch_stats=True,
+        batch_refs=True,
+        shift_labels=True,
+        ignore_index=-100,
+        pad_token_id=0,
+        dataset_revision=None,
+        dataset_name=None,
+        ids=None,
+    )
+    meta_batch_1 = {
+        "input_ids": torch.empty((1, 4), dtype=torch.long, device="meta"),
+        "attention_mask": torch.empty((1, 4), dtype=torch.long, device="meta"),
+        "labels": torch.empty((1, 4), dtype=torch.long, device="meta"),
+    }
+    watch._on_batch_samples([meta_batch_1])
+    watch._on_training_step(meta_batch_1)
+
+    # Fallback path: batch arrives directly at training_step without get_batch_samples.
+    meta_batch_2 = {
+        "input_ids": torch.empty((1, 4), dtype=torch.long, device="meta"),
+        "labels": torch.empty((1, 4), dtype=torch.long, device="meta"),
+    }
+    watch._on_training_step(meta_batch_2)
+
+    assert len(recorded) == 2
+    for call in recorded:
+        ts = call["token_stats"]
+        assert ts is not None and ts["deferred"] is True
+        assert isinstance(ts["loss_tokens"], torch.Tensor) and ts["loss_tokens"].device.type == "meta"
+
+    # Direct `Session.data(batch=...)` and `Session.data(loss_tokens=...)` also defer non-CPU tensors.
+    model = torch.nn.Linear(2, 2)
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=4, heartbeat_seconds=None, stack_seconds=None)
+    try:
+        session.data([0], batch=meta_batch_1, batch_ref=True)
+        session.data([1], input_tokens=8, loss_tokens=torch.empty((), dtype=torch.long, device="meta"))
+        assert session._data_step is not None and session._data_step.has_deferred()
+        deferred = session._data_step.deferred_tensors()
+        assert len(deferred) == 3  # mb0 pad_tokens, mb0 loss_tokens, mb1 loss_tokens
+        assert all(t.device.type == "meta" and t.dtype == torch.int64 for _, _, t in deferred)
+        # Clear before close since meta tensors have no backing storage to transfer to CPU.
+        session._data_step = None
+    finally:
+        session.close()
+
+
+def test_deferred_batch_token_stats_no_sync_during_step_and_materializes_on_flush():
+    """Deferred token stats do zero tensor host reads during `session.data()` and `opt.step()`
+    on non-flush steps, then materialize exact counts on blocking flush / close."""
+    import threading
+
+    read_names = ("item", "tolist", "cpu", "numpy", "__float__", "__int__", "__bool__")
+    saved = {name: getattr(torch.Tensor, name) for name in read_names}
+    step_reads: list[str] = []
+    recording = False
+    here = threading.get_ident()
+
+    def _wrap(name):
+        real = saved[name]
+
+        def wrapped(self, *args, **kwargs):
+            if recording and threading.get_ident() == here:
+                step_reads.append(name)
+            return real(self, *args, **kwargs)
+
+        return wrapped
+
+    bad_batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4]]),
+        "attention_mask": torch.ones(1, 4, dtype=torch.long),
+        "labels": torch.tensor([[1, -100, -100, -100]]),
+    }
+    good_batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 0]]),
+        "labels": torch.tensor([[-100, 2, 3, -100]]),
+    }
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, every=4, heartbeat_seconds=None, stack_seconds=None)
+
+    for name in read_names:
+        setattr(torch.Tensor, name, _wrap(name))
+    try:
+        # Steps 0, 1, 2 do not fill the ring (every=4): zero tensor host reads permitted!
+        recording = True
+        for step_idx in range(3):
+            opt.zero_grad()
+            for mb_idx, batch in enumerate((bad_batch if step_idx == 1 else good_batch, good_batch)):
+                stats = batch_token_stats(batch, shift_labels=True, defer_device="always")
+                session.data(
+                    [step_idx * 2 + mb_idx],
+                    token_stats=stats,
+                    batch_ref=True,
+                    batch_index=step_idx * 2 + mb_idx,
+                )
+            model(torch.randn(2, 4)).pow(2).mean().backward()
+            opt.step()
+        recording = False
+        session.close()
+    finally:
+        for name, real in saved.items():
+            setattr(torch.Tensor, name, real)
+
+    assert step_reads == [], f"unexpected host tensor reads during non-flush steps: {step_reads}"
+    records = [r for r in sink.records if "step" in r]
+    assert len(records) == 3
+    assert records[0]["data"]["loss_tokens"] == 4 and records[0]["data"]["pad_tokens"] == 2
+    assert records[0]["data"]["zero_loss_batches"] == 0
+    assert records[1]["data"]["loss_tokens"] == 2 and records[1]["data"]["pad_tokens"] == 1
+    assert records[1]["data"]["zero_loss_batches"] == 1
+    assert records[1]["data"]["microbatches"][0]["empty"] is True
+    assert records[1]["data"]["microbatches"][0]["ref"]["indices"] == [2]
+
+    ev = tensorquill.build_evidence(records)
+    hits = [i for i in ev["incidents"] if i["kind"] == "loss_mask_empty"]
+    assert len(hits) == 1 and hits[0]["step"] == 1 and hits[0]["microbatches"][0]["ref"]["indices"] == [2]
+
+
+def test_deferred_batch_token_stats_zero_training_thread_reads_on_pinned_flush(monkeypatch):
+    """On `pinned_flush=True`, deferred token stats perform ZERO tensor host reads on the
+    training thread across steps, ring flushes (including `hold_newest`), AND `close()`;
+    the writer thread settles them and writes identical records to the blocking path."""
+    import threading
+    from tensorquill import capture
+
+    class _FakeEvent:
+        def __init__(self, staging: torch.Tensor, host: torch.Tensor, training_tid: int) -> None:
+            self.staging, self.host, self.training_tid = staging, host, training_tid
+
+        def synchronize(self) -> None:
+            assert threading.get_ident() != self.training_tid
+            self.host[: self.staging.numel()].copy_(self.staging)
+
+    class _FakeCopier:
+        def __init__(self, training_tid: int) -> None:
+            self.training_tid = training_tid
+
+        def buffer(self, nbytes: int) -> torch.Tensor:
+            return torch.full((nbytes,), 0xFF, dtype=torch.uint8)
+
+        def copy(self, staging: torch.Tensor, host: torch.Tensor) -> _FakeEvent:
+            return _FakeEvent(staging, host, self.training_tid)
+
+    read_names = ("item", "tolist", "cpu", "numpy", "__float__", "__int__", "__bool__")
+    saved = {name: getattr(torch.Tensor, name) for name in read_names}
+    training_reads: list[str] = []
+    here = threading.get_ident()
+
+    def _run(pinned: bool) -> list[dict[str, Any]]:
+        if pinned:
+            monkeypatch.setattr(capture, "_pinned_backend", lambda device: _FakeCopier(here))
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 2)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01)
+        sink = tensorquill.MemorySink()
+        session = tensorquill.init(
+            model, sink=sink, every=2, pinned_flush=pinned, heartbeat_seconds=None, stack_seconds=None
+        )
+        bad_batch = {
+            "input_ids": torch.tensor([[1, 2, 3, 4]]),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+            "labels": torch.tensor([[1, -100, -100, -100]]),
+        }
+        good_batch = {
+            "input_ids": torch.tensor([[1, 2, 3, 4]]),
+            "attention_mask": torch.tensor([[1, 1, 1, 0]]),
+            "labels": torch.tensor([[-100, 2, 3, -100]]),
+        }
+        training_reads.clear()
+        for name in read_names:
+            real = saved[name]
+
+            def _wrapped(self, *args, _name=name, _real=real, **kwargs):
+                if threading.get_ident() == here:
+                    training_reads.append(_name)
+                return _real(self, *args, **kwargs)
+
+            setattr(torch.Tensor, name, _wrapped)
+        try:
+            for step_idx in range(5):
+                opt.zero_grad()
+                for mb_idx, batch in enumerate((bad_batch if step_idx == 2 else good_batch, good_batch)):
+                    stats = batch_token_stats(batch, shift_labels=True, defer_device="always")
+                    session.data(
+                        [step_idx * 2 + mb_idx],
+                        token_stats=stats,
+                        batch_ref=True,
+                        batch_index=step_idx * 2 + mb_idx,
+                    )
+                model(torch.randn(2, 4)).pow(2).mean().backward()
+                opt.step()
+            session.close()
+        finally:
+            for name, real in saved.items():
+                setattr(torch.Tensor, name, real)
+        return [r["data"] for r in sink.records if "step" in r]
+
+    blocking_data = _run(pinned=False)
+    assert training_reads  # blocking path reads on the training thread at flush
+    pinned_data = _run(pinned=True)
+    assert training_reads == [], f"training thread performed host reads on pinned path: {training_reads}"
+    assert pinned_data == blocking_data
+    assert len(pinned_data) == 5
+    assert pinned_data[2]["zero_loss_batches"] == 1
+    assert pinned_data[2]["microbatches"][0]["ref"]["indices"] == [4]
+
+
+# --- 8. Real TRL SFTTrainer & DataCollatorForLanguageModeling validation on CPU ---------------
+
+
+def test_real_trl_sft_trainer_detects_shifted_empty_microbatch_long_answer_and_padding_only(tmp_path):
+    """End-to-end validation through TRL's real `SFTTrainer`, `SFTConfig`, `DataCollatorForLanguageModeling`,
+    and Hugging Face `datasets.Dataset` on CPU:
+    1. Accumulated update (2 microbatches, padded via `pad_to_multiple_of=8`): mb 0 has real tokens
+       with 0 effective targets after causal shift, mb 1 has 4 valid targets -> identifies mb 0,
+       preserves nonzero step total (4), captures real Dataset fingerprint, retrieves exact batch ref.
+    2. Valid long assistant answer (`prompt`/`completion` + `completion_only_loss=True`, >95% loss_frac)
+       -> zero false `loss_mask_empty` incidents.
+    3. Padding-only microbatch (`attention_mask` all zeros) -> zero false `loss_mask_empty` incidents.
+    """
+    trl = pytest.importorskip("trl")
+    datasets = pytest.importorskip("datasets")
+    transformers = pytest.importorskip("transformers")
+    tokenizers = pytest.importorskip("tokenizers")
+    from tensorquill.huggingface import TensorQuillCallback
+
+    vocab = {"<pad>": 0, "<eos>": 1, "q": 2, "a": 3, "b": 4, "c": 5, "d": 6, "e": 7}
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token="<pad>"))
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    hf_tok = transformers.PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="<pad>", eos_token="<eos>")
+
+    def _tiny_model():
+        torch.manual_seed(0)
+        return transformers.GPT2LMHeadModel(
+            transformers.GPT2Config(
+                vocab_size=len(vocab), n_positions=64, n_embd=16, n_layer=1, n_head=2,
+                pad_token_id=0, bos_token_id=1, eos_token_id=1,
+            )
+        )
+
+    # Case 1: Real TRL DataCollatorForLanguageModeling with pad_to_multiple_of=8 + 2 accumulated mbs.
+    ds_bug = datasets.Dataset.from_dict({
+        "input_ids": [[2, 3, 4], [2, 3, 4, 5, 3]],
+        "labels": [[2, -100, -100], [-100, 3, 4, 5, 3]],
+    })
+    sink_bug = tensorquill.MemorySink()
+    cfg_bug = trl.SFTConfig(
+        output_dir=str(tmp_path / "trl_bug"),
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=2,
+        max_steps=1,
+        logging_steps=1,
+        save_strategy="no",
+        report_to=[],
+        use_cpu=True,
+        dataloader_num_workers=0,
+        dataloader_pin_memory=False,
+        shuffle_dataset=False,
+        pad_to_multiple_of=8,
+    )
+    cb_bug = TensorQuillCallback(
+        sink=sink_bug, every=1, batch_stats=True, batch_refs=True,
+        run_id="trl-sft-bug", heartbeat_seconds=None, stack_seconds=None,
+    )
+    trl.SFTTrainer(
+        model=_tiny_model(), args=cfg_bug, train_dataset=ds_bug, processing_class=hf_tok, callbacks=[cb_bug]
+    ).train()
+
+    recs_bug = [r for r in sink_bug.records if "step" in r]
+    assert len(recs_bug) == 1
+    data_bug = recs_bug[0]["data"]
+    assert data_bug["batches"] == 2 and data_bug["batches_counted"] == 2
+    assert data_bug["input_tokens"] == 16 and data_bug["pad_tokens"] == 8 and data_bug["non_pad_tokens"] == 8
+    assert data_bug["loss_tokens"] == 4 and data_bug["zero_loss_batches"] == 1
+    assert data_bug["label_convention"] == "causal_lm_shifted"
+    assert isinstance(data_bug.get("dataset_revision"), str) and len(data_bug["dataset_revision"]) > 0
+    assert data_bug["microbatches"][0]["mb"] == 0 and data_bug["microbatches"][0]["empty"] is True
+    assert data_bug["microbatches"][0]["ref"]["indices"] == [0]
+    assert data_bug["microbatches"][1]["mb"] == 1 and data_bug["microbatches"][1]["loss_tokens"] == 4
+
+    ev_bug = tensorquill.build_evidence(sink_bug.records)
+    hits_bug = [i for i in ev_bug["incidents"] if i["kind"] == "loss_mask_empty"]
+    assert len(hits_bug) == 1
+    assert hits_bug[0]["scope"] == "microbatch"
+    assert hits_bug[0]["entire_update_empty"] is False
+    assert hits_bug[0]["step_loss_tokens"] == 4
+    assert hits_bug[0]["microbatches"][0]["mb"] == 0
+    assert hits_bug[0]["microbatches"][0]["ref"]["indices"] == [0]
+
+    # Case 2: Valid long answer via real TRL prompt/completion + completion_only_loss=True (>95% loss_frac).
+    long_ans = " ".join(["a", "b", "c", "d", "e"] * 8)
+    ds_long = datasets.Dataset.from_dict({"prompt": ["q", "q"], "completion": [long_ans, long_ans]})
+    sink_long = tensorquill.MemorySink()
+    cfg_long = trl.SFTConfig(
+        output_dir=str(tmp_path / "trl_long"),
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=2,
+        max_steps=1,
+        logging_steps=1,
+        save_strategy="no",
+        report_to=[],
+        use_cpu=True,
+        dataloader_num_workers=0,
+        dataloader_pin_memory=False,
+        shuffle_dataset=False,
+        completion_only_loss=True,
+    )
+    cb_long = TensorQuillCallback(
+        sink=sink_long, every=1, batch_stats=True, batch_refs=True,
+        run_id="trl-sft-long", heartbeat_seconds=None, stack_seconds=None,
+    )
+    trl.SFTTrainer(
+        model=_tiny_model(), args=cfg_long, train_dataset=ds_long, processing_class=hf_tok, callbacks=[cb_long]
+    ).train()
+
+    recs_long = [r for r in sink_long.records if "step" in r]
+    assert len(recs_long) == 1
+    assert recs_long[0]["data"]["loss_frac"] > 0.95
+    assert recs_long[0]["data"]["zero_loss_batches"] == 0
+    ev_long = tensorquill.build_evidence(sink_long.records)
+    assert [i for i in ev_long["incidents"] if i["kind"] == "loss_mask_empty"] == []
+
+    # Case 3: Padding-only microbatch through real TRL SFTTrainer -> zero false alerts.
+    ds_pad = datasets.Dataset.from_dict({
+        "input_ids": [[0, 0, 0, 0], [2, 3, 4, 5]],
+        "attention_mask": [[0, 0, 0, 0], [1, 1, 1, 1]],
+        "labels": [[-100, -100, -100, -100], [-100, 3, 4, 5]],
+    })
+    sink_pad = tensorquill.MemorySink()
+    cfg_pad = trl.SFTConfig(
+        output_dir=str(tmp_path / "trl_pad"),
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=2,
+        max_steps=1,
+        logging_steps=1,
+        save_strategy="no",
+        report_to=[],
+        use_cpu=True,
+        dataloader_num_workers=0,
+        dataloader_pin_memory=False,
+        shuffle_dataset=False,
+        remove_unused_columns=False,
+        dataset_kwargs={"skip_prepare_dataset": True},
+    )
+    cb_pad = TensorQuillCallback(
+        sink=sink_pad, every=1, batch_stats=True, batch_refs=True,
+        run_id="trl-sft-pad", heartbeat_seconds=None, stack_seconds=None,
+    )
+    trl.SFTTrainer(
+        model=_tiny_model(),
+        args=cfg_pad,
+        train_dataset=ds_pad,
+        processing_class=hf_tok,
+        data_collator=transformers.default_data_collator,
+        callbacks=[cb_pad],
+    ).train()
+
+    recs_pad = [r for r in sink_pad.records if "step" in r]
+    assert len(recs_pad) == 1
+    assert recs_pad[0]["data"]["padding_only_batches"] == 1
+    assert recs_pad[0]["data"]["zero_loss_batches"] == 0
+    assert recs_pad[0]["data"]["loss_tokens"] == 3
+    ev_pad = tensorquill.build_evidence(sink_pad.records)
+    assert [i for i in ev_pad["incidents"] if i["kind"] == "loss_mask_empty"] == []

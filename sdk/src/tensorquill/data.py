@@ -267,12 +267,34 @@ def _maybe_tensor(value: Any) -> torch.Tensor | None:
     return value if isinstance(value, torch.Tensor) else None
 
 
+def _should_defer(tensor: torch.Tensor, defer_device: bool | str) -> bool:
+    if defer_device == "always":
+        return True
+    return bool(defer_device) and tensor.device.type != "cpu"
+
+
+def _count_mask(cond: torch.Tensor, *, defer_device: bool | str = False) -> int | torch.Tensor:
+    total = cond.sum()
+    if _should_defer(total, defer_device):
+        return total.detach().to(torch.int64).reshape(())
+    return int(total.item())
+
+
+def _int_or_deferred(value: Any, *, defer_device: bool | str = False) -> int | torch.Tensor | None:
+    if isinstance(value, torch.Tensor) and value.numel() == 1:
+        if _should_defer(value, defer_device) and not value.is_floating_point():
+            return value.detach().to(torch.int64).reshape(())
+        return _int_or_none(value)
+    return _int_or_none(value)
+
+
 def batch_token_stats(
     batch: Any,
     *,
     shift_labels: bool = True,
     ignore_index: int = -100,
     pad_token_id: int | None = None,
+    defer_device: bool | str = False,
 ) -> dict[str, Any] | None:
     """Count input, padding, and effective loss-bearing tokens in a single microbatch.
 
@@ -285,6 +307,10 @@ def batch_token_stats(
     - Padding: counts `attention_mask == 0` only for 2D `(B, S)` masks (never misreads 4D packed
       block-diagonal masks), falling back to `input_ids == pad_token_id` when `pad_token_id` is
       given, and leaving `pad_tokens` omitted when padding cannot be observed.
+
+    When `defer_device=True`, scalar reductions on non-CPU tensors remain 0-d `int64` device
+    tensors (`deferred=True`) so no `.item()` or device sync happens during the training step;
+    `DataStep` and the session flush path materialize them in one batched transfer per device.
     """
     if not isinstance(batch, Mapping):
         return None
@@ -310,7 +336,7 @@ def batch_token_stats(
             assert loss_mask is not None
             input_tokens = int(loss_mask.numel())
 
-        pad_tokens: int | None = None
+        pad_tokens: int | torch.Tensor | None = None
         if (
             attention_mask is not None
             and attention_mask.ndim == 2
@@ -319,32 +345,40 @@ def batch_token_stats(
                 or attention_mask.numel() == input_tokens
             )
         ):
-            pad_tokens = int((attention_mask == 0).sum().item())
+            pad_tokens = _count_mask(attention_mask == 0, defer_device=defer_device)
         elif pad_token_id is not None and input_ids is not None:
-            pad_tokens = int((input_ids == pad_token_id).sum().item())
+            pad_tokens = _count_mask(input_ids == pad_token_id, defer_device=defer_device)
 
-        non_pad_tokens = max(0, input_tokens - pad_tokens) if pad_tokens is not None else None
-
-        loss_tokens: int | None = None
+        loss_tokens: int | torch.Tensor | None = None
         convention: str | None = None
         if loss_mask is not None:
-            if loss_mask.is_floating_point():
-                loss_tokens = int((loss_mask > 0).sum().item())
-            else:
-                loss_tokens = int((loss_mask != 0).sum().item())
+            cond = (loss_mask > 0) if loss_mask.is_floating_point() else (loss_mask != 0)
+            loss_tokens = _count_mask(cond, defer_device=defer_device)
             convention = "loss_mask"
         elif shift_labels_t is not None:
-            loss_tokens = int((shift_labels_t != ignore_index).sum().item())
+            loss_tokens = _count_mask(shift_labels_t != ignore_index, defer_device=defer_device)
             convention = "shift_labels"
         elif labels is not None:
             if shift_labels:
-                shifted = labels[..., 1:] if (labels.ndim >= 1 and labels.shape[-1] > 0) else labels.new_empty(0)
-                loss_tokens = int((shifted != ignore_index).sum().item())
+                if labels.ndim >= 1 and labels.shape[-1] > 1:
+                    loss_tokens = _count_mask(labels[..., 1:] != ignore_index, defer_device=defer_device)
+                else:
+                    loss_tokens = 0
                 convention = "causal_lm_shifted"
             else:
-                loss_tokens = int((labels != ignore_index).sum().item())
+                loss_tokens = _count_mask(labels != ignore_index, defer_device=defer_device)
                 convention = "unshifted"
 
+    if isinstance(pad_tokens, torch.Tensor) or isinstance(loss_tokens, torch.Tensor):
+        return {
+            "deferred": True,
+            "input_tokens": input_tokens,
+            "pad_tokens": pad_tokens,
+            "loss_tokens": loss_tokens,
+            "convention": convention,
+        }
+
+    non_pad_tokens = max(0, input_tokens - pad_tokens) if pad_tokens is not None else None
     return _finalize_token_stats(
         input_tokens=input_tokens,
         pad_tokens=pad_tokens,
@@ -360,13 +394,23 @@ def explicit_token_stats(
     pad_tokens: Any = None,
     loss_tokens: Any = None,
     convention: str | None = None,
+    defer_device: bool | str = False,
 ) -> dict[str, Any] | None:
     """Build normalized microbatch token stats from caller-supplied counts."""
-    inp = _int_or_none(input_tokens)
-    pad = _int_or_none(pad_tokens)
-    loss = _int_or_none(loss_tokens)
+    inp = _int_or_deferred(input_tokens, defer_device=defer_device)
+    pad = _int_or_deferred(pad_tokens, defer_device=defer_device)
+    loss = _int_or_deferred(loss_tokens, defer_device=defer_device)
     if inp is None and pad is None and loss is None:
         return None
+    conv = convention or ("explicit" if loss is not None else None)
+    if isinstance(inp, torch.Tensor) or isinstance(pad, torch.Tensor) or isinstance(loss, torch.Tensor):
+        return {
+            "deferred": True,
+            "input_tokens": inp,
+            "pad_tokens": pad,
+            "loss_tokens": loss,
+            "convention": conv,
+        }
     if inp is not None:
         inp = max(0, inp)
     if pad is not None:
@@ -379,7 +423,7 @@ def explicit_token_stats(
         pad_tokens=pad,
         non_pad_tokens=non_pad,
         loss_tokens=loss,
-        convention=convention or ("explicit" if loss is not None else None),
+        convention=conv,
     )
 
 
@@ -415,6 +459,222 @@ def _finalize_token_stats(
     return out
 
 
+def _is_deferred_stats(token_stats: Mapping[str, Any] | None) -> bool:
+    if token_stats is None:
+        return False
+    return bool(token_stats.get("deferred")) or any(
+        isinstance(token_stats.get(k), torch.Tensor)
+        for k in ("input_tokens", "pad_tokens", "loss_tokens")
+    )
+
+
+def _resolve_deferred_stats(
+    raw: Mapping[str, Any],
+    mb: int,
+    resolved: Mapping[tuple[int, str], int],
+) -> dict[str, Any]:
+    def _val(field: str) -> int | None:
+        v = raw.get(field)
+        if isinstance(v, torch.Tensor):
+            v = resolved.get((mb, field))
+        if v is None:
+            return None
+        return max(0, int(v))
+
+    inp = _val("input_tokens")
+    pad = _val("pad_tokens")
+    loss = _val("loss_tokens")
+    non_pad = max(0, inp - pad) if (inp is not None and pad is not None) else None
+    conv = raw.get("convention")
+    return _finalize_token_stats(
+        input_tokens=inp,
+        pad_tokens=pad,
+        non_pad_tokens=non_pad,
+        loss_tokens=loss,
+        convention=conv if isinstance(conv, str) else None,
+    )
+
+
+class _TokenStatsAccumulator:
+    """Folds per-microbatch token stats and retains bounded microbatch samples (prioritizing
+    empty microbatches, min/max supervised fraction, then earliest microbatches)."""
+
+    def __init__(self) -> None:
+        self.batches_counted = 0
+        self.input_tokens: int | None = None
+        self.pad_tokens: int | None = None
+        self.pad_known = True
+        self.non_pad_tokens: int | None = None
+        self.loss_tokens = 0
+        self.min_loss_tokens: int | None = None
+        self.max_loss_tokens: int | None = None
+        self.min_loss_frac: float | None = None
+        self.max_loss_frac: float | None = None
+        self.zero_loss_batches = 0
+        self.padding_only_batches = 0
+        self.conventions: set[str] = set()
+        self.entries_seen = 0
+        self._first: list[dict[str, Any]] = []
+        self._empty: list[dict[str, Any]] = []
+        self._min_frac_entry: dict[str, Any] | None = None
+        self._max_frac_entry: dict[str, Any] | None = None
+        self._min_tokens_entry: dict[str, Any] | None = None
+        self._max_tokens_entry: dict[str, Any] | None = None
+
+    def copy(self) -> "_TokenStatsAccumulator":
+        dup = _TokenStatsAccumulator()
+        dup.batches_counted = self.batches_counted
+        dup.input_tokens = self.input_tokens
+        dup.pad_tokens = self.pad_tokens
+        dup.pad_known = self.pad_known
+        dup.non_pad_tokens = self.non_pad_tokens
+        dup.loss_tokens = self.loss_tokens
+        dup.min_loss_tokens = self.min_loss_tokens
+        dup.max_loss_tokens = self.max_loss_tokens
+        dup.min_loss_frac = self.min_loss_frac
+        dup.max_loss_frac = self.max_loss_frac
+        dup.zero_loss_batches = self.zero_loss_batches
+        dup.padding_only_batches = self.padding_only_batches
+        dup.conventions = set(self.conventions)
+        dup.entries_seen = self.entries_seen
+        dup._first = list(self._first)
+        dup._empty = list(self._empty)
+        dup._min_frac_entry = self._min_frac_entry
+        dup._max_frac_entry = self._max_frac_entry
+        dup._min_tokens_entry = self._min_tokens_entry
+        dup._max_tokens_entry = self._max_tokens_entry
+        return dup
+
+    def fold(
+        self,
+        mb: int,
+        token_stats: Mapping[str, Any] | None,
+        batch_ref: Mapping[str, Any] | None,
+    ) -> None:
+        if token_stats is None and batch_ref is None:
+            return
+        self.entries_seen += 1
+        entry: dict[str, Any] = {"mb": mb}
+        is_empty = False
+        frac: float | None = None
+        loss: int | None = None
+        if token_stats is not None:
+            inp = token_stats.get("input_tokens")
+            pad = token_stats.get("pad_tokens")
+            non_pad = token_stats.get("non_pad_tokens")
+            loss = token_stats.get("loss_tokens")
+            frac = token_stats.get("loss_frac")
+            conv = token_stats.get("convention")
+            is_empty = bool(token_stats.get("empty"))
+            is_pad_only = bool(token_stats.get("padding_only"))
+            if inp is not None:
+                self.input_tokens = (self.input_tokens or 0) + inp
+                entry["input_tokens"] = inp
+            if pad is not None and self.pad_known:
+                self.pad_tokens = (self.pad_tokens or 0) + pad
+                self.non_pad_tokens = (self.non_pad_tokens or 0) + (non_pad or 0)
+                entry["pad_tokens"] = pad
+                entry["non_pad_tokens"] = non_pad
+            elif pad is not None:
+                entry["pad_tokens"] = pad
+                entry["non_pad_tokens"] = non_pad
+            else:
+                self.pad_known = False
+                self.pad_tokens = None
+                self.non_pad_tokens = None
+            if loss is not None:
+                self.batches_counted += 1
+                self.loss_tokens += loss
+                self.min_loss_tokens = loss if self.min_loss_tokens is None else min(self.min_loss_tokens, loss)
+                self.max_loss_tokens = loss if self.max_loss_tokens is None else max(self.max_loss_tokens, loss)
+                entry["loss_tokens"] = loss
+            if frac is not None:
+                self.min_loss_frac = frac if self.min_loss_frac is None else min(self.min_loss_frac, frac)
+                self.max_loss_frac = frac if self.max_loss_frac is None else max(self.max_loss_frac, frac)
+                entry["loss_frac"] = frac
+            if is_empty:
+                self.zero_loss_batches += 1
+                entry["empty"] = True
+            if is_pad_only:
+                self.padding_only_batches += 1
+                entry["padding_only"] = True
+            if isinstance(conv, str) and conv:
+                self.conventions.add(conv)
+                entry["convention"] = conv
+        if batch_ref is not None:
+            entry["ref"] = dict(batch_ref)
+
+        if len(self._first) < MAX_MICROBATCHES_RECORDED:
+            self._first.append(entry)
+        elif mb < max(e["mb"] for e in self._first):
+            self._first.append(entry)
+            self._first.sort(key=lambda e: e["mb"])
+            del self._first[MAX_MICROBATCHES_RECORDED:]
+
+        if is_empty:
+            if len(self._empty) < MAX_MICROBATCHES_RECORDED:
+                self._empty.append(entry)
+            elif mb < max(e["mb"] for e in self._empty):
+                self._empty.append(entry)
+                self._empty.sort(key=lambda e: e["mb"])
+                del self._empty[MAX_MICROBATCHES_RECORDED:]
+
+        if frac is not None:
+            if (
+                self._min_frac_entry is None
+                or frac < self._min_frac_entry["loss_frac"]
+                or (frac == self._min_frac_entry["loss_frac"] and mb < self._min_frac_entry["mb"])
+            ):
+                self._min_frac_entry = entry
+            if (
+                self._max_frac_entry is None
+                or frac > self._max_frac_entry["loss_frac"]
+                or (frac == self._max_frac_entry["loss_frac"] and mb < self._max_frac_entry["mb"])
+            ):
+                self._max_frac_entry = entry
+        if loss is not None:
+            if (
+                self._min_tokens_entry is None
+                or loss < self._min_tokens_entry["loss_tokens"]
+                or (loss == self._min_tokens_entry["loss_tokens"] and mb < self._min_tokens_entry["mb"])
+            ):
+                self._min_tokens_entry = entry
+            if (
+                self._max_tokens_entry is None
+                or loss > self._max_tokens_entry["loss_tokens"]
+                or (loss == self._max_tokens_entry["loss_tokens"] and mb < self._max_tokens_entry["mb"])
+            ):
+                self._max_tokens_entry = entry
+
+    def retained_microbatches(self) -> tuple[list[dict[str, Any]], bool]:
+        if self.entries_seen == 0:
+            return [], False
+        if self.entries_seen <= MAX_MICROBATCHES_RECORDED:
+            return sorted(self._first, key=lambda e: e["mb"]), False
+        selected: dict[int, dict[str, Any]] = {}
+        # Priority 1: never drop empty microbatches in favor of healthy ones.
+        for entry in sorted(self._empty, key=lambda e: e["mb"]):
+            if len(selected) >= MAX_MICROBATCHES_RECORDED:
+                break
+            selected[entry["mb"]] = entry
+        # Priority 2: preserve the step's min and max supervised-fraction microbatches (and their refs).
+        min_ext = self._min_frac_entry if self._min_frac_entry is not None else self._min_tokens_entry
+        max_ext = self._max_frac_entry if self._max_frac_entry is not None else self._max_tokens_entry
+        for extremum in (min_ext, max_ext):
+            if (
+                extremum is not None
+                and extremum["mb"] not in selected
+                and len(selected) < MAX_MICROBATCHES_RECORDED
+            ):
+                selected[extremum["mb"]] = extremum
+        # Priority 3: fill remaining slots with the earliest microbatches in order.
+        for entry in sorted(self._first, key=lambda e: e["mb"]):
+            if len(selected) >= MAX_MICROBATCHES_RECORDED:
+                break
+            selected.setdefault(entry["mb"], entry)
+        return sorted(selected.values(), key=lambda e: e["mb"]), True
+
+
 class DataStep:
     """What one step drew: the batches noted since the previous step, hashed in order, plus
     optional per-microbatch token/loss-mask counts, dataset revision, and retrievable references."""
@@ -425,21 +685,8 @@ class DataStep:
         self._known = True
         self._mixed = False
         self.fields: dict[str, Any] = {}
-        self._batches_counted = 0
-        self._input_tokens: int | None = None
-        self._pad_tokens: int | None = None
-        self._pad_known = True
-        self._non_pad_tokens: int | None = None
-        self._loss_tokens: int = 0
-        self._min_loss_tokens: int | None = None
-        self._max_loss_tokens: int | None = None
-        self._min_loss_frac: float | None = None
-        self._max_loss_frac: float | None = None
-        self._zero_loss_batches = 0
-        self._padding_only_batches = 0
-        self._conventions: set[str] = set()
-        self._microbatches: list[dict[str, Any]] = []
-        self._microbatches_truncated = False
+        self._stats = _TokenStatsAccumulator()
+        self._deferred_raw: list[tuple[int, Mapping[str, Any], dict[str, Any] | None]] = []
         self._dataset: dict[str, str] | None = None
         self._world_size: int | None = None
 
@@ -470,65 +717,45 @@ class DataStep:
             self._world_size = int(world_size)
         if token_stats is None and batch_ref is None:
             return
-        entry: dict[str, Any] = {"mb": mb}
-        is_empty = False
-        if token_stats is not None:
-            inp = token_stats.get("input_tokens")
-            pad = token_stats.get("pad_tokens")
-            non_pad = token_stats.get("non_pad_tokens")
-            loss = token_stats.get("loss_tokens")
-            frac = token_stats.get("loss_frac")
-            conv = token_stats.get("convention")
-            is_empty = bool(token_stats.get("empty"))
-            is_pad_only = bool(token_stats.get("padding_only"))
-            if inp is not None:
-                self._input_tokens = (self._input_tokens or 0) + inp
-                entry["input_tokens"] = inp
-            if pad is not None and self._pad_known:
-                self._pad_tokens = (self._pad_tokens or 0) + pad
-                self._non_pad_tokens = (self._non_pad_tokens or 0) + (non_pad or 0)
-                entry["pad_tokens"] = pad
-                entry["non_pad_tokens"] = non_pad
-            elif pad is not None:
-                entry["pad_tokens"] = pad
-                entry["non_pad_tokens"] = non_pad
-            else:
-                self._pad_known = False
-                self._pad_tokens = None
-                self._non_pad_tokens = None
-            if loss is not None:
-                self._batches_counted += 1
-                self._loss_tokens += loss
-                self._min_loss_tokens = loss if self._min_loss_tokens is None else min(self._min_loss_tokens, loss)
-                self._max_loss_tokens = loss if self._max_loss_tokens is None else max(self._max_loss_tokens, loss)
-                entry["loss_tokens"] = loss
-            if frac is not None:
-                self._min_loss_frac = frac if self._min_loss_frac is None else min(self._min_loss_frac, frac)
-                self._max_loss_frac = frac if self._max_loss_frac is None else max(self._max_loss_frac, frac)
-                entry["loss_frac"] = frac
-            if is_empty:
-                self._zero_loss_batches += 1
-                entry["empty"] = True
-            if is_pad_only:
-                self._padding_only_batches += 1
-                entry["padding_only"] = True
-            if isinstance(conv, str) and conv:
-                self._conventions.add(conv)
-                entry["convention"] = conv
-        if batch_ref is not None:
-            entry["ref"] = dict(batch_ref)
-        if len(self._microbatches) < MAX_MICROBATCHES_RECORDED:
-            self._microbatches.append(entry)
-        else:
-            self._microbatches_truncated = True
-            if is_empty:
-                # Never drop an empty microbatch in favor of a healthy one in the same step.
-                for idx in range(len(self._microbatches) - 1, -1, -1):
-                    if not self._microbatches[idx].get("empty"):
-                        self._microbatches[idx] = entry
-                        break
+        if _is_deferred_stats(token_stats):
+            assert token_stats is not None
+            self._deferred_raw.append(
+                (mb, token_stats, dict(batch_ref) if batch_ref is not None else None)
+            )
+            return
+        self._stats.fold(mb, token_stats, batch_ref)
 
-    def record(self) -> dict[str, Any]:
+    def has_deferred(self) -> bool:
+        return bool(self._deferred_raw)
+
+    def deferred_tensors(self) -> list[tuple[int, str, torch.Tensor]]:
+        out: list[tuple[int, str, torch.Tensor]] = []
+        for mb, raw, _ in self._deferred_raw:
+            for field in ("input_tokens", "pad_tokens", "loss_tokens"):
+                val = raw.get(field)
+                if isinstance(val, torch.Tensor):
+                    out.append((mb, field, val))
+        return out
+
+    def snapshot(self) -> "dict[str, Any] | DataStep":
+        """Step-end handoff into the ring buffer: returns a plain dict when all counts are already
+        on the host, or `self` when device scalar counts are deferred until flush (zero sync)."""
+        if self._deferred_raw:
+            return self
+        return self._build_record(self._stats)
+
+    def finalize(self, resolved: Mapping[tuple[int, str], int]) -> dict[str, Any]:
+        """Materialize the step record from host-side resolved scalar counts without mutating
+        `self` (safe when `hold_newest=True` keeps the newest step's snapshot in the ring)."""
+        if not self._deferred_raw:
+            return self._build_record(self._stats)
+        acc = self._stats.copy()
+        for mb, raw, ref in self._deferred_raw:
+            stats = _resolve_deferred_stats(raw, mb, resolved)
+            acc.fold(mb, stats, ref)
+        return self._build_record(acc)
+
+    def _build_record(self, acc: _TokenStatsAccumulator) -> dict[str, Any]:
         out: dict[str, Any] = {"batches": self.batches}
         if self.batches and self._known:
             out["batch_hash"] = (MIXED_PREFIX if self._mixed else HASH_PREFIX) + self._hash.hexdigest()
@@ -537,38 +764,52 @@ class DataStep:
             out["dataset"] = dict(self._dataset)
             if "revision" in self._dataset:
                 out["dataset_revision"] = self._dataset["revision"]
-        if self._batches_counted > 0 or self._input_tokens is not None:
-            out["batches_counted"] = self._batches_counted
-            if self._input_tokens is not None:
-                out["input_tokens"] = self._input_tokens
-            if self._pad_tokens is not None:
-                out["pad_tokens"] = self._pad_tokens
-                out["non_pad_tokens"] = self._non_pad_tokens
-            if self._batches_counted > 0:
-                out["loss_tokens"] = self._loss_tokens
-                denom = self._non_pad_tokens if self._non_pad_tokens is not None else self._input_tokens
+        if acc.batches_counted > 0 or acc.input_tokens is not None:
+            out["batches_counted"] = acc.batches_counted
+            if acc.input_tokens is not None:
+                out["input_tokens"] = acc.input_tokens
+            if acc.pad_tokens is not None:
+                out["pad_tokens"] = acc.pad_tokens
+                out["non_pad_tokens"] = acc.non_pad_tokens
+            if acc.batches_counted > 0:
+                out["loss_tokens"] = acc.loss_tokens
+                denom = acc.non_pad_tokens if acc.non_pad_tokens is not None else acc.input_tokens
                 if denom is not None and denom > 0:
-                    out["loss_frac"] = self._loss_tokens / denom
-                out["min_loss_tokens"] = self._min_loss_tokens
-                out["max_loss_tokens"] = self._max_loss_tokens
-                if self._min_loss_frac is not None:
-                    out["min_loss_frac"] = self._min_loss_frac
-                if self._max_loss_frac is not None:
-                    out["max_loss_frac"] = self._max_loss_frac
-                out["zero_loss_batches"] = self._zero_loss_batches
-                if self._padding_only_batches > 0:
-                    out["padding_only_batches"] = self._padding_only_batches
-                if self._conventions:
+                    out["loss_frac"] = acc.loss_tokens / denom
+                out["min_loss_tokens"] = acc.min_loss_tokens
+                out["max_loss_tokens"] = acc.max_loss_tokens
+                if acc.min_loss_frac is not None:
+                    out["min_loss_frac"] = acc.min_loss_frac
+                if acc.max_loss_frac is not None:
+                    out["max_loss_frac"] = acc.max_loss_frac
+                out["zero_loss_batches"] = acc.zero_loss_batches
+                if acc.padding_only_batches > 0:
+                    out["padding_only_batches"] = acc.padding_only_batches
+                if acc.conventions:
                     out["label_convention"] = (
-                        next(iter(self._conventions)) if len(self._conventions) == 1 else "mixed"
+                        next(iter(acc.conventions)) if len(acc.conventions) == 1 else "mixed"
                     )
                 if self._world_size is not None:
                     out["world_size"] = self._world_size
-        if self._microbatches:
-            out["microbatches"] = list(self._microbatches)
-            if self._microbatches_truncated:
+        microbatches, truncated = acc.retained_microbatches()
+        if microbatches:
+            out["microbatches"] = microbatches
+            if truncated:
                 out["microbatches_truncated"] = self.batches
         return out
+
+    def record(self) -> dict[str, Any]:
+        if not self._deferred_raw:
+            return self._build_record(self._stats)
+        by_device: dict[torch.device, list[tuple[int, str, torch.Tensor]]] = {}
+        for mb, field, tensor in self.deferred_tensors():
+            by_device.setdefault(tensor.device, []).append((mb, field, tensor))
+        resolved: dict[tuple[int, str], int] = {}
+        for entries in by_device.values():
+            values = torch.stack([t.to(torch.int64).reshape(()) for _, _, t in entries]).cpu().tolist()
+            for (mb, field, _), value in zip(entries, values):
+                resolved[(mb, field)] = int(value)
+        return self.finalize(resolved)
 
 
 def batch_hash(*batches: Any) -> str | None:
