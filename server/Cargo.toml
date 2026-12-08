@@ -1,6 +1,6 @@
 [package]
 name = "tensorquill-server"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 # The lowest Rust the crate's own code is written for: ingest.rs calls AtomicUsize::try_update, stable
 # since 1.95, and clippy's incompatible_msrv lint holds the code to this line. No resolved dependency

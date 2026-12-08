@@ -237,10 +237,14 @@ def main() -> None:
             torch.compile(m, backend="inductor", fullgraph=True, options={"triton.cudagraphs": False})
             for m in models
         ]
-        for runner, optimizer in zip(runners, optimizers):
-            for batch in batches[: args.warmup]:
-                loss = train_step(runner, optimizer, batch)
-            if not math.isfinite(loss.item()):
+        # Interleave warm-up across both models so the captured session records step 0 before
+        # seeing 10 foreign optimizer steps from the capture-off model.
+        last_losses = [None, None]
+        for batch in batches[: args.warmup]:
+            for index in range(2):
+                last_losses[index] = train_step(runners[index], optimizers[index], batch)
+        for loss in last_losses:
+            if loss is not None and not math.isfinite(loss.item()):
                 raise RuntimeError("non-finite warmup loss")
 
         timed: list[list[float]] = [[], []]

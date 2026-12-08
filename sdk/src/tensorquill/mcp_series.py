@@ -199,16 +199,25 @@ def _router_point(counts: Any, diversity: Any, expert: int | None) -> dict[str, 
 
 
 def _entropy_columns(record: Mapping[str, Any], name: str, experts: int) -> dict[str, Any]:
-    """A router's token entropy on a record (`init(token_entropy=True)`), where it carries one: `token_entropy`, the
-    mean over the step's tokens in nats, and `token_entropy_share`, that over ln(n_experts) (1.0 is uniform), which
-    `routing_entropy_collapse` judges. A mean that is not a finite number is shown as recorded, with no share."""
+    """A router's token entropy and logit statistics on a record (`init(token_entropy=True)`), where it carries one:
+    `token_entropy` (mean over the step's tokens in nats), `token_entropy_share` (that over ln(n_experts), 1.0 is
+    uniform, which `routing_entropy_collapse` judges), and where recorded, `max_abs_logit` (largest `|logit|`
+    ignoring `-inf` masks) and `z_loss` (mean squared logsumexp). A mean that is not a finite number is shown as
+    recorded, with no share; older captures lacking `max_abs_logit` or `z_loss` omit those keys."""
     entropy = record.get("token_entropy")
     entry = entropy.get(name) if isinstance(entropy, Mapping) else None
     if not isinstance(entry, Mapping) or "mean" not in entry:
         return {}
     mean = entry["mean"]
     finite = isinstance(mean, (int, float)) and not isinstance(mean, bool) and math.isfinite(mean)
-    return {"token_entropy": mean, **({"token_entropy_share": mean / math.log(experts)} if finite and experts >= 2 else {})}
+    out: dict[str, Any] = {
+        "token_entropy": mean,
+        **({"token_entropy_share": mean / math.log(experts)} if finite and experts >= 2 else {}),
+    }
+    for field in ("max_abs_logit", "z_loss"):
+        if field in entry:
+            out[field] = entry[field]
+    return out
 
 
 def _rows(kind: str, name: str, records: Iterable[Mapping[str, Any]], expert: int | None) -> list[tuple[int, dict[str, Any]]]:

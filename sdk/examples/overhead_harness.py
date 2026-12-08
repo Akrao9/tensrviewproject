@@ -602,55 +602,100 @@ def build_model(spec: dict, device):
 def registry_routers(model) -> dict:
     """The routers `routers="auto"` counts, as a router spec: the registry's LOGITS form with no `indices=` (on Granite
     before transformers 5.13, the `nn.Linear` at `block_sparse_moe.router.layer`), its INDICES form through the
-    registry's own `indices=`. For a model whose router class `moe_dogfood.granite_routers` names does not exist
-    there (`GraniteMoeTopKRouter` came with transformers 5.13)."""
+    registry's own `indices=` and `logits=` (so `token_entropy=True` reads the returned `router_logits` directly on
+    transformers 5.13 and later)."""
     import tensorquill
     from tensorquill import router_registry
-    from tensorquill.capture import _AutoIndices
+    from tensorquill.capture import _AutoIndices, _AutoLogits
 
     found = router_registry.resolve(model)
     family = found.entry.family if found.entry is not None else found.model_class
-    return {name: tensorquill.Router(n, k, indices=_AutoIndices(family) if form == router_registry.INDICES else None)
-            for name, (n, k, form) in found.routers.items()}
+    return {
+        name: tensorquill.Router(
+            n,
+            k,
+            indices=_AutoIndices(family) if form == router_registry.INDICES else None,
+            logits=_AutoLogits(family, n) if form == router_registry.INDICES else None,
+        )
+        for name, (n, k, form) in found.routers.items()
+    }
 
 
 def logits_routers(model, routers: dict) -> dict:
-    """The routers `token_entropy=True` reads, for `"routers": "logits"`: a router given with no `indices=` as it is;
-    one read through `indices=` (Granite's `GraniteMoeTopKRouter`, `moe_dogfood.granite_routers`) at its `.layer`,
-    the `nn.Linear` whose output is its logits on transformers 4.46 to 5.12 (`router_registry`'s LOGITS layout),
-    with the same experts and top_k. A router with no such module (transformers 5.13 and later compute Granite's
-    logits inside the router's own forward) is refused: the token entropy cannot be read there, and the arm would measure a
-    capture that reads no token entropy."""
+    """The routers `token_entropy=True` reads, for `"routers": "logits"`:
+    - a router with no `indices=` or already carrying `logits=` (including `_AutoLogits` on transformers 5.13+) as it is;
+    - a router in `router_registry` (`INDICES` form, such as `GraniteMoeTopKRouter` on transformers 5.13+) with
+      `_AutoLogits` attached so `token_entropy=True` reads the returned `router_logits` without needing `.layer`;
+    - otherwise (pre-5.13 Granite), an `nn.Linear` at `<name>.layer`.
+    A router matching none of those is refused so the arm never measures a capture that reads no token entropy."""
     import torch
 
     import tensorquill
+    from tensorquill import router_registry
+    from tensorquill.capture import _AutoLogits
 
     modules = dict(model.named_modules())
+    resolved = router_registry.resolve(model)
+    family = resolved.entry.family if resolved.entry is not None else resolved.model_class
     out = {}
     for name, spec in routers.items():
-        if spec.indices is None:
+        if spec.indices is None or spec.logits is not None:
             out[name] = spec
+            continue
+        if name in resolved.routers and resolved.routers[name][2] == router_registry.INDICES:
+            out[name] = tensorquill.Router(
+                spec.n_experts, spec.top_k, indices=spec.indices, logits=_AutoLogits(family, spec.n_experts)
+            )
             continue
         inner = modules.get(f"{name}.layer")
         if not isinstance(inner, torch.nn.Linear):
-            raise ArmError(f"\"routers\": \"logits\": the router {name!r} is read through indices= and has no "
-                           "nn.Linear at .layer whose output is its logits (Granite's router on transformers 5.13 and "
-                           "later computes them inside its own forward), so token_entropy cannot read it: run with "
-                           "transformers 5.12 or earlier")
+            raise ArmError(f"\"routers\": \"logits\": the router {name!r} is read through indices= with no logits= "
+                           "extractor, is not a registry INDICES router, and has no nn.Linear at .layer whose output "
+                           "is its logits")
         out[f"{name}.layer"] = tensorquill.Router(spec.n_experts, spec.top_k)
     return out
 
 
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def entropy_read(sink_path: Path) -> str | None:
-    """Why an arm asked for `token_entropy` read none, from its capture: None when some record carries a router's
-    token entropy. An arm that read none measured a capture without it, so it is an error, not a figure."""
+    """Why an arm asked for `token_entropy` did not record valid token observations, from its capture:
+    None when at least one record carries a router entry with `tokens > 0` and finite `mean`, `max_abs_logit`,
+    and `z_loss`. An arm that read none, observed 0 tokens, or produced non-finite/missing router logit stats
+    is an error, not a valid timing figure."""
     import tensorquill
 
     records = tensorquill.load_records(sink_path)
-    if any(record.get("token_entropy") for record in records):
+    observed = False
+    problems: list[str] = []
+    for record in records:
+        te = record.get("token_entropy")
+        if not isinstance(te, dict):
+            continue
+        for name, entry in te.items():
+            if not isinstance(entry, dict):
+                continue
+            tokens = entry.get("tokens")
+            if not (isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0):
+                continue
+            observed = True
+            for field in ("mean", "max_abs_logit", "z_loss"):
+                if not _is_finite_number(entry.get(field)):
+                    problems.append(f"{name} step {record.get('step')}: {field}={entry.get(field)!r}")
+                    if len(problems) >= 3:
+                        break
+            if len(problems) >= 3:
+                break
+        if len(problems) >= 3:
+            break
+    if observed and not problems:
         return None
+    if problems:
+        return (f"token_entropy recorded missing or non-finite values: {'; '.join(problems)}")
     refused = {name: why for record in records for name, why in (record.get("token_entropy_refused") or {}).items()}
-    return ("token_entropy was asked for and no record carries a router's token entropy"
+    return ("token_entropy was asked for and no record carries a router's token observations"
             + (f": {'; '.join(f'{name}: {why}' for name, why in refused.items())}" if refused else ""))
 
 
@@ -984,9 +1029,17 @@ def driver_main(args) -> int:
         record_sample(reader.idle("before the run"))
     results: dict[tuple[str, int], dict] = {}
     stopped: str | None = None
+    failed_baselines: dict[str, str] = {}
     done_before = 0
     for r, order in enumerate(orders):
         for name in order:
+            arm = by_name[name]
+            base_name = arm.get("baseline")
+            if base_name and base_name in failed_baselines:
+                reason = f"skipped: baseline arm {base_name!r} failed in round 1 ({failed_baselines[base_name]})"
+                results[(name, r)] = {"arm": name, "round": r, "state": "error", "error": reason}
+                print(f"{name} round {r + 1}: {reason}", flush=True)
+                continue
             path = out / "arms" / f"{name}-r{r}.json"
             if args.resume and path.exists():
                 previous = json.loads(path.read_text())
@@ -994,7 +1047,6 @@ def driver_main(args) -> int:
                     results[(name, r)] = previous
                     done_before += 1
                     continue
-            arm = by_name[name]
             spec_path = out / "arms" / f"{name}-r{r}.spec.json"
             spec = {**{k: settings[k] for k in ("model", "compile", "backend", "warmup", "steps", "window",
                                                  "batch_size", "seq_len", "data_seed")},
@@ -1028,6 +1080,8 @@ def driver_main(args) -> int:
                 stopped = (f"capture off could not run in this mode in round 1, so nothing can be measured against it "
                            f"here: {result.get('error')}")
                 break
+            if r == 0 and result.get("state") != "measured" and any(a.get("baseline") == name for a in arms):
+                failed_baselines[name] = str(result.get("error") or "failed")
         if stopped:
             break
     if done_before:

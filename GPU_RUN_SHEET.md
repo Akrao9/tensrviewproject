@@ -26,8 +26,7 @@ The GPU proofs run on the revision that passes Linux CI, not on this one if a fi
 | 1 CUDA GPU for the single-GPU set; at least 2 for the two-GPU set; 8 on one node for sections 3 and 6 | | |
 | Rust toolchain, to build `tensorquill-server` | rustup, or a server wheel from CI | section 3 |
 | `torch` with CUDA and NCCL, `pyarrow`, `transformers`, `accelerate`, `huggingface_hub` | pip, per `sdk/pyproject.toml` extras | sections 1 to 4 |
-| **`transformers` 5.21 or later** in the main environment (5.22.1 on the A100): `moe_dogfood.py` reads Granite's chosen experts at `out[2]`, which is refused on 5.13 to 5.20 | pip | sections 1 and 2, the Granite lines |
-| **A second environment with `transformers` 5.12 or earlier**, the same PyTorch: from 5.13 on Granite computes its router logits inside the router's forward, where `token_entropy=True` cannot read them | pip | section 2, the token-entropy lines only |
+| **`transformers` 5.21 or later** in the main environment (5.22.1 on the A100): `moe_dogfood.py` reads Granite's chosen experts at `out[2]` (refused on 5.13 to 5.20), and the SDK + `overhead_harness.py` now compute Granite router logits directly for `token_entropy=True`, `max_abs_logit` and `z_loss`, so no second `transformers<5.13` environment is needed | pip | sections 1 and 2, all Granite lines including token entropy |
 | nanochat: the clone at `../nanochat`, with its own data and tokenizer steps | sibling clone | section 2b |
 | `lightning` (2.6.6 was used here) | pip, the `lightning` extra | section 4 |
 | `ibm-granite/granite-3.0-1b-a400m-base` | Hugging Face | sections 1 and 2 |
@@ -71,14 +70,7 @@ Nothing can run in Colab until the candidate is on the remote. The order is: the
 !pip install pyarrow "transformers>=5.21" accelerate huggingface_hub nvidia-ml-py wandb neuraldbg megatron-core
 ```
 
-```python
-# cell 2b: the second environment, for the token-entropy lines only (transformers 5.12 or earlier; everything else shared)
-!pip install virtualenv && python -m virtualenv --system-site-packages /content/te-env
-# On Dec 7, 2026 this environment could not import transformers 5.12.1 on an image whose main environment held kernels 0.19.1
-# (section 1): the last line of this cell fails there, and the token-entropy lines measure nothing until that is settled.
-!/content/te-env/bin/pip install "transformers<5.13"
-!/content/te-env/bin/python -c "import torch, transformers, tensorquill; print(torch.__version__, transformers.__version__, tensorquill.__file__)"
-```
+*(The old `cell 2b` second environment `/content/te-env` with `transformers<5.13` is no longer needed: TensorQuill and `overhead_harness.py` now read Granite 5.13+ router logits directly in the main environment.)*
 
 ```python
 # cell 3: where results go, the environment record, and the run wrapper as a file
@@ -93,6 +85,7 @@ echo "$ $*" > $OUT/$name.log
 code=$?
 echo "$name: exit $code" | tee -a $OUT/RESULTS.txt
 tail -n 15 $OUT/$name.log
+exit $code
 ''')
 !(git rev-parse HEAD; python -c "import torch, sys; print(sys.version); print(torch.__version__, torch.version.cuda, torch.cuda.device_count(), torch.cuda.get_device_name(0))"; nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv; pip freeze | grep -i -E "^(torch|transformers|accelerate|wandb|neuraldbg|megatron|nvidia-ml-py|pyarrow)") | tee $OUT/ENVIRONMENT.txt
 %cd /content/tensrviewproject/sdk
@@ -110,11 +103,21 @@ tail -n 15 $OUT/$name.log
 !bash /content/run.sh smoke-gate-granite python examples/granite_compiler_gate.py --out $OUT/smoke/gate-granite --arms off,tensorquill,wandb,neuraldbg --rounds 1 --warmup 50 --steps 50 --mode default
 !bash /content/run.sh smoke-overhead python examples/overhead_harness.py --out $OUT/smoke/overhead --model toy --rounds 2 --warmup 50 --steps 50
 !bash /content/run.sh smoke-pinned-flush python examples/pinned_flush_check.py --out $OUT/smoke/pinned-flush --rounds 1
-!bash /content/run.sh smoke-token-entropy /content/te-env/bin/python examples/overhead_harness.py --out $OUT/smoke/token-entropy --model granite --arm-set token_entropy --rounds 1 --warmup 50 --steps 50
+!bash /content/run.sh smoke-token-entropy python examples/overhead_harness.py --out $OUT/smoke/token-entropy --model granite --arm-set token_entropy --rounds 1 --warmup 50 --steps 50
+```
+
+```bash
+%%bash
+# cell 5a: required prerequisite checks first (only on the CI-green SHA).
+# Any non-zero exit stops this cell and halts scoring before cell 5b runs.
+set -e
+TORCH_LOGS="graph_breaks,recompiles,cudagraphs" bash /content/run.sh compile-gate-toy python examples/gpu_check.py --auto-routers
+bash /content/run.sh pinned-flush python examples/pinned_flush_check.py --out "$OUT/pinned-flush"
+bash /content/run.sh pinned-flush-large python examples/pinned_flush_check.py --out "$OUT/pinned-flush-large" --dim 2048 --blocks 12 --batch 8192
 ```
 
 ```python
-# cell 5: scored, only on the CI-green SHA
+# cell 5b: remaining scored lines, only after cell 5a exits 0
 !bash /content/run.sh loader-delay python examples/loader_delay_check.py --out $OUT/loader-delay
 !bash /content/run.sh system-check python examples/gpu_system_check.py --out $OUT/system-check
 !bash /content/run.sh seeded-both python examples/seeded_failures.py --case both --out $OUT/seeded
@@ -124,9 +127,6 @@ tail -n 15 $OUT/$name.log
 !bash /content/run.sh update-spike python examples/seeded_failures.py --case update_spike --out $OUT/update-spike
 !bash /content/run.sh paired-dtype python examples/seeded_failures.py --case paired_dtype --out $OUT/paired-dtype
 !bash /content/run.sh routing-entropy python examples/seeded_failures.py --case routing_entropy_collapse --out $OUT/routing-entropy
-!bash /content/run.sh pinned-flush python examples/pinned_flush_check.py --out $OUT/pinned-flush
-!bash /content/run.sh pinned-flush-large python examples/pinned_flush_check.py --out $OUT/pinned-flush-large --dim 2048 --blocks 12 --batch 8192
-!TORCH_LOGS="graph_breaks,recompiles,cudagraphs" bash /content/run.sh compile-gate-toy python examples/gpu_check.py --auto-routers
 !bash /content/run.sh data-checkpoint python examples/data_checkpoint_check.py --out $OUT/data-check
 !bash /content/run.sh probe-coverage python examples/gpu_probe_coverage.py --out $OUT/probe-coverage
 !bash /content/run.sh probe-coverage-granite python examples/gpu_probe_coverage.py --out $OUT/probe-coverage-granite --model ibm-granite/granite-3.0-1b-a400m-base
@@ -152,7 +152,7 @@ tail -n 15 $OUT/$name.log
 ```python
 # cell 6b: the overhead verdicts (section 2). Pilots first; N comes from each pilot's result, is written in ENVIRONMENT.txt, then is not changed
 !bash /content/run.sh overhead-pilot python examples/overhead_harness.py --out $OUT/overhead-pilot --model granite --rounds 6
-!bash /content/run.sh entropy-pilot /content/te-env/bin/python examples/overhead_harness.py --out $OUT/entropy-pilot --model granite --arm-set token_entropy --rounds 6
+!bash /content/run.sh entropy-pilot python examples/overhead_harness.py --out $OUT/entropy-pilot --model granite --arm-set token_entropy --rounds 6
 ```
 
 ```python
@@ -165,7 +165,7 @@ assert N and N_TE
 os.environ["N"], os.environ["N_TE"] = str(N), str(N_TE)
 !echo "overhead rounds $N, token-entropy rounds $N_TE" >> $OUT/ENVIRONMENT.txt
 !bash /content/run.sh overhead-routers python examples/overhead_harness.py --out $OUT/overhead-routers --model granite --rounds $N
-!bash /content/run.sh overhead-entropy /content/te-env/bin/python examples/overhead_harness.py --out $OUT/overhead-entropy --model granite --arm-set token_entropy --rounds $N_TE
+!bash /content/run.sh overhead-entropy python examples/overhead_harness.py --out $OUT/overhead-entropy --model granite --arm-set token_entropy --rounds $N_TE
 !bash /content/run.sh overhead-grads python examples/overhead_harness.py --out $OUT/overhead-grads --model granite --arm-set grads --rounds 6
 ```
 
@@ -188,15 +188,15 @@ git rev-parse HEAD                      # must be the CI-green revision
 python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.device_count(), torch.cuda.get_device_name(0))"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 (cd server && cargo build --release) && export TENSORQUILL_SERVER_BIN=$PWD/server/target/release/tensorquill-server
-$TENSORQUILL_SERVER_BIN protocol        # must print 7
+$TENSORQUILL_SERVER_BIN protocol        # must print 8
 export OUT=$PWD/tensorquill-out/v1-gpu-$(git rev-parse --short HEAD) && mkdir -p $OUT
 cd sdk
 ```
 
-Every command below is run from `sdk/` through this, which keeps its output and exit status:
+Every command below is run from `sdk/` through this, which keeps its output and propagates its exit status:
 
 ```bash
-run() { name=$1; shift; echo "$ $*" > $OUT/$name.log; "$@" >> $OUT/$name.log 2>&1; echo "$name: exit $?" | tee -a $OUT/RESULTS.txt; }
+run() { name=$1; shift; echo "$ $*" > $OUT/$name.log; "$@" >> $OUT/$name.log 2>&1; code=$?; echo "$name: exit $code" | tee -a $OUT/RESULTS.txt; return $code; }
 ```
 
 ## Where results go
@@ -231,7 +231,7 @@ run smoke-trainer-ddp    torchrun --nproc-per-node 2 --master-port 29551 example
 run smoke-trainer-ddp-control torchrun --nproc-per-node 2 --master-port 29552 examples/trainer_ddp_check.py --out $OUT/smoke/trainer-ddp-control --steps 120 --seed-step 60 --log-every 10 --probe-every 40 --control
 run smoke-megatron       python examples/megatron_routing_check.py --out $OUT/smoke/megatron
 run smoke-loader-delay   python examples/loader_delay_check.py --out $OUT/smoke/loader-delay --rounds 1
-# 7. one GPU, new since Nov 22 (first run on a GPU on Dec 2 and 3, 2026: see "Colab, one GPU: the cells"); the last in the second environment of section 2
+# 7. one GPU, new since Nov 22 (first run on a GPU on Dec 2 and 3, 2026: see "Colab, one GPU: the cells"); all in the main environment
 run smoke-overhead       python examples/overhead_harness.py --out $OUT/smoke/overhead --model toy --rounds 2 --warmup 50 --steps 50
 run smoke-pinned-flush   python examples/pinned_flush_check.py --out $OUT/smoke/pinned-flush --rounds 1
 run smoke-token-entropy  python examples/overhead_harness.py --out $OUT/smoke/token-entropy --model granite --arm-set token_entropy --rounds 1 --warmup 50 --steps 50
@@ -326,7 +326,7 @@ run profile-full python examples/profile_overhead.py --out $OUT/profile-full --c
 run overhead-pilot   python examples/overhead_harness.py --out $OUT/overhead-pilot --model granite --rounds 6
 run overhead-routers python examples/overhead_harness.py --out $OUT/overhead-routers --model granite --rounds <N>
 run overhead-grads   python examples/overhead_harness.py --out $OUT/overhead-grads --model granite --arm-set grads --rounds 6
-# in the second environment (transformers 5.12 or earlier): K3's 0.5% over the same capture without it
+# in the main environment (transformers 5.21 or later): K3's 0.5% over the same capture without it
 run entropy-pilot    python examples/overhead_harness.py --out $OUT/entropy-pilot --model granite --arm-set token_entropy --rounds 6
 run overhead-entropy python examples/overhead_harness.py --out $OUT/overhead-entropy --model granite --arm-set token_entropy --rounds <N>
 ```
@@ -458,11 +458,11 @@ git checkout <the CI-green SHA> && git rev-parse HEAD && git status --porcelain 
 pip install --no-deps -e sdk
 pip install pyarrow "transformers>=5.21" accelerate huggingface_hub nvidia-ml-py wandb neuraldbg megatron-core lightning pytest
 (cd server && cargo build --release) && export TENSORQUILL_SERVER_BIN=$PWD/server/target/release/tensorquill-server
-$TENSORQUILL_SERVER_BIN protocol                                                    # must print 7
+$TENSORQUILL_SERVER_BIN protocol                                                    # must print 8
 export OUT=$PWD/tensorquill-out/v1-multigpu-$(git rev-parse --short HEAD) && mkdir -p $OUT/recheck
 (git rev-parse HEAD; python -c "import sys, torch; print(sys.version); print(torch.__version__, torch.version.cuda, torch.cuda.device_count(), [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])"; python -c "import torch; print('nccl', torch.cuda.nccl.version())"; nvidia-smi --query-gpu=index,uuid,name,memory.total,driver_version --format=csv; nvidia-smi topo -m; pip freeze | grep -i -E "^(torch|transformers|accelerate|lightning|wandb|neuraldbg|megatron|nvidia-ml-py|pyarrow)") | tee $OUT/ENVIRONMENT.txt
 cd sdk
-run() { name=$1; shift; echo "$ $*" > $OUT/$name.log; "$@" >> $OUT/$name.log 2>&1; echo "$name: exit $?" | tee -a $OUT/RESULTS.txt; tail -n 15 $OUT/$name.log; }
+run() { name=$1; shift; echo "$ $*" > $OUT/$name.log; "$@" >> $OUT/$name.log 2>&1; code=$?; echo "$name: exit $code" | tee -a $OUT/RESULTS.txt; tail -n 15 $OUT/$name.log; return $code; }
 T="python -m torch.distributed.run"
 ```
 
@@ -563,7 +563,7 @@ run fr-hang python examples/flight_recorder_hang_check.py --out $OUT/fr-hang --n
 | recheck-router-guard | The refused-router cases compiled with the `eager` and `aot_eager` backends (one compile, no graph break, the refusal said once in eager mode's words), on this machine's PyTorch. It runs on the CPU: it is the PyTorch version that is new here, not the device | every test passes; with `TENSORQUILL_SERVER_BIN` exported none is skipped | 88 passed with the binary built, 85 passed and 3 skipped without it; 20 s |
 | recheck-compile-gate | The router hook's changed compiled path under Inductor and `reduce-overhead` on CUDA, with every router counted (no router is refused in this script) | exit 0, as at `89a1884`: no graph break, recompile or CUDA-graph skip; router counts exact; token entropy within 1e-5 and `routing_entropy_collapse` at step 16; `routers="auto"` counts every router of a tiny Granite. Exit 3 only if that model breaks the graph with no capture | `aot_eager` with `--skip-overhead`, exit 0, 6 s |
 | recheck-routing-entropy | `routing_entropy_collapse` on CUDA on the pinned commit | exit 0, the incident names the gate and is dated at the seeded step (step 250 at `89a1884`) | `--toy`, exit 0, 2 s |
-| recheck-loader-delay, -megatron, -wandb-toy, -load-smollm2, -load-granite, -gate-granite, -overhead, -pinned-flush | Cell 4's smoke lines (all but the token-entropy one, which needs the second environment), never scored: each branch starts, loads and writes its files on this commit | as in section 0: exit 0; `recheck-overhead` may exit 3 ("cannot tell") when the GPU cannot be shown to be unshared; `recheck-gate-granite` takes `--mode default` (section 0) | loader `--rounds 1` exit 0, 26 s; wandb toy exit 0, 10 s (`wandb` not installed here: that arm `not_run`); overhead `--model toy --device cpu` exit 0, 24 s; pinned `--dry-run` exit 0, 5 s; probe coverage `--toy` exit 0, 3 s. The Megatron line and the two real-model lines: `--help` only |
+| recheck-loader-delay, -megatron, -wandb-toy, -load-smollm2, -load-granite, -gate-granite, -overhead, -pinned-flush | Cell 4's smoke lines (all but the token-entropy one, which now runs in the main environment in cell 4), never scored: each branch starts, loads and writes its files on this commit | as in section 0: exit 0; `recheck-overhead` may exit 3 ("cannot tell") when the GPU cannot be shown to be unshared; `recheck-gate-granite` takes `--mode default` (section 0) | loader `--rounds 1` exit 0, 26 s; wandb toy exit 0, 10 s (`wandb` not installed here: that arm `not_run`); overhead `--model toy --device cpu` exit 0, 24 s; pinned `--dry-run` exit 0, 5 s; probe coverage `--toy` exit 0, 3 s. The Megatron line and the two real-model lines: `--help` only |
 | replica-2-files | Drift found on two GPU ranks, and two ranks never named | exit 0: `replica_drift` at steps 1, 3 and 5 on the planted parameter; every attribution entry of a planted parameter `inconclusive`, why `two_ranks`. `verdict.json`'s `healthy_signatures` counts the unplanted steps whose signatures differ: reported, not failed | exit 0, 5 s (0 of 3 healthy steps differed) |
 | replica-2-learning | Whether two GPU replicas that really train keep bitwise equal weights (the weights' signatures, not the activations) | exit 0; weights changed on both ranks; `learning_signatures` gives how many of 40 steps' signatures differed: recorded whatever it is | exit 0, 11 s (0 of 40) |
 | replica-2-clean, replica-2-bits | No false drift; a change of bits alone is evidence and raises nothing | exit 0; `-bits`: fingerprints agree and signatures differ on the planted parameter, no `replica_drift`, attribution `inconclusive` (`two_ranks`) | exit 0, 5 s each |
@@ -703,7 +703,7 @@ Nothing below has a script that can run it today; no command is written for it.
 
 - **Order:** the single-GPU set first (its smoke cells, then its scored cells on the pinned CI-green SHA); the two- and eight-GPU sets when that runtime exists.
 - **Ready to execute as written:** sections 0 to 6.
-- **Owed since Dec 7, 2026, and run that day at `8786e96c`:** the compile gate and the pinned-flush lines passed (section 1). **Owed from that run:** the two token-entropy lines, which measured nothing (the second environment of cell 2b needs a `kernels` that transformers 5.12 can be imported with), and the 75 rounds of `overhead-routers` its pilot asked for.
+- **Owed since Dec 7, 2026, and run that day at `8786e96c`:** the compile gate and the pinned-flush lines passed (section 1). **Owed from that run:** the two token-entropy lines (which now run in the main `transformers>=5.21` environment without `cell 2b`), and the 75 rounds of `overhead-routers` its pilot asked for.
 - **First run on a GPU on Dec 2 and 3, 2026:** `overhead_harness.py`, `pinned_flush_check.py` and the routing-entropy case on CUDA; the second environment. **Written and never executed anywhere, so the first GPU run is also the harness's first run (section 0 smokes each):** nanochat; the real fault-injection campaign and the entry script's `environment()` on CUDA. (Lightning FSDP, the `Trainer` under DDP and NCCL's dump on timeout ran on two L40S at `ec089de`: the bug list's section 18.)
 - **Owed on one GPU, with no line here:** Spike recall of `grads=N`. Flush steps of `pinned_flush=True` against the blocking flush in `overhead_harness.py`. The GPU cost of the head probe (K4) and of `system=True` and `data_wait=True` (Group C). The `lr` tensor on CUDA. Real FlashAttention (SDK-16). Linux cost of syncing local parts to disk (a server measurement, not a GPU one).
 - **Not possible on one GPU:** the activation compare across ranks, SyncBatchNorm, `nn.DataParallel`, FSDP2, a model split across GPUs, Megatron under tensor parallel, anything over NCCL. The plan puts step 1's session on a two-GPU machine for these.

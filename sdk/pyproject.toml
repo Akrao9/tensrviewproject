@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensorquill"
-version = "0.0.1"
+version = "0.1.0"
 description = "See inside a PyTorch training run: cheap per-layer capture that survives torch.compile."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,9 +30,9 @@ classifiers = [
 # `tensorquill-server` is the Rust server as a wheel: it puts the `tensorquill-server` binary beside
 # the interpreter, where `judge.find_binary` looks for `python -m tensorquill serve`. No platform
 # marker: a platform without a binary wheel gets the near-empty one, and reads local files with the
-# detectors, which run in Python everywhere. The range is the 0.0 series, which reports the protocol
+# detectors, which run in Python everywhere. The range is the 0.1 series, which reports the protocol
 # number `serve` checks (`judge.PROTOCOL`).
-dependencies = ["torch>=2.6", "tensorquill-server>=0.0.1,<0.1"]
+dependencies = ["torch>=2.6", "tensorquill-server>=0.1.0,<0.2"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

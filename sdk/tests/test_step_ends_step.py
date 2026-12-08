@@ -336,3 +336,41 @@ def test_the_ends_step_warning_under_python_w_error():
     assert done.returncode == 0, done.stderr[-2000:]
     assert "trained 0" in done.stdout
     assert done.stderr.count("ends_step") == 1  # the one warning, on the logger's stderr
+
+
+def test_paired_sessions_interleaved_warmup_avoids_spurious_warning():
+    """Two active sessions warmed sequentially fire the 10-step foreign-optimizer warning on the
+    second session (the Granite paired-model bug); interleaving warm-up steps avoids the warning
+    for both sessions without weakening the genuine warning when a model never steps."""
+    def run(interleave: bool) -> tuple[list[warnings.WarningMessage], list[int]]:
+        models = [_deep(), _deep()]
+        opts = [torch.optim.SGD(m.parameters(), lr=0.01) for m in models]
+        sinks = [tensorquill.MemorySink(), tensorquill.MemorySink()]
+        batches = [torch.randn(4, 16) for _ in range(12)]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with (
+                tensorquill.init(models[0], sink=sinks[0], every=4),
+                tensorquill.init(models[1], sink=sinks[1], every=4),
+            ):
+                if interleave:
+                    for x in batches:
+                        for m, opt in zip(models, opts):
+                            opt.zero_grad()
+                            m(x).pow(2).mean().backward()
+                            opt.step()
+                else:
+                    for m, opt in zip(models, opts):
+                        for x in batches:
+                            opt.zero_grad()
+                            m(x).pow(2).mean().backward()
+                            opt.step()
+        return caught, [len(s.records) for s in sinks]
+
+    seq_warns, seq_counts = run(interleave=False)
+    assert any("has recorded no steps" in str(w.message) for w in seq_warns)
+    assert seq_counts == [12, 12]
+
+    inter_warns, inter_counts = run(interleave=True)
+    assert not any("has recorded no steps" in str(w.message) for w in inter_warns)
+    assert inter_counts == [12, 12]

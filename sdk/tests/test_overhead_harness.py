@@ -288,8 +288,10 @@ def test_the_token_entropy_set_judges_it_over_the_same_capture_at_half_a_percent
     oh.check_routers(list(arms.values()), model_has_routers=True)
 
 
-def test_routers_named_at_their_logits_are_the_linear_layer_inside_one_read_through_indices():
+def test_routers_named_at_their_logits_supports_logits_extractor_registry_and_legacy_layer(monkeypatch):
     import tensorquill
+    from tensorquill import router_registry
+    from tensorquill.capture import _AutoLogits
     from torch import nn
 
     class Gate(nn.Module):  # transformers 4.46 to 5.12: the router holds its logits Linear at .layer
@@ -299,9 +301,25 @@ def test_routers_named_at_their_logits_are_the_linear_layer_inside_one_read_thro
                 self.layer = nn.Linear(4, 8)
 
     model = nn.Module()
-    model.plain, model.old, model.new = nn.Linear(4, 8), Gate(True), Gate(False)
-    given = {"plain": tensorquill.Router(8, 2), "old": tensorquill.Router(8, 2, indices=lambda out: out[2])}
-    assert oh.logits_routers(model, given) == {"plain": given["plain"], "old.layer": tensorquill.Router(8, 2)}
+    model.plain, model.old, model.new, model.reg = nn.Linear(4, 8), Gate(True), Gate(False), Gate(False)
+    # Registry INDICES router (transformers 5.13+ Granite) gets _AutoLogits without needing .layer.
+    monkeypatch.setattr(
+        router_registry,
+        "resolve",
+        lambda m: router_registry.Resolution(model_class="Granite", routers={"reg": (8, 2, router_registry.INDICES)}),
+    )
+    explicit_logits = tensorquill.Router(8, 2, indices=lambda out: out[2], logits=lambda out: out[0])
+    given = {
+        "plain": tensorquill.Router(8, 2),
+        "old": tensorquill.Router(8, 2, indices=lambda out: out[2]),
+        "reg": tensorquill.Router(8, 2, indices=lambda out: out[2]),
+        "explicit": explicit_logits,
+    }
+    resolved = oh.logits_routers(model, given)
+    assert resolved["plain"] == given["plain"]
+    assert resolved["old.layer"] == tensorquill.Router(8, 2)
+    assert resolved["explicit"] == explicit_logits
+    assert isinstance(resolved["reg"].logits, _AutoLogits)
     with pytest.raises(oh.ArmError, match="has no nn.Linear at .layer whose output is its logits"):
         oh.logits_routers(model, {"new": tensorquill.Router(8, 2, indices=lambda out: out[2])})
 
@@ -309,13 +327,14 @@ def test_routers_named_at_their_logits_are_the_linear_layer_inside_one_read_thro
 def test_the_registrys_routers_are_a_spec_its_logits_form_given_with_no_indices(monkeypatch):
     import tensorquill
     from tensorquill import router_registry
-    from tensorquill.capture import _AutoIndices
+    from tensorquill.capture import _AutoIndices, _AutoLogits
 
     found = router_registry.Resolution(model_class="m", routers={"a.layer": (8, 2, router_registry.LOGITS),
                                                                  "b": (8, 2, router_registry.INDICES)})
     monkeypatch.setattr(router_registry, "resolve", lambda model: found)
     spec = oh.registry_routers(object())
-    assert spec["a.layer"] == tensorquill.Router(8, 2) and isinstance(spec["b"].indices, _AutoIndices)
+    assert spec["a.layer"] == tensorquill.Router(8, 2)
+    assert isinstance(spec["b"].indices, _AutoIndices) and isinstance(spec["b"].logits, _AutoLogits)
 
 
 def test_an_arm_that_asked_for_token_entropy_and_read_none_is_an_error(tmp_path):
@@ -326,11 +345,28 @@ def test_an_arm_that_asked_for_token_entropy_and_read_none_is_an_error(tmp_path)
     sink.write([{"schema_version": 1, "run_id": "k", "rank": 0, "step": 0, "token_entropy_refused": {"r": "why"}},
                 {"schema_version": 1, "run_id": "k", "rank": 0, "step": 1}])
     sink.close()
-    assert oh.entropy_read(path) == "token_entropy was asked for and no record carries a router's token entropy: r: why"
+    assert oh.entropy_read(path) == "token_entropy was asked for and no record carries a router's token observations: r: why"
+
+    # Zero tokens observed is not a valid token-entropy measurement.
+    empty = tmp_path / "empty.jsonl"
+    sink = tensorquill.JsonlSink(empty)
+    sink.write([{"schema_version": 1, "run_id": "k", "rank": 0, "step": 0,
+                 "token_entropy": {"r": {"mean": None, "tokens": 0, "called": False}}}])
+    sink.close()
+    assert "no record carries a router's token observations" in (oh.entropy_read(empty) or "")
+
+    # Missing or non-finite max_abs_logit / z_loss fails validation.
+    bad = tmp_path / "bad.jsonl"
+    sink = tensorquill.JsonlSink(bad)
+    sink.write([{"schema_version": 1, "run_id": "k", "rank": 0, "step": 0,
+                 "token_entropy": {"r": {"mean": 1.0, "tokens": 4, "max_abs_logit": "nan", "z_loss": 2.0}}}])
+    sink.close()
+    assert "max_abs_logit" in (oh.entropy_read(bad) or "")
+
     read = tmp_path / "read.jsonl"
     sink = tensorquill.JsonlSink(read)
     sink.write([{"schema_version": 1, "run_id": "k", "rank": 0, "step": 0,
-                 "token_entropy": {"r": {"mean": 1.0, "tokens": 4}}}])
+                 "token_entropy": {"r": {"mean": 1.0, "tokens": 4, "max_abs_logit": 2.5, "z_loss": 3.1}}}])
     sink.close()
     assert oh.entropy_read(read) is None
 
@@ -607,3 +643,36 @@ def test_a_baseline_that_cannot_run_stops_the_run_as_not_proven(tmp_path):
     assert "capture off" in verdict["reasons"][0]
     assert json.loads((out / "arms" / "off-r0.json").read_text())["state"] == "error"
     assert not list((out / "arms").glob("*-r1.json"))  # stopped in round 1: no arm ran again
+
+
+def test_a_failed_arm_baseline_stops_its_dependent_branch(tmp_path, monkeypatch):
+    """When `routers-logits` fails in round 1, `token-entropy` (whose baseline is `routers-logits`)
+    is skipped in that round and every subsequent round instead of wasting runs against a broken baseline."""
+    out = tmp_path / "run"
+    spawned: list[tuple[str, int]] = []
+
+    def fake_run(cmd, **kwargs):
+        if "--probe" in cmd:
+            out_line = json.dumps({"device_type": "cpu", "device_name": "CPU", "torch": "2.15.0"})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out_line + "\n", stderr="")
+        spec = json.loads(Path(cmd[cmd.index("--worker") + 1]).read_text())
+        arm_name, rnd, result_path = spec["arm"]["name"], spec["round"], Path(spec["result"])
+        spawned.append((arm_name, rnd))
+        if arm_name == "routers-logits":
+            payload = {"arm": arm_name, "round": rnd, "state": "error", "error": "planted routers-logits failure"}
+            result_path.write_text(json.dumps(payload))
+            return subprocess.CompletedProcess(cmd, 1)
+        payload = {"arm": arm_name, "round": rnd, "state": "measured", "block_ms": 10.0, "records": 100}
+        result_path.write_text(json.dumps(payload))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(oh.subprocess, "run", fake_run)
+    code = oh.main(["--out", str(out), "--model", "toy", "--device", "cpu", "--rounds", "2",
+                    "--warmup", "50", "--steps", "50", "--window", "50", "--compile", "none",
+                    "--arm-set", "token_entropy", "--seed", "0"])
+    assert code == oh.EXIT_FAIL
+    assert not any(name == "token-entropy" for name, _ in spawned), spawned
+    result = json.loads((out / "result.json").read_text())
+    assert result["rounds"]["token-entropy-r0"]["state"] == "error"
+    assert "skipped: baseline arm 'routers-logits' failed" in result["rounds"]["token-entropy-r0"]["error"]
+    assert result["rounds"]["token-entropy-r1"]["state"] == "error"

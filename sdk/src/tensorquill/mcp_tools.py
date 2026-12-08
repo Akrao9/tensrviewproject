@@ -206,8 +206,8 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "description": (
             "The recorded values of one layer (module: mean, std, abs_max, zero_frac), parameter (grad_norm, update_rms,"
             " weight_norm), MoE router (diversity, largest share and expert, experts with no tokens; `expert` adds"
-            " that expert's share; token_entropy and token_entropy_share where the capture recorded the router's"
-            " token entropy, which routing_entropy_collapse judges), logged scalar (such as the loss, or grad_norm and lr for the whole model), or,"
+            " that expert's share; token_entropy, token_entropy_share, max_abs_logit and z_loss where the capture"
+            " recorded the router's token entropy and logit statistics, which routing_entropy_collapse judges), logged scalar (such as the loss, or grad_norm and lr for the whole model), or,"
             " from the probe, its language-model head (kind head: norm, mean, log_z, gap, gap_relative, positions)"
             " or an attention module (kind attention: entropy_share, the mean of its heads' finite shares; max_logit;"
             " heads; the rows counted) over a step range. A name that is also a layer's is the layer unless"

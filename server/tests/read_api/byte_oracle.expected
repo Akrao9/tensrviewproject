@@ -1,6 +1,6 @@
 === store GET /v1/status
 200
-{"version":"0.0.1","protocol":8,"read_api":1,"store_id":"0123abcd","catalog":{"state":"off","stale":0,"built_at_ms":null},"judge_intake":false}
+{"version":"0.1.0","protocol":8,"read_api":1,"store_id":"0123abcd","catalog":{"state":"off","stale":0,"built_at_ms":null},"judge_intake":false}
 === store GET /v1/runs
 200
 {"runs":[{"run_id":"oracle","project":"p","name":"second \"twice\"","state":"stalled","last_step":13,"ranks":2,"status_written_ms":2000,"incidents":{"invariant":1,"spike":1,"unknown":1},"first_incident":{"rank":0,"kind":"grad_spike","class":"spike","step":2},"kind_checks":{"checked":1,"unavailable":1}},{"run_id":"oracle-b","project":"q","name":"é b","state":"done","last_step":2,"ranks":1,"status_written_ms":1000,"incidents":{},"first_incident":null,"kind_checks":{}}]}
@@ -204,7 +204,7 @@
 {"error":{"code":"not_found","message":"the read API has no such path"}}
 === held GET /v1/status
 200
-{"version":"0.0.1","protocol":8,"read_api":1,"store_id":"0123abcd","catalog":{"state":"off","stale":0,"built_at_ms":null},"judge_intake":false,"records":{"listings":0,"ranks":0,"caught_up":0,"bytes_present":0,"bytes_read":0,"bytes_stored":0,"lines_skipped":0,"lines_left_out":0,"behind":[],"behind_more":0,"listed":0,"listed_first":[]}}
+{"version":"0.1.0","protocol":8,"read_api":1,"store_id":"0123abcd","catalog":{"state":"off","stale":0,"built_at_ms":null},"judge_intake":false,"records":{"listings":0,"ranks":0,"caught_up":0,"bytes_present":0,"bytes_read":0,"bytes_stored":0,"lines_skipped":0,"lines_left_out":0,"behind":[],"behind_more":0,"listed":0,"listed_first":[]}}
 === held GET /v1/runs/oracle/ranks/0/report
 200
 {"schema_version":1,"run_id":"oracle","rank":0,"attempt":2,"last_step":13,"steps":14,"rebuilds":0,"rebuilds":1,"incidents":[{"step":4,"kind":"non_finite","class":"invariant","sentence":"a \"nan\"\n at step 4 \u00e9","value":1e21},{"kind":"non_finite","class":"invariant","step":9},{"kind":"loss_spike","step":null,"ratio":5e-5,"big":9007199254740993},{"kind":"grad_spike","class":"spike","step":2,"zero":-0.0,"empty":{},"none":[]}],"kind_checks":{"non_finite":{"value":"checked","records":14},"update_spike":{"value":"unavailable","why":"\u0001\/"}},"zz":1.0,"aa":100}

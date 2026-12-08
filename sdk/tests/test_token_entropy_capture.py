@@ -784,3 +784,126 @@ def test_a_refusal_is_said_once_and_never_raised_under_warnings_as_errors(tmp_pa
     with pytest.warns(RuntimeWarning, match="not reading the token entropy of the router 'router'") as said:
         _refused_run(tmp_path, Shaped(E, 2, "probabilities"), tensorquill.Router(E, 2), steps=4, name="said")
     assert sum("token entropy" in str(w.message) for w in said) == 1
+
+
+def test_common_logit_offset_keeps_counts_and_entropy_invariant_raises_z_loss_and_is_retrieved_via_mcp(tmp_path):
+    """End-to-end router fault test: shifting one router's logits by a common constant +25.0 from step 4
+    leaves expert counts (`moe`) and token entropy unchanged, raises `max_abs_logit` and `z_loss` on the
+    affected router at step 4, and is retrievable by router and step through MCP `get_series`. Also verifies
+    older captures lacking `max_abs_logit`/`z_loss` still read cleanly through MCP."""
+    from tensorquill import mcp_server
+
+    fault_step = 4
+    offset = 25.0
+    steps = 8
+
+    class TwoRouterMoe(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.r0 = nn.Linear(DIM, E)
+            self.r1 = nn.Linear(DIM, E)
+            self.out = nn.Linear(DIM, 1)
+
+        def forward(self, x):
+            l0, l1 = self.r0(x), self.r1(x)
+            return self.out(x) * (1.0 + 0.01 * (l0.softmax(-1).max(-1, keepdim=True).values
+                                                + l1.softmax(-1).max(-1, keepdim=True).values))
+
+    def run_once(shift: bool, path: Path) -> list[dict]:
+        torch.manual_seed(7)
+        model = TwoRouterMoe()
+        shift_on = [False]
+
+        def add_offset(_mod, _args, out):
+            return out + offset if shift_on[0] else out
+
+        handle = model.r1.register_forward_hook(add_offset) if shift else None
+        try:
+            session = tensorquill.init(
+                model,
+                run_id="offset-fault",
+                every=4,
+                sink=tensorquill.JsonlSink(path),
+                routers={"r0": tensorquill.Router(E, 2), "r1": tensorquill.Router(E, 2)},
+                token_entropy=True,
+                heartbeat_seconds=None,
+                stack_seconds=None,
+            )
+            opt = torch.optim.SGD(model.parameters(), lr=1e-3)
+            batches = [torch.randn(32, DIM) for _ in range(steps)]
+            try:
+                for step, x in enumerate(batches):
+                    if shift and step == fault_step:
+                        shift_on[0] = True
+                    opt.zero_grad()
+                    model(x).pow(2).mean().backward()
+                    opt.step()
+            finally:
+                session.close()
+        finally:
+            if handle is not None:
+                handle.remove()
+        return tensorquill.load_records(path)
+
+    clean_path = tmp_path / "clean.jsonl"
+    fault_path = tmp_path / "fault.jsonl"
+    clean_recs = run_once(False, clean_path)
+    fault_recs = run_once(True, fault_path)
+
+    # Expert counts and token entropy stay invariant under a common logit offset.
+    for c, f in zip(clean_recs, fault_recs):
+        assert f["moe"]["r0"] == c["moe"]["r0"]
+        assert f["moe"]["r1"] == c["moe"]["r1"]
+        assert abs(f["token_entropy"]["r1"]["mean"] - c["token_entropy"]["r1"]["mean"]) < 1e-4
+
+    # Retrieve via MCP `get_series`: both `z_loss` and `max_abs_logit` jump sharply on r1 at step 4, flat on r0.
+    def call_series(src, **arguments):
+        reply = mcp_server.call_tool(src, 1, {"name": "get_series", "arguments": arguments})
+        res = reply["result"]
+        return res["isError"], res["content"][0]["text"]
+
+    source = mcp_server.Source(fault_path)
+    err, text = call_series(source, name="r1", kind="router", stat="z_loss")
+    assert not err, text
+    r1_z = json.loads(text)
+    err, text = call_series(source, name="r1", kind="router", stat="max_abs_logit")
+    assert not err, text
+    r1_max = json.loads(text)
+    err, text = call_series(source, name="r0", kind="router", stat="z_loss")
+    assert not err, text
+    r0_z = json.loads(text)
+    err, text = call_series(source, name="r1", kind="router")
+    assert not err, text
+    r1_all = json.loads(text)
+
+    z_by_step = dict(zip(r1_z["steps"], r1_z["values"]["z_loss"]))
+    max_by_step = dict(zip(r1_max["steps"], r1_max["values"]["max_abs_logit"]))
+    assert z_by_step[fault_step - 1] < 20.0
+    assert z_by_step[fault_step] > 600.0
+    assert max_by_step[fault_step - 1] < 5.0
+    assert max_by_step[fault_step] > 20.0
+    assert r1_z["over_range"]["z_loss"]["max_step"] >= fault_step
+    assert r1_max["over_range"]["max_abs_logit"]["max_step"] >= fault_step
+    assert r0_z["over_range"]["z_loss"]["max"] < 20.0
+    assert {"token_entropy", "token_entropy_share", "max_abs_logit", "z_loss"} <= set(r1_all["values"])
+
+    # Backward compatibility: older capture lacking max_abs_logit and z_loss still reads cleanly through MCP.
+    legacy_path = tmp_path / "legacy.jsonl"
+    legacy_recs = []
+    for rec in clean_recs:
+        copied = json.loads(json.dumps(rec))
+        for rname in copied.get("token_entropy", {}):
+            copied["token_entropy"][rname].pop("max_abs_logit", None)
+            copied["token_entropy"][rname].pop("z_loss", None)
+        legacy_recs.append(copied)
+    legacy_path.write_text("\n".join(json.dumps(r) for r in legacy_recs) + "\n", encoding="utf-8")
+    legacy_src = mcp_server.Source(legacy_path)
+    err, text = call_series(legacy_src, name="r1", kind="router")
+    assert not err, text
+    legacy_res = json.loads(text)
+    assert "token_entropy" in legacy_res["values"]
+    assert "max_abs_logit" not in legacy_res["values"]
+    assert "z_loss" not in legacy_res["values"]
+    err, text = call_series(legacy_src, name="r1", kind="router", stat="z_loss")
+    assert err and "has no `z_loss`" in text
+

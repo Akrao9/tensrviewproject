@@ -225,10 +225,16 @@ def run_comparison(
             )
             for model in models
         ]
-        for index in range(2):
-            for batch in batches[: args.warmup]:
-                loss = train_step(runners[index], optimizers[index], batch, args.cuda_graphs, sessions[index])
-            if not math.isfinite(loss.item()):
+        # Interleave warm-up across both models so neither session sees 10 foreign optimizer steps
+        # before recording its own first step (holds for both off-vs-on and paired-capture runs).
+        last_losses = [None, None]
+        for batch in batches[: args.warmup]:
+            for index in range(2):
+                last_losses[index] = train_step(
+                    runners[index], optimizers[index], batch, args.cuda_graphs, sessions[index]
+                )
+        for index, loss in enumerate(last_losses):
+            if loss is not None and not math.isfinite(loss.item()):
                 raise RuntimeError(f"Non-finite warmup loss in {labels[index]}")
 
         for round_index in range(args.rounds):
