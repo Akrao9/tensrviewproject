@@ -207,7 +207,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "The recorded values of one layer (module: mean, std, abs_max, zero_frac), parameter (grad_norm, update_rms,"
             " weight_norm), MoE router (diversity, largest share and expert, experts with no tokens; `expert` adds"
             " that expert's share; token_entropy, token_entropy_share, max_abs_logit and z_loss where the capture"
-            " recorded the router's token entropy and logit statistics, which routing_entropy_collapse judges), logged scalar (such as the loss, grad_norm, lr, or batch token/loss-mask counts like input_tokens, pad_tokens, loss_tokens, loss_frac, min_loss_tokens and zero_loss_batches), or,"
+            " recorded the router's token entropy and logit statistics, which routing_entropy_collapse judges), logged scalar (such as the loss, grad_norm or lr), captured batch data metric (kind='data': input_tokens, pad_tokens, non_pad_tokens, loss_tokens, loss_frac, counted_loss_frac, min_loss_tokens, max_loss_tokens, min_loss_frac, max_loss_frac and zero_loss_batches), or,"
             " from the probe, its language-model head (kind head: norm, mean, log_z, gap, gap_relative, positions)"
             " or an attention module (kind attention: entropy_share, the mean of its heads' finite shares; max_logit;"
             " heads; the rows counted) over a step range. A name that is also a layer's is the layer unless"
@@ -228,7 +228,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "type": "object",
             "properties": {
                 "name": {"type": "string",
-                         "description": "The layer (module), parameter, router, scalar, head or attention module name,"
+                         "description": "The layer (module), parameter, router, scalar, data metric, head or attention module name,"
                                         " as an incident's `where` gives it."},
                 "kind": {"type": "string", "enum": list(SERIES_KINDS), "description": "Only needed when one name is used for two kinds."},
                 "stat": {"type": "string", "description": "One column only, such as abs_max or grad_norm. Default: all of them."},

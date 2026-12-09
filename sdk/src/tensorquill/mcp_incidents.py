@@ -224,9 +224,9 @@ def _look_next(incident: Mapping[str, Any], rank: int | None = None) -> list[dic
         if isinstance(name, str):
             add(name=name, kind="layer")
     if incident.get("kind") == "loss_mask_empty":
-        add(name="loss_tokens", kind="scalar")
-        add(name="min_loss_tokens", kind="scalar")
-        add(name="zero_loss_batches", kind="scalar")
+        add(name="loss_tokens", kind="data")
+        add(name="min_loss_tokens", kind="data")
+        add(name="zero_loss_batches", kind="data")
     for name in sorted(incident.get("scalars") or ())[:1] if isinstance(incident.get("scalars"), Mapping) else ():
         add(name=name, kind="scalar")
     return calls

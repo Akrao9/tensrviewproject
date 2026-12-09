@@ -791,6 +791,9 @@ class RankJudge:
         for data_hit in (self.data_stalled.result(), self.epoch_order.result(), self.loss_mask_empty.result()):
             if data_hit is not None:
                 incidents.append(data_hit)
+        lm_partial = self.loss_mask_empty.not_checked_entry()
+        if lm_partial is not None:
+            not_checked.append(lm_partial)
         incidents.extend(self.activation.result())
         incidents.extend(self.attention.result(not_checked))
         non_finite_hit = self.non_finite.result()

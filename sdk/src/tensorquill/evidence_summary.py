@@ -812,7 +812,12 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         mb_nums = [str(m["mb"]) for m in mbs if isinstance(m, Mapping) and "mb" in m]
         mb_text = f"microbatch {', '.join(mb_nums[:4])}" if mb_nums else f"{incident.get('zero_loss_batches', 1)} microbatch(es)"
         conv = f" ({incident['label_convention']})" if incident.get("label_convention") else ""
-        rev = f", dataset {incident['dataset_revision']}" if incident.get("dataset_revision") else ""
+        if incident.get("dataset_revision"):
+            rev = f", dataset {incident['dataset_revision']}"
+        elif isinstance(incident.get("dataset_revisions"), list) and incident["dataset_revisions"]:
+            rev = f", datasets {', '.join(str(r) for r in incident['dataset_revisions'][:4])}"
+        else:
+            rev = ""
         step_loss = incident.get("step_loss_tokens")
         if incident.get("entire_update_empty"):
             scope_text = "entire update had zero supervised targets (complete coverage)"

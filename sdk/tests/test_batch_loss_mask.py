@@ -221,13 +221,13 @@ def test_trainer_accumulated_step_catches_causal_shift_empty_mb0_with_valid_mb1_
     assert detail["incident"]["microbatches"][0]["ref"]["indices"] == [0]
     assert detail["incident"]["step_loss_tokens"] == 4
 
-    err, loss_series = _mcp_call(src, "get_series", {"name": "loss_tokens", "kind": "scalar"})
+    err, loss_series = _mcp_call(src, "get_series", {"name": "loss_tokens", "kind": "data"})
     assert not err, loss_series
     assert loss_series["values"]["value"] == [4]
-    err, min_series = _mcp_call(src, "get_series", {"name": "min_loss_tokens", "kind": "scalar"})
+    err, min_series = _mcp_call(src, "get_series", {"name": "min_loss_tokens", "kind": "data"})
     assert not err, min_series
     assert min_series["values"]["value"] == [0]
-    err, z_series = _mcp_call(src, "get_series", {"name": "zero_loss_batches", "kind": "scalar"})
+    err, z_series = _mcp_call(src, "get_series", {"name": "zero_loss_batches", "kind": "data"})
     assert not err, z_series
     assert z_series["values"]["value"] == [1]
 
@@ -251,7 +251,7 @@ def test_trainer_valid_long_answer_over_98_percent_raises_no_incident(tmp_path):
     assert all("ref" not in mb for mb in data["microbatches"])
 
     src = mcp_server.Source(path)
-    err, frac = _mcp_call(src, "get_series", {"name": "loss_frac", "kind": "scalar"})
+    err, frac = _mcp_call(src, "get_series", {"name": "loss_frac", "kind": "data"})
     assert not err, frac
     assert frac["values"]["value"][0] > 0.98
 
@@ -1003,3 +1003,367 @@ def test_real_trl_sft_trainer_detects_shifted_empty_microbatch_long_answer_and_p
     assert recs_pad[0]["data"]["loss_tokens"] == 3
     ev_pad = tensorquill.build_evidence(sink_pad.records)
     assert [i for i in ev_pad["incidents"] if i["kind"] == "loss_mask_empty"] == []
+
+
+# --- 9. Regression tests for the seven batch-diagnostics review bugs --------------------------
+
+
+def test_bug1_trainer_mid_epoch_checkpoint_resume_records_exact_epoch_batch_index_and_sample_ids(tmp_path):
+    """Bug 1: After a mid-epoch checkpoint resume (Trainer stops after sample 0 of epoch 1 and
+    resumes to consume samples 1 and 2 in epoch 1, then samples 0..2 in epoch 2), recorded
+    `epoch`, `batch_index`, and sample `indices` must match what actually entered `training_step`."""
+    transformers = pytest.importorskip("transformers")
+    from tensorquill.huggingface import TensorQuillCallback
+
+    # 3 distinct samples: tag token 0 with (10 + idx) so we verify the exact tensor entering training_step.
+    items = [
+        {
+            "input_ids": torch.tensor([10 + idx, 2, 3, 4], dtype=torch.long),
+            "attention_mask": torch.ones(4, dtype=torch.long),
+            "labels": torch.tensor([-100, 2, 3, 4], dtype=torch.long),
+        }
+        for idx in range(3)
+    ]
+    ds = _ListDataset(items, fingerprint="resume-fp")
+
+    def collate(features: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+        return {k: torch.stack([f[k] for f in features]) for k in features[0]}
+
+    out_dir = tmp_path / "ckpt_out"
+
+    class _ObservedNoShuffleTrainer(transformers.Trainer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.seen_sample_ids: list[int] = []
+
+        def _get_train_sampler(self, train_dataset=None):
+            return torch.utils.data.SequentialSampler(train_dataset or self.train_dataset)
+
+        def training_step(self, model, inputs, num_items_in_batch=None):
+            self.seen_sample_ids.append(int(inputs["input_ids"][0, 0].item()) - 10)
+            return super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
+
+    # Phase 1: train 4 steps (epoch 0: samples 0, 1, 2; epoch 1: sample 0) and save checkpoint-4.
+    args1 = transformers.TrainingArguments(
+        output_dir=str(out_dir),
+        max_steps=4,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=1,
+        learning_rate=1e-3,
+        logging_steps=1,
+        save_strategy="steps",
+        save_steps=4,
+        report_to="none",
+        use_cpu=True,
+        dataloader_num_workers=0,
+        remove_unused_columns=False,
+        seed=0,
+    )
+    trainer1 = _ObservedNoShuffleTrainer(
+        model=_tiny_causal_lm(), args=args1, train_dataset=ds, data_collator=collate,
+    )
+    trainer1.train()
+    assert trainer1.seen_sample_ids == [0, 1, 2, 0]
+    ckpt = out_dir / "checkpoint-4"
+    assert ckpt.is_dir()
+
+    # Phase 2: resume from checkpoint-4 for 3 more steps (samples 1, 2 in epoch 1, then sample 0 in epoch 2).
+    capture_path = tmp_path / "resumed.jsonl"
+    args2 = transformers.TrainingArguments(
+        output_dir=str(out_dir),
+        max_steps=7,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=1,
+        learning_rate=1e-3,
+        logging_steps=1,
+        save_strategy="no",
+        report_to="none",
+        use_cpu=True,
+        dataloader_num_workers=0,
+        remove_unused_columns=False,
+        seed=0,
+    )
+    cb2 = TensorQuillCallback(
+        batch_stats=True,
+        batch_refs=True,
+        every=1,
+        sink=tensorquill.JsonlSink(capture_path),
+        run_id="resume-check",
+        heartbeat_seconds=None,
+        stack_seconds=None,
+    )
+    trainer2 = _ObservedNoShuffleTrainer(
+        model=_tiny_causal_lm(), args=args2, train_dataset=ds, data_collator=collate, callbacks=[cb2],
+    )
+    trainer2.train(resume_from_checkpoint=str(ckpt))
+    assert trainer2.seen_sample_ids == [1, 2, 0]
+
+    records = tensorquill.load_records(capture_path)
+    assert len(records) == 3
+    got = [
+        (r["step"], r["data"]["epoch"], r["data"]["microbatches"][0]["ref"]["batch_index"], r["data"]["microbatches"][0]["ref"]["indices"])
+        for r in records
+    ]
+    assert got == [
+        (4, 1, 1, [1]),
+        (5, 1, 2, [2]),
+        (6, 2, 0, [0]),
+    ]
+
+
+def test_bug2_distributed_fully_empty_update_detected_even_after_earlier_partial_incident():
+    """Bug 2: Both ranks are completely empty at step 1, while rank 0 had an earlier partial
+    empty microbatch at step 0. Combined all-ranks report must still recognize step 1 as a
+    fully empty update across BOTH ranks `[0, 1]`."""
+    r0_recs = [
+        _make_step_record(step=0, rank=0, batches=2, batches_counted=2, zero_loss_batches=1, loss_tokens=4, world_size=2),
+        _make_step_record(step=1, rank=0, batches=2, batches_counted=2, zero_loss_batches=2, loss_tokens=0, world_size=2),
+    ]
+    r1_recs = [
+        _make_step_record(step=0, rank=1, batches=2, batches_counted=2, zero_loss_batches=0, loss_tokens=8, world_size=2),
+        _make_step_record(step=1, rank=1, batches=2, batches_counted=2, zero_loss_batches=2, loss_tokens=0, world_size=2),
+    ]
+    ev0 = tensorquill.build_evidence(r0_recs)
+    ev1 = tensorquill.build_evidence(r1_recs)
+
+    assert ev0["incidents"][0]["step"] == 0
+    assert ev0["incidents"][0]["all_empty_steps"] == [1]
+    assert ev0["incidents"][0]["first_all_empty_step"] == 1
+    assert ev1["incidents"][0]["step"] == 1
+    assert ev1["incidents"][0]["all_empty_steps"] == [1]
+
+    combined = combine_rank_evidence({0: ev0, 1: ev1})
+    step1_groups = [g for g in combined["incident_groups"] if g["kind"] == "loss_mask_empty" and g["step"] == 1]
+    assert len(step1_groups) == 1
+    grp = step1_groups[0]
+    assert grp["ranks"] == [0, 1]
+    assert grp["on_all_judged_ranks"] is True
+    assert grp["incident"]["entire_update_empty"] is True
+    assert grp["incident"]["scope"] == "update"
+    assert grp["incident"]["ranks_covered"] == 2
+
+    # Also verify when BOTH ranks had partial incidents at step 0 and both were completely empty at step 1.
+    r1_both_partial = [
+        _make_step_record(step=0, rank=1, batches=2, batches_counted=2, zero_loss_batches=1, loss_tokens=4, world_size=2),
+        _make_step_record(step=1, rank=1, batches=2, batches_counted=2, zero_loss_batches=2, loss_tokens=0, world_size=2),
+    ]
+    ev1_p = tensorquill.build_evidence(r1_both_partial)
+    combined2 = combine_rank_evidence({0: ev0, 1: ev1_p})
+    step1_g2 = [g for g in combined2["incident_groups"] if g["kind"] == "loss_mask_empty" and g["step"] == 1]
+    assert len(step1_g2) == 1
+    assert step1_g2[0]["ranks"] == [0, 1]
+    assert step1_g2[0]["incident"]["entire_update_empty"] is True
+    assert step1_g2[0]["incident"]["scope"] == "update"
+    assert step1_g2[0]["incident"]["ranks_covered"] == 2
+
+
+def test_bug3_bad_microbatch_keeps_its_own_dataset_revision_when_followed_by_other_revision():
+    """Bug 3: Bad microbatch from revision A followed by healthy microbatch from revision B must
+    record revision A alongside the offending microbatch's reference and point the incident to A."""
+    bad_stats = batch_token_stats(
+        {
+            "input_ids": torch.tensor([[1, 2, 3, 4]]),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+            "labels": torch.tensor([[1, -100, -100, -100]]),
+        },
+        shift_labels=True,
+    )
+    good_stats = batch_token_stats(
+        {
+            "input_ids": torch.tensor([[5, 6, 7, 8]]),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+            "labels": torch.tensor([[-100, 6, 7, 8]]),
+        },
+        shift_labels=True,
+    )
+    step = DataStep()
+    step.add(
+        [10], {}, token_stats=bad_stats,
+        batch_ref=batch_reference([10], batch_index=0),
+        dataset={"revision": "rev-A", "name": "ds-a"},
+        world_size=1,
+    )
+    step.add(
+        [20], {}, token_stats=good_stats,
+        batch_ref=batch_reference([20], batch_index=1),
+        dataset={"revision": "rev-B", "name": "ds-b"},
+        world_size=1,
+    )
+    data = step.record()
+    assert data["microbatches"][0]["dataset_revision"] == "rev-A"
+    assert data["microbatches"][0]["ref"]["dataset_revision"] == "rev-A"
+    assert data["microbatches"][1]["dataset_revision"] == "rev-B"
+    assert data["microbatches"][1]["ref"]["dataset_revision"] == "rev-B"
+    assert "dataset_revision" not in data  # ambiguous at step level across mixed revisions
+    assert data["dataset_revisions"] == ["rev-A", "rev-B"]
+
+    rec = {"run_id": "rev-test", "rank": 0, "attempt": 1, "step": 0, "ts": 0.0, "data": data}
+    evidence = tensorquill.build_evidence([rec])
+    hits = [i for i in evidence["incidents"] if i["kind"] == "loss_mask_empty"]
+    assert len(hits) == 1
+    assert hits[0]["dataset_revision"] == "rev-A"
+    assert hits[0]["microbatches"][0]["dataset_revision"] == "rev-A"
+    assert hits[0]["microbatches"][0]["ref"]["dataset_revision"] == "rev-A"
+    assert hits[0]["microbatches"][0]["ref"]["indices"] == [10]
+
+
+def test_bug4_partial_supervision_coverage_does_not_dilute_loss_frac_or_claim_checked():
+    """Bug 4: One batch with 2 supervised tokens out of 4 (`0.5`) plus another with 4 inputs and
+    unknown supervision must report `0.5` for the measured batch, expose partial coverage, leave
+    whole-step `loss_frac` unknown, and NOT mark `loss_mask_empty` as `checked`."""
+    measured = batch_token_stats(
+        {
+            "input_ids": torch.tensor([[1, 2, 3, 4]]),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+            "labels": torch.tensor([[-100, -100, 3, 4]]),
+        },
+        shift_labels=True,
+    )
+    unknown_sup = batch_token_stats(
+        {
+            "input_ids": torch.tensor([[5, 6, 7, 8]]),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+        },
+        shift_labels=True,
+    )
+    step = DataStep()
+    step.add([0], {}, token_stats=measured, world_size=1)
+    step.add([1], {}, token_stats=unknown_sup, world_size=1)
+    data = step.record()
+
+    assert data["batches"] == 2
+    assert data["batches_counted"] == 1
+    assert data["coverage_complete"] is False
+    assert data["uncounted_batches"] == 1
+    assert data["microbatches"][0]["loss_frac"] == pytest.approx(0.5)
+    assert data["min_loss_frac"] == pytest.approx(0.5)
+    assert data["max_loss_frac"] == pytest.approx(0.5)
+    assert data["counted_loss_frac"] == pytest.approx(0.5)
+    assert "loss_frac" not in data  # whole-step fraction is unknown!
+
+    rec = {"run_id": "partial-cov", "rank": 0, "attempt": 1, "step": 0, "ts": 0.0, "data": data}
+    evidence = tensorquill.build_evidence([rec])
+    assert any(nc.get("check") == "loss_mask_coverage" for nc in evidence["not_checked"])
+    kc = evidence["kind_checks"]["loss_mask_empty"]
+    assert kc["value"] == "unavailable"
+    assert kc["check"] == "loss_mask_coverage"
+
+
+def test_bug5_additive_and_ambiguous_attention_masks_handled_correctly_on_cpu_and_deferred():
+    """Bug 5: Additive `0`/`-inf` attention masks count negative entries as padding (never counting
+    `0.0` attend positions as pads), binary float/bool masks count `0`/`False` as padding, and
+    ambiguous masks report padding as unknown (on both eager CPU and deferred device paths)."""
+    # Additive 0/-inf mask with 1 padded position and 2 supervised tokens -> pad=1, non_pad=3, loss_frac=2/3.
+    b_add = {
+        "input_ids": torch.tensor([[1, 2, 3, 0]]),
+        "attention_mask": torch.tensor([[0.0, 0.0, 0.0, float("-inf")]]),
+        "labels": torch.tensor([[-100, 2, 3, -100]]),
+    }
+    s_add = batch_token_stats(b_add, shift_labels=True)
+    assert s_add["pad_tokens"] == 1
+    assert s_add["non_pad_tokens"] == 3
+    assert s_add["loss_tokens"] == 2
+    assert s_add["loss_frac"] == pytest.approx(2 / 3)
+
+    # Same additive mask on deferred path produces identical counts after materialization.
+    step_def = DataStep()
+    step_def.add([0], {}, token_stats=batch_token_stats(b_add, shift_labels=True, defer_device="always"))
+    rec_def = step_def.record()
+    assert rec_def["pad_tokens"] == 1 and rec_def["non_pad_tokens"] == 3 and rec_def["loss_frac"] == pytest.approx(2 / 3)
+
+    # Binary float 0/1 mask and bool mask still count 0/False as padding.
+    b_bin_f = {
+        "input_ids": torch.tensor([[1, 2, 3, 0]]),
+        "attention_mask": torch.tensor([[1.0, 1.0, 1.0, 0.0]]),
+        "labels": torch.tensor([[-100, 2, 3, -100]]),
+    }
+    s_bin_f = batch_token_stats(b_bin_f, shift_labels=True)
+    assert s_bin_f["pad_tokens"] == 1 and s_bin_f["non_pad_tokens"] == 3
+
+    b_bool = {
+        "input_ids": torch.tensor([[1, 2, 3, 0]]),
+        "attention_mask": torch.tensor([[True, True, True, False]]),
+        "labels": torch.tensor([[-100, 2, 3, -100]]),
+    }
+    s_bool = batch_token_stats(b_bool, shift_labels=True)
+    assert s_bool["pad_tokens"] == 1 and s_bool["non_pad_tokens"] == 3
+
+    # Ambiguous masks (all-zero float, mixed positive & negative, small negative bias) -> padding unknown.
+    for mask in (
+        torch.tensor([[0.0, 0.0, 0.0, 0.0]]),
+        torch.tensor([[1.0, 0.0, 0.0, float("-inf")]]),
+        torch.tensor([[0.0, -0.5, -1.0, 0.0]]),
+        torch.tensor([[float("nan"), 1.0, 1.0, 0.0]]),
+    ):
+        b_amb = {
+            "input_ids": torch.tensor([[1, 2, 3, 4]]),
+            "attention_mask": mask,
+            "labels": torch.tensor([[-100, 2, 3, -100]]),
+        }
+        s_amb = batch_token_stats(b_amb, shift_labels=True)
+        assert "pad_tokens" not in s_amb and "non_pad_tokens" not in s_amb
+        assert s_amb["loss_tokens"] == 2 and s_amb["loss_frac"] == pytest.approx(0.5)
+
+        # Deferred path resolves the -1 sentinel back to unknown padding too.
+        ds_amb = DataStep()
+        ds_amb.add([0], {}, token_stats=batch_token_stats(b_amb, shift_labels=True, defer_device="always"))
+        rec_amb = ds_amb.record()
+        assert "pad_tokens" not in rec_amb and "non_pad_tokens" not in rec_amb and rec_amb["loss_tokens"] == 2
+
+
+def test_bug6_mcp_separates_captured_data_metrics_from_user_logged_scalars(tmp_path):
+    """Bug 6: A user scalar named `loss_tokens` (e.g. `99` on step 0) must never mix with
+    captured `data.loss_tokens` (`[2, 3]` on steps 0 and 1). Both remain cleanly retrievable."""
+    path = tmp_path / "collision.jsonl"
+    records = [
+        {
+            "schema_version": 1, "run_id": "mcp-mix", "rank": 0, "attempt": 1, "step": 0, "ts": 0.0,
+            "scalars": {"loss_tokens": 99},
+            "data": {"batches": 1, "batches_counted": 1, "input_tokens": 4, "loss_tokens": 2, "zero_loss_batches": 0},
+        },
+        {
+            "schema_version": 1, "run_id": "mcp-mix", "rank": 0, "attempt": 1, "step": 1, "ts": 1.0,
+            "data": {"batches": 1, "batches_counted": 1, "input_tokens": 4, "loss_tokens": 3, "zero_loss_batches": 0},
+        },
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    src = mcp_server.Source(path)
+
+    # Captured batch metric via kind="data" -> [2, 3] across steps [0, 1].
+    err, data_series = _mcp_call(src, "get_series", {"name": "loss_tokens", "kind": "data"})
+    assert not err, data_series
+    assert data_series["kind"] == "data"
+    assert data_series["steps"] == [0, 1]
+    assert data_series["values"]["value"] == [2, 3]
+
+    # User-logged scalar via kind="scalar" -> [99] on step [0] only (never mixed with step 1's 3!).
+    err, scalar_series = _mcp_call(src, "get_series", {"name": "loss_tokens", "kind": "scalar"})
+    assert not err, scalar_series
+    assert scalar_series["kind"] == "scalar"
+    assert scalar_series["steps"] == [0]
+    assert scalar_series["values"]["value"] == [99]
+
+    # Ambiguous lookup without `kind` refuses to guess/mix and tells the caller to specify `kind=`.
+    err, msg = _mcp_call(src, "get_series", {"name": "loss_tokens"})
+    assert err and "kind=" in msg
+
+
+def test_bug7_one_shot_iterator_with_batch_ref_preserves_both_ref_and_batch_hash():
+    """Bug 7: Passing `iter([7, 9])` with `batch_ref=True` must read the iterator once and use
+    the same IDs for both `microbatches[0]["ref"]["indices"]` and `batch_hash`."""
+    from tensorquill.data import batch_hash
+
+    model = nn.Linear(4, 2)
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, every=1, heartbeat_seconds=None, stack_seconds=None) as session:
+        opt.zero_grad()
+        session.data(iter([7, 9]), batch_ref=True, batch_index=0)
+        model(torch.randn(2, 4)).pow(2).mean().backward()
+        opt.step()
+
+    records = [r for r in sink.records if "step" in r]
+    assert len(records) == 1
+    data = records[0]["data"]
+    assert data["batch_hash"] == batch_hash([7, 9])
+    assert data["microbatches"][0]["ref"]["indices"] == [7, 9]

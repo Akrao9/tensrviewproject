@@ -38,14 +38,14 @@ from .evidence import (
 )
 
 
-SERIES_KINDS = ("layer", "parameter", "router", "scalar", "head", "attention")
+SERIES_KINDS = ("layer", "parameter", "router", "scalar", "data", "head", "attention")
 
 
 # Values a step record carries once for the whole model, readable as scalars.
 RUN_LEVEL = ("grad_norm", "clip_grad_norm", "grad_scale", "lr", "data_wait", "step_time")
-# Per-step token and loss-mask metrics under `record["data"]`, readable as scalars when present.
+# Per-step token and loss-mask metrics under `record["data"]`, readable under `kind="data"`.
 DATA_SCALARS = (
-    "input_tokens", "pad_tokens", "non_pad_tokens", "loss_tokens", "loss_frac",
+    "input_tokens", "pad_tokens", "non_pad_tokens", "loss_tokens", "loss_frac", "counted_loss_frac",
     "min_loss_tokens", "max_loss_tokens", "min_loss_frac", "max_loss_frac", "zero_loss_batches",
 )
 
@@ -487,7 +487,7 @@ def _names(records: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, None]]:
         if isinstance(data, Mapping):
             for field in DATA_SCALARS:
                 if data.get(field) is not None:
-                    found["scalar"].setdefault(field)
+                    found["data"].setdefault(field)
         probe = record.get("probe")
         if isinstance(probe, Mapping) and "error" not in probe:
             head, attention = probe.get("head"), probe.get("attention")

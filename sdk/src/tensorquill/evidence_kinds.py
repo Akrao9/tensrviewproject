@@ -245,6 +245,7 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
     "resume_lr": ("resume_lr_change",),
     "resume_data": ("resume_data_mismatch",),
     "resume_state": ("resume_incomplete",),
+    "loss_mask_coverage": ("loss_mask_empty",),
     "attention": ATTN_KINDS,
     "probe": ATTN_KINDS,
     "update_size": ("update_spike",),

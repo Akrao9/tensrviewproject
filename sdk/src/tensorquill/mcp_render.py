@@ -76,6 +76,8 @@ def _where(incident: Mapping[str, Any]) -> dict[str, Any]:
     if incident.get("kind") == "loss_mask_empty":
         if incident.get("dataset_revision") is not None:
             where["dataset_revision"] = incident["dataset_revision"]
+        elif isinstance(incident.get("dataset_revisions"), list) and incident["dataset_revisions"]:
+            where["dataset_revisions"] = list(incident["dataset_revisions"][:WHERE_NAMES])
         if isinstance(incident.get("microbatches"), list):
             where["microbatches"] = [m.get("mb") for m in incident["microbatches"][:WHERE_NAMES] if isinstance(m, Mapping) and "mb" in m]
     for key in ("overloaded", "dead", "parameters", "modules", "layers", "gradients", "experts", "ranks", "blocks",

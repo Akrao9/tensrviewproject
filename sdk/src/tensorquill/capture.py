@@ -34,7 +34,7 @@ import warnings
 import weakref
 from dataclasses import dataclass, replace as _replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -3579,6 +3579,14 @@ class Session:
         if isinstance(batch_ref, Mapping):
             ref = dict(batch_ref)
         elif batch_ref:
+            # Materialize one-shot iterables once so both `batch_reference` and `_data_step.add`
+            # read the exact same sample IDs instead of exhausting an iterator before hashing.
+            if (
+                indices is not None
+                and isinstance(indices, Iterable)
+                and not isinstance(indices, (list, tuple, str, bytes, bytearray, memoryview, torch.Tensor))
+            ):
+                indices = list(indices)
             ref = batch_reference(indices, batch_index=batch_index, shard=shard, offset=offset)
         ds = dataset if isinstance(dataset, Mapping) else (
             dataset_info(None, revision=dataset_revision, name=dataset_name)

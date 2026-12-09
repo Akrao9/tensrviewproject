@@ -264,20 +264,116 @@ def _group_incidents(
     )
     status_ws = (status.get("world_size") if isinstance(status, Mapping) else None)
     status_ws = status_ws if isinstance(status_ws, int) and not isinstance(status_ws, bool) and status_ws > 0 else None
+
+    # Cross-rank confirmation of fully empty `loss_mask_empty` updates: even when a rank had an
+    # earlier partial microbatch incident on an earlier step, its `all_empty_steps` records later
+    # complete all-empty rank-steps so we still recognize when every rank was empty on the same step.
+    rank_all_empty_steps: dict[int, set[int]] = {}
+    rank_lm_inc: dict[int, dict[str, Any]] = {}
+    all_lm_ws: set[int] = set()
+    for number in judged:
+        for incident in looks[number]["report"]["incidents"]:
+            if not isinstance(incident, dict) or incident.get("kind") != "loss_mask_empty":
+                continue
+            rank_lm_inc.setdefault(number, incident)
+            ws = incident.get("world_size")
+            if isinstance(ws, int) and not isinstance(ws, bool) and ws > 0:
+                all_lm_ws.add(ws)
+            steps_here = rank_all_empty_steps.setdefault(number, set())
+            raw_steps = incident.get("all_empty_steps")
+            if isinstance(raw_steps, list):
+                for s in raw_steps:
+                    if isinstance(s, int) and not isinstance(s, bool):
+                        steps_here.add(s)
+            if (
+                incident.get("all_microbatches_empty") is True
+                and incident.get("coverage_complete") is True
+                and isinstance(incident.get("step"), int)
+                and not isinstance(incident.get("step"), bool)
+            ):
+                steps_here.add(incident["step"])
+
+    expected_lm = status_ws if status_ws is not None else (next(iter(all_lm_ws)) if len(all_lm_ws) == 1 else None)
+    common_empty_steps: list[int] = []
+    if (
+        unknown_count == 0
+        and expected_lm is not None
+        and len(judged) == expected_lm
+        and len(rank_all_empty_steps) == expected_lm
+        and all(rank_all_empty_steps[r] for r in judged)
+    ):
+        common_empty_steps = sorted(set.intersection(*(rank_all_empty_steps[r] for r in judged)))
+
+    if common_empty_steps:
+        first_full = common_empty_steps[0]
+        all_ranks_sorted = sorted(judged)
+        matched_group: dict[str, Any] | None = None
+        for g in found:
+            if (
+                g["kind"] == "loss_mask_empty"
+                and g["step"] == first_full
+                and all(
+                    m.get("all_microbatches_empty") is True and m.get("coverage_complete") is True
+                    for m in g["members"]
+                )
+            ):
+                matched_group = g
+                break
+        if matched_group is not None:
+            if len(matched_group["ranks"]) < len(all_ranks_sorted):
+                matched_group["numbers_differ"] = True
+            matched_group["ranks"] = all_ranks_sorted
+            matched_group["incident"] = {
+                **matched_group["incident"],
+                "entire_update_empty": True,
+                "scope": "update",
+                "ranks_covered": expected_lm,
+                "all_microbatches_empty": True,
+                "coverage_complete": True,
+                "all_empty_steps": common_empty_steps,
+            }
+        else:
+            first_rank = all_ranks_sorted[0]
+            base_inc = rank_lm_inc[first_rank]
+            convs = {
+                rank_lm_inc[r].get("label_convention")
+                for r in all_ranks_sorted
+                if isinstance(rank_lm_inc[r].get("label_convention"), str) and rank_lm_inc[r].get("label_convention")
+            }
+            synth: dict[str, Any] = {
+                "kind": "loss_mask_empty",
+                **_class_key("loss_mask_empty"),
+                "step": first_full,
+                "through_step": common_empty_steps[-1],
+                "steps_affected": len(common_empty_steps),
+                "scope": "update",
+                "coverage_complete": True,
+                "all_microbatches_empty": True,
+                "entire_update_empty": True,
+                "ranks_covered": expected_lm,
+                "world_size": expected_lm,
+                "all_empty_steps": common_empty_steps,
+            }
+            if len(convs) == 1:
+                synth["label_convention"] = next(iter(convs))
+            if base_inc.get("first_all_empty_step") == first_full and isinstance(base_inc.get("first_all_empty_microbatches"), list):
+                synth["microbatches"] = base_inc["first_all_empty_microbatches"]
+            found.append({
+                "kind": "loss_mask_empty",
+                "step": first_full,
+                "ranks": all_ranks_sorted,
+                "incident_rank": first_rank,
+                "numbers_differ": True,
+                "incident": synth,
+                "members": [rank_lm_inc[r] for r in all_ranks_sorted],
+            })
+            found.sort(
+                key=lambda g: (order.get(g["kind"], len(order)), g["step"] if isinstance(g["step"], int) else -1, g["ranks"][0])
+            )
+
     out = []
     for index, group in enumerate(found):
         inc = group["incident"]
-        if group["kind"] == "loss_mask_empty":
-            members = group["members"]
-            member_ws = {m.get("world_size") for m in members if isinstance(m.get("world_size"), int) and not isinstance(m.get("world_size"), bool) and m.get("world_size") > 0}
-            expected = status_ws if status_ws is not None else (next(iter(member_ws)) if len(member_ws) == 1 else None)
-            if (
-                unknown_count == 0
-                and expected is not None
-                and len(group["ranks"]) == expected
-                and all(m.get("all_microbatches_empty") is True and m.get("coverage_complete") is True for m in members)
-            ):
-                inc = {**inc, "entire_update_empty": True, "scope": "update", "ranks_covered": expected}
         out.append({
             "id": index, "kind": group["kind"], **_class_key(group["kind"]), "step": group["step"],
             "ranks": group["ranks"], "rank_ranges": _rank_ranges(group["ranks"]),

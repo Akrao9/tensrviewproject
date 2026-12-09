@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import collections
 import inspect
+import math
 import os
 import sys
 from collections.abc import Callable, Mapping
@@ -148,8 +149,9 @@ class TensorQuillCallback(TrainerCallback):
         if isinstance(self.session, DisabledSession):
             return  # capture is off: nothing to watch, no exit hook, and the events below read nothing of it
         self._watch = watch_accelerator(self.session, loss_name=self.loss_name, checkpoints=False, data_wait=False)
-        self._training, self._trainer, given = _training_frame(self)
+        self._training, self._trainer, given, resume_state = _training_frame(self)
         if (self.batch_stats or self.batch_refs) and self._trainer is not None:
+            start_epoch, skip_batches = _resume_position(args, state, given, resume_state)
             self._batch_watch = _TrainerBatchWatch(
                 self.session,
                 self._trainer,
@@ -163,6 +165,8 @@ class TensorQuillCallback(TrainerCallback):
                 dataset_revision=self.dataset_revision,
                 dataset_name=self.dataset_name,
                 ids=self.ids,
+                start_epoch=start_epoch,
+                skip_batches=skip_batches,
             )
         self._pid = os.getpid()
         atexit.register(self._at_exit)
@@ -372,18 +376,18 @@ _BASELINE = "baseline"
 _UNKNOWN_FRAME: tuple[int, Any] = (0, None)
 
 
-def _training_frame(callback: TensorQuillCallback) -> tuple[tuple[int, Any], Any, Any]:
+def _training_frame(callback: TensorQuillCallback) -> tuple[tuple[int, Any], Any, Any, dict[str, Any]]:
     """The frame that called `on_train_begin` through the `Trainer`'s `CallbackHandler`
     (`Trainer._inner_training_loop`, or what called the callback directly), as (id, code),
-    or `_UNKNOWN_FRAME`; that frame's `self` (the `Trainer`), or None; and its
-    `resume_from_checkpoint`, or None.
+    or `_UNKNOWN_FRAME`; that frame's `self` (the `Trainer`), or None; its
+    `resume_from_checkpoint`, or None; and its resume position (`epochs_trained`,
+    `steps_trained_in_current_epoch`) when present.
 
-    The last is the folder `Trainer.train(resume_from_checkpoint=...)` resumed from: `train()`
-    passes it to `_inner_training_loop` (with `True` already turned into the newest checkpoint
-    under `output_dir`) and nothing the callbacks are given holds it, neither `TrainingArguments`
-    (whose own `resume_from_checkpoint` the `Trainer` does not read) nor `TrainerState`. A loop
-    with no such local (one that calls the event itself) gives None. The frame itself is not
-    kept, so its other locals are not held after a raise."""
+    The last two come from `Trainer._inner_training_loop`: `train()` resolves
+    `resume_from_checkpoint=True` to the newest checkpoint under `output_dir` and computes
+    `(epochs_trained, steps_trained_in_current_epoch)` before `on_train_begin`, and nothing the
+    callbacks are given holds them directly. A loop with no such locals gives None / `{}`. The
+    frame itself is not kept, so its other locals are not held after a raise."""
     handler = CallbackHandler.call_event.__code__.co_filename
     frame = inspect.currentframe()
     try:
@@ -393,13 +397,45 @@ def _training_frame(callback: TensorQuillCallback) -> tuple[tuple[int, Any], Any
         ):
             frame = frame.f_back
         if frame is None:
-            return _UNKNOWN_FRAME, None, None
+            return _UNKNOWN_FRAME, None, None, {}
         local = frame.f_locals
-        return (id(frame), frame.f_code), local.get("self"), local.get("resume_from_checkpoint")
+        resume_state = {
+            "epochs_trained": local.get("epochs_trained"),
+            "steps_trained_in_current_epoch": local.get("steps_trained_in_current_epoch"),
+        }
+        return (id(frame), frame.f_code), local.get("self"), local.get("resume_from_checkpoint"), resume_state
     except Exception:  # noqa: BLE001  without it, an exception is not named: TrainEndNotReached
-        return _UNKNOWN_FRAME, None, None
+        return _UNKNOWN_FRAME, None, None, {}
     finally:
         del frame
+
+
+def _pos_int(value: Any) -> int:
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _resume_position(args: Any, state: Any, given: Any, resume_state: Mapping[str, Any]) -> tuple[int, int]:
+    """`(start_epoch, skip_batches)` for the first epoch of this `train()` call, matching
+    `Trainer._init_training_state` and `Trainer._run_epoch` on checkpoint resume."""
+    epochs_trained = resume_state.get("epochs_trained")
+    if isinstance(epochs_trained, int) and not isinstance(epochs_trained, bool) and epochs_trained >= 0:
+        start_epoch = epochs_trained
+    else:
+        resumed = given is not None or _pos_int(getattr(state, "global_step", None)) > 0
+        raw_epoch = getattr(state, "epoch", None) if resumed else None
+        if (
+            isinstance(raw_epoch, (int, float))
+            and not isinstance(raw_epoch, bool)
+            and math.isfinite(raw_epoch)
+            and raw_epoch >= 0
+        ):
+            start_epoch = int(math.floor(raw_epoch))
+        else:
+            start_epoch = 0
+    ignore_skip = bool(getattr(args, "ignore_data_skip", False))
+    steps_trained = _pos_int(resume_state.get("steps_trained_in_current_epoch"))
+    skip_batches = steps_trained if (given is not None and not ignore_skip and steps_trained > 0) else 0
+    return start_epoch, skip_batches
 
 
 def _passed_through(exception: BaseException, training: tuple[int, Any] | None) -> bool:
@@ -567,6 +603,8 @@ class _TrainerBatchWatch:
         dataset_revision: str | None,
         dataset_name: str | None,
         ids: Callable[[Any], Any] | None,
+        start_epoch: int = 0,
+        skip_batches: int = 0,
     ) -> None:
         self._session = session
         self._trainer = trainer
@@ -585,6 +623,9 @@ class _TrainerBatchWatch:
         self._sampler, self._shuffle, self._data_rank = (
             _sampler_info(base_loader) if base_loader is not None else (None, None, None)
         )
+        self._start_epoch = start_epoch if isinstance(start_epoch, int) and not isinstance(start_epoch, bool) and start_epoch >= 0 else 0
+        self._first_epoch = True
+        self._resume_skip = _pos_int(skip_batches)
         self._epoch = -1
         self._batch_index = 0
         self._fifo: _Fifo | None = None
@@ -640,7 +681,13 @@ class _TrainerBatchWatch:
         def __iter__(self_sampler: Any) -> Any:
             fifo = _Fifo()
             watch._fifo = fifo
+            skip_left = watch._skip_pending
+            watch._skip_pending = 0
             for item in base.__iter__(self_sampler):
+                if skip_left > 0:
+                    skip_left -= 1
+                    yield item
+                    continue
                 if not fifo.lost:
                     if len(fifo.items) >= _FIFO_LIMIT:
                         fifo.lost = True
@@ -665,12 +712,26 @@ class _TrainerBatchWatch:
         self._sampler_orig_cls = base
 
     def on_epoch_begin(self) -> None:
-        self._epoch += 1
-        self._batch_index = 0
+        if self._first_epoch:
+            self._first_epoch = False
+            self._epoch = self._start_epoch
+            resume_skip = self._resume_skip
+            self._resume_skip = 0
+        else:
+            self._epoch += 1
+            resume_skip = 0
         self._pending.clear()
         self._pending_order.clear()
-        skip = getattr(self._loader, "skip_batches", 0)
-        self._skip_pending = int(skip) if isinstance(skip, int) and skip > 0 else 0
+        loader_skip = _pos_int(getattr(self._loader, "skip_batches", 0))
+        sampler_skip = _pos_int(getattr(self._sampler_target, "skip_batches", 0))
+        effective_skip = resume_skip if resume_skip > 0 else max(loader_skip, sampler_skip)
+        self._batch_index = effective_skip
+        # When `Trainer._run_epoch` wraps our tapped sampler in `SkipBatchSampler` on mid-epoch
+        # resume (or `DataLoaderShard` skips inside `__iter__`), the underlying sampler yields the
+        # skipped index lists before the first live batch; drop them from the tap FIFO. If the
+        # tapped object is already a `SkipBatchSampler` (`sampler_skip > 0`), its own `__iter__`
+        # skips before yielding, so only `batch_index` advances.
+        self._skip_pending = resume_skip if resume_skip > 0 else (loader_skip if sampler_skip == 0 else 0)
 
     def _pop_indices(self, batch: Any) -> Any:
         if self._ids is not None:
@@ -681,12 +742,11 @@ class _TrainerBatchWatch:
         while self._skip_pending > 0 and fifo.items:
             fifo.items.popleft()
             self._skip_pending -= 1
-            self._batch_index += 1
         return fifo.items.popleft() if fifo.items else None
 
     def _on_batch_samples(self, batch_samples: list[Any]) -> None:
         if self._epoch < 0:
-            self._epoch = 0
+            self.on_epoch_begin()
         # Keep pending bounded even if training_step was skipped or raised earlier.
         while len(self._pending_order) > 512:
             old = self._pending_order.popleft()

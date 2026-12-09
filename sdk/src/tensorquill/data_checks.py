@@ -41,6 +41,7 @@ DATA_STALL_STEPS = 3  # recorded steps in a row with no new batch
 ORDER_MIN_BATCHES = 3  # an epoch's first batches that must match the previous epoch's
 ORDER_COMPARE = 64  # positions of each epoch kept for the comparison
 DUPLICATE_WINDOW = 4096  # each rank's most recent hashed steps compared across ranks
+EMPTY_RANK_STEPS_LIMIT = 4096  # each rank's most recent all-empty steps kept for cross-rank update confirmation
 SCHEDULER_SLACK = 1  # `last_epoch` may differ from the resume step by this much
 CHANGES_LISTED = 5
 
@@ -200,10 +201,64 @@ def _empty_microbatches(data: Mapping[str, Any]) -> list[dict[str, Any]]:
                     item[k] = val
             if isinstance(entry.get("convention"), str) and entry["convention"]:
                 item["convention"] = entry["convention"]
-            if isinstance(entry.get("ref"), Mapping):
-                item["ref"] = dict(entry["ref"])
+            ref_raw = entry.get("ref")
+            if isinstance(ref_raw, Mapping):
+                # A copy the caller's record cannot change: the judge keeps this past the feed, and a
+                # later mutation of the record's lists must not change the incident (`test_rank_judge`).
+                item["ref"] = copy.deepcopy(dict(ref_raw))
+            ds_rev = entry.get("dataset_revision")
+            if not (isinstance(ds_rev, str) and ds_rev) and isinstance(ref_raw, Mapping):
+                ds_rev = ref_raw.get("dataset_revision")
+            if isinstance(ds_rev, str) and ds_rev:
+                item["dataset_revision"] = ds_rev
+            ds_obj = entry.get("dataset")
+            if not isinstance(ds_obj, Mapping) and isinstance(ref_raw, Mapping):
+                ds_obj = ref_raw.get("dataset")
+            if isinstance(ds_obj, Mapping):
+                item["dataset"] = copy.deepcopy(dict(ds_obj))
             found.append(item)
     return found
+
+
+def _has_batch_stats_signal(data: Mapping[str, Any]) -> bool:
+    """Whether `data` carries any batch-stats fields (even when 0 microbatches had supervision)."""
+    return (
+        has_loss_mask_stats(data)
+        or _int(data.get("batches_counted")) is not None
+        or _int(data.get("input_tokens")) is not None
+        or data.get("coverage_complete") is False
+    )
+
+
+def _apply_offending_dataset(
+    incident: dict[str, Any],
+    offending: list[dict[str, Any]],
+    data: Mapping[str, Any],
+) -> None:
+    """Attribute `dataset_revision` / `dataset` from the offending microbatches themselves first,
+    never letting a later healthy microbatch from another revision overwrite the bad one's revision."""
+    revs: list[str] = []
+    datasets: list[dict[str, Any]] = []
+    for item in offending:
+        rev = item.get("dataset_revision")
+        if isinstance(rev, str) and rev and rev not in revs:
+            revs.append(rev)
+        ds = item.get("dataset")
+        if isinstance(ds, Mapping):
+            ds_copy = copy.deepcopy(dict(ds))
+            if ds_copy not in datasets:
+                datasets.append(ds_copy)
+    if len(revs) == 1:
+        incident["dataset_revision"] = revs[0]
+    elif len(revs) > 1:
+        incident["dataset_revisions"] = revs
+    elif isinstance(data.get("dataset_revision"), str) and data["dataset_revision"]:
+        incident["dataset_revision"] = data["dataset_revision"]
+
+    if len(datasets) == 1:
+        incident["dataset"] = datasets[0]
+    elif not datasets and isinstance(data.get("dataset"), Mapping):
+        incident["dataset"] = copy.deepcopy(dict(data["dataset"]))
 
 
 class LossMaskEmpty:
@@ -217,30 +272,71 @@ class LossMaskEmpty:
     - Reports `entire_update_empty = True` ONLY when TensorQuill has complete coverage of the
       relevant microbatches (`batches_counted == batches`) and ranks (`world_size == 1` on a
       single-rank report; multi-rank update-level confirmation is evaluated in `evidence_all_ranks`).
+    - Records per-step `all_empty_steps` (bounded to `EMPTY_RANK_STEPS_LIMIT`) so a later fully
+      empty step on this rank is still recognized across ranks even after an earlier partial step.
+    - Tracks partial microbatch coverage (`batches_counted < batches`) so `not_checked` exposes
+      uncounted microbatches instead of falsely reporting `checked`.
     """
 
-    __slots__ = ("found",)
+    __slots__ = ("found", "partial_steps", "partial_batches", "first_partial_step", "last_partial_step")
 
     def __init__(self) -> None:
         self.found: dict[str, Any] | None = None
+        self.partial_steps = 0
+        self.partial_batches = 0
+        self.first_partial_step: int | None = None
+        self.last_partial_step: int | None = None
 
     def result(self) -> dict[str, Any] | None:
         return copy.deepcopy(self.found) if self.found is not None else None
 
+    def not_checked_entry(self) -> dict[str, Any] | None:
+        if self.partial_steps <= 0 or self.first_partial_step is None or self.last_partial_step is None:
+            return None
+        where = (
+            f"step {self.first_partial_step}"
+            if self.first_partial_step == self.last_partial_step
+            else f"steps {self.first_partial_step} to {self.last_partial_step}"
+        )
+        return {
+            "check": "loss_mask_coverage",
+            "kinds": ["loss_mask_empty"],
+            "steps": self.partial_steps,
+            "uncounted_batches": self.partial_batches,
+            "first_step": self.first_partial_step,
+            "last_step": self.last_partial_step,
+            "reason": (
+                f"loss_mask_empty had partial microbatch coverage on {self.partial_steps} "
+                f"step{'s' if self.partial_steps != 1 else ''} ({where}; {self.partial_batches} "
+                f"microbatch{'es' if self.partial_batches != 1 else ''} had unknown supervision), "
+                "so uncounted microbatches were not checked"
+            ),
+        }
+
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "LossMaskEmpty":
         for record in records:
             data = _data(record)
-            if data is None or not has_loss_mask_stats(data):
+            if data is None or not _has_batch_stats_signal(data):
+                continue
+            step = int(record["step"])
+            batches = _int(data.get("batches"))
+            batches_counted = _int(data.get("batches_counted"))
+            if batches_counted is None and has_loss_mask_stats(data):
+                batches_counted = batches
+            if batches is not None and batches > 0:
+                counted_val = batches_counted if batches_counted is not None else 0
+                if counted_val < batches:
+                    self.partial_steps += 1
+                    self.partial_batches += batches - counted_val
+                    if self.first_partial_step is None:
+                        self.first_partial_step = step
+                    self.last_partial_step = step
+            if not has_loss_mask_stats(data):
                 continue
             offending = _empty_microbatches(data)
             zero_batches = _int(data.get("zero_loss_batches"))
             if not offending and not (zero_batches is not None and zero_batches > 0):
                 continue
-            step = int(record["step"])
-            batches = _int(data.get("batches"))
-            batches_counted = _int(data.get("batches_counted"))
-            if batches_counted is None:
-                batches_counted = batches
             empty_count = zero_batches if (zero_batches is not None and zero_batches > 0) else len(offending)
             step_loss = _int(data.get("loss_tokens"))
             step_input = _int(data.get("input_tokens"))
@@ -274,6 +370,8 @@ class LossMaskEmpty:
                     "all_microbatches_empty": all_microbatches_empty,
                     "entire_update_empty": entire_update_empty,
                 }
+                if all_microbatches_empty:
+                    incident["all_empty_steps"] = [step]
                 rank = _int(record.get("rank"))
                 if rank is not None:
                     incident["rank"] = rank
@@ -289,10 +387,7 @@ class LossMaskEmpty:
                     incident["step_loss_tokens"] = step_loss
                 if isinstance(data.get("label_convention"), str) and data["label_convention"]:
                     incident["label_convention"] = data["label_convention"]
-                if isinstance(data.get("dataset_revision"), str) and data["dataset_revision"]:
-                    incident["dataset_revision"] = data["dataset_revision"]
-                if isinstance(data.get("dataset"), Mapping):
-                    incident["dataset"] = dict(data["dataset"])
+                _apply_offending_dataset(incident, offending, data)
                 if offending:
                     incident["microbatches"] = offending
                 self.found = incident
@@ -300,10 +395,22 @@ class LossMaskEmpty:
                 self.found["through_step"] = step
                 self.found["steps_affected"] += 1
                 self.found["total_empty_microbatches"] += empty_count
+                if world_size is not None and "world_size" not in self.found:
+                    self.found["world_size"] = world_size
                 if all_microbatches_empty:
                     self.found["any_all_microbatches_empty"] = True
+                    steps_list: list[int] = self.found.setdefault("all_empty_steps", [])
+                    if not steps_list or steps_list[-1] != step:
+                        steps_list.append(step)
+                        if len(steps_list) > EMPTY_RANK_STEPS_LIMIT:
+                            del steps_list[:-EMPTY_RANK_STEPS_LIMIT]
+                    if not self.found.get("all_microbatches_empty") and "first_all_empty_step" not in self.found:
+                        self.found["first_all_empty_step"] = step
+                        if offending:
+                            self.found["first_all_empty_microbatches"] = offending
                 if entire_update_empty:
                     self.found["any_entire_update_empty"] = True
+                    self.found.setdefault("first_entire_update_empty_step", step)
         return self
 
 

@@ -41,7 +41,9 @@ MAX_POINTS = 1000
 # only where the records hold some, and never chosen over another kind for a name both hold
 # unless `kind` says so: a call that read a layer before these were served reads it still.
 PROBE_KINDS = ("head", "attention")
-KIND_WORDS = {"attention": "attention module"}
+# Kinds listed in error messages only when the records hold them or the caller asked for them.
+OPTIONAL_KINDS = ("data", *PROBE_KINDS)
+KIND_WORDS = {"attention": "attention module", "data": "data metric"}
 # The head's numbers a series shows: the five `head_logit_trends` reads and the positions counted.
 HEAD_COLUMNS = (*HEAD_NUMBERS, "positions", "nonfinite_positions", "overflow_positions")
 
@@ -123,8 +125,8 @@ def _resolve(name: str, kind: str | None, names: Mapping[str, Mapping[str, None]
         raise ToolError(f"{name!r} is the name of {' and of '.join(map(_a, holders))} here: pass kind= to choose.")
     if holders:
         raise ToolError(f"{name!r} is {_a(holders[0])} here, not {_a(kind)}: pass kind={holders[0]!r}, or leave kind out.")
-    # The probe's kinds are listed where the records hold them, or where they were asked for.
-    shown = [k for k in SERIES_KINDS if k not in PROBE_KINDS or names[k] or k == kind]
+    # Optional kinds (`data`, probe kinds) are listed where the records hold them, or where they were asked for.
+    shown = [k for k in SERIES_KINDS if k not in OPTIONAL_KINDS or names[k] or k == kind]
     pool = {n: k for k in ([kind] if kind else shown) for n in names[k]}
     close = difflib.get_close_matches(name, list(pool), n=5, cutoff=0.5)
     counts = ", ".join(f"{len(names[k])} {_word(k)}{'s' if len(names[k]) != 1 else ''}" for k in shown)
@@ -244,6 +246,10 @@ def _rows(kind: str, name: str, records: Iterable[Mapping[str, Any]], expert: in
             point = _record_router_point(counts, diversity, expert)
             if point is not None:
                 point.update(_entropy_columns(record, name, len(counts)))
+        elif kind == "data":
+            data = record.get("data")
+            value = data.get(name) if isinstance(data, Mapping) and name in DATA_SCALARS else None
+            point = _columns(value) if value is not None else None
         elif kind in PROBE_KINDS:
             point = _probe_point(kind, name, record.get("probe"))
         else:
@@ -252,8 +258,6 @@ def _rows(kind: str, name: str, records: Iterable[Mapping[str, Any]], expert: in
                 value = logged[name]
             elif name in RUN_LEVEL:
                 value = record.get(name)
-            elif name in DATA_SCALARS and isinstance(record.get("data"), Mapping):
-                value = record["data"].get(name)
             else:
                 value = None
             point = _columns(value) if value is not None else None
