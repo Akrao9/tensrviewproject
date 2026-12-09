@@ -10,6 +10,7 @@ from typing import Any
 import lightning.pytorch as L
 import torch
 
+from . import router_registry as _router_registry
 from .capture import Session, init
 from .disabled import DisabledSession
 from .tracker import _brief, _say
@@ -69,6 +70,8 @@ class TensorQuillCallback(L.Callback):
         # here, and the step comes from the checkpoint `on_load_checkpoint` was given.
         kwargs.setdefault("start_step", max(trainer.global_step, self._loaded_step))
         kwargs.setdefault("data_wait", True)
+        if "routers" not in kwargs and _router_registry.lookup(type(pl_module)) is not None:
+            kwargs["routers"] = "auto"
         self._loss = None  # a loss left by a fit that stopped before its optimizer step is not this fit's
         self.session = init(pl_module, **kwargs)
         if isinstance(self.session, DisabledSession):

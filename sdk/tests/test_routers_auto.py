@@ -210,14 +210,16 @@ def test_a_class_not_in_the_registry_finds_no_router_and_says_so_once_under_moe_
     key = f"{Dense.__module__}.{Dense.__qualname__}"
     notes = [text for text in said if "not in TensorQuill's router registry" in text]
     assert len(notes) == 1 and key in notes[0]
+    assert "router-only" in notes[0] and "hand-written routers= map is required" in notes[0]
     records = sink.records
     assert records[0]["moe_refused"] == {key: records[0]["moe_refused"][key]}
     assert "not in TensorQuill's router registry" in records[0]["moe_refused"][key]
     assert not any("moe_refused" in r for r in records[1:])
     assert not any("moe" in r or "moe_top_k" in r for r in records)
-    # With no router found the model is captured in the full mode, as with no routers= at all (the
-    # owner, Nov 27, 2026): its layer is hooked, and the refusal above is still written.
-    assert len(model.net._forward_hooks) == hooks_before + 1
+    # With no router found, routers="auto" keeps router-only capture so opting into router
+    # monitoring never silently turns on expensive activation/gradient debugging.
+    assert len(model.net._forward_hooks) == hooks_before
+    assert not any(r.get("layers") or r.get("grad_norms") or r.get("weights_unchanged") for r in records)
     evidence = build_evidence(records)
     router = [entry for entry in evidence["not_checked"] if entry.get("check") == "router"]
     assert router and router[0]["routers"] == [key] and router[0]["kinds"] == list(MOE_KINDS)
@@ -244,24 +246,37 @@ def test_auto_takes_the_router_only_mode_as_a_hand_given_map_does():
     assert watched[0] == watched[1] == [] != watched[2]
 
 
-def test_auto_that_finds_no_router_takes_the_full_mode_as_no_routers_does():
-    """The owner's answer of Nov 27, 2026: "auto" takes the router-only mode only when a router is found.
-    A class not in the registry, and a registered class none of whose routers fits, are captured as a
-    run with no routers= is; `capture="routers"` given by hand still holds."""
-    def watched(model, **kwargs):
-        session = tensorquill.init(model, run_id="mode", sink=tensorquill.MemorySink(), **kwargs)
-        try:
-            return list(session.layer_names)
-        finally:
-            session.close()
+def test_auto_that_finds_no_router_keeps_router_only_mode():
+    """`routers="auto"` stays in cheap router-only capture when it finds no router (whether the
+    class is unknown or a registered class has no fitting router), instead of turning on full
+    gradient and activation capture unasked; explicit `capture="full"` still overrides it."""
+    def mode_info(model, **kwargs):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            session = tensorquill.init(model, run_id="mode", sink=tensorquill.MemorySink(), **kwargs)
+            try:
+                return (
+                    list(session.layer_names),
+                    session.grad_every,
+                    session.weight_every,
+                    [str(w.message) for w in caught],
+                )
+            finally:
+                session.close()
 
     dense = lambda: nn.Sequential(nn.Linear(H, H), nn.Linear(H, 1))  # noqa: E731
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        assert watched(dense(), routers="auto") == watched(dense()) != []
-        unfit = lambda: _mixtral_4x(num_experts_per_tok=None)  # noqa: E731  # every router refused
-        assert watched(unfit(), routers="auto") == watched(unfit()) != []
-        assert watched(dense(), routers="auto", capture="routers") == []
+    layers, grad_every, weight_every, said = mode_info(dense(), routers="auto")
+    assert layers == [] and grad_every == 0 and weight_every == 0
+    assert any("Sequential" in m and "hand-written routers= map is required" in m for m in said)
+
+    unfit = lambda: _mixtral_4x(num_experts_per_tok=None)  # noqa: E731  # every router refused
+    layers_u, grad_u, weight_u, said_u = mode_info(unfit(), routers="auto")
+    assert layers_u == [] and grad_u == 0 and weight_u == 0
+    assert any("MixtralForCausalLM" in m and "hand-written routers= map is required" in m for m in said_u)
+
+    # Explicit capture="full" still turns on full capture when asked for.
+    layers_f, grad_f, weight_f, _ = mode_info(dense(), routers="auto", capture="full")
+    assert layers_f != [] and grad_f == 1 and weight_f > 0
 
 
 class _Router5(nn.Module):

@@ -278,14 +278,19 @@ def _tell(line: str) -> None:
 
 def _records_lines(records_file: Path, run_id: str | None, world: int) -> tuple[str, str]:
     """The two lines a session says of its records file on rank 0 (`_tell`): as it starts, the file and
-    the command that reads it; as it closes, the file again. The path is made absolute at the start, so
-    the closing line names the same file when the job has changed its working folder since."""
+    the command that reads it; as it closes, the file again and the command that serves the UI page.
+    The path is made absolute at the start, so the closing line names the same file and folder when the
+    job has changed its working folder since."""
     path = os.path.abspath(records_file)
+    folder = os.path.dirname(path)
     command = f"python -m tensorquill {shlex.quote(path)}"
+    serve_command = f"python -m tensorquill serve --records {shlex.quote(folder)} --ui"
     ranks = f", rank 0 of {world} (each rank writes a records file of its own)" if world > 1 else ""
     named = f"run {run_id}" if run_id else "this run"
-    return (f"TensorQuill: recording {named}{ranks} to {path}. Read it with: {command}",
-            f"TensorQuill: closed; the records of {named}{' (rank 0)' if world > 1 else ''} are in {path}")
+    return (
+        f"TensorQuill: recording {named}{ranks} to {path}. Read it with: {command}",
+        f"TensorQuill: closed; the records of {named}{' (rank 0)' if world > 1 else ''} are in {path}. Open the page with: {serve_command}",
+    )
 
 
 def _from_signal_handler(error: BaseException) -> bool:
@@ -1547,7 +1552,7 @@ class Session:
             _warn(
                 f"TensorQuill has recorded no steps: {FOREIGN_STEPS_WARNING} optimizer steps ran, none on this "
                 "model's parameters. If your framework steps copies of the weights (DeepSpeed ZeRO, "
-                "Megatron-LM), pass auto_step=False and call session.step() after each update.",
+                "Megatron-LM), pass auto_step=False and call session.record_step(...) (or session.step()) after each update.",
                 stacklevel=2,
             )
 
@@ -4094,6 +4099,53 @@ class Session:
             self._take_back_step()
             raise
 
+    def record_step(
+        self,
+        *,
+        step: int | None = None,
+        loss: Any = None,
+        grad_norm: Any = None,
+        lr: float | Sequence[float] | None = None,
+        update_successful: bool | None = None,
+        skipped: bool | None = None,
+        loss_name: str = "train/loss",
+        scalars: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Record one optimizer update in a single call, for frameworks using `auto_step=False`
+        (Megatron-LM, DeepSpeed ZeRO, or custom steppers).
+
+        Keeps the required order in one place: records `grad_norm` (when given), logs `loss`
+        (detached if a tensor, under `loss_name`) and any extra `scalars`, then ends the step
+        with `step()`, `lr=`, and `skipped=` (derived from `not update_successful` when
+        `update_successful=` is given). Pass either `update_successful=` or `skipped=`, not both.
+        """
+        if self._closed_call("record_step()"):
+            if self._stopped and not self._closed and not self.auto_step:
+                self._count_stopped(_counted_step(step))
+            return
+        if self.auto_step:
+            raise RuntimeError("record_step() is for auto_step=False; pass auto_step=False to call it yourself")
+        if update_successful is not None and skipped is not None:
+            raise ValueError("pass update_successful= or skipped=, not both")
+        if update_successful is not None:
+            if not isinstance(update_successful, bool):
+                raise TypeError(f"update_successful must be True, False or None, not {type(update_successful).__name__}")
+            skipped_val: bool | None = not update_successful
+        else:
+            if skipped is not None and not isinstance(skipped, bool):
+                raise TypeError(f"skipped must be True, False or None, not {type(skipped).__name__}")
+            skipped_val = skipped
+        if step is not None:
+            step = _explicit_step(step, "session.record_step(step=...): step")
+        if grad_norm is not None:
+            self.record_grad_norm(grad_norm)
+        to_log: dict[str, Any] = dict(scalars) if scalars is not None else {}
+        if loss is not None and loss_name:
+            to_log[loss_name] = loss.detach() if isinstance(loss, torch.Tensor) else loss
+        if to_log:
+            self.log(to_log)
+        self.step(step=step, lr=lr, skipped=skipped_val)
+
     def _router_refusals(self) -> dict[str, str]:
         """Each refused router's reason: why, and the fixes for how it was named (`_refusal`). On the
         pinned path a router's first reason may be one the writer found (`_router_first`)."""
@@ -4121,9 +4173,17 @@ class Session:
         for name, reason in self._auto_refused.items():
             self._router_problems_said.add(name)
             if name == auto.model_class:
-                _warn(f"TensorQuill is counting no router: {reason}. No expert load is recorded.")
+                _warn(
+                    f"TensorQuill is counting no router for {auto.model_class} (keeping router-only capture): "
+                    f"{reason}. A hand-written routers= map is required; no expert load is recorded."
+                )
             else:
                 _warn(f"TensorQuill is not counting the router {name!r}: {reason}. Its expert loads are not recorded.")
+        if not self._routers and self._auto_refused and auto.model_class not in self._auto_refused:
+            _warn(
+                f"TensorQuill is counting no router for {auto.model_class} (keeping router-only capture); "
+                "a hand-written routers= map is required. No expert load is recorded."
+            )
 
     def _moe_forms(self, counts: torch.Tensor, n: int, refused: Mapping[str, str]) -> dict[str, dict[str, str]]:
         """`moe_source` for each router counted in this block and not said before (contract part 7):
@@ -6946,10 +7006,12 @@ def init(
         capture: `"routers"` records MoE router load only: cheap enough to leave on
             (+0.02% to +0.78% on Granite on an RTX PRO 6000). `"full"` adds block
             activation statistics, gradient norms every step and a weight check every 50
-            steps, for debugging (+4.15% on the same run). Defaults to `"routers"` when
-            `routers` are given and `"full"` otherwise. `layers`, `grads` and `weights`
-            override the mode's settings.
-        sink: where records go. Defaults to a JSON Lines file under `tensorquill-out/` in the working folder.
+            steps, for debugging (+4.15% on the same run). When left unset (`None`),
+            `TENSORQUILL_CAPTURE` (`routers` or `full`) is read first; otherwise defaults to
+            `"routers"` when `routers` are given (including `routers="auto"`) and `"full"`
+            otherwise. `layers`, `grads` and `weights` override the mode's settings.
+        sink: where records go. Defaults to a JSON Lines file under `TENSORQUILL_DIR` when set,
+            or `tensorquill-out/` in the working folder otherwise.
             When that file or its folder cannot be made or opened at the start for a permission or a read-only
             file system, the same file name under `<tempfile.gettempdir()>/tensorquill-out/` (`sink.fallback_folder`),
             said once; every line and file that names the records file then names that one. When neither can
@@ -6979,9 +7041,10 @@ def init(
             `moe_refused`, named by the class. A router the entry names that does not fit the model (a
             module missing, a configuration value absent, a class or a weight shape other than the
             entry's) is refused by name under `moe_refused`, as a hand-given router is. Nothing is
-            guessed. `"auto"` takes the router-only mode, as a map does, when it finds a router to count;
-            when it finds none the model is captured in the full mode, as with no `routers=`. Without
-            it, nothing reads the registry.
+            guessed. `"auto"` keeps the router-only mode even when it finds no router: it records
+            the refusal and warns that a hand-written `routers=` map is required instead of turning
+            on full gradient and activation capture unasked. Without `"auto"`, nothing reads the
+            registry.
         grads: True to record gradient norms every step, False or 0 to disable automatic
             gradient norm capture, or a positive integer N to record every Nth captured step.
         weights: check each parameter's norm after the optimizer step every N steps
@@ -7240,16 +7303,23 @@ def init(
                          f"have, not {type(sink).__name__}; to write to a file, pass sink=tensorquill.JsonlSink(path)")
     compress = _compress_form(compress, sink)
     min_free_bytes = _min_free_bytes(min_free_bytes)
-    resolved = None  # the registry's routers for routers="auto", read once, here or by `_plan_session`
+    resolved = None  # the registry's routers for routers="auto", read once by `_plan_session`
+    env_mode = _environment.capture_mode(capture, stacklevel=3) if capture is None else None
     if capture is not None:
         mode = capture
-    elif isinstance(routers, str) and routers == "auto":
-        # routers="auto" takes the router-only mode only when the registry finds a router to count (the
-        # owner, Nov 27, 2026): a class not in it, or one none of whose routers fits, is captured as a
-        # run with no routers= is, and the refusal is still written under `moe_refused`.
-        resolved = _router_registry.resolve(model)
-        mode = "routers" if resolved.routers else "full"
+    elif env_mode is not None:
+        if env_mode == "routers" and not routers:
+            _warn(
+                f"{_environment.CAPTURE_ENV}=routers needs routers=; falling back to capture=\"full\" for this "
+                "model without routers.",
+                stacklevel=2,
+            )
+            mode = "full"
+        else:
+            mode = env_mode
     else:
+        # `routers="auto"` keeps router-only capture even when the registry finds no router:
+        # never silently turn on full activation/gradient debugging when the user opted into routers.
         mode = "routers" if routers else "full"
     if mode not in CAPTURE_MODES:
         raise ValueError(f"capture must be one of {sorted(CAPTURE_MODES)}, got {capture!r}")

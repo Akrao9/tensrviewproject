@@ -20,6 +20,7 @@ from typing import Any
 from transformers import TrainerCallback
 from transformers.trainer_callback import CallbackHandler
 
+from . import router_registry as _router_registry
 from .accelerator import Watch, watch_accelerator
 from .capture import Session, init
 from .data import (
@@ -145,6 +146,8 @@ class TensorQuillCallback(TrainerCallback):
             kwargs.setdefault("scaler", scaler)
         kwargs.setdefault("start_step", state.global_step)
         kwargs.setdefault("data_wait", True)
+        if "routers" not in kwargs and model is not None and _router_registry.lookup(type(model)) is not None:
+            kwargs["routers"] = "auto"
         self.session = init(model, **kwargs)
         if isinstance(self.session, DisabledSession):
             return  # capture is off: nothing to watch, no exit hook, and the events below read nothing of it

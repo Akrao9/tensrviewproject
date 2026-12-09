@@ -25,12 +25,18 @@ from . import manifest as _manifest
 DISABLED_ENV = "TENSORQUILL_DISABLED"
 #: `init(quiet=...)` when it is not given: a true value leaves out the lines that say where the records go.
 QUIET_ENV = "TENSORQUILL_QUIET"
+#: `init(capture=...)` when it is not given: `"routers"` or `"full"`.
+CAPTURE_ENV = "TENSORQUILL_CAPTURE"
+#: `init`'s default records folder when `sink=` is not given (instead of `tensorquill-out/` under cwd).
+DIR_ENV = "TENSORQUILL_DIR"
 
 #: Every `TENSORQUILL_*` name a part of the project reads or sets, with what does.
 KNOWN: dict[str, str] = {
     # The SDK's capture and sender (`init`, `flight.py`, `sink.py`, `manifest.py`).
     DISABLED_ENV: "init: capture off",
     QUIET_ENV: "init: no lines on standard error",
+    CAPTURE_ENV: "init: capture mode (routers or full)",
+    DIR_ENV: "init: the records folder",
     "TENSORQUILL_ENDPOINT": "init: the server to stream to",
     "TENSORQUILL_TOKEN": "the sender's and the server's token",
     "TENSORQUILL_TLS_CA": "the sender: the CA of a grpcs:// server",
@@ -146,3 +152,40 @@ def capture_on(enabled: bool | None, *, stacklevel: int = 2) -> bool:
     if enabled is not None:
         return enabled
     return flag(DISABLED_ENV, stacklevel=stacklevel + 1) is not True
+
+
+def capture_mode(given: str | None, *, stacklevel: int = 2) -> str | None:
+    """`TENSORQUILL_CAPTURE` (`"routers"` or `"full"`) when `capture=` is left unset (`None`); an
+    explicit `given` wins as-is. An unrecognized env value is warned once and read as not set, never
+    stopping training."""
+    if given is not None:
+        return given
+    try:
+        value = os.environ.get(CAPTURE_ENV)
+        if value is None or not value.strip():
+            return None
+        word = value.strip().lower()
+        if word in ("routers", "full"):
+            return word
+        with _said_lock:
+            first = (CAPTURE_ENV, value) not in _said_values
+            _said_values.add((CAPTURE_ENV, value))
+        if first:
+            _manifest._say(
+                f"{CAPTURE_ENV} is {value!r}, which is neither 'routers' nor 'full', so it is read as not set.",
+                stacklevel=stacklevel + 1,
+            )
+    except Exception:  # noqa: BLE001  reading the environment never stops a run
+        pass
+    return None
+
+
+def records_dir() -> str | None:
+    """`TENSORQUILL_DIR` when set and non-empty, else None (the default `tensorquill-out` under cwd)."""
+    try:
+        value = os.environ.get(DIR_ENV)
+        if value is None or not value.strip():
+            return None
+        return os.path.expanduser(value.strip())
+    except Exception:  # noqa: BLE001  reading the environment never stops a run
+        return None

@@ -53,10 +53,11 @@ def test_the_records_file_and_its_command_are_said_on_stderr_once_and_the_file_a
         session.close()
     out, err = capsys.readouterr()
     path = str(folder / "tensorquill-out" / "said.rank0.jsonl")
+    records_dir = str(folder / "tensorquill-out")
     assert _lines(out) == []
     assert _lines(err) == [
         f"TensorQuill: recording run said to {path}. Read it with: python -m tensorquill {shlex.quote(path)}",
-        f"TensorQuill: closed; the records of run said are in {path}",
+        f"TensorQuill: closed; the records of run said are in {path}. Open the page with: python -m tensorquill serve --records {shlex.quote(records_dir)} --ui",
     ]
 
 
@@ -210,4 +211,6 @@ def test_the_lines_reach_stderr_and_not_stdout_of_a_job(folder):
     assert done.returncode == 0 and done.stdout == "data\n", done.stdout + done.stderr
     said = _lines(done.stderr)
     assert len(said) == 2 and said[0].startswith("TensorQuill: recording run streams to "), done.stderr
-    assert Path(said[1].rsplit(" are in ", 1)[1]) == (folder / "tensorquill-out" / "streams.rank0.jsonl").resolve()
+    file_part, page_part = said[1].rsplit(" are in ", 1)[1].split(". Open the page with: ", 1)
+    assert Path(file_part) == (folder / "tensorquill-out" / "streams.rank0.jsonl").resolve()
+    assert page_part == f"python -m tensorquill serve --records {shlex.quote(str((folder / 'tensorquill-out').resolve()))} --ui"

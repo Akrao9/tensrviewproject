@@ -394,7 +394,7 @@ def test_restart_keys_are_scoped_under_one_agent_only(monkeypatch, env, scoped):
 def test_the_guide_and_the_readme_say_several_agents_are_not_supported_in_v1():
     guide = flat(GUIDE)
     assert "**Not supported in v1: a restart under a torchrun launch with several agents.**" in guide
-    assert guide.index("Not supported in v1: a restart") < guide.index("### Plain PyTorch")
+    assert guide.index("**The run ID.**") < guide.index("Not supported in v1: a restart") < guide.index("## 5. After the run")
     assert "Restart keys under a torchrun launch with several agents (nodes) are not supported in v1" in flat(README)
 
 

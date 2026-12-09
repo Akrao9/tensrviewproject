@@ -63,8 +63,9 @@ def test_every_name_the_code_reads_is_known():
 
 
 def test_the_new_names_and_the_test_and_ci_names_are_known():
-    for name in ("TENSORQUILL_DISABLED", "TENSORQUILL_QUIET", "TENSORQUILL_SERVER_BIN",
-                 "TENSORQUILL_JUDGE_TOKEN", "TENSORQUILL_TEST_STORE_NO_LOCKS", "TENSORQUILL_S3_ENDPOINT"):
+    for name in ("TENSORQUILL_DISABLED", "TENSORQUILL_QUIET", "TENSORQUILL_CAPTURE", "TENSORQUILL_DIR",
+                 "TENSORQUILL_SERVER_BIN", "TENSORQUILL_JUDGE_TOKEN", "TENSORQUILL_TEST_STORE_NO_LOCKS",
+                 "TENSORQUILL_S3_ENDPOINT"):
         assert name in environment.KNOWN, name
 
 
@@ -119,7 +120,8 @@ def test_it_is_said_with_capture_off_too(env):
 
 def test_known_names_are_never_said(env):
     for name in environment.KNOWN:
-        if name not in ("TENSORQUILL_ENDPOINT", "TENSORQUILL_DISABLED", "TENSORQUILL_COMPRESS"):
+        if name not in ("TENSORQUILL_ENDPOINT", "TENSORQUILL_DISABLED", "TENSORQUILL_COMPRESS",
+                        "TENSORQUILL_CAPTURE", "TENSORQUILL_DIR"):
             env.setenv(name, "1")
     with nothing_said():
         environment.say_unknown()

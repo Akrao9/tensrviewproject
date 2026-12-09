@@ -133,6 +133,20 @@ class DisabledSession:
              skipped: bool | None = None) -> None:
         return None
 
+    def record_step(
+        self,
+        *,
+        step: int | None = None,
+        loss: Any = None,
+        grad_norm: Any = None,
+        lr: float | Sequence[float] | None = None,
+        update_successful: bool | None = None,
+        skipped: bool | None = None,
+        loss_name: str = "train/loss",
+        scalars: Mapping[str, Any] | None = None,
+    ) -> None:
+        return None
+
     def flush(self) -> None:
         return None
 

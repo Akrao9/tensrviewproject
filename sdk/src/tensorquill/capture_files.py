@@ -30,6 +30,7 @@ from .sink import (
     records_file_name,
     resolve_records_path,
 )
+from . import environment as _environment
 from . import manifest as _manifest
 from .tracker import RunInfo
 
@@ -85,7 +86,9 @@ def _open_records_file(run: RunInfo, compress: str | None,
     `(None, message, error)`, the one warning `init` gives as it stops capture, and the fall back's error.
     Any other error opening the first file (a full disk, ENOSPC) is raised, as before."""
     name = records_file_name(run.run_id, run.rank)
-    path, said = resolve_records_path(Path(OUTPUT_FOLDER) / name, compress)
+    configured_dir = _environment.records_dir()
+    base_folder = Path(configured_dir) if configured_dir is not None else Path(OUTPUT_FOLDER)
+    path, said = resolve_records_path(base_folder / name, compress)
     try:
         sink = _open_default_sink(path, undo)
     except OSError as error:
@@ -131,8 +134,9 @@ def _open_records_file(run: RunInfo, compress: str | None,
             f"TensorQuill stopped capturing for this session: tensorquill.init could not write {name} in {where} "
             f"({_brief_error(first)}), nor in its fall back folder {temporary} ({_brief_error(error)}). Nothing of this "
             "session is recorded or sent, and training goes on and does not wait. To record it, give it a folder it "
-            "can write: start the job in a writable working folder, pass sink=tensorquill.JsonlSink(path) to "
-            "tensorquill.init, or set TMPDIR to a writable folder. The cause is session.writer_error."), error
+            "can write: set TENSORQUILL_DIR, start the job in a writable working folder, pass "
+            "sink=tensorquill.JsonlSink(path) to tensorquill.init, or set TMPDIR to a writable folder. The cause is "
+            "session.writer_error."), error
     if said:
         _manifest._say(said, stacklevel=3)
     _manifest._say(
@@ -140,8 +144,8 @@ def _open_records_file(run: RunInfo, compress: str | None,
         f"records to {_shown(sink.path)} instead, and capture goes on. That folder is under the temporary "
         f"folder {base}, which is usually not kept after the job (a container's /tmp, a Kubernetes emptyDir and a "
         "Slurm job's private /tmp go with the job): copy the file out before the job ends, or choose a folder that "
-        "is kept by starting the job in a writable working folder or passing sink=tensorquill.JsonlSink(path) to "
-        "tensorquill.init. TMPDIR moves this fall back.", stacklevel=3)
+        "is kept by setting TENSORQUILL_DIR, starting the job in a writable working folder, or passing "
+        "sink=tensorquill.JsonlSink(path) to tensorquill.init. TMPDIR moves this fall back.", stacklevel=3)
     return sink, None, None
 
 
