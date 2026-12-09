@@ -256,7 +256,7 @@ def test_the_readme_gives_the_rerun_opt_out_beside_the_statement_and_the_extra(t
     text = flat(section(README, title))
     assert "`rerun analytics disable`" in text
     if title == "Develop":  # the section that installs the extra
-        assert "sdk[dev,rerun]" in text
+        assert "sdk/packaging/requirements.py dev rerun" in text
 
 
 def test_the_telemetry_statement_says_what_was_verified_for_the_pinned_rerun():
@@ -728,4 +728,48 @@ def test_the_bake_offs_page_counts_the_verifiers_four_tables():
             "counts (the status label is the evidence's flag; the first table, at step 1,750, has no earlier step to "
             "compare with, Nov 26)") in text
     assert "the three layer 31 expert load tables" not in text
+
+
+# --------------------------------------------------------------------------------------------------
+# Audit D1-D5 (Dec 2026): routers="auto" wrappers/callbacks, two-step installs, one engine,
+# incident key route, and close() serve command.
+# --------------------------------------------------------------------------------------------------
+
+
+def test_audit_d1_d5_docs_match_current_behaviour():
+    sdk_readme = _page("sdk/README.md")
+    sdk_readme_flat = _flat(sdk_readme)
+    run_guide = _flat(_page("sdk/RUN_ON_YOUR_JOB.md"))
+    server_readme = _flat(_page("server/README.md"))
+    routes_js = _page("server/ui/js/logic/routes.js")
+
+    # D1: FSDP1/FSDP2 unwrapping, Lightning child walk, and narrowed FSDP test note.
+    assert "a subclass or a wrapper is not matched" not in sdk_readme_flat
+    assert "FSDP1 (`FullyShardedDataParallel`) and FSDP2 (`fully_shard`) wrappers are unwrapped" in sdk_readme_flat
+    assert "Not tested: FSDP," not in run_guide
+    assert "Not tested: `Trainer` with FSDP," in run_guide
+    assert "walks `named_children()`" in run_guide
+
+    # D2: no unresolvable one-step `pip install -e` in fenced shell blocks of sdk/README.md,
+    # and Develop does not attribute a one-step install to CI.
+    fenced_blocks = re.findall(r"```sh\n(.*?)```", sdk_readme, flags=re.S)
+    for block in fenced_blocks:
+        for line in block.splitlines():
+            if "pip install" in line and " -e " in line:
+                assert "--no-deps" in line, f"one-step editable install in sdk/README.md: {line}"
+    assert "pip install -e './sdk[dev,lightning,huggingface,rerun,flight]'" not in sdk_readme_flat
+
+    # D3: no stale "Both detector engines" in sdk/README.md.
+    assert "Both detector engines" not in sdk_readme_flat
+
+    # D4: incident route uses percent-encoded identity key, not 1-based <n>.
+    assert "#/runs/<id>/incidents/<n>" not in server_readme
+    assert "#/runs/<id>/incidents/<key>" in server_readme
+    assert "#/runs/<id>/incidents/<n>" not in routes_js
+    assert "(1-based)" not in routes_js
+    assert "#/runs/<id>/incidents/<key>" in routes_js
+
+    # D5: close() prints the serve command as well as the file path.
+    assert "and `close()` names the file again;" not in sdk_readme_flat
+    assert "python -m tensorquill serve --records <folder> --ui" in sdk_readme_flat
 

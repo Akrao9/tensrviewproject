@@ -60,7 +60,7 @@ Router-only records each router's expert load every step. Full capture adds per-
 
 ## 3. Find your router modules (MoE models only)
 
-For Mixtral, OLMoE, Qwen2-MoE, Qwen3-MoE, DeepSeek-V3, and Granite-MoE from Transformers, pass `routers="auto"` (and the Hugging Face and Lightning callbacks turn `routers="auto"` on automatically for those exact classes unless you pass `routers=`). If `routers="auto"` finds no matching router, it stays in router-only capture, records the refusal under `moe_refused`, and prints the class name and that a hand-written map is required—it never turns on full capture unasked.
+For Mixtral, OLMoE, Qwen2-MoE, Qwen3-MoE, DeepSeek-V3, and Granite-MoE from Transformers, pass `routers="auto"`—FSDP1 (`FullyShardedDataParallel`) and FSDP2 (`fully_shard`) wrappers are unwrapped, while user subclasses, DDP, and PEFT are not. Unless you pass `routers=`, the Hugging Face callback turns `routers="auto"` on automatically for those classes (plain or FSDP1/FSDP2-wrapped), and the Lightning callback walks `named_children()` and turns `routers="auto"` on for the unique registered child module (usually `self.model`). If `routers="auto"` finds no matching router, it stays in router-only capture, records the refusal under `moe_refused`, and prints the class name and that a hand-written map is required—it never turns on full capture unasked.
 
 For any other model family, TensorQuill needs each router's module name, its number of experts, and how many experts each token picks (`top_k`). Router outputs differ between model families, so run this once on one batch to see what each candidate returns:
 
@@ -283,7 +283,7 @@ If you start several ranks with plain `torchrun` (no `--rdzv-id`, so `TORCHELAST
 - **A failed run.** `Trainer` has no event for an exception. The callback closes its session when the process ends, when `callback.close()` is called, or at the next `train()`, and writes the end marker as raised. In a process that goes on after the raise (a notebook, a caught `KeyboardInterrupt`), call `callback.close()` in a `finally:`. A rank that torchrun stops with SIGTERM because another rank failed loses its newest step and leaves no marker.
 - Other keyword arguments go to `tensorquill.init`, for example `routers=` or `probe=`.
 
-Tested on CPU, one process, with Transformers 5.23.0 and Accelerate 1.15.0, and with their development versions (5.24.0.dev0, 1.16.0.dev0), plus TRL `SFTTrainer` on CPU. An interrupted run was also run on two CPU ranks under torchrun. Not tested: FSDP, DeepSpeed, `nn.DataParallel` (several GPUs in one process), and a GPU.
+Tested on CPU, one process, with Transformers 5.23.0 and Accelerate 1.15.0, and with their development versions (5.24.0.dev0, 1.16.0.dev0), plus TRL `SFTTrainer` on CPU. An interrupted run was also run on two CPU ranks under torchrun, and `on_train_begin` was tested directly on CPU (one process) with FSDP2 (`fully_shard`, 1-rank Gloo) and an FSDP1 wrapper stand-in to verify `routers="auto"` router-only capture. Not tested: `Trainer` with FSDP, DeepSpeed, `nn.DataParallel` (several GPUs in one process), and a GPU.
 
 **PyTorch Lightning callback details:**
 
@@ -292,6 +292,7 @@ Tested on CPU, one process, with Transformers 5.23.0 and Accelerate 1.15.0, and 
 - **Loss** is logged as `train/loss` for each optimizer step, summed over `accumulate_grad_batches` micro-batches (which Lightning has already divided, so it is their mean). Change the name with `loss_name=`, or turn it off with `loss_name=None`.
 - **Mixed precision.** With `precision="16-mixed"`, the plugin's `GradScaler` is passed in, so skipped steps are counted and marked.
 - **Clipping.** `Trainer(gradient_clip_val=...)` is recorded as `clip_grad_norm`.
+- **`routers="auto"`.** Because a `LightningModule` is a user subclass, the callback walks `named_children()` and, when it finds a unique registered MoE child module (usually `self.model`, plain or FSDP1/FSDP2-wrapped), calls `tensorquill.init` on that child with `routers="auto"` unless you pass `routers=` (and targets that child when you pass `routers="auto"`). If zero or more than one distinct registered child is found, it leaves `pl_module` as the target without turning `routers="auto"` on.
 - Other keyword arguments go to `tensorquill.init`, for example `capture="full"` or `probe=`.
 
 Tested on CPU with Lightning 2.6.5, on one process and on two with `strategy="ddp_spawn"`. Combining it with `torch.compile` under Lightning has not been tested.

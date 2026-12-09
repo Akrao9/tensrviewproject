@@ -628,7 +628,9 @@ checked other reads can be refused. Work for a request whose client has gone is 
 `--http-listen`, so `--ui` alone is a viewer of the store. Without `--ui` every answer is as before.
 
 The page leads with whether anything is wrong and then to the evidence. It has four views, each with an address of
-its own (`#/runs`, `#/runs/<id>`, `#/runs/<id>/incidents/<n>`, `#/runs/<id>/ranks`):
+its own (`#/runs`, `#/runs/<id>`, `#/runs/<id>/incidents/<key>`, `#/runs/<id>/ranks`, where `<key>` is the
+percent-encoded incident identity key, `rank<N>:<kind>:<step>:<names>`, or `run:<kind>:<assessment>` for liveness
+incidents):
 
 - **Runs**: how many need a look, then one row a run (those with an incident first, then live ones, then the newest)
   with a small ribbon of its incidents, its counts by class, last step, ranks and when it last moved.

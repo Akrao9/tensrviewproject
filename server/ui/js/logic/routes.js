@@ -4,7 +4,7 @@
 
 // --- routes ---------------------------------------------------------------------------------------------------
 
-// The view a location hash names: #/runs, #/runs/<id>, #/runs/<id>/incidents/<n> (1-based), #/runs/<id>/ranks.
+// The view a location hash names: #/runs, #/runs/<id>, #/runs/<id>/incidents/<key> (percent-encoded incidentKey), #/runs/<id>/ranks.
 export function parseRoute(hash) {
   const path = String(hash || "").replace(/^#/, "");
   const parts = path.split("/").filter((part) => part !== "");
