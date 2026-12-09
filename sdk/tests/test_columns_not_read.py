@@ -41,7 +41,7 @@ KINDS = {
                    "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
                    "non_finite", "routing_entropy_collapse", "replica_activation_mismatch"],
     "probe_json": ["attention_collapse", "attention_uniform", "attention_logit_growth"],
-    "data_json": ["resume_data_mismatch", "data_stalled", "epoch_order_repeated"],
+    "data_json": ["resume_data_mismatch", "data_stalled", "epoch_order_repeated", "loss_mask_empty"],
     "checkpoint_json": ["resume_incomplete", "resume_lr_change"],  # the second since a load inside an attempt places the rate's comparison (Dec 5, 2026)
     "system_json": ["memory_growth", "memory_pressure", "allocator_retries", "hardware_errors", "gpu_throttled"],
 }

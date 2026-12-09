@@ -75,12 +75,46 @@ class DisabledSession:
     def log(self, values: Mapping[str, Any] | None = None, *, step: Any = None, **named: Any) -> None:
         return None
 
-    def data(self, indices: Any = None, *, epoch: int | None = None, sampler_epoch: int | None = None,
-             shuffle: bool | None = None, data_rank: int | None = None, shard: Any = None,
-             offset: int | None = None, **_: Any) -> None:
+    def data(
+        self,
+        indices: Any = None,
+        *,
+        epoch: int | None = None,
+        sampler_epoch: int | None = None,
+        shuffle: bool | None = None,
+        data_rank: int | None = None,
+        shard: Any = None,
+        offset: int | None = None,
+        batch: Any = None,
+        input_tokens: int | None = None,
+        pad_tokens: int | None = None,
+        loss_tokens: int | None = None,
+        shift_labels: bool = True,
+        ignore_index: int = -100,
+        pad_token_id: int | None = None,
+        batch_ref: bool | Mapping[str, Any] = False,
+        batch_index: int | None = None,
+        dataset_revision: str | None = None,
+        dataset_name: str | None = None,
+        dataset: Mapping[str, str] | None = None,
+        token_stats: Mapping[str, Any] | None = None,
+    ) -> None:
         return None
 
-    def watch_loader(self, loader: Any, *, ids: Callable[[Any], Any] | None = None, epoch: int = 0, **_: Any) -> Any:
+    def watch_loader(
+        self,
+        loader: Any,
+        *,
+        ids: Callable[[Any], Any] | None = None,
+        epoch: int = 0,
+        batch_stats: bool = False,
+        batch_refs: bool = False,
+        shift_labels: bool = True,
+        ignore_index: int = -100,
+        pad_token_id: int | None = None,
+        dataset_revision: str | None = None,
+        dataset_name: str | None = None,
+    ) -> Any:
         """`loader` itself: iterating it is iterating the loader."""
         return loader
 

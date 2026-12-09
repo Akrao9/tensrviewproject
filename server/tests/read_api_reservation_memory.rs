@@ -279,6 +279,10 @@ fn four_p500_pages_at_once_stay_within_the_memory_bound() {
     runtime.block_on(rank(dir.path(), &storage, "p500", 20, 500, 500, 100_000));
     let config = HttpConfig {
         store_id: Some("0123".into()),
+        // A loaded runner can take longer than the default 2 s (8 s at most) to stream one wide page.
+        // The waiters are then `503 busy` even though they fit the memory bound and would run once the
+        // overdraft lane is free. This test is about that bound, so the wait is long enough to serialize.
+        busy_after: std::time::Duration::from_secs(30),
         ..HttpConfig::default()
     };
     let reader = StoreReader::new(store.clone(), "".into());
