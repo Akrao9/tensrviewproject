@@ -174,9 +174,10 @@ def test_a_parameter_is_judged_from_its_eleventh_recorded_step():
         12: [], 13: [("grad_spike", 10)], 20: [("grad_spike", 10)]}
 
 
-def test_excursions_that_last_to_the_same_record_from_different_steps_give_the_earliest():
-    # `a` is high from step 30 but has no gradient on step 31; `b` is high from step 31. Both have
-    # lasted three recorded steps at step 33: the incident is step 30 and names `a` alone.
+def test_a_parameter_omitted_for_one_step_restarts_its_excursion():
+    # `a` is high from step 30 but omitted on step 31, so that run starts again at step 32 and has
+    # not lasted three consecutive steps by 33. `b` is high on 31, 32 and 33. The incident is
+    # step 31 and names `b` alone.
     records = []
     for step in range(40):
         norms = {"big": 10.0 * wobble(step), "b": 0.02 * wobble(step, 1) * (90.0 if step >= 31 else 1.0),
@@ -185,13 +186,12 @@ def test_excursions_that_last_to_the_same_record_from_different_steps_give_the_e
             del norms["a"]
         records.append(record(step, grad_norms=norms, grad_norm=10.0 * wobble(step), scalars={"loss": float(step)}))
     spike = next(i for i in reference(records) if i["kind"] == "grad_spike")
-    assert (spike["step"], [p["name"] for p in spike["parameters"]]) == (30, ["a"])
-    # Dated at step 30 and made at step 33: the logged values are step 30's.
-    assert spike["scalars"]["loss"] == {"value": 30.0, "median_before": 14.5}
+    assert (spike["step"], [p["name"] for p in spike["parameters"]]) == (31, ["b"])
+    # Dated at step 31 and made at step 33: the logged values are step 31's.
+    assert spike["scalars"]["loss"] == {"value": 31.0, "median_before": 15.0}
     assert reference(records[:33]) == []
-    # The cut points the server was held to until Nov 30, 2026, with what Python gave then.
     assert {upto: kinds_and_steps(records[:upto]) for upto in (33, 34, 40)} == {
-        33: [], 34: [("grad_spike", 30)], 40: [("grad_spike", 30)]}
+        33: [], 34: [("grad_spike", 31)], 40: [("grad_spike", 31)]}
 
 
 def test_more_onsets_than_an_incident_lists_are_counted():
