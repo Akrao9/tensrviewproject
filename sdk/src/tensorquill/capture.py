@@ -4017,6 +4017,14 @@ class Session:
             **({"settings": seen["settings"]} if isinstance(seen.get("settings"), dict) else {}),
         }
 
+    def _say_lr_on_device(self, stacklevel: int = 4) -> None:
+        if not self._lr_on_device_said:
+            self._lr_on_device_said = True
+            _warn("TensorQuill does not record a learning rate passed to session.step(lr=...) as a tensor that "
+                  "is not on the CPU: reading it would make this thread wait for the device. The steps given one "
+                  "have no lr in their record. Pass it as a Python float, or as a tensor on the CPU.",
+                  stacklevel=stacklevel)
+
     def step(
         self,
         step: int | None = None,
@@ -4075,12 +4083,7 @@ class Session:
         rates = _given_rates(lr)
         if rates is _ON_A_DEVICE:
             rates = None
-            if not self._lr_on_device_said:
-                self._lr_on_device_said = True
-                _warn("TensorQuill does not record a learning rate passed to session.step(lr=...) as a tensor that "
-                      "is not on the CPU: reading it would make this thread wait for the device. The steps given one "
-                      "have no lr in their record. Pass it as a Python float, or as a tensor on the CPU.",
-                      stacklevel=3)
+            self._say_lr_on_device(stacklevel=4)
         try:
             if not self._grads_recorded and self._should_record_grads():
                 self.record_grads()
@@ -4118,6 +4121,12 @@ class Session:
         (detached if a tensor, under `loss_name`) and any extra `scalars`, then ends the step
         with `step()`, `lr=`, and `skipped=` (derived from `not update_successful` when
         `update_successful=` is given). Pass either `update_successful=` or `skipped=`, not both.
+
+        Every argument is checked before anything is recorded, so a bad `loss`, `scalars`,
+        `grad_norm`, `lr`, `step`, `update_successful` or `skipped` raises without leaving a
+        norm, scalar or learning rate behind and without disturbing values already logged before
+        this call. An exception raised while the step is being recorded takes the step back
+        (`_take_back_step`).
         """
         if self._closed_call("record_step()"):
             if self._stopped and not self._closed and not self.auto_step:
@@ -4137,14 +4146,31 @@ class Session:
             skipped_val = skipped
         if step is not None:
             step = _explicit_step(step, "session.record_step(step=...): step")
-        if grad_norm is not None:
-            self.record_grad_norm(grad_norm)
+        if grad_norm is not None and not isinstance(grad_norm, torch.Tensor):
+            grad_norm = float(grad_norm)
         to_log: dict[str, Any] = dict(scalars) if scalars is not None else {}
         if loss is not None and loss_name:
             to_log[loss_name] = loss.detach() if isinstance(loss, torch.Tensor) else loss
-        if to_log:
-            self.log(to_log)
-        self.step(step=step, lr=lr, skipped=skipped_val)
+        converted = self._scalar_values(to_log) if to_log else {}
+        rates = _given_rates(lr)
+        if rates is _ON_A_DEVICE:
+            rates = None
+            self._say_lr_on_device(stacklevel=4)
+        try:
+            if grad_norm is not None:
+                self.record_grad_norm(grad_norm)
+            if converted:
+                if _is_dynamo_compiling():
+                    if self._evaluating.on:
+                        self._log_late(converted)
+                    else:
+                        self._pending_scalars.update(converted)
+                else:
+                    self._write_scalars(converted)
+            self.step(step=step, lr=rates, skipped=skipped_val)
+        except BaseException:
+            self._take_back_step()
+            raise
 
     def _router_refusals(self) -> dict[str, str]:
         """Each refused router's reason: why, and the fixes for how it was named (`_refusal`). On the

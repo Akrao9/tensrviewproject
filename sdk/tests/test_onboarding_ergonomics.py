@@ -471,7 +471,7 @@ def test_record_step_helper_megatron_and_deepspeed_order_and_validation():
     # Skipped step with grad_norm=None (safely omitted).
     session.record_step(step=11, loss=3.0, grad_norm=None, lr=1e-4, update_successful=False)
 
-    # Bad arguments raise before recording anything.
+    # Invalid update_successful / skipped raise before recording anything.
     with pytest.raises(ValueError, match="not both"):
         session.record_step(step=12, update_successful=True, skipped=False)
     with pytest.raises(TypeError, match="update_successful"):
@@ -501,6 +501,158 @@ def test_record_step_helper_megatron_and_deepspeed_order_and_validation():
             auto_sess.record_step(step=0, loss=1.0)
     finally:
         auto_sess.close()
+
+
+def test_record_step_failed_call_leaves_no_norm_or_scalars_behind():
+    """A failed record_step() call leaves no clip norm, clip-call count, pending scalars,
+    pending lr, or once-per-session warning state behind for the next step."""
+    # Case 1: bad loss shape fails before grad_norm is recorded.
+    sink1 = tensorquill.MemorySink()
+    s1 = tensorquill.init(nn.Linear(2, 2), sink=sink1, auto_step=False, every=1, quiet=True,
+                          heartbeat_seconds=None, stack_seconds=None)
+    try:
+        with pytest.raises(ValueError, match="expected one value"):
+            s1.record_step(step=1, loss=torch.tensor([1.0, 2.0]), grad_norm=2.5)
+        s1.record_step(step=2, loss=1.0, grad_norm=3.0)
+    finally:
+        s1.close()
+    assert len(sink1.records) == 1
+    r = sink1.records[0]
+    assert r["step"] == 2
+    assert r["clip_grad_norm"] == pytest.approx(3.0)
+    assert "clip_calls" not in r
+    assert r["scalars"]["train/loss"] == pytest.approx(1.0)
+
+    # Case 2: bad lr fails before grad_norm or loss is recorded.
+    sink2 = tensorquill.MemorySink()
+    s2 = tensorquill.init(nn.Linear(2, 2), sink=sink2, auto_step=False, every=1, quiet=True,
+                          heartbeat_seconds=None, stack_seconds=None)
+    try:
+        with pytest.raises(ValueError):
+            s2.record_step(step=1, loss=4.0, grad_norm=2.5, lr="nope")  # type: ignore[arg-type]
+        s2.record_step(step=2, grad_norm=3.0, lr=1e-3)
+    finally:
+        s2.close()
+    assert len(sink2.records) == 1
+    r = sink2.records[0]
+    assert r["step"] == 2
+    assert r["clip_grad_norm"] == pytest.approx(3.0)
+    assert "clip_calls" not in r
+    assert "train/loss" not in r.get("scalars", {})
+    assert r["lr"] == [pytest.approx(1e-3)]
+
+    # Other invalid argument combinations leave zero state behind (including unread grad_norm
+    # and on-device lr paired with a bad loss).
+    sink3 = tensorquill.MemorySink()
+    s3 = tensorquill.init(nn.Linear(2, 2), sink=sink3, auto_step=False, every=1, quiet=True,
+                          heartbeat_seconds=None, stack_seconds=None)
+    try:
+        with pytest.raises(TypeError):
+            s3.record_step(step=1, grad_norm=2.5, loss=4.0, scalars=123)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="non-empty strings"):
+            s3.record_step(step=1, grad_norm=2.5, scalars={"": 1.0})
+        with pytest.raises(TypeError, match="non-empty strings"):
+            s3.record_step(step=1, grad_norm=2.5, scalars={123: 1.0})  # type: ignore[dict-item]
+        with pytest.raises(TypeError, match="expected a number"):
+            s3.record_step(step=1, grad_norm=2.5, loss=4.0, scalars={"ok": "nope"})
+        with pytest.raises(TypeError, match="non-empty strings"):
+            s3.record_step(step=1, grad_norm=2.5, loss=4.0, loss_name=123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            s3.record_step(step=1, grad_norm="nope", loss=4.0)
+        with pytest.raises(ValueError):
+            s3.record_step(step=-1, grad_norm=2.5, loss=4.0)
+        with pytest.raises(TypeError):
+            s3.record_step(step=True, grad_norm=2.5, loss=4.0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="expected one value"):
+            s3.record_step(step=1, loss=torch.tensor([1.0, 2.0]),
+                           grad_norm=torch.tensor(1.0, device="meta"))
+        assert s3._clip_unread is None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="expected one value"):
+                s3.record_step(step=1, loss=torch.tensor([1.0, 2.0]),
+                               lr=torch.tensor(1e-3, device="meta"))
+        assert not caught
+        assert s3._lr_on_device_said is False
+
+        s3.record_step(step=2, grad_norm=3.0, lr=1e-3)
+    finally:
+        s3.close()
+    assert len(sink3.records) == 1
+    r = sink3.records[0]
+    assert r["step"] == 2
+    assert r["clip_grad_norm"] == pytest.approx(3.0)
+    assert "clip_calls" not in r
+    assert "scalars" not in r
+    assert r["lr"] == [pytest.approx(1e-3)]
+
+
+def test_record_step_argument_error_preserves_prior_logged_state():
+    """Values logged via log() or record_grad_norm() before a failing record_step() stay intact
+    when record_step() raises on bad arguments."""
+    sink = tensorquill.MemorySink()
+    s = tensorquill.init(nn.Linear(2, 2), sink=sink, auto_step=False, every=1, quiet=True,
+                         heartbeat_seconds=None, stack_seconds=None)
+    try:
+        s.log(prior=7.0)
+        s.record_grad_norm(1.5)
+        with pytest.raises(ValueError, match="expected one value"):
+            s.record_step(step=1, loss=torch.tensor([1.0, 2.0]), grad_norm=2.5)
+        with pytest.raises(ValueError):
+            s.record_step(step=1, loss=4.0, grad_norm=2.5, lr="nope")  # type: ignore[arg-type]
+        s.record_step(step=1, loss=1.0, lr=1e-3)
+    finally:
+        s.close()
+    assert len(sink.records) == 1
+    r = sink.records[0]
+    assert r["step"] == 1
+    assert r["clip_grad_norm"] == pytest.approx(1.5)
+    assert "clip_calls" not in r
+    assert r["scalars"] == {"prior": pytest.approx(7.0), "train/loss": pytest.approx(1.0)}
+    assert r["lr"] == [pytest.approx(1e-3)]
+
+
+def test_record_step_consumes_generator_lr_once():
+    """A single-use iterator passed as lr= is validated and recorded without exhausting it."""
+    sink = tensorquill.MemorySink()
+    s = tensorquill.init(nn.Linear(2, 2), sink=sink, auto_step=False, every=1, quiet=True,
+                         heartbeat_seconds=None, stack_seconds=None)
+    try:
+        s.record_step(step=1, loss=1.0, lr=(x for x in (1e-3, 2e-3)))  # type: ignore[arg-type]
+    finally:
+        s.close()
+    assert len(sink.records) == 1
+    assert sink.records[0]["lr"] == [pytest.approx(1e-3), pytest.approx(2e-3)]
+
+
+def test_record_step_mid_commit_exception_takes_step_back(monkeypatch):
+    """An exception raised while committing after validation takes the step back so the next
+    record_step() holds only its own norm, scalars and lr."""
+    sink = tensorquill.MemorySink()
+    s = tensorquill.init(nn.Linear(2, 2), sink=sink, auto_step=False, every=1, quiet=True,
+                         heartbeat_seconds=None, stack_seconds=None)
+    try:
+        real_step = s.step
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("injected mid-commit failure")
+
+        monkeypatch.setattr(s, "step", boom)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(RuntimeError, match="injected mid-commit failure"):
+                s.record_step(step=1, loss=4.0, grad_norm=2.5, lr=1e-3)
+        monkeypatch.setattr(s, "step", real_step)
+        s.record_step(step=2, grad_norm=3.0, lr=2e-3)
+    finally:
+        s.close()
+    assert len(sink.records) == 1
+    r = sink.records[0]
+    assert r["step"] == 2
+    assert r["clip_grad_norm"] == pytest.approx(3.0)
+    assert "clip_calls" not in r
+    assert "train/loss" not in r.get("scalars", {})
+    assert r["lr"] == [pytest.approx(2e-3)]
 
 
 def test_ten_unseen_steps_warning_names_record_step():
