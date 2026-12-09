@@ -7267,7 +7267,8 @@ def init(
             rank of a replica group or on none of them. Anything but True, False or None raises `ValueError`.
         quiet: True leaves out the two lines a session says on standard error on rank 0: as it starts, the
             records file and the command that reads it (`python -m tensorquill <file>`), and as it closes, the
-            file again (not at a close an exception made, so a traceback stays last); and, with capture off, the
+            file again and the command that serves the page (`python -m tensorquill serve --records <dir> --ui`;
+            not at a close an exception made, so a traceback stays last); and, with capture off, the
             one line that says so. Warnings are not touched. Not given
             (None), it is read from `TENSORQUILL_QUIET` (true or false, as `TENSORQUILL_DISABLED` is); an explicit
             True or False wins. The lines go to standard error, never standard output, once a session each,
@@ -7303,7 +7304,6 @@ def init(
                          f"have, not {type(sink).__name__}; to write to a file, pass sink=tensorquill.JsonlSink(path)")
     compress = _compress_form(compress, sink)
     min_free_bytes = _min_free_bytes(min_free_bytes)
-    resolved = None  # the registry's routers for routers="auto", read once by `_plan_session`
     env_mode = _environment.capture_mode(capture, stacklevel=3) if capture is None else None
     if capture is not None:
         mode = capture
@@ -7346,7 +7346,7 @@ def init(
         replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
         replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
         mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
-        replica_probe=replica_probe, resolved=resolved, optimizers=optimizers,
+        replica_probe=replica_probe, optimizers=optimizers,
     )
     # What `init` opens is undone if a later step fails (`_undo`): the default sink and its file,
     # the run manifest, a rank's settings file, the stream to a server. A sink the caller passed in

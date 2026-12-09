@@ -523,7 +523,7 @@ def resolve_records_path(path: str | Path, compress: str | None) -> tuple[Path, 
 # and on managed services that folder is often read-only, and a records file there cannot be made.
 # Then, at the start of a run only, `init` writes the same file name under a folder of the
 # temporary folder (`fallback_folder`) and says so once; a failure once the file is open is not
-# answered here (capture stops, as before). TensorQuill has no setting of its own for the folder:
+# answered here (capture stops, as before). `TENSORQUILL_DIR` sets the default folder,
 # `sink=tensorquill.JsonlSink(path)` chooses any file, and TMPDIR moves the fall back.
 
 OUTPUT_FOLDER = "tensorquill-out"

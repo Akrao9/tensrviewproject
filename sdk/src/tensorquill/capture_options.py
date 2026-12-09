@@ -173,15 +173,12 @@ def _plan_session(
     start_step: Any = 0,
     token_entropy: bool = False,
     replica_probe: Any = False,
-    resolved: Any = None,
     optimizers: Any = None,
 ) -> _Plan:
     """Every check `init` and `Session` make of the model and the options, and what they work
     out from them, with nothing changed: no hook, thread, file or global. `init` runs it before
     it resolves the run or opens anything, so an option it rejects leaves everything as it was.
-    A layer filter, a `replica_params` filter and `get_output_embeddings` are each called once.
-    `resolved`: what the router registry found for `routers="auto"`, when the caller has read it already
-    (`init`, to choose the capture mode), so the registry is read once."""
+    A layer filter, a `replica_params` filter and `get_output_embeddings` are each called once."""
     if hasattr(model, "_orig_mod"):
         raise ValueError("call tensorquill.init(model) before torch.compile(model)")
     # `log`'s rule for `step=` (BUG-05): a bool, a float or anything not an integer raises `TypeError`.
@@ -248,7 +245,7 @@ def _plan_session(
         # Lane SR2: the routers from the registry, an exact class and the model's configuration, here,
         # before any hook is registered; nothing is called in the model. Only this option reads the
         # registry, so a run that does not pass it plans what it planned before.
-        auto = resolved if resolved is not None else _router_registry.resolve(model)
+        auto = _router_registry.resolve(model)
         family = auto.entry.family if auto.entry is not None else auto.model_class
         routers = {
             name: Router(

@@ -70,10 +70,18 @@ class TensorQuillCallback(L.Callback):
         # here, and the step comes from the checkpoint `on_load_checkpoint` was given.
         kwargs.setdefault("start_step", max(trainer.global_step, self._loaded_step))
         kwargs.setdefault("data_wait", True)
-        if "routers" not in kwargs and _router_registry.lookup(type(pl_module)) is not None:
-            kwargs["routers"] = "auto"
+        target: Any = pl_module
+        if "routers" not in kwargs:
+            matched = _find_registered_module(pl_module)
+            if matched is not None:
+                target = matched
+                kwargs["routers"] = "auto"
+        elif kwargs.get("routers") == "auto":
+            matched = _find_registered_module(pl_module)
+            if matched is not None:
+                target = matched
         self._loss = None  # a loss left by a fit that stopped before its optimizer step is not this fit's
-        self.session = init(pl_module, **kwargs)
+        self.session = init(target, **kwargs)
         if isinstance(self.session, DisabledSession):
             # Capture is off (`enabled=False` or `TENSORQUILL_DISABLED`): the session does nothing, and the
             # hooks below keep no loss and read nothing of it.
@@ -146,6 +154,46 @@ class TensorQuillCallback(L.Callback):
         if self.session is not None:
             session, self.session = self.session, None
             session.close(_exception=exception)
+
+
+def _find_registered_module(root: Any) -> Any | None:
+    """Find the unique top-level module in `root` (or `root` itself) whose class is in
+    TensorQuill's router registry. A `LightningModule` is always a user subclass storing the
+    model as a child (usually `pl_module.model`), so walking `named_children()` finds that
+    child without descending past a matched parent (e.g. `MixtralModel` inside
+    `MixtralForCausalLM`), and returns None when zero or more than one distinct registered
+    model is present."""
+    if _router_registry.is_registered(root):
+        return root
+    found: list[Any] = []
+    seen: set[int] = {id(root)}
+
+    def walk(module: Any) -> None:
+        children = getattr(module, "named_children", None)
+        if not callable(children):
+            return
+        for _, child in children():
+            if child is None or id(child) in seen:
+                continue
+            seen.add(id(child))
+            if _router_registry.is_registered(child):
+                found.append(child)
+                continue
+            walk(child)
+
+    walk(root)
+    if len(found) > 1:
+        # Filter out any matched submodule that lives inside another matched module (e.g. an
+        # alias to `self.model.model` defined before `self.model`).
+        descendants: set[int] = set()
+        for candidate in found:
+            mods = getattr(candidate, "modules", None)
+            if callable(mods):
+                for m in mods():
+                    if m is not candidate:
+                        descendants.add(id(m))
+        found = [candidate for candidate in found if id(candidate) not in descendants]
+    return found[0] if len(found) == 1 else None
 
 
 def _unscaled(trainer: L.Trainer, loss: Any) -> Any:

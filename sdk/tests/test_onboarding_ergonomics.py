@@ -37,6 +37,7 @@ class _TinyMixtralRouter(nn.Module):
     def __init__(self, hidden: int = 8, experts: int = 4, top_k: int = 2) -> None:
         super().__init__()
         self.top_k = top_k
+        self.num_experts = experts
         self.weight = nn.Parameter(torch.randn(experts, hidden))
 
     def forward(self, x: torch.Tensor):
@@ -169,38 +170,203 @@ def test_hf_callback_enables_auto_routers_only_for_registered_classes():
     assert not any("router registry" in str(w.message) for w in caught)
 
 
-def test_lightning_callback_enables_auto_routers_only_for_registered_classes():
-    pytest.importorskip("lightning")
+def test_lightning_callback_enables_auto_routers_for_real_lightning_module_wrapping_registered_model(tmp_path):
+    """Real `L.Trainer` + `L.LightningModule` subclass storing a registered transformers MoE model
+    on `self.model`: `TensorQuillCallback()` must locate `self.model`, turn on `routers="auto"`
+    in cheap router-only mode, count every step, and record every router's expert counts."""
+    L = pytest.importorskip("lightning.pytorch")
     from tensorquill.lightning import TensorQuillCallback
 
-    trainer = types.SimpleNamespace(
-        is_global_zero=True,
-        loggers=[],
-        precision_plugin=types.SimpleNamespace(scaler=None),
-        global_step=0,
-    )
-    mixtral = _make_registered_mixtral()
-    cb = TensorQuillCallback(sink=tensorquill.MemorySink(), run_id="pl-moe", every=1,
-                             heartbeat_seconds=None, stack_seconds=None)
-    cb.on_fit_start(trainer, mixtral)
-    try:
-        assert cb.session is not None
-        assert set(cb.session._routers) == {"model.layers.0.mlp.gate", "model.layers.1.mlp.gate"}
-        assert cb.session.layer_names == []
-    finally:
-        cb.on_fit_end(trainer, mixtral)
+    class _LitMixtral(L.LightningModule):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.model = inner
 
-    # Unregistered module stays in full capture.
-    dense = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 1))
+        def training_step(self, batch: torch.Tensor, batch_idx: int) -> torch.Tensor:
+            return self.model(batch)
+
+        def configure_optimizers(self):
+            return torch.optim.SGD(self.parameters(), lr=0.01)
+
+    loader = torch.utils.data.DataLoader(torch.randn(6, 3, 8), batch_size=2)  # 3 steps, 2*3=6 tokens/step
+
+    # 1. Default TensorQuillCallback() on a real LightningModule wrapping MixtralForCausalLM.
+    sink = tensorquill.MemorySink()
+    cb = TensorQuillCallback(sink=sink, run_id="pl-lit-moe", every=1, heartbeat_seconds=None, stack_seconds=None)
+    lit = _LitMixtral(_make_registered_mixtral())
+    L.Trainer(
+        max_epochs=1, accelerator="cpu", devices=1, logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, enable_model_summary=False, default_root_dir=str(tmp_path),
+        callbacks=[cb],
+    ).fit(lit, train_dataloaders=loader)
+
+    records = [r for r in sink.records if "step" in r]
+    assert len(records) == 3
+    for rec in records:
+        assert set(rec["moe"]) == {"model.layers.0.mlp.gate", "model.layers.1.mlp.gate"}
+        assert all(sum(counts) == 2 * 3 * 2 for counts in rec["moe"].values())
+        assert "moe_refused" not in rec
+        assert not rec.get("layers") and not rec.get("grad_norms")
+        assert "train/loss" in rec["scalars"]
+
+    # 2. Explicit routers="auto" on a LightningModule also resolves to `self.model` and counts experts.
+    sink_auto = tensorquill.MemorySink()
+    cb_auto = TensorQuillCallback(routers="auto", sink=sink_auto, run_id="pl-lit-auto", every=1,
+                                  heartbeat_seconds=None, stack_seconds=None)
+    L.Trainer(
+        max_epochs=1, accelerator="cpu", devices=1, logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, enable_model_summary=False, default_root_dir=str(tmp_path),
+        callbacks=[cb_auto],
+    ).fit(_LitMixtral(_make_registered_mixtral()), train_dataloaders=loader)
+    assert len(sink_auto.records) == 3
+    assert all(set(r["moe"]) == {"model.layers.0.mlp.gate", "model.layers.1.mlp.gate"} for r in sink_auto.records)
+
+    # 3. Explicit routers=None keeps full capture on `pl_module`.
+    trainer_stub = types.SimpleNamespace(
+        is_global_zero=True, loggers=[], precision_plugin=types.SimpleNamespace(scaler=None), global_step=0,
+    )
+    cb_none = TensorQuillCallback(routers=None, sink=tensorquill.MemorySink(), run_id="pl-none", every=1,
+                                  heartbeat_seconds=None, stack_seconds=None)
+    lit_none = _LitMixtral(_make_registered_mixtral())
+    cb_none.on_fit_start(trainer_stub, lit_none)
+    try:
+        assert cb_none.session is not None
+        assert cb_none.session._routers == {}
+        assert cb_none.session.grad_every == 1
+    finally:
+        cb_none.on_fit_end(trainer_stub, lit_none)
+
+    # 4. Unregistered dense LightningModule stays in full capture with zero warnings.
+    class _LitDense(L.LightningModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 1))
+
     cb_d = TensorQuillCallback(sink=tensorquill.MemorySink(), run_id="pl-dense", every=1,
                                heartbeat_seconds=None, stack_seconds=None)
-    cb_d.on_fit_start(trainer, dense)
+    lit_d = _LitDense()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cb_d.on_fit_start(trainer_stub, lit_d)
+        try:
+            assert cb_d.session is not None
+            assert cb_d.session._routers == {}
+            assert cb_d.session.grad_every == 1
+            assert cb_d.session.layer_names != []
+        finally:
+            cb_d.on_fit_end(trainer_stub, lit_d)
+    assert not any("router" in str(w.message).lower() for w in caught)
+
+    # 5. Ambiguous LightningModule holding two distinct registered models does not guess.
+    class _LitTwo(L.LightningModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = _make_registered_mixtral()
+            self.b = _make_registered_mixtral()
+
+    cb_two = TensorQuillCallback(sink=tensorquill.MemorySink(), run_id="pl-two", every=1,
+                                 heartbeat_seconds=None, stack_seconds=None)
+    lit_two = _LitTwo()
+    cb_two.on_fit_start(trainer_stub, lit_two)
     try:
-        assert cb_d.session is not None
-        assert cb_d.session._routers == {}
-        assert cb_d.session.grad_every == 1
+        assert cb_two.session is not None
+        assert cb_two.session._routers == {}
+        assert cb_two.session.grad_every == 1
     finally:
-        cb_d.on_fit_end(trainer, dense)
+        cb_two.on_fit_end(trainer_stub, lit_two)
+
+
+def test_hf_callback_enables_auto_routers_under_real_fsdp2_and_fsdp1_wrapper():
+    """Under FSDP, Trainer replaces `self.model` with the wrapped model before `on_train_begin`.
+    Verify both real PyTorch FSDP2 (`fully_shard`) and FSDP1 (`FullyShardedDataParallel` wrapping
+    both root and decoder layers) are recognized and count expert loads in router-only mode."""
+    pytest.importorskip("transformers")
+    import torch.distributed as dist
+    from torch.distributed.fsdp import fully_shard
+    from tensorquill.huggingface import TensorQuillCallback
+
+    state = types.SimpleNamespace(global_step=0)
+    args = types.SimpleNamespace(eval_on_start=False)
+    control = types.SimpleNamespace()
+
+    # --- Real FSDP2 (`fully_shard` mutates `__class__` to `(FSDPModule, MixtralForCausalLM)`) ---
+    created_pg = not dist.is_initialized()
+    if created_pg:
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        m_fsdp2 = _make_registered_mixtral()
+        for layer in m_fsdp2.model.layers:
+            fully_shard(layer)
+        fully_shard(m_fsdp2)
+        assert type(m_fsdp2).__name__ == "FSDPMixtralForCausalLM"
+
+        sink2 = tensorquill.MemorySink()
+        cb2 = TensorQuillCallback(sink=sink2, run_id="hf-fsdp2", every=1, heartbeat_seconds=None, stack_seconds=None)
+        cb2.on_train_begin(args, state, control, model=m_fsdp2)
+        try:
+            assert cb2.session is not None
+            assert set(cb2.session._routers) == {"model.layers.0.mlp.gate", "model.layers.1.mlp.gate"}
+            assert cb2.session.layer_names == []
+            assert cb2.session.grad_every == 0
+            opt2 = torch.optim.SGD(m_fsdp2.parameters(), lr=0.01)
+            for _ in range(2):
+                opt2.zero_grad()
+                m_fsdp2(torch.randn(2, 3, 8)).backward()
+                opt2.step()
+        finally:
+            cb2.close()
+        assert len(sink2.records) == 2
+        assert all(
+            set(r["moe"]) == {"model.layers.0.mlp.gate", "model.layers.1.mlp.gate"}
+            and all(sum(c) == 2 * 3 * 2 for c in r["moe"].values())
+            for r in sink2.records
+        )
+    finally:
+        if created_pg and dist.is_initialized():
+            dist.destroy_process_group()
+
+    # --- FSDP1 wrapper (root + per-layer `FullyShardedDataParallel` with `_fsdp_wrapped_module`) ---
+    class _FSDP1StandIn(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self._fsdp_wrapped_module = inner
+
+        def forward(self, *a, **kw):
+            return self._fsdp_wrapped_module(*a, **kw)
+
+    _named(_FSDP1StandIn, "torch.distributed.fsdp.fully_sharded_data_parallel.FullyShardedDataParallel")
+
+    inner = _make_registered_mixtral()
+    # Wrap each decoder layer and the root model, and mark gates as FSDP1-managed.
+    for i in range(len(inner.model.layers)):
+        inner.model.layers[i].mlp.gate._is_fsdp_managed_module = True
+        inner.model.layers[i] = _FSDP1StandIn(inner.model.layers[i])
+    wrapped = _FSDP1StandIn(inner)
+
+    sink1 = tensorquill.MemorySink()
+    cb1 = TensorQuillCallback(sink=sink1, run_id="hf-fsdp1", every=1, heartbeat_seconds=None, stack_seconds=None)
+    cb1.on_train_begin(args, state, control, model=wrapped)
+    expected_names = {
+        "_fsdp_wrapped_module.model.layers.0._fsdp_wrapped_module.mlp.gate",
+        "_fsdp_wrapped_module.model.layers.1._fsdp_wrapped_module.mlp.gate",
+    }
+    try:
+        assert cb1.session is not None
+        assert set(cb1.session._routers) == expected_names
+        assert cb1.session.layer_names == []
+        assert cb1.session.grad_every == 0
+        opt1 = torch.optim.SGD(wrapped.parameters(), lr=0.01)
+        for _ in range(2):
+            opt1.zero_grad()
+            wrapped(torch.randn(2, 3, 8)).backward()
+            opt1.step()
+    finally:
+        cb1.close()
+    assert len(sink1.records) == 2
+    assert all(
+        set(r["moe"]) == expected_names and all(sum(c) == 2 * 3 * 2 for c in r["moe"].values())
+        for r in sink1.records
+    )
 
 
 # --- 3. TENSORQUILL_CAPTURE and TENSORQUILL_DIR -----------------------------------------------

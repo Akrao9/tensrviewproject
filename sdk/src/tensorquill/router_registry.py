@@ -8,8 +8,11 @@ this module.
 Rules, each one there because the opposite would count wrong experts with no refusal:
 
 - A model's class matches an entry exactly, by its module and qualified name (`qualified`), or it
-  is not in the registry. A subclass, a wrapper (DDP, a PEFT model, a LightningModule) or a class of
-  the same name in another module is not matched. Nothing is scanned or guessed.
+  is not in the registry (PyTorch FSDP1 `FullyShardedDataParallel` wrappers and FSDP2 `fully_shard`
+  `(FSDPModule, cls)` classes are unwrapped to their underlying class). A user subclass, DDP, a
+  PEFT model, a `LightningModule`, or a class of the same name in another module is not matched by
+  `resolve` directly (the Lightning callback locates the registered child module before calling
+  `init`). Nothing is scanned or guessed.
 - Each entry lists one or more layouts: a router module's path under the decoder, the exact class it
   must have, and how its output holds the experts chosen. The layout whose first router is present
   with its exact class is the one used; every other router the configuration places must then be
@@ -57,6 +60,85 @@ LINEAR = "torch.nn.modules.linear.Linear"
 def qualified(cls: type) -> str:
     """A class's module and qualified name, the only thing the registry matches a class on."""
     return f"{getattr(cls, '__module__', '')}.{getattr(cls, '__qualname__', getattr(cls, '__name__', ''))}"
+
+
+def _original_class(cls: type) -> type:
+    """For an FSDP2-sharded module (`torch.distributed.fsdp.fully_shard`, which replaces
+    `module.__class__` with a dynamically generated `(FSDPModule, orig_cls)` class named
+    `FSDP<OrigName>`), return `orig_cls`. For every other class — including user subclasses —
+    return `cls` unchanged."""
+    bases = getattr(cls, "__bases__", ())
+    if (
+        len(bases) == 2
+        and getattr(bases[0], "__name__", "") == "FSDPModule"
+        and getattr(bases[0], "__module__", "").startswith("torch.distributed.fsdp")
+        and getattr(cls, "__name__", "") == f"FSDP{getattr(bases[1], '__name__', '')}"
+    ):
+        return bases[1]
+    return cls
+
+
+def _fsdp1_inner_attr(module: Any) -> str | None:
+    """Attribute name holding the wrapped module for a PyTorch FSDP1 wrapper (or activation
+    checkpoint wrapper inside one); None for every other module."""
+    mod_name = getattr(type(module), "__module__", "")
+    cls_name = getattr(type(module), "__name__", "")
+    if (
+        hasattr(module, "_fsdp_wrapped_module")
+        and mod_name.startswith("torch.distributed.fsdp")
+        and cls_name == "FullyShardedDataParallel"
+    ):
+        return "_fsdp_wrapped_module"
+    if (
+        hasattr(module, "_checkpoint_wrapped_module")
+        and mod_name.startswith("torch.distributed.algorithms._checkpoint")
+    ):
+        return "_checkpoint_wrapped_module"
+    return None
+
+
+def _unwrap_fsdp1(module: Any) -> tuple[Any, str]:
+    """Peel PyTorch FSDP1 wrapper container(s) off `module`, returning `(inner, path_prefix)`
+    where `path_prefix` is the dot-terminated prefix matching `module.named_modules()`."""
+    cur = module
+    parts: list[str] = []
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        attr = _fsdp1_inner_attr(cur)
+        if attr is None:
+            break
+        nxt = getattr(cur, attr, None)
+        if nxt is None or nxt is cur:
+            break
+        parts.append(attr)
+        cur = nxt
+    prefix = ".".join(parts) + "." if parts else ""
+    return cur, prefix
+
+
+def _resolve_module_path(root: Any, root_prefix: str, rel_path: str) -> tuple[str, Any | None, Any | None]:
+    """Walk `rel_path` from `root`, stepping transparently through any intermediate FSDP1
+    layer wrappers (`_fsdp_wrapped_module`) so the returned name is an exact key of the
+    outer model's `named_modules()`. Returns `(full_name, module, owner)`."""
+    cur = root
+    parts = [root_prefix[:-1]] if root_prefix else []
+    owner: Any = None
+    for seg in rel_path.split("."):
+        cur, inner_prefix = _unwrap_fsdp1(cur)
+        if inner_prefix:
+            parts.append(inner_prefix[:-1])
+        submodules = getattr(cur, "_modules", None)
+        nxt = submodules.get(seg) if isinstance(submodules, Mapping) else None
+        if nxt is None:
+            return root_prefix + rel_path, None, None
+        owner = cur
+        parts.append(seg)
+        cur = nxt
+    cur, tail_prefix = _unwrap_fsdp1(cur)
+    if tail_prefix:
+        parts.append(tail_prefix[:-1])
+    return ".".join(parts), cur, owner
 
 
 @dataclass(frozen=True)
@@ -224,8 +306,15 @@ REGISTRY: dict[str, Entry] = {head: entry for entry in ENTRIES for head in entry
 
 
 def lookup(cls: type) -> Entry | None:
-    """The entry of a model class, matched exactly by `qualified`; None when it has none."""
-    return REGISTRY.get(qualified(cls))
+    """The entry of a model class, matched exactly by `qualified` (unwrapping FSDP2's dynamic
+    `(FSDPModule, cls)` class); None when it has none."""
+    return REGISTRY.get(qualified(_original_class(cls)))
+
+
+def is_registered(model: Any) -> bool:
+    """Whether `model` (plain, FSDP1-wrapped, or FSDP2-sharded) is an exact registered class."""
+    inner, _ = _unwrap_fsdp1(model)
+    return lookup(type(inner)) is not None
 
 
 def _looked_for(entry: Entry, prefix: str, first: int) -> str:
@@ -235,8 +324,18 @@ def _looked_for(entry: Entry, prefix: str, first: int) -> str:
 
 
 def _rows(module: Any) -> int | None:
-    shape = getattr(getattr(module, "weight", None), "shape", None)
-    return int(shape[0]) if shape is not None and len(shape) == 2 else None
+    weight = getattr(module, "weight", None)
+    shape = getattr(weight, "shape", None)
+    if shape is not None and len(shape) == 2:
+        return int(shape[0])
+    # Under FSDP1 sharding, `weight` can be flattened to 1D/empty; read the module's own expert
+    # dimension only when FSDP1 actually manages/flattens it.
+    if getattr(module, "_is_fsdp_managed_module", False) is True or getattr(weight, "_fsdp_flattened", False) is True:
+        for attr in ("out_features", "num_experts"):
+            val = getattr(module, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return int(val)
+    return None
 
 
 def _problem(name: str, module: Any, owner: Any, layout: Layout, entry: Entry, n_experts: int, top_k: int) -> str | None:
@@ -244,10 +343,12 @@ def _problem(name: str, module: Any, owner: Any, layout: Layout, entry: Entry, n
     if module is None:
         return (f"there is no module {name}, where its configuration ({entry.layers_from}) puts a "
                 f"{layout.router.rsplit('.', 1)[-1]}")
-    if qualified(type(module)) != layout.router:
-        return f"{name} is a {qualified(type(module))}, not the {layout.router} the entry reads"
-    if layout.owner is not None and qualified(type(owner)) != layout.owner:
-        return f"{name} is held by a {qualified(type(owner))}, not the {layout.owner} whose routing the entry read"
+    mod_cls = qualified(_original_class(type(module)))
+    if mod_cls != layout.router:
+        return f"{name} is a {mod_cls}, not the {layout.router} the entry reads"
+    owner_cls = qualified(_original_class(type(owner))) if owner is not None else ""
+    if layout.owner is not None and owner_cls != layout.owner:
+        return f"{name} is held by a {owner_cls}, not the {layout.owner} whose routing the entry read"
     rows = _rows(module)
     if rows != n_experts:
         return f"the weight of {name} has {rows} rows, not the {n_experts} experts of config.{entry.n_experts}"
@@ -261,7 +362,8 @@ def resolve(model: Any) -> Resolution:
     """The routers `routers="auto"` counts in `model`, and those it refuses, from the registry and the
     model's configuration. Reads class names, module paths, configuration attributes and weight
     shapes; calls nothing in the model and changes nothing."""
-    cls = qualified(type(model))
+    inner, root_prefix = _unwrap_fsdp1(model)
+    cls = qualified(_original_class(type(inner)))
     found = Resolution(model_class=cls)
     entry = REGISTRY.get(cls)
     if entry is None:
@@ -274,7 +376,7 @@ def resolve(model: Any) -> Resolution:
     found.entry = entry
     matched = f"routers=\"auto\" matched {cls} ({entry.family})"
     prefix = entry.heads[cls]
-    config = getattr(model, "config", None)
+    config = getattr(inner, "config", None)
     try:
         if config is None:
             raise _Absent("the model has no config")
@@ -288,8 +390,8 @@ def resolve(model: Any) -> Resolution:
     modules = dict(model.named_modules())
 
     def fits(lay: Layout, i: int) -> bool:
-        path = prefix + lay.path.format(i=i)
-        return path in modules and qualified(type(modules[path])) == lay.router
+        _, mod, _ = _resolve_module_path(inner, root_prefix, prefix + lay.path.format(i=i))
+        return mod is not None and qualified(_original_class(type(mod))) == lay.router
 
     # The newest layout that has its router, of its exact class, in some layer the configuration gives
     # one: one layer that does not fit is then refused by its own name, whichever layer it is.
@@ -297,36 +399,43 @@ def resolve(model: Any) -> Resolution:
     if layout is None:
         looked = _looked_for(entry, prefix, layers[0])
         for i in layers:
-            name = prefix + entry.layouts[0].path.format(i=i)
+            name, mod, _ = _resolve_module_path(inner, root_prefix, prefix + entry.layouts[0].path.format(i=i))
             found.refused[name] = f"{matched} and found no router where the entry puts one: it looked for {looked}"
-            if name not in modules:
+            if mod is None or name not in modules:
                 found.missing.add(name)
         return found
     found.layout = layout
-    names = [prefix + layout.path.format(i=i) for i in layers]
+    resolved_paths = [
+        _resolve_module_path(inner, root_prefix, prefix + layout.path.format(i=i))
+        for i in layers
+    ]
     try:
         n_experts = _int(config, entry.n_experts, 1)
         top_k = _int(config, entry.top_k, 1)
         if top_k > n_experts:
             raise _Absent(f"the model's configuration has {entry.top_k}={top_k} above {entry.n_experts}={n_experts}")
     except _Absent as absent:
-        for name in names:
+        for name, _, _ in resolved_paths:
             found.refused[name] = f"{matched} but {absent}"
         return found
     found.n_experts, found.top_k = n_experts, top_k
-    for name in names:
-        why = _problem(name, modules.get(name), modules.get(name.rpartition(".")[0]), layout, entry, n_experts, top_k)
+    for name, mod, owner in resolved_paths:
+        why = _problem(name, mod, owner, layout, entry, n_experts, top_k)
         if why is None:
             found.routers[name] = (n_experts, top_k, layout.form)
         else:
             found.refused[name] = f"{matched} but {why}"
-            if name not in modules:
+            if mod is None or name not in modules:
                 found.missing.add(name)
     if layout.router != LINEAR:
         # A router of the entry's class in a layer the configuration gives none is refused by name, not
         # left out unsaid.
         for name, module in modules.items():
-            if name not in found.routers and name not in found.refused and qualified(type(module)) == layout.router:
+            if (
+                name not in found.routers
+                and name not in found.refused
+                and qualified(_original_class(type(module))) == layout.router
+            ):
                 found.refused[name] = (
                     f"{matched} but {name} is in a layer its configuration gives no router ({entry.layers_from})"
                 )

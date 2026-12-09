@@ -1,5 +1,6 @@
-"""Opening `init`'s default records file, below `Session`: `tensorquill-out/<run_id>.rank<N>.jsonl` under the
-working folder, or a folder of the user's own under the temporary folder when that cannot be written, with
+"""Opening `init`'s default records file, below `Session`: `<TENSORQUILL_DIR>/<run_id>.rank<N>.jsonl`
+(or `tensorquill-out/<run_id>.rank<N>.jsonl` under the working folder when `TENSORQUILL_DIR` is unset),
+or a folder of the user's own under the temporary folder when that cannot be written, with
 the steps that undo the open if `init` fails later. Moved out of `capture.py` as it stood, which re-exports
 every name here, so `tensorquill.capture.<name>` still resolves.
 
@@ -76,7 +77,7 @@ def _open_default_sink(path: Path, undo: list[Callable[[], Any]]) -> JsonlSink:
 
 def _open_records_file(run: RunInfo, compress: str | None,
                        undo: list[Callable[[], Any]]) -> tuple[JsonlSink | None, str | None, BaseException | None]:
-    """`init`'s default records file, `tensorquill-out/<run_id>.rank<N>.jsonl` under the working folder, opened
+    """`init`'s default records file, `<TENSORQUILL_DIR or tensorquill-out>/<run_id>.rank<N>.jsonl`, opened
     (`_open_default_sink`): `(sink, None, None)`, with one warning when a file of the same run and rank is under a
     fall back folder from an earlier start (`sink.fallen_back_files`). When that file or its folder cannot be made or
     opened for a permission, a read-only file system, or a place that is not there or not a folder
