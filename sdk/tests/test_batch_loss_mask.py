@@ -621,7 +621,7 @@ def test_batch_token_stats_defers_non_cpu_meta_tensors_without_calling_item():
 def test_trainer_batch_watch_defers_non_cpu_batches_on_both_paths():
     """Both `_on_batch_samples` and the `_on_training_step` fallback defer non-CPU batches
     without calling `.item()` (verified with `meta` tensors that crash on `.item()`)."""
-    import types
+    pytest.importorskip("transformers")
     from tensorquill.huggingface import _TrainerBatchWatch
 
     recorded: list[dict[str, Any]] = []
@@ -632,7 +632,7 @@ def test_trainer_batch_watch_defers_non_cpu_batches_on_both_paths():
 
     watch = _TrainerBatchWatch(
         _FakeSession(),
-        types.SimpleNamespace(),
+        SimpleNamespace(),
         train_dataloader=None,
         model=None,
         batch_stats=True,
@@ -665,7 +665,14 @@ def test_trainer_batch_watch_defers_non_cpu_batches_on_both_paths():
         assert ts is not None and ts["deferred"] is True
         assert isinstance(ts["loss_tokens"], torch.Tensor) and ts["loss_tokens"].device.type == "meta"
 
-    # Direct `Session.data(batch=...)` and `Session.data(loss_tokens=...)` also defer non-CPU tensors.
+
+def test_session_data_defers_non_cpu_batch_tensors():
+    """Direct `Session.data(batch=...)` and `Session.data(loss_tokens=...)` defer non-CPU tensors."""
+    meta_batch_1 = {
+        "input_ids": torch.empty((1, 4), dtype=torch.long, device="meta"),
+        "attention_mask": torch.empty((1, 4), dtype=torch.long, device="meta"),
+        "labels": torch.empty((1, 4), dtype=torch.long, device="meta"),
+    }
     model = torch.nn.Linear(2, 2)
     session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=4, heartbeat_seconds=None, stack_seconds=None)
     try:
