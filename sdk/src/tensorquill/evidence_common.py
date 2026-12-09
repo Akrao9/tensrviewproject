@@ -51,7 +51,8 @@ SPIKE_MIN_HISTORY = 10
 # Granite 3.0 1B captures recorded on GPUs on Nov 15, 2026 (six of them, the rule chosen on two) it
 # happened 277 to 473 times in 650 steps of 218 parameters, twice in a row 2 to 15 times, and three
 # times in a row never, while every seeded fault held it from its seeded step on. So a
-# parameter is reported on its own only when it stays there this many recorded steps in a row.
+# parameter is reported on its own only when it stays there this many consecutive training steps.
+# A step with no usable gradient for that parameter ends the run.
 SPIKE_SUSTAIN = 3
 # A jump in the size of the optimizer's update (`update_spike`), by the rule of Altenbernd et
 # al. (arXiv 2604.00726, eqs. 8 to 13). R is the largest RMS update over the parameters on a

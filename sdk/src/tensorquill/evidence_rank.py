@@ -428,7 +428,7 @@ class RankJudge:
         self.grad = _GradSpikes(self._grad_key)
         self.activation = _ActivationAnomalies()
         self.non_finite = _NonFinite()
-        self.inputs = _InputCounts()
+        self.inputs = _InputCounts(self._grad_key)
         self.unread_columns = _ColumnsUnread()
         self.said = {field: _Said(field) for field in ("moe_refused", "update_not_read", "grads_not_read",
                                                        "layers_not_read")}

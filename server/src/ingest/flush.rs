@@ -97,7 +97,7 @@ impl Ingest {
         // stored, of both kinds; it waits for the next flush that stores the scalar rows.
         self.flush_scalars(key, buffer).await?;
         // Then the ledger of each attempt (contract point 8), and only then the acknowledgement.
-        self.append_ledgers(key, &mut buffer.proofs).await?;
+        self.append_ledgers(key, &mut buffer.proofs, &mut buffer.since).await?;
         // Each stream owed an offset is told it, with its own batches' counts, the stream that sent last told last.
         let mut owed = std::mem::take(&mut buffer.owed);
         let mut told = false;
@@ -196,8 +196,6 @@ impl Ingest {
             attempt,
             ..ScalarBuffer::default()
         };
-        // The step part, if any, was stored before: nothing of either kind waits now.
-        buffer.since = None;
         Ok(())
     }
 

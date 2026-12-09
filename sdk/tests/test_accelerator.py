@@ -78,6 +78,22 @@ def test_closing_the_session_or_the_watch_restores_accelerate():
     assert _patched() == originals
 
 
+def test_cached_methods_still_work_after_the_watch_closes():
+    accelerator, model, optimizer = _setup()
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, clip_norm=False) as session:
+        watch = watch_accelerator(session)
+        backward = accelerator.backward
+        clip = accelerator.clip_grad_norm_
+        watch.close()
+        backward(model(torch.ones(2, 4)).square().mean())
+        assert clip(model.parameters(), 0.05).item() > 0
+        optimizer.step()
+    [record] = sink.records
+    assert "train/loss" not in record.get("scalars", {})
+    assert record.get("clip_grad_norm") is None
+
+
 def test_another_models_accelerator_calls_are_not_recorded():
     accelerator, model, optimizer = _setup()
     other = nn.Linear(4, 1)

@@ -3,6 +3,7 @@ import pytest
 import torch
 
 import tensorquill
+from tensorquill.evidence import RankJudge
 
 
 def test_build_evidence_detects_moe_collapse_and_formats_table(toy_moe):
@@ -465,6 +466,85 @@ def test_grad_spike_names_the_parameter_where_it_started():
 
     quiet = [(1.0 + 0.05 * (s % 4), 0.5) for s in range(60)]
     assert tensorquill.detect_grad_spikes(_grad_records(quiet)) is None
+
+
+def test_parameter_grad_spike_requires_an_excursion_on_consecutive_records():
+    records = _grad_records([(100.0, 1.0)] * 10 + [(100.0, 10.0)] * 7)
+    for index in (11, 13):
+        records[index]["grad_norm"] = 100.0
+        del records[index]["grad_norms"]["b"]
+
+    assert tensorquill.detect_grad_spikes(records[:15]) is None
+    judge = RankJudge()
+    assert judge.feed(records[:15]) == "ok"
+    assert not any(incident["kind"] == "grad_spike" for incident in judge.evidence()["incidents"])
+    assert judge.feed(records[15:]) == "ok"
+    spike = next(incident for incident in judge.evidence()["incidents"] if incident["kind"] == "grad_spike")
+    assert (spike["step"], spike["trigger"], spike["sustained"]) == (14, "parameter", 3)
+
+
+def _expert_rows(high_at, last):
+    """`steady` keeps the total flat. `expert` is quiet before step 10, high at `high_at`, and absent
+    on every other step through `last`."""
+    records = []
+    for step in range(last + 1):
+        norms = {"steady": 100.0}
+        if step < 10:
+            norms["expert"] = 1.0
+        elif step in high_at:
+            norms["expert"] = 50.0
+        records.append({
+            "run_id": "g", "step": step,
+            "grad_norm": sum(value * value for value in norms.values()) ** 0.5,
+            "grad_norms": norms,
+        })
+    return records
+
+
+def test_sparse_parameter_highs_are_not_a_sustained_gradient():
+    """High gradients at steps 10, 20 and 30, with no gradient on the steps between, are not three
+    consecutive readings. The same parameter on steps 10, 11 and 12 is."""
+    gapped = _expert_rows({10, 20, 30}, 30)
+    assert tensorquill.detect_grad_spikes(gapped) is None
+    # The same readings with the quiet steps between them left out of the list: the step numbers
+    # are still not consecutive.
+    present = [row for row in gapped if "expert" in row["grad_norms"]]
+    assert tensorquill.detect_grad_spikes(present) is None
+    judge = RankJudge()
+    assert judge.feed(gapped) == "ok"
+    assert not any(incident["kind"] == "grad_spike" for incident in judge.evidence()["incidents"])
+
+    adjacent = _expert_rows({10, 11, 12}, 12)
+    spike = tensorquill.detect_grad_spikes(adjacent)
+    assert (spike["step"], spike["trigger"], spike["sustained"]) == (10, "parameter", 3)
+    assert spike["parameters"][0]["name"] == "expert"
+
+    # A loss-scaler skip is not judged, and it does not end the run.
+    skipped = _expert_rows({10, 12, 13}, 13)
+    skipped[11]["step_skipped"] = True
+    skipped[11]["grad_norm"] = float("inf")
+    skipped[11]["grad_norms"] = {}
+    spike = tensorquill.detect_grad_spikes(skipped)
+    assert (spike["step"], spike["trigger"], spike["sustained"]) == (10, "parameter", 3)
+
+
+def test_one_preclip_reading_does_not_claim_the_other_series_history():
+    """Thirteen `grad_norm` readings catch a 10× spike at step 12. One pre-clipping reading at
+    step 0 switches the whole run onto that series, so the spike is not in the series judged.
+    Coverage has to say so: one reading, not enough history."""
+    rows = [{"run_id": "g", "rank": 0, "step": step, "grad_norm": 1.0} for step in range(13)]
+    rows[12]["grad_norm"] = 10.0
+    caught = tensorquill.build_evidence(rows)
+    assert any(incident["kind"] == "grad_spike" and incident["step"] == 12 for incident in caught["incidents"])
+    before = caught["kind_checks"]["grad_spike"]
+    assert (before["records"], before["enough_history"], before["value"]) == (13, True, "checked")
+
+    switched = [dict(row) for row in rows]
+    switched[0] = {**switched[0], "clip_grad_norm": 1.0}
+    built = tensorquill.build_evidence(switched)
+    check = built["kind_checks"]["grad_spike"]
+    assert [incident for incident in built["incidents"] if incident["kind"] == "grad_spike"] == []
+    assert (check["records"], check["enough_history"], check["value"]) == (1, False, "checked")
 
 
 def test_stalled_weights_detector_and_skipped_steps():

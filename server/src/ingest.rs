@@ -511,6 +511,7 @@ struct RankBuffer {
     bytes: usize,
     min_step: i64,
     max_step: i64,
+    /// The start of the buffered work, or the last failed ledger append when only the ledger remains.
     since: Option<Instant>,
     /// The open streams of the rank that sent a batch, each with the file offset it is owed once everything
     /// buffered is stored, the stream that sent a batch last at the end. Each stream is told only its own offset,

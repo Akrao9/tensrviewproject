@@ -19,8 +19,8 @@ from .identity import MalformedRecordError
 from .data_checks import CHANGES_LISTED, _hash as _batch_hash, _int as _data_int, has_loss_mask_stats
 from .evidence_system import _number as _finite
 from .evidence_common import (
-    STARVE_WINDOW, UNREAD_SPREAD_STEPS_KEPT, UPDATE_WINDOW, _carried, _held_spread_table, _held_update_sizes, _object,
-    _rank_ranges, _router_total, _unchanged_names, layer_entries,
+    STARVE_WINDOW, UNREAD_SPREAD_STEPS_KEPT, UPDATE_WINDOW, _carried, _gradient_key, _held_spread_table,
+    _held_update_sizes, _object, _rank_ranges, _router_total, _unchanged_names, layer_entries,
 )
 from .evidence_kinds import (
     COLUMN_KINDS, INCIDENT_CLASSES, INPUT_NEEDS, KIND_CHECK_VALUES, KIND_INPUTS, RECORDS_NEEDED, SERVER_KINDS,
@@ -324,9 +324,10 @@ def input_counts(records: Iterable[Mapping[str, Any]]) -> dict[str, int]:
     `grad_norms` does not count, an empty `weights_unchanged` does (a weight check that
     found every parameter changed), and a probe that failed carries no attention. A `layers`
     whose only entries are not objects carries no layer (`layer_entries`, row S5).
+    Gradient spike coverage counts the total series selected by `_gradient_key`.
     """
     records = list(records)
-    counts = _InputCounts().feed(records).result()
+    counts = _InputCounts(_gradient_key(records)).feed(records).result()
     counts["token_entropy"] = _RoutingEntropy(_router_sizes(records), _entropy_refusals(records)).feed(records).judged
     return counts
 
@@ -335,10 +336,11 @@ class _InputCounts:
     """`input_counts`'s state: the counts so far, fed the records that count in step order (lane 1
     of the one-engine work: `RankJudge` keeps one)."""
 
-    __slots__ = ("counts",)
+    __slots__ = ("counts", "grad_key")
 
-    def __init__(self) -> None:
+    def __init__(self, grad_key: str) -> None:
         self.counts = dict.fromkeys(INPUT_NEEDS, 0)
+        self.grad_key = grad_key
 
     def result(self) -> dict[str, int]:
         return dict(self.counts)
@@ -352,12 +354,14 @@ class _InputCounts:
                     (total := _router_total(value)) is not None and total > 0 for value in moe.values()):
                 counts["moe"] += 1
             # A total the column carries (`_carried`), as Rust counts it: a `grad_norm` of true is none (BUG-09).
-            total = _carried(record.get("grad_norm")) or _carried(record.get("clip_grad_norm"))
+            has_raw_norm = _carried(record.get("grad_norm"))
+            has_clip_norm = _carried(record.get("clip_grad_norm"))
+            total = has_raw_norm or has_clip_norm
             # A record holds a layer only through an entry that is an object (section 1.5; row S5, the
             # owner's approved change, Nov 24): a value that is not an object, or one whose only entries
             # are not objects, holds none, as Rust reads it.
             norms, layers = bool(_object(record, "grad_norms")), bool(layer_entries(record))
-            counts["grad_total"] += total
+            counts["grad_total"] += has_clip_norm if self.grad_key == "clip_grad_norm" else has_raw_norm
             # A step the loss scaler skipped is no update history (RUST-12): the update rule skips it.
             # A map with no entry its column holds is an absent key (WAVE_AJ_CONTRACT.md section 2;
             # AQ5-D1, the author: "Python brought to Rust"), as `_weight_check` reads `weight_norms`.

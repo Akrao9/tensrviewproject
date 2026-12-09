@@ -993,17 +993,24 @@ def _sampler_info(loader: Any) -> tuple[Any, Any, Any]:
     """The sampler holding the epoch, whether it shuffles (None: unknown), and its rank."""
     from torch.utils.data import DistributedSampler, RandomSampler, SequentialSampler
 
-    candidates = [getattr(loader, "sampler", None), getattr(getattr(loader, "batch_sampler", None), "sampler", None)]
-    for sampler in candidates:
-        if isinstance(sampler, DistributedSampler):
-            return sampler, bool(sampler.shuffle), sampler.rank
-    for sampler in candidates:
-        if isinstance(sampler, RandomSampler):
-            return sampler, True, None
-        if isinstance(sampler, SequentialSampler):
-            return sampler, False, None
-    with_epoch = next((s for s in candidates if hasattr(s, "epoch")), None)
-    return with_epoch, getattr(with_epoch, "shuffle", None), getattr(with_epoch, "rank", None)
+    # A loader built with a batch sampler may expose an unused SequentialSampler.
+    # Follow the object that actually chooses indices, through Accelerate's shard and skip wrappers.
+    sampler = getattr(loader, "sampler", None)
+    batch_sampler = getattr(loader, "batch_sampler", None)
+    seen: set[int] = set()
+    while batch_sampler is not None and id(batch_sampler) not in seen:
+        seen.add(id(batch_sampler))
+        sampler = getattr(batch_sampler, "sampler", None)
+        if sampler is None:
+            sampler = batch_sampler
+        batch_sampler = getattr(batch_sampler, "batch_sampler", None)
+    if isinstance(sampler, DistributedSampler):
+        return sampler, bool(sampler.shuffle), sampler.rank
+    if isinstance(sampler, RandomSampler):
+        return sampler, True, None
+    if isinstance(sampler, SequentialSampler):
+        return sampler, False, None
+    return sampler, getattr(sampler, "shuffle", None), getattr(sampler, "rank", None)
 
 
 # Index batches a watched pass may hold before they are noted. A DataLoader draws ahead only as

@@ -8,6 +8,7 @@ Accelerate is imported only by this module, so the core SDK keeps no dependency 
 
 from __future__ import annotations
 
+from functools import wraps
 from typing import Any
 
 import torch
@@ -18,7 +19,7 @@ from .capture import Session, _clip_is_l2, _clips_session
 from .disabled import DisabledSession
 
 _active: list["Watch"] = []
-_originals: tuple[Any, Any, Any, Any] | None = None
+_patches: dict[str, tuple[Any, Any]] = {}
 
 
 class Watch:
@@ -103,19 +104,18 @@ def watch_accelerator(
       the watch turns it off again, unless the session was already watching its loaders.
 
     It wraps `Accelerator.clip_grad_norm_`, `backward`, `save_state` and `load_state` for the whole
-    process while something is watched, and restores them afterwards. Call it before or after `accelerator.prepare`.
+    process while something is watched, and restores them afterwards. A caller that kept one of those
+    bound methods still reaches Accelerate's own method after the last watch closes. Call it before or after `accelerator.prepare`.
     Given a `DisabledSession` (capture off), it wraps nothing and returns a `Watch` whose `close()` does nothing.
     """
-    global _originals
     watch = Watch(session, loss_name, checkpoints)
     if isinstance(session, DisabledSession):
         return watch  # capture is off: `Accelerator` is left as it is, and the watch's close() does nothing
-    if _originals is None:
-        _originals = (Accelerator.clip_grad_norm_, Accelerator.backward, Accelerator.save_state, Accelerator.load_state)
-        Accelerator.clip_grad_norm_ = _clip_grad_norm  # type: ignore[method-assign]
-        Accelerator.backward = _backward  # type: ignore[method-assign]
-        Accelerator.save_state = _save_state  # type: ignore[method-assign]
-        Accelerator.load_state = _load_state  # type: ignore[method-assign]
+    if not _patches:
+        _patch("clip_grad_norm_", _clip_grad_norm)
+        _patch("backward", _backward)
+        _patch("save_state", _save_state)
+        _patch("load_state", _load_state)
     _active.append(watch)
     if data_wait and not session._closed and session not in datawait._watching:
         # Turned on here, so turned off at `Watch.close()`; a session already watching its loaders
@@ -142,17 +142,30 @@ def _live() -> list[Watch]:
     return _active
 
 
+def _patch(name: str, hook: Any) -> None:
+    original = getattr(Accelerator, name)
+
+    @wraps(original)
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Callers can keep this bound method beyond the life of this patch.
+        patch = _patches.get(name)
+        if patch is None or patch[1] is not wrapped:
+            return original(self, *args, **kwargs)
+        return hook(original, self, *args, **kwargs)
+
+    _patches[name] = (original, wrapped)
+    setattr(Accelerator, name, wrapped)
+
+
 def _restore_if_unused() -> None:
-    global _originals
-    if not _live() and _originals is not None:
-        (
-            Accelerator.clip_grad_norm_, Accelerator.backward, Accelerator.save_state, Accelerator.load_state,
-        ) = _originals  # type: ignore[method-assign]
-        _originals = None
+    if not _live():
+        for name, (original, wrapped) in _patches.items():
+            if getattr(Accelerator, name) is wrapped:
+                setattr(Accelerator, name, original)
+        _patches.clear()
 
 
-def _clip_grad_norm(self: Any, parameters: Any, *args: Any, **kwargs: Any) -> Any:
-    original = _originals[0]  # type: ignore[index]
+def _clip_grad_norm(original: Any, self: Any, parameters: Any, *args: Any, **kwargs: Any) -> Any:
     if isinstance(parameters, torch.Tensor):
         # Unlike torch's, Accelerate's clip_grad_norm_ (1.15 and 1.16.0.dev0) iterates a
         # single tensor into its rows, which have no gradients, and returns 0. Recording
@@ -176,8 +189,7 @@ def _clip_grad_norm(self: Any, parameters: Any, *args: Any, **kwargs: Any) -> An
     return norm
 
 
-def _backward(self: Any, loss: Any, **kwargs: Any) -> Any:
-    original = _originals[1]  # type: ignore[index]
+def _backward(original: Any, self: Any, loss: Any, **kwargs: Any) -> Any:
     # A loss counts once its backward has returned: one whose backward raises (a loss with no
     # gradient, an out-of-memory error a loop catches) is not added to the step. The step each
     # session was at is taken before, for a backward that ends a step itself (DeepSpeed).
@@ -216,16 +228,14 @@ def _note_folder(folder: Any, event: str) -> None:
                 pass
 
 
-def _save_state(self: Any, output_dir: Any = None, *args: Any, **kwargs: Any) -> Any:
-    original = _originals[2]  # type: ignore[index]
+def _save_state(original: Any, self: Any, output_dir: Any = None, *args: Any, **kwargs: Any) -> Any:
     location = original(self, output_dir, *args, **kwargs)
     _note_folder(location if location is not None else output_dir, "save")
     _restore_if_unused()
     return location
 
 
-def _load_state(self: Any, input_dir: Any = None, *args: Any, **kwargs: Any) -> Any:
-    original = _originals[3]  # type: ignore[index]
+def _load_state(original: Any, self: Any, input_dir: Any = None, *args: Any, **kwargs: Any) -> Any:
     result = original(self, input_dir, *args, **kwargs)
     # Without a folder Accelerate picks the newest under its project folder, which is not
     # known here: nothing is recorded.

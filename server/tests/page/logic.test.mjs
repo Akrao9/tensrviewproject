@@ -174,6 +174,11 @@ export const tests = {
     const spike = { kind: "grad_spike", ratio: 13.8, baseline: 2.3, parameters: [{ name: "k.w", ratio: 7438, baseline: 0.0043 }] };
     equal(L.seriesFor(spike), { kind: "param_grad", name: "k.w", label: "Gradient norm of k.w", rule: { value: 0.0043, label: "baseline" } });
     equal(L.seriesFor({ kind: "grad_spike", ratio: 40, baseline: 1, parameters: [] }).kind, "grad_norm");
+    // Step 15: the pre-clipping norm is 100 and the post-clipping norm stays 1. The chart is the pre-clipping series.
+    const clippedSpike = { kind: "grad_spike", step: 15, ratio: 100, baseline: 1, grad_norm: 100, parameters: [] };
+    equal(L.seriesFor(clippedSpike, { step: 15, grad_norm: 1, clip_grad_norm: 100 }),
+      { kind: "clip_grad_norm", label: "Total gradient norm before clipping", rule: { value: 1, label: "baseline" } });
+    equal(L.seriesFor(clippedSpike, { step: 15, grad_norm: 100, clip_grad_norm: null }).kind, "grad_norm");
     equal(L.seriesFor({ kind: "update_spike", threshold: 0.0007, parameters: [{ name: "w" }] }),
       { kind: "param_update", name: "w", label: "Update size (RMS) of w", rule: { value: 0.0007, label: "threshold" } });
     equal(L.seriesFor({ kind: "stalled_weights", parameters: ["a.w"] }).name, "a.w");

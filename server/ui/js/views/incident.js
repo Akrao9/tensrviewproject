@@ -96,7 +96,7 @@ export async function render(target, route, ctx, again) {
   const span = incidentSpan(incident);
   const where = locate(incident);
   const rank = typeof incident.rank === "number" ? incident.rank : firstRank(incident, data);
-  const spec = seriesFor(incident);
+  let spec = seriesFor(incident);
   const view = [
     freshness(data.summary.state, live),
     kicker(incident, cls, lastKnown(null, 0)),
@@ -128,7 +128,14 @@ export async function render(target, route, ctx, again) {
     if (kept.open.has(fold.getAttribute("data-fold"))) fold.open = true;
     on(fold, "toggle", () => (fold.open ? kept.open.add(fold.getAttribute("data-fold")) : kept.open.delete(fold.getAttribute("data-fold"))));
   }
-  fillScalars(target, route.run, rank, incident);
+  // The report calls both totals grad_norm. seriesFor picks the pre-clipping series from the row at the spike.
+  const needsGradientRow = incident.kind === "grad_spike" && spec.kind === "grad_norm";
+  const stepRow = fillScalars(target, route.run, rank, incident, needsGradientRow);
+  if (needsGradientRow) {
+    const row = await stepRow;
+    if (!ctx.current() || !target.contains(chartPart)) return;
+    if (row) spec = seriesFor(incident, row);
+  }
   if (router && !router.none) {
     kept.heat = routerHeatmap(heatPart, { run: route.run, rank, spec: router, extent: { first: data.first, last: data.last }, span, cls,
       step: incident.step, ctx });
@@ -242,14 +249,16 @@ function atStep(incident) {
 }
 
 // The scalars logged at the incident's step (a page of one row), beside each one's median before as the report gives it.
-async function fillScalars(target, run, rank, incident) {
+async function fillScalars(target, run, rank, incident, needsGradientRow) {
   const place = target.querySelector(".at-step");
   const reported = incident.scalars && typeof incident.scalars === "object" ? incident.scalars : {};
   let logged = {};
   let failure = null;
+  let row = null;
   try {
-    const page = await read(apiPath("runs", run, "ranks", rank, "rows") + "?columns=scalars&page_size=1&from_step=" + incident.step + "&to_step=" + (incident.step + 1), { missing: true });
-    const row = page && Array.isArray(page.rows) ? page.rows[0] : null;
+    const columns = needsGradientRow ? "scalars,clip_grad_norm" : "scalars";
+    const page = await read(apiPath("runs", run, "ranks", rank, "rows") + "?columns=" + columns + "&page_size=1&from_step=" + incident.step + "&to_step=" + (incident.step + 1), { missing: true });
+    row = page && Array.isArray(page.rows) ? page.rows[0] : null;
     if (row && row.scalars && typeof row.scalars === "object") logged = row.scalars;
   } catch (error) {
     failure = error;
@@ -263,7 +272,7 @@ async function fillScalars(target, run, rank, incident) {
       return;
     }
     place.replaceChildren(h("p", { class: "soft prose" }, "No scalar was logged at step " + formatStep(incident.step) + " on rank " + rank + "."));
-    return;
+    return row;
   }
   const value = (name) => {
     if (typeof logged[name] === "number") return formatNumber(logged[name]);
@@ -280,6 +289,7 @@ async function fillScalars(target, run, rank, incident) {
       medians ? h("th", { scope: "col", class: "num-cell" }, "Median before") : null)),
     h("tbody", null, names.map((name) => h("tr", null, h("td", { class: "code" }, name), h("td", { class: "num-cell" }, value(name)),
       medians ? h("td", { class: "num-cell" }, before(name)) : null)))));
+  return row;
 }
 
 // The command that writes the incident's rank to a Rerun recording (logic.rerunCommand), as text with a copy button.

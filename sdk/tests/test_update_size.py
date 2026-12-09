@@ -641,7 +641,7 @@ def test_a_record_counts_when_it_carries_sizes_and_a_total():
     records = [step(0), {**step(1), "grad_norm": None}, {**step(2), "update_rms": {}}, {**step(3), "grad_norm": None, "clip_grad_norm": 2.0},
                {k: v for k, v in step(4).items() if k != "update_rms"}]
     counts = ev.input_counts(records)
-    assert (counts["update"], counts["grad_total"], counts["steps"]) == (2, 4, 5)
+    assert (counts["update"], counts["grad_total"], counts["steps"]) == (2, 1, 5)
     assert ev.KIND_INPUTS["update_spike"] == "update" and ev.INPUT_NEEDS["update"] == NEEDS
 
 

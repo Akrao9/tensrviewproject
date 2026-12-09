@@ -2232,7 +2232,14 @@ impl Ingest {
     /// attempt with nothing new writes nothing. A lost race (another writer's entry under the next number) is
     /// `UNAVAILABLE` naming that writer, and nothing is acknowledged; the additions stay, unpublished, and every later
     /// append of the attempt answers the same at once (`Ledger::append`), so no loop retries it out of sight.
-    pub(super) async fn append_ledgers(&self, key: &Key, proofs: &mut Proofs) -> Result<(), Status> {
+    pub(super) async fn append_ledgers(
+        &self,
+        key: &Key,
+        proofs: &mut Proofs,
+        since: &mut Option<std::time::Instant>,
+    ) -> Result<(), Status> {
+        // Both row buffers have been written. Only a transient ledger error needs another timed flush.
+        *since = None;
         let mut attempts: Vec<i64> = proofs
             .attempts
             .iter()
@@ -2261,10 +2268,11 @@ impl Ingest {
                     return Err(Status::unavailable(said));
                 }
                 Err(error) => {
+                    *since = Some(std::time::Instant::now());
                     return Err(Status::unavailable(format!(
                         "cannot write the ledger of {} rank {} attempt {attempt}: {error}",
                         key.0, key.1
-                    )))
+                    )));
                 }
             }
         }

@@ -984,6 +984,45 @@ async fn h1_an_append_that_fails_then_a_crash_then_the_resend() {
     );
 }
 
+/// The timer retries an interrupted ledger append and acknowledges the open stream without any new input.
+#[cfg(unix)]
+#[tokio::test]
+async fn timer_retries_failed_ledger_append_on_idle_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), timed(1)).await;
+    let source = Source::plain((0..10).map(|n| step(n, 0.5)).collect());
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 5).await;
+    assert_eq!(put.ack().await, source.starts[5]);
+
+    let ledger = attempt_dir(dir.path(), ATTEMPT).join("ledger");
+    set_mode(&ledger, 0o555);
+    source.send(&mut put, 5, 10).await;
+    let stored = tokio::time::timeout(Duration::from_secs(5), async {
+        while objects(dir.path(), ATTEMPT).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Wait for the rank lock so the append which follows the visible Parquet write has finished.
+        server.ingest.flush_due().await;
+    })
+    .await;
+    let entries_before_recovery = ledger_entries(dir.path(), ATTEMPT);
+    let reply_before_recovery = tokio::time::timeout(Duration::from_millis(100), put.reply()).await;
+    set_mode(&ledger, 0o755);
+    stored.expect("the timer writes the part while the ledger is read-only");
+    assert_eq!(entries_before_recovery.len(), 1);
+    assert!(reply_before_recovery.is_err(), "{reply_before_recovery:?}");
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), put.reply())
+        .await
+        .expect("the timer retries after the ledger becomes writable")
+        .expect("an acknowledgement");
+    assert_eq!(reply["end_byte_offset"], source.starts[10]);
+    assert_eq!(verdicts(&reply), [5, 0, 0, 0, 0, 0]);
+    assert_eq!(objects(dir.path(), ATTEMPT).len(), 2);
+    assert_eq!(ledger_entries(dir.path(), ATTEMPT).len(), 2);
+}
+
 /// A part stored with its receipts whose step 2 is taken out behind the server's back: after a restart, line 2 sent
 /// again is a gap (the receipt says it was taken), recorded.
 #[tokio::test]

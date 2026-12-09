@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from tensorquill import evidence as ev
+from tensorquill import compact
 from tensorquill import mcp_server
 
 
@@ -112,6 +113,48 @@ def test_the_same_steps_with_other_counts_are_not_the_files(tmp_path):
     answer = _series(mcp_server.Source(report))
     assert answer["values"]["largest_share"] == [0.5, 0.5, 0.5, 1.0]
     assert "evidence_file" in answer
+
+
+def test_compact_router_flags_follow_restarted_capture(tmp_path):
+    """A compact report flagged two overloaded experts at step 60. A later attempt under the same
+    run id draws even shares there. The series is that attempt's routing: the current shares, and
+    no overloaded expert carried over from the report. A file that does not name an attempt still
+    gives its flags when the records, attempt and all, are the ones it judged."""
+    even = [10] * 8
+    two_overloaded = [40, 40, 4, 4, 3, 3, 3, 3]
+
+    def rows(attempt, overloaded):
+        made = []
+        for step in range(80):
+            counts = two_overloaded if overloaded and step >= 60 else even
+            made.append({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": attempt, "step": step,
+                         "moe": {ROUTER: list(counts)}, "scalars": {"loss": float(step)}})
+        return made
+
+    capture = _write(tmp_path / "r.jsonl", rows(1, True))
+    report = compact.write_compact(ev.build_evidence(capture), tmp_path / "r.evidence.json", window=2)
+    source = mcp_server.Source(report, records=capture)
+    first = _series(source)
+    assert first["first_flagged_step"] == 60 and "evidence_file" not in first
+    assert first["values"]["overloaded"][60] == 2
+
+    _write(capture, rows(2, False))
+    answer = _series(source)
+    current = _series(mcp_server.Source(capture))
+    assert answer["values"] == current["values"]
+    assert "first_flagged_step" not in answer
+    assert answer["values"]["largest_share"][60] == pytest.approx(0.125)
+    assert answer["values"]["overloaded"][60] == 0
+    assert "step 60" in answer["evidence_file"]
+
+    # A report that names its attempt is not applied to a later attempt, even when the kept
+    # steps still have the counts it judged: the alerts are recomputed for the records held now.
+    named = json.loads(report.read_text())
+    named["attempt"] = 1
+    report.write_text(json.dumps(named))
+    _write(capture, rows(2, True))
+    named_answer = _series(mcp_server.Source(report, records=capture))
+    assert "attempt 1" in named_answer["evidence_file"] and "attempt 2" in named_answer["evidence_file"]
 
 
 def test_records_that_are_no_capture_give_the_records_series_without_the_files_flags(tmp_path, monkeypatch):

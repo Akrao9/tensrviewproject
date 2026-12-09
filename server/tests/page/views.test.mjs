@@ -399,6 +399,33 @@ export const tests = {
     }
   },
 
+  async "a total gradient spike charts the norm that spiked"() {
+    serveRun();
+    const incident = server.bodies["./v1/runs/r/incidents"].incidents[0];
+    Object.assign(incident, { parameters: [], grad_norm: 100, baseline: 1, ratio: 100 });
+    const key = L.incidentKeys([incident])[0];
+    const realFetch = globalThis.fetch;
+    const queries = [];
+    globalThis.fetch = async (path, init) => {
+      queries.push(String(path));
+      return realFetch(path, init);
+    };
+    try {
+      for (const clipped of [true, false]) {
+        queries.length = 0;
+        server.bodies["./v1/runs/r/ranks/0/rows"].rows = [
+          { step: 4, grad_norm: clipped ? 1 : 100, clip_grad_norm: clipped ? 100 : null, scalars: {} },
+        ];
+        await incidentView.render(element("div"), { view: "incident", run: "r", key }, STAND_IN_CTX, false);
+        check(queries.some((q) => q.includes("columns=scalars,clip_grad_norm")), queries.join(" "));
+        const series = queries.filter((q) => q.includes("/series?"));
+        check(series.length === 1 && series[0].includes("kind=" + (clipped ? "clip_grad_norm" : "grad_norm") + "&"), series.join(" "));
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  },
+
   async "a scalars read that fails is said as a failed read, not as no scalar logged at the step"() {
     serveRun();
     server.down = false;

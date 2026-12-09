@@ -60,6 +60,92 @@ def test_callback_records_steps_clipping_and_loss(tmp_path, monkeypatch):
     assert [r["scalars"]["train/loss"] for r in records] == pytest.approx(expected, rel=1e-5)
 
 
+def test_trainer_records_shuffled_batches_as_shuffled(tmp_path):
+    """A Trainer with seed 42 and batch size 2 draws [6, 3], [0, 7], [2, 1], [4, 5]. Accelerate's
+    prepared loader also exposes a SequentialSampler, which is not the sampler that draws those
+    batches. They are recorded with shuffle true, so a later pass in the same order is compared."""
+    import copy
+
+    class Indexed(torch.utils.data.Dataset):
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, index):
+            return {"x": torch.tensor([float(index), 0.0, 0.0, 0.0]), "labels": torch.tensor(0.0)}
+
+    sink = tensorquill.MemorySink()
+    args = transformers.TrainingArguments(
+        output_dir=str(tmp_path), num_train_epochs=1, per_device_train_batch_size=2,
+        report_to="none", save_strategy="no", disable_tqdm=True, use_cpu=True, seed=42,
+    )
+    trainer = transformers.Trainer(
+        model=Model(), args=args, train_dataset=Indexed(),
+        callbacks=[TensorQuillCallback(sink=sink, batch_refs=True)],
+    )
+    trainer.train()
+    data = [record["data"] for record in sink.records]
+    assert len(data) == 4 and all(batch["shuffle"] is True for batch in data)
+    indices = [mb["ref"]["indices"] for batch in data for mb in batch["microbatches"]]
+    assert indices == [[6, 3], [0, 7], [2, 1], [4, 5]]
+
+    repeated = []
+    for record in sink.records:
+        copy_record = copy.deepcopy(record)
+        copy_record["step"] += 4
+        copy_record["data"]["epoch"] = 1
+        repeated.append(copy_record)
+    incidents = tensorquill.build_evidence([*sink.records, *repeated])["incidents"]
+    assert any(incident["kind"] == "epoch_order_repeated" for incident in incidents)
+
+
+def test_a_sequential_trainer_is_not_recorded_as_shuffled(tmp_path):
+    class Indexed(torch.utils.data.Dataset):
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, index):
+            return {"x": torch.tensor([float(index), 0.0, 0.0, 0.0]), "labels": torch.tensor(0.0)}
+
+    sink = tensorquill.MemorySink()
+    args = transformers.TrainingArguments(
+        output_dir=str(tmp_path), max_steps=4, per_device_train_batch_size=2,
+        report_to="none", save_strategy="no", disable_tqdm=True, use_cpu=True, seed=42,
+        train_sampling_strategy="sequential",
+    )
+    trainer = transformers.Trainer(
+        model=Model(), args=args, train_dataset=Indexed(),
+        callbacks=[TensorQuillCallback(sink=sink, batch_refs=True)],
+    )
+    trainer.train()
+    data = [record["data"] for record in sink.records]
+    assert len(data) == 4 and all(batch["shuffle"] is False for batch in data)
+    indices = [mb["ref"]["indices"] for batch in data for mb in batch["microbatches"]]
+    assert indices == [[0, 1], [2, 3], [4, 5], [6, 7]]
+
+
+@pytest.mark.parametrize("shuffle", [True, False])
+def test_sampler_metadata_through_sharded_and_skipped_batches(shuffle):
+    from accelerate.data_loader import prepare_data_loader, skip_first_batches
+    from torch.utils.data import DataLoader, DistributedSampler, SequentialSampler
+
+    from tensorquill.data import _sampler_info
+
+    dataset = torch.arange(32)
+    sampler = DistributedSampler(dataset, num_replicas=2, rank=1, shuffle=shuffle)
+    sampler.set_epoch(5)
+    loader = DataLoader(dataset, batch_size=2, sampler=sampler)
+    loader = prepare_data_loader(loader, num_processes=2, process_index=1)
+    loader = skip_first_batches(loader, num_batches=1)
+
+    actual_sampler, actual_shuffle, rank = _sampler_info(loader)
+    assert actual_sampler is sampler and actual_sampler.epoch == 5
+    assert actual_shuffle is shuffle and rank == 1
+
+    sequential = prepare_data_loader(DataLoader(list(range(8)), batch_size=2, shuffle=False))
+    found, found_shuffle, _ = _sampler_info(skip_first_batches(sequential, num_batches=1))
+    assert isinstance(found, SequentialSampler) and found_shuffle is False
+
+
 def test_callback_under_trainer_torch_compile(tmp_path):
     sink = tensorquill.MemorySink()
     model = Model()

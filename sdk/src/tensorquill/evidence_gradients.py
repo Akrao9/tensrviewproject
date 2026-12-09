@@ -27,13 +27,14 @@ class _Baseline:
     their lowest value kept beside them: a norm below `factor` times the lowest cannot reach
     `factor` times the median, so most steps need no median at all."""
 
-    __slots__ = ("values", "low", "count", "start")
+    __slots__ = ("values", "low", "count", "start", "last_step")
 
     def __init__(self) -> None:
         self.values: deque[float] = deque()
         self.low = math.inf
-        self.count = 0  # recorded steps in a row at or above factor times the median
+        self.count = 0  # consecutive steps at or above factor times the median
         self.start: dict[str, Any] | None = None  # the first of them
+        self.last_step: int | None = None  # the last step that counts for this run
 
     def keep(self, norm: float, window: int) -> None:
         self.values.append(norm)
@@ -64,12 +65,13 @@ def detect_grad_spikes(
     over several steps.
 
     One parameter (`"trigger": "parameter"`): a parameter whose own norm stays at least
-    `factor` times its own median for `sustain` recorded steps in a row, whatever the total
-    does. A small parameter cannot move the total (one holding 0.2% of it, times 100, moves
-    it 1.02 times), and a single step that high is ordinary noise, so the rule asks for it to
-    last; the incident is dated at the first of those steps and is established `sustain - 1`
-    recorded steps later, unless the total has spiked by then, in which case that incident
-    already names the parameter with `rising_since`. Norms that are part of such an
+    `factor` times its own median for `sustain` consecutive training steps, whatever the total
+    does. A step with no usable gradient for that parameter ends the run, so high readings at
+    steps 10, 20 and 30 are not three in a row. A small parameter cannot move the total (one
+    holding 0.2% of it, times 100, moves it 1.02 times), and a single step that high is ordinary
+    noise, so the rule asks for it to last; the incident is dated at the first of those steps and
+    is established `sustain - 1` steps later, unless the total has spiked by then, in which case
+    that incident already names the parameter with `rising_since`. Norms that are part of such an
     excursion stay out of that parameter's median, so an excursion that lasts is still
     measured against what came before it. `grad_norm`, `baseline` and `ratio` are the
     total's at the step the incident is dated at.
@@ -118,12 +120,13 @@ class _GradSpikes:
         key, factor, window, min_history, sustain = self.key, self.factor, self.window, self.min_history, self.sustain
         per_param, baselines = self.per_param, self.baselines
         for record in sorted(records, key=lambda r: r["step"]):
-            if record.get("step_skipped"):
-                continue  # a loss-scaler overflow step: its gradients are Inf or NaN by design
-            total = _finite(record.get(key))
-            if total is None:
-                continue
             step = int(record["step"])
+            # A scaler skip, or a step with no usable total, is not judged. It does not end an
+            # excursion: the next judged step can still follow it.
+            if record.get("step_skipped") or _finite(record.get(key)) is None:
+                self._span_unjudged(step)
+                continue
+            total = _finite(record.get(key))
             totals = list(self.totals)
             baseline = _median(totals[-window:]) if self.total_count >= min_history else None
             if baseline is not None and baseline > 0 and total >= factor * baseline:
@@ -147,6 +150,10 @@ class _GradSpikes:
             for name, value in _object(record, "grad_norms").items():
                 norm = _finite(value)
                 if norm is None:
+                    # Present, but not a number the rule reads. It does not end the run either.
+                    own = baselines.get(name)
+                    if own is not None and own.last_step is not None and step == own.last_step + 1:
+                        own.last_step = step
                     continue
                 past = per_param.get(name)
                 if past is None:
@@ -158,6 +165,10 @@ class _GradSpikes:
                 if len(own.values) >= min_history and norm >= factor * own.low:
                     usual = _median(list(own.values))
                     if usual > 0 and norm >= factor * usual:
+                        # The run is consecutive steps. A gap, or a step that omitted this
+                        # parameter, starts it again.
+                        if own.last_step is not None and step != own.last_step + 1:
+                            own.count = 0
                         if own.count == 0:
                             own.start = {
                                 "step": step, "total": total, "total_baseline": baseline,
@@ -169,10 +180,12 @@ class _GradSpikes:
                                               "rising_since": step},
                             }
                         own.count += 1
+                        own.last_step = step
                         if own.count == sustain and own.start is not None:
                             lasted.append(own.start)
                         continue
                 own.count = 0
+                own.last_step = step
                 own.keep(norm, window)
             if lasted and self.first is None:
                 # Usually every excursion that lasts to this record began on the same step; if
@@ -192,6 +205,12 @@ class _GradSpikes:
                     "trigger": "parameter",
                     "sustained": sustain,
                 }
+
+    def _span_unjudged(self, step: int) -> None:
+        """A step the rule does not judge, when it is the next step, leaves each excursion able to continue."""
+        for own in self.baselines.values():
+            if own.last_step is not None and step == own.last_step + 1:
+                own.last_step = step
 
     def result(self) -> dict[str, Any] | None:
         """The incident `detect_grad_spikes` returns for the records fed so far, a new copy each time."""

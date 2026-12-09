@@ -71,6 +71,48 @@ def _router_steps_changed(name: str, document: Mapping[str, Any], records: list[
     records may have changed after the file was written: a capture that grew, or one started again
     (BUG-25, wave AO). Steps on which neither has a point (no counts, no routed token) are left out
     on both sides, as a series leaves them out."""
+    if _compact._omits(document) is not None:
+        # A compact file keeps samples only around its incidents, and the series copies those
+        # samples' overloaded and dead experts onto the records' shares. The counts it kept have
+        # to be the counts the records hold now: a later attempt under the same run id that draws
+        # other shares does not keep the old alerts. A local evidence file does not name the
+        # attempt it judged; a judge's report does, and that number is kept here, so the report
+        # is not used for a later attempt even when the kept steps still have its counts.
+        kept = {s["step"]: s for s in document.get("samples") or ()
+                if isinstance(s, dict) and s.get("router") == name and isinstance(s.get("step"), int)
+                and not s.get("missing") and _router_total(s.get("counts")) is not None}
+        if not kept:
+            return None  # no flags to attach to this series
+        # A local evidence file does not name the attempt it judged. A judge's report does, and
+        # that number is kept in the compact file: it is not the records' attempt when a later
+        # attempt is what the records hold now.
+        named_attempt = document.get("attempt")
+        file_attempt = named_attempt if isinstance(named_attempt, int) and not isinstance(named_attempt, bool) else None
+        at_kept: dict[int, Any] = {}
+        attempts: set[Any] = set()
+        for record in records:  # rank_records returns the resolved rows in step order
+            step = int(record["step"])
+            if step not in kept:
+                continue
+            attempts.add(record.get("attempt", 0))
+            moe = record.get("moe")
+            counts = moe.get(name) if isinstance(moe, Mapping) else None
+            if _router_total(counts) is not None:
+                at_kept[step] = list(counts)
+        flagged = [step for step, sample in kept.items() if sample.get("overloaded") or sample.get("dead")]
+        named = min(flagged) if flagged else min(kept)
+        if file_attempt is not None and attempts and file_attempt not in attempts:
+            return (
+                f"the router {name!r} at step {named} of attempt {file_attempt}, not attempt "
+                f"{min(attempts)} of the records read here"
+            )
+        for step in sorted(kept):
+            if step not in at_kept:
+                return f"the router {name!r} at step {step}, which the current records do not hold"
+            if list(kept[step].get("counts") or []) != at_kept[step]:
+                return f"the router {name!r} with different counts at step {step}"
+        return None
+
     judged: dict[int, Any] = {}
     for sample in document.get("samples") or ():
         if (isinstance(sample, dict) and sample.get("router") == name and not sample.get("missing")
@@ -424,7 +466,7 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
                 document = source.document(path)
                 same = _same_rank_and_run(document, origin["rank"], records)
                 omits = same and _compact._omits(document) is not None
-                changed = None if not same or omits else _router_steps_changed(name, document, records)
+                changed = _router_steps_changed(name, document, records) if same else None
                 if same and changed is None:
                     evidence = document
                     if omits:

@@ -53,6 +53,8 @@ def test_bug09_pin_a_carried_clipping_norm_still_switches_the_whole_run(value):
     the pre-clipping norm, and the records without one have none (the spike at 22 is not seen)."""
     built = evidence.build_evidence(_spiked(clip_grad_norm=value))
     assert ("grad_spike", 22) not in _kinds(built)
+    check = built["kind_checks"]["grad_spike"]
+    assert (check["records"], check["enough_history"]) == (1, False)
     assert evidence.input_counts([{"step": 0, "clip_grad_norm": value}])["grad_total"] == 1
 
 

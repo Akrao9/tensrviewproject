@@ -30,9 +30,26 @@ function moduleStat(incident, fallbackStat) {
   return { module: first.module, stat, baseline: first.baseline };
 }
 
+// The whole-model gradient spike is judged on the pre-clipping total (`clip_grad_norm`) once the run
+// records one, and on `grad_norm` otherwise. `grad_norm` is read after clipping, so it can stay flat
+// while the pre-clipping norm is the spike the report names. `stepRow` is that step's record; without
+// one, the post-clipping series is named and the view reads the row before it draws.
+function totalGradientSeries(incident, stepRow) {
+  const rule = finite(incident.baseline) ? { value: incident.baseline, label: "baseline" } : null;
+  const before = { kind: "clip_grad_norm", label: "Total gradient norm before clipping", rule };
+  const after = { kind: "grad_norm", label: "Total gradient norm", rule };
+  const pre = stepRow && finite(stepRow.clip_grad_norm) ? stepRow.clip_grad_norm : null;
+  if (pre === null) return after;
+  const post = finite(stepRow.grad_norm) ? stepRow.grad_norm : null;
+  if (post === null || pre === post) return before;
+  const reported = finite(incident.grad_norm) ? incident.grad_norm : null;
+  if (reported !== null && reported === post) return after;
+  return before;
+}
+
 // The one series that shows an incident, as the read API's `series` takes it ({kind, name}), with a label and a
 // rule to draw (a baseline or threshold the report gives); or {none} with why no series can be shown.
-export function seriesFor(incident) {
+export function seriesFor(incident, stepRow) {
   const kind = incident.kind;
   if (kind === "grad_spike") {
     const first = Array.isArray(incident.parameters) ? incident.parameters.find((p) => p && typeof p.name === "string") : null;
@@ -40,8 +57,7 @@ export function seriesFor(incident) {
       return { kind: "param_grad", name: first.name, label: "Gradient norm of " + first.name,
         rule: finite(first.baseline) ? { value: first.baseline, label: "baseline" } : null };
     }
-    return { kind: "grad_norm", label: "Total gradient norm",
-      rule: finite(incident.baseline) ? { value: incident.baseline, label: "baseline" } : null };
+    return totalGradientSeries(incident, stepRow);
   }
   if (kind === "update_spike") {
     const name = param(incident);
