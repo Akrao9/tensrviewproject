@@ -8,10 +8,10 @@ use crate::lane_aa3_support;
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, StringArray, StructArray};
+use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::record_batch::RecordBatch;
-use lane_aa3_support::{open, start, stored_steps};
+use lane_aa3_support::{open, proved, start, stored_steps, v3_metadata};
 use tonic::Code;
 
 const RUN: &str = "run-rs10";
@@ -217,4 +217,128 @@ async fn the_refusal_count_survives_a_restart() {
     let entry = rank_entry(&server);
     assert_eq!(entry["refused_batches"], 1, "{entry}");
     assert_eq!(entry["refused_batch_keys"], serde_json::json!({"rank": 1}), "{entry}");
+}
+
+/// Appends one extra field and column to a valid, already-proved batch so tests can construct schemas with repeated
+/// field names without routing them through `arrow::json::LineDelimitedWriter`.
+fn with_extra_column(batch: &RecordBatch, field: Field, column: ArrayRef) -> RecordBatch {
+    let mut fields = batch.schema().fields().to_vec();
+    fields.push(Arc::new(field));
+    let mut columns = batch.columns().to_vec();
+    columns.push(column);
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+/// A batch whose schema names any column more than once (value column, key column or proof column), or names a sibling
+/// field more than once inside a nested struct, is refused with `INVALID_ARGUMENT` before any row is kept, placed,
+/// deduplicated, stored or counted, and with no `refused` byte-range confirmation; the server goes on taking
+/// well-formed batches for the rank afterwards.
+#[tokio::test]
+async fn a_batch_with_a_repeated_field_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let base = proved(&rows(&[(1, 0)]), 0, 100);
+    let metadata = v3_metadata(RUN, 0, 0, 100, 1).to_string();
+
+    let nested_fields = Fields::from(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("a", DataType::Int64, true),
+    ]);
+    let nested_column: ArrayRef = Arc::new(
+        StructArray::try_new(
+            nested_fields.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+            ],
+            None,
+        )
+        .unwrap(),
+    );
+    let sha_column = base.column_by_name("record_sha256").unwrap().clone();
+
+    let dup_ts = with_extra_column(
+        &base,
+        Field::new("ts", DataType::Float64, true),
+        Arc::new(Float64Array::from(vec![9.0])),
+    );
+    let dup_step = with_extra_column(
+        &base,
+        Field::new("step", DataType::Int64, false),
+        Arc::new(Int64Array::from(vec![99])),
+    );
+    let dup_sha = with_extra_column(
+        &base,
+        Field::new("record_sha256", DataType::FixedSizeBinary(32), true),
+        sha_column,
+    );
+    let dup_nested = with_extra_column(
+        &base,
+        Field::new("nested", DataType::Struct(nested_fields), true),
+        nested_column,
+    );
+
+    let cases = [
+        (dup_ts, "column `ts` appears more than once"),
+        (dup_step, "column `step` appears more than once"),
+        (dup_sha, "column `record_sha256` appears more than once"),
+        (dup_nested, "field `a` appears more than once in column `nested`"),
+    ];
+
+    for (batch, expected) in cases {
+        let mut put = open(&server.address, RUN, 0, batch.schema()).await;
+        put.send_meta(batch, &metadata).await;
+        let refused = put
+            .reply()
+            .await
+            .expect_err("refused without a byte-range confirmation");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{expected}: {refused:?}");
+        assert!(refused.message().contains(expected), "{}", refused.message());
+        assert!(
+            !refused.message().contains(": "),
+            "stream_closed cuts InvalidArgument at `: `: {}",
+            refused.message()
+        );
+    }
+
+    assert!(stored_steps(dir.path(), RUN, 0).is_empty());
+    assert!(rank_entry(&server)["refused_batches"].is_null());
+
+    // Well-formed batches are still accepted and stored afterwards.
+    let mut put = open(&server.address, RUN, 0, schema()).await;
+    put.send(rows(&[(1, 0)]), 100).await;
+    assert_eq!(put.ack().await, 100);
+    put.finish().await;
+    assert_eq!(stored_steps(dir.path(), RUN, 0), vec![0]);
+}
+
+/// A resend that copies the stored row's hash, place and first `ts` value while hiding a different value in a second
+/// `ts` column is refused with `INVALID_ARGUMENT`, never counted as `replayed`.
+#[tokio::test]
+async fn a_replay_with_a_repeated_field_name_is_refused_not_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let base = rows(&[(1, 0)]);
+    let mut put = open(&server.address, RUN, 0, schema()).await;
+    put.send(base.clone(), 100).await;
+    assert_eq!(put.ack().await, 100);
+    put.finish().await;
+
+    let proved_base = proved(&base, 0, 100);
+    let replay_with_dup = with_extra_column(
+        &proved_base,
+        Field::new("ts", DataType::Float64, true),
+        Arc::new(Float64Array::from(vec![999.0])),
+    );
+    let metadata = v3_metadata(RUN, 0, 0, 100, 1).to_string();
+    let mut put = open(&server.address, RUN, 0, replay_with_dup.schema()).await;
+    put.send_meta(replay_with_dup, &metadata).await;
+    let refused = put.reply().await.expect_err("replay with duplicate field refused");
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert!(
+        refused.message().contains("column `ts` appears more than once"),
+        "{}",
+        refused.message()
+    );
+    assert_eq!(stored_steps(dir.path(), RUN, 0), vec![0]);
 }

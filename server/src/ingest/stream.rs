@@ -18,8 +18,8 @@ use tonic::{Status, Streaming};
 #[cfg(test)]
 use super::injected;
 use super::{
-    after_a_fault, batch_metadata, end_keys, keepalive_of, parse_descriptor, proving, put_result, AckSender, Charge,
-    Comeback, Decoder, Ingest, Key, OpenStream, StreamTally, MANIFEST_MAX_BYTES,
+    after_a_fault, batch_metadata, check_unique_fields, end_keys, keepalive_of, parse_descriptor, proving, put_result,
+    AckSender, Charge, Comeback, Decoder, Ingest, Key, OpenStream, StreamTally, MANIFEST_MAX_BYTES,
 };
 use crate::lock::locked;
 use crate::watchdog::{RankEnd, StreamClose};
@@ -287,6 +287,7 @@ impl Ingest {
         ack: &AckSender,
     ) -> Result<(bool, Option<RankEnd>), Status> {
         let mut metadata = batch_metadata(key, app_metadata)?;
+        check_unique_fields(&batch)?;
         // A keep-alive is answered here, before anything of the batch is placed or taken: no lock, no store, no
         // watermark, and nothing told to the watchdog beyond the message having been received.
         if let Some(keepalive) = keepalive_of(&batch, &metadata) {
@@ -339,6 +340,7 @@ impl Ingest {
             return None;
         }
         let metadata = batch_metadata(key, &message.inner.app_metadata).ok()?;
+        check_unique_fields(batch).ok()?;
         keepalive_of(batch, &metadata)
     }
 

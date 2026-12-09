@@ -22,11 +22,11 @@
 //! cannot be compared (a column of one name with two types, or a value in a column only one side has), unproven;
 //! not stored with its place inside a receipt, a gap; not stored and outside every receipt, late. Until lane S3 (Dec 5, 2026) the rows were compared only where a side had no hash.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, FixedSizeBinaryArray, Int32Array, Int64Array};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Fields, Schema};
 use arrow::record_batch::RecordBatch;
 
 pub use crate::storage::{PLACE_COLUMNS, RECORD_SHA256};
@@ -533,6 +533,57 @@ pub fn compare_pairs(stored: &RecordBatch, sent: &RecordBatch, pairs: &[(usize, 
         .collect()
 }
 
+/// The first repeated field name in `schema`, if any: `Some((column, None))` when two top-level columns share a name,
+/// or `Some((column, Some(field)))` when a nested struct under `column` names a sibling field more than once. Sibling
+/// fields are checked per struct so separate `Map` columns may share `entries`, `key` and `value`.
+pub(crate) fn duplicate_field_name(schema: &Schema) -> Option<(&str, Option<&str>)> {
+    let fields = schema.fields();
+    let mut seen = HashSet::with_capacity(fields.len());
+    for field in fields.iter() {
+        if !seen.insert(field.name().as_str()) {
+            return Some((field.name().as_str(), None));
+        }
+    }
+    drop(seen);
+    for field in fields.iter() {
+        if let Some(nested) = duplicate_in_type(field.data_type()) {
+            return Some((field.name().as_str(), Some(nested)));
+        }
+    }
+    None
+}
+
+fn duplicate_in_fields(fields: &Fields) -> Option<&str> {
+    let mut seen = HashSet::with_capacity(fields.len());
+    for field in fields.iter() {
+        if !seen.insert(field.name().as_str()) {
+            return Some(field.name().as_str());
+        }
+    }
+    drop(seen);
+    for field in fields.iter() {
+        if let Some(nested) = duplicate_in_type(field.data_type()) {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn duplicate_in_type(data_type: &DataType) -> Option<&str> {
+    match data_type {
+        DataType::Struct(fields) => duplicate_in_fields(fields),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => duplicate_in_type(field.data_type()),
+        DataType::Dictionary(_, value) => duplicate_in_type(value),
+        DataType::RunEndEncoded(_, value) => duplicate_in_type(value.data_type()),
+        _ => None,
+    }
+}
+
 /// The columns of two batches matched by name for a comparison, the five of the proof left out: those both have
 /// (of one type each), and those only one side has.
 struct Columns {
@@ -542,12 +593,16 @@ struct Columns {
 }
 
 impl Columns {
-    /// None when the rows cannot be compared: a column of one name with two types. (Until Dec 6, 2026 also rows of
-    /// two layouts, protocol 4's JSON-text columns against protocol 5's typed ones, which the server no longer takes.
-    /// Such a pair is told by [`Columns::one_sided`] where a column only one side has holds a value, as protocol 4's
-    /// `layers_json` or protocol 5's `record_version` does on rows a sender wrote; a pair with both of those null is
-    /// compared on the columns the two share, a case not run.)
+    /// None when the rows cannot be compared: a column of one name with two types, or either side naming a field more
+    /// than once (where `column_by_name` would see only the first). (Until Dec 6, 2026 also rows of two layouts,
+    /// protocol 4's JSON-text columns against protocol 5's typed ones, which the server no longer takes. Such a pair
+    /// is told by [`Columns::one_sided`] where a column only one side has holds a value, as protocol 4's `layers_json`
+    /// or protocol 5's `record_version` does on rows a sender wrote; a pair with both of those null is compared on the
+    /// columns the two share, a case not run.)
     fn of(stored: &RecordBatch, sent: &RecordBatch) -> Option<Columns> {
+        if duplicate_field_name(&stored.schema()).is_some() || duplicate_field_name(&sent.schema()).is_some() {
+            return None;
+        }
         let mut columns = Columns {
             shared: Vec::new(),
             only_stored: Vec::new(),
@@ -759,5 +814,66 @@ mod tests {
             hex(&sha256(&vec![b'a'; 1_000_000])),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn duplicate_field_name_accepts_protocol_5_schema_and_catches_top_level_and_nested_duplicates() {
+        use arrow::datatypes::Field;
+
+        assert_eq!(duplicate_field_name(&crate::convert::schema()), None);
+
+        let top = Schema::new(vec![
+            Field::new("step", DataType::Int64, false),
+            Field::new("ts", DataType::Float64, true),
+            Field::new("ts", DataType::Float64, true),
+        ]);
+        assert_eq!(duplicate_field_name(&top), Some(("ts", None)));
+
+        let nested = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int64, true),
+                    Field::new("x", DataType::Int64, true),
+                ])),
+                true,
+            ))),
+            true,
+        )]);
+        assert_eq!(duplicate_field_name(&nested), Some(("items", Some("x"))));
+    }
+
+    #[test]
+    fn compare_rows_and_compare_pairs_refuse_batches_with_a_repeated_field_name() {
+        use arrow::array::Float64Array;
+        use arrow::datatypes::Field;
+
+        let stored = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("step", DataType::Int64, false),
+                Field::new("loss", DataType::Float64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![0])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![1.0])),
+            ],
+        )
+        .unwrap();
+        let sent = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("step", DataType::Int64, false),
+                Field::new("loss", DataType::Float64, true),
+                Field::new("loss", DataType::Float64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![0])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(Float64Array::from(vec![999.0])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(compare_rows(&stored, 0, &sent, 0), Compared::Incomparable);
+        assert_eq!(compare_rows(&sent, 0, &stored, 0), Compared::Incomparable);
+        assert_eq!(compare_pairs(&stored, &sent, &[(0, 0)]), vec![Compared::Incomparable]);
     }
 }

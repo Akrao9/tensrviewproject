@@ -12,7 +12,7 @@ use futures::{FutureExt, StreamExt};
 use tonic::Status;
 
 use super::rows::decoded_rows;
-use super::{batch_metadata, parse_descriptor, DecodedRows, Key, MALFORMED_BATCH};
+use super::{batch_metadata, check_unique_fields, parse_descriptor, DecodedRows, Key, MALFORMED_BATCH};
 
 /// The status a stream ends with when a message of it cannot be decoded. A record batch Arrow's IPC reader
 /// refuses (`arrow-flight`'s "Error decoding ipc RecordBatch", or the decoder's own check of its header) is
@@ -113,6 +113,7 @@ pub fn decode_put(messages: Vec<FlightData>) -> Result<Vec<DecodedBatch>, Status
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("the first message needs a FlightDescriptor"))?;
         let metadata = batch_metadata(key, &message.inner.app_metadata)?;
+        check_unique_fields(&batch)?;
         let question = batch.num_rows() == 0 && metadata.end_byte_offset == 0;
         let rows = if question {
             DecodedRows::default()

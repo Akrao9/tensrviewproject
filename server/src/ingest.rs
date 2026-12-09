@@ -1104,7 +1104,25 @@ pub const ROWS_REFUSED_COLUMN_KEY: &str = "tensorquill-refused-column";
 /// the proof records for a version 3 batch (lane S2).
 type DroppedRows = Vec<(usize, &'static str)>;
 
+/// Refuses a batch whose schema names any column more than once, or names a sibling field more than once inside a
+/// nested struct, before any row of it is kept, placed, deduplicated or counted. Arrow's `column_by_name` returns
+/// only the first field of a repeated name, so a second column of that name would be hidden from key lookup, proof
+/// extraction and replay value comparison.
+pub(super) fn check_unique_fields(batch: &RecordBatch) -> Result<(), Status> {
+    let schema = batch.schema();
+    match crate::proof::duplicate_field_name(&schema) {
+        None => Ok(()),
+        Some((column, None)) => Err(Status::invalid_argument(format!(
+            "column `{column}` appears more than once in the schema; the batch is refused"
+        ))),
+        Some((column, Some(field))) => Err(Status::invalid_argument(format!(
+            "field `{field}` appears more than once in column `{column}`; the batch is refused"
+        ))),
+    }
+}
+
 fn drop_unstorable_rows(batch: RecordBatch) -> Result<(RecordBatch, Dropped, DroppedRows), Refused> {
+    check_unique_fields(&batch).map_err(|status| Refused { column: None, status })?;
     // Parquet cannot write a union (`parquet` 60.2.0 panics, `arrow/schema/mod.rs:967`): refused before any row is
     // kept, or the first flush of it panics the timed flusher's task for good (AUDIT.md A-8, Dec 6, 2026). A union as a
     // dictionary's values never comes here: a dictionary batch ends its stream (`Decoder::decode`). A union inside a
