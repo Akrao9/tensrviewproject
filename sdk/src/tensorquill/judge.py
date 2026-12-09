@@ -356,7 +356,9 @@ def wire_safe(value: Any) -> Any:
 def _bounded_report(made: Mapping[str, Any], cap: int) -> tuple[dict[str, Any], bytes, int]:
     """`made`, trimmed so its JSON body fits inside `cap` bytes: keeps at least one incident per `(kind, class)`
     (preserving every fired failure kind and severity class), then as many earliest incidents as fit, recording
-    the omitted count in `not_checked` so readers never read healthier than the data."""
+    the omitted count in `not_checked` so readers never read healthier than the data. When trimming must drop
+    every incident of a kind to fit `cap`, that kind is named on the `report_size` `not_checked` entry and its
+    `kind_checks` entry is marked `unavailable` so no reader lists a dropped kind as checked."""
     incidents = made.get("incidents")
     if not isinstance(incidents, list) or not incidents:
         return dict(made), report_body(made), 0
@@ -371,20 +373,49 @@ def _bounded_report(made: Mapping[str, Any], cap: int) -> tuple[dict[str, Any], 
             essential_idx.append(idx)
         else:
             extra_idx.append(idx)
+    original_kinds = list(dict.fromkeys(
+        item["kind"] for item in incidents
+        if isinstance(item, Mapping) and isinstance(item.get("kind"), str)
+    ))
     base_not_checked = [dict(item) for item in (made.get("not_checked") or ()) if isinstance(item, Mapping)]
+    base_kind_checks = made.get("kind_checks")
 
     def build(keep_indices: list[int]) -> tuple[dict[str, Any], bytes]:
         kept_set = set(keep_indices)
         kept = [incidents[i] for i in range(total) if i in kept_set]
         omitted = total - len(kept)
+        kept_kinds = {
+            item["kind"] for item in kept
+            if isinstance(item, Mapping) and isinstance(item.get("kind"), str)
+        }
+        dropped_kinds = [kind for kind in original_kinds if kind not in kept_kinds]
         not_checked = [*base_not_checked]
         if omitted > 0:
-            not_checked.append({
+            entry: dict[str, Any] = {
                 "check": "report_size",
                 "reason": "report_over_cap",
                 "detail": f"{omitted} of {total} incidents omitted to fit the intake's {cap} byte limit",
-            })
+            }
+            if dropped_kinds:
+                entry["kinds"] = dropped_kinds
+            not_checked.append(entry)
         doc = {**made, "incidents": kept, "not_checked": not_checked}
+        if dropped_kinds and isinstance(base_kind_checks, Mapping):
+            kind_checks = dict(base_kind_checks)
+            for kind in dropped_kinds:
+                check = kind_checks.get(kind)
+                if isinstance(check, Mapping) and check.get("value") != "unavailable":
+                    kept_fields = {
+                        k: v for k, v in check.items()
+                        if k not in ("value", "note", "check", "reason")
+                    }
+                    kind_checks[kind] = {
+                        "value": "unavailable",
+                        **kept_fields,
+                        "check": "report_size",
+                        "reason": "report_over_cap",
+                    }
+            doc["kind_checks"] = kind_checks
         if omitted > 0:
             doc["incidents_omitted"] = omitted
         return doc, report_body(doc)
@@ -394,7 +425,7 @@ def _bounded_report(made: Mapping[str, Any], cap: int) -> tuple[dict[str, Any], 
     best_doc, best_body = build(essential_idx)
     if len(best_body) > cap:
         # Even one per (kind, class) exceeds cap: binary search essential_idx.
-        elo, ehi = 0, len(essential_idx)
+        elo, ehi = 1, len(essential_idx) - 1
         best_doc, best_body = build([])
         while elo <= ehi:
             mid = (elo + ehi) // 2
