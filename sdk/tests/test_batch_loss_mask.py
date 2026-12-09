@@ -1374,3 +1374,87 @@ def test_bug7_one_shot_iterator_with_batch_ref_preserves_both_ref_and_batch_hash
     data = records[0]["data"]
     assert data["batch_hash"] == batch_hash([7, 9])
     assert data["microbatches"][0]["ref"]["indices"] == [7, 9]
+
+
+@pytest.mark.parametrize("bad_name", ["stream-A", None])
+def test_unknown_bad_batch_provenance_stays_unknown(bad_name):
+    model = nn.Linear(2, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, every=1, heartbeat_seconds=None, stack_seconds=None) as session:
+        session.data([10], input_tokens=4, pad_tokens=0, loss_tokens=0, batch_ref=True, dataset_name=bad_name)
+        session.data([20], input_tokens=4, pad_tokens=0, loss_tokens=3, batch_ref=True,
+                     dataset_name="dataset-B", dataset_revision="rev-B")
+        model(torch.ones(1, 2)).sum().backward()
+        opt.step()
+
+    records = [r for r in sink.records if "step" in r]
+    data = records[0]["data"]
+    hit = next(i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "loss_mask_empty")
+    assert "dataset_revision" not in hit
+    assert "dataset_revisions" not in hit
+    assert hit.get("dataset") == ({"name": bad_name} if bad_name else None)
+    assert hit["microbatches"][0]["ref"]["indices"] == [10]
+    assert "dataset_revision" not in data
+    assert data["dataset_revisions"] == ["rev-B"]
+    assert "dataset" not in data
+    assert {"name": "dataset-B", "revision": "rev-B"} in data["datasets"]
+
+
+@pytest.mark.parametrize("empty_on_rank1", [{1, 4, 5, 7, 8}, {2}])
+def test_cross_rank_empty_update_survives_recent_step_limit(monkeypatch, empty_on_rank1):
+    from tensorquill import data_checks
+
+    monkeypatch.setattr(data_checks, "EMPTY_RANK_STEPS_LIMIT", 3)
+    reports = {}
+    for rank, empty_steps in enumerate(({1, 3, 4, 5, 7, 8}, empty_on_rank1)):
+        records = []
+        for step in range(9):
+            empty = 2 if step in empty_steps else int(step == 0)
+            records.append(_make_step_record(step=step, rank=rank, world_size=2,
+                                             zero_loss_batches=empty, loss_tokens=4 * (2 - empty)))
+        reports[rank] = tensorquill.build_evidence(records)
+
+    groups = combine_rank_evidence(reports)["incident_groups"]
+    updates = [g for g in groups if g["kind"] == "loss_mask_empty" and g["incident"]["entire_update_empty"]]
+    if empty_on_rank1 == {2}:
+        assert updates == []
+    else:
+        update, = updates
+        assert update["ranks"] == [0, 1]
+        assert update["step"] == 1
+        assert update["incident"]["steps_affected"] == 5
+        assert update["incident"]["all_empty_steps"] == [5, 7, 8]
+        assert update["incident"]["all_empty_step_ranges"] == [[1, 1], [4, 5], [7, 8]]
+
+
+def test_old_step_only_dataset_applies_only_to_single_batch():
+    for batches in (1, 2):
+        record = _make_step_record(batches=batches, batches_counted=batches, zero_loss_batches=1,
+                                   loss_tokens=0 if batches == 1 else 4)
+        data = record["data"]
+        data.update(dataset={"name": "last", "revision": "r"}, dataset_revision="r")
+        hit, = tensorquill.build_evidence([record])["incidents"]
+        if batches == 1:
+            assert hit["dataset"] == data["dataset"]
+            assert hit["dataset_revision"] == "r"
+        else:
+            assert "dataset" not in hit and "dataset_revision" not in hit
+
+
+def test_legacy_rank_report_retains_its_first_empty_step_after_truncation():
+    reports = {}
+    for rank in (0, 1):
+        records = [_make_step_record(step=0, rank=rank, world_size=2, zero_loss_batches=1, loss_tokens=4),
+                   _make_step_record(step=1, rank=rank, world_size=2)]
+        reports[rank] = tensorquill.build_evidence(records)
+    # Historical rank 0 reports stored the first full step apart from the recent list.
+    old_incident, = reports[0]["incidents"]
+    old_incident["all_empty_steps"] = [8, 9]
+    old_incident["through_step"] = 9
+    assert old_incident["first_all_empty_step"] == 1
+
+    updates = [g for g in combine_rank_evidence(reports)["incident_groups"] if g["incident"]["entire_update_empty"]]
+    update, = updates
+    assert update["ranks"] == [0, 1]
+    assert update["incident"]["all_empty_steps"] == [1]

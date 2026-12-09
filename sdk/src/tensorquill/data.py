@@ -804,6 +804,7 @@ class DataStep:
         self._stats = _TokenStatsAccumulator()
         self._deferred_raw: list[tuple[int, Mapping[str, Any], dict[str, Any] | None, dict[str, str] | None]] = []
         self._datasets: list[dict[str, str]] = []
+        self._missing_dataset = False
         self._world_size: int | None = None
 
     def add(
@@ -828,7 +829,9 @@ class DataStep:
         self.batches += 1
         self.fields.update((k, v) for k, v in fields.items() if v is not None)
         ds_copy: dict[str, str] | None = dict(dataset) if dataset else None
-        if ds_copy is not None and ds_copy not in self._datasets:
+        if ds_copy is None:
+            self._missing_dataset = True
+        elif ds_copy not in self._datasets:
             self._datasets.append(ds_copy)
         if world_size is not None and not isinstance(world_size, bool) and int(world_size) > 0:
             self._world_size = int(world_size)
@@ -877,16 +880,15 @@ class DataStep:
         if self.batches and self._known:
             out["batch_hash"] = (MIXED_PREFIX if self._mixed else HASH_PREFIX) + self._hash.hexdigest()
         out.update(self.fields)
-        if len(self._datasets) == 1:
+        if len(self._datasets) == 1 and not self._missing_dataset:
             out["dataset"] = dict(self._datasets[0])
-            if "revision" in self._datasets[0]:
-                out["dataset_revision"] = self._datasets[0]["revision"]
-        elif len(self._datasets) > 1:
+        elif self._datasets:
             out["datasets"] = [dict(d) for d in self._datasets]
+        if self._datasets:
             revs = list(dict.fromkeys(d["revision"] for d in self._datasets if "revision" in d))
-            if len(revs) == 1:
+            if len(revs) == 1 and not self._missing_dataset and all("revision" in d for d in self._datasets):
                 out["dataset_revision"] = revs[0]
-            elif len(revs) > 1:
+            elif revs:
                 out["dataset_revisions"] = revs
         if acc.batches_counted > 0 or acc.input_tokens is not None:
             coverage_complete = bool(self.batches > 0 and acc.batches_counted == self.batches)

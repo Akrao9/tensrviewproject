@@ -41,7 +41,7 @@ DATA_STALL_STEPS = 3  # recorded steps in a row with no new batch
 ORDER_MIN_BATCHES = 3  # an epoch's first batches that must match the previous epoch's
 ORDER_COMPARE = 64  # positions of each epoch kept for the comparison
 DUPLICATE_WINDOW = 4096  # each rank's most recent hashed steps compared across ranks
-EMPTY_RANK_STEPS_LIMIT = 4096  # each rank's most recent all-empty steps kept for cross-rank update confirmation
+EMPTY_RANK_STEPS_LIMIT = 4096  # maximum number of individual step IDs in the report
 SCHEDULER_SLACK = 1  # `last_epoch` may differ from the resume step by this much
 CHANGES_LISTED = 5
 
@@ -248,17 +248,36 @@ def _apply_offending_dataset(
             ds_copy = copy.deepcopy(dict(ds))
             if ds_copy not in datasets:
                 datasets.append(ds_copy)
-    if len(revs) == 1:
+    # Older captures only had a step-level dataset (the last one observed). It
+    # identifies the offender unambiguously only on a single-microbatch step.
+    single_batch = _int(data.get("batches")) == 1
+    all_offenders_retained = len(offending) == incident["zero_loss_batches"]
+    if len(revs) == 1 and all_offenders_retained and all("dataset_revision" in mb for mb in offending):
         incident["dataset_revision"] = revs[0]
-    elif len(revs) > 1:
+    elif revs:
         incident["dataset_revisions"] = revs
-    elif isinstance(data.get("dataset_revision"), str) and data["dataset_revision"]:
+    elif single_batch and isinstance(data.get("dataset_revision"), str) and data["dataset_revision"]:
         incident["dataset_revision"] = data["dataset_revision"]
 
-    if len(datasets) == 1:
+    if len(datasets) == 1 and all_offenders_retained and all("dataset" in mb for mb in offending):
         incident["dataset"] = datasets[0]
-    elif not datasets and isinstance(data.get("dataset"), Mapping):
+    elif single_batch and not datasets and isinstance(data.get("dataset"), Mapping):
         incident["dataset"] = copy.deepcopy(dict(data["dataset"]))
+
+
+def empty_step_fields(ranges: list[tuple[int, int]]) -> dict[str, Any]:
+    """Serialize inclusive ranges with a bounded list of recent IDs for older readers."""
+    recent = []
+    for start, end in reversed(ranges):
+        remaining = EMPTY_RANK_STEPS_LIMIT - len(recent)
+        if remaining == 0:
+            break
+        recent.extend(range(end, max(start - 1, end - remaining), -1))
+    recent.reverse()
+    fields: dict[str, Any] = {"all_empty_steps": recent}
+    if recent and recent[0] != ranges[0][0]:
+        fields["all_empty_step_ranges"] = [[start, end] for start, end in ranges]
+    return fields
 
 
 class LossMaskEmpty:
@@ -272,23 +291,29 @@ class LossMaskEmpty:
     - Reports `entire_update_empty = True` ONLY when TensorQuill has complete coverage of the
       relevant microbatches (`batches_counted == batches`) and ranks (`world_size == 1` on a
       single-rank report; multi-rank update-level confirmation is evaluated in `evidence_all_ranks`).
-    - Records per-step `all_empty_steps` (bounded to `EMPTY_RANK_STEPS_LIMIT`) so a later fully
-      empty step on this rank is still recognized across ranks even after an earlier partial step.
+    - Keeps inclusive ranges of fully empty steps for cross-rank confirmation. Consecutive
+      steps take one range regardless of the duration of the incident.
     - Tracks partial microbatch coverage (`batches_counted < batches`) so `not_checked` exposes
       uncounted microbatches instead of falsely reporting `checked`.
     """
 
-    __slots__ = ("found", "partial_steps", "partial_batches", "first_partial_step", "last_partial_step")
+    __slots__ = ("found", "_empty_ranges", "partial_steps", "partial_batches", "first_partial_step", "last_partial_step")
 
     def __init__(self) -> None:
         self.found: dict[str, Any] | None = None
+        self._empty_ranges: list[tuple[int, int]] = []
         self.partial_steps = 0
         self.partial_batches = 0
         self.first_partial_step: int | None = None
         self.last_partial_step: int | None = None
 
     def result(self) -> dict[str, Any] | None:
-        return copy.deepcopy(self.found) if self.found is not None else None
+        if self.found is None:
+            return None
+        incident = copy.deepcopy(self.found)
+        if self._empty_ranges:
+            incident.update(empty_step_fields(self._empty_ranges))
+        return incident
 
     def not_checked_entry(self) -> dict[str, Any] | None:
         if self.partial_steps <= 0 or self.first_partial_step is None or self.last_partial_step is None:
@@ -350,6 +375,11 @@ class LossMaskEmpty:
                 coverage_complete and step_loss == 0 and empty_count > 0
             )
             entire_update_empty = bool(all_microbatches_empty and world_size == 1)
+            if all_microbatches_empty:
+                if self._empty_ranges and step == self._empty_ranges[-1][1] + 1:
+                    self._empty_ranges[-1] = (self._empty_ranges[-1][0], step)
+                elif not self._empty_ranges or step > self._empty_ranges[-1][1]:
+                    self._empty_ranges.append((step, step))
             scope = (
                 "update" if entire_update_empty
                 else "rank_step" if all_microbatches_empty
@@ -370,8 +400,6 @@ class LossMaskEmpty:
                     "all_microbatches_empty": all_microbatches_empty,
                     "entire_update_empty": entire_update_empty,
                 }
-                if all_microbatches_empty:
-                    incident["all_empty_steps"] = [step]
                 rank = _int(record.get("rank"))
                 if rank is not None:
                     incident["rank"] = rank
@@ -399,11 +427,6 @@ class LossMaskEmpty:
                     self.found["world_size"] = world_size
                 if all_microbatches_empty:
                     self.found["any_all_microbatches_empty"] = True
-                    steps_list: list[int] = self.found.setdefault("all_empty_steps", [])
-                    if not steps_list or steps_list[-1] != step:
-                        steps_list.append(step)
-                        if len(steps_list) > EMPTY_RANK_STEPS_LIMIT:
-                            del steps_list[:-EMPTY_RANK_STEPS_LIMIT]
                     if not self.found.get("all_microbatches_empty") and "first_all_empty_step" not in self.found:
                         self.found["first_all_empty_step"] = step
                         if offending:

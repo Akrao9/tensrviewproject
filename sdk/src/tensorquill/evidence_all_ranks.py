@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from . import manifest as _manifest
+from .data_checks import empty_step_fields
 from .identity import MAX_EXPECTED_RANKS
 from .evidence_system import detect_memory_imbalance
 from .evidence_common import ALL_RANKS_VIEW, ATTN_KINDS, DRIFT_TOLERANCE, NO_PEER_WORDS, _rank_key, _rank_ranges
@@ -220,6 +221,54 @@ def _without_scalars(incident: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in incident.items() if k != "scalars"}
 
 
+def _empty_step_ranges(incident: Mapping[str, Any]) -> Iterable[tuple[int, int]]:
+    ranges = incident.get("all_empty_step_ranges")
+    if isinstance(ranges, list):
+        for pair in ranges:
+            if (isinstance(pair, list) and len(pair) == 2
+                    and all(type(n) is int for n in pair) and pair[0] <= pair[1]):
+                yield pair[0], pair[1]
+    # Older reports have individual IDs and may also retain the first
+    # completely empty step after it has fallen out of their recent list.
+    steps = incident.get("all_empty_steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if type(step) is int:
+                yield step, step
+    first = incident.get("first_all_empty_step")
+    if type(first) is int:
+        yield first, first
+    step = incident.get("step")
+    if type(step) is int and incident.get("all_microbatches_empty") is True and incident.get("coverage_complete") is True:
+        yield step, step
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _intersect_ranges(left: list[tuple[int, int]], right: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Intersect two sorted, disjoint range lists without expanding their step IDs."""
+    common = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        start = max(left[i][0], right[j][0])
+        end = min(left[i][1], right[j][1])
+        if start <= end:
+            common.append((start, end))
+        if left[i][1] == end:
+            i += 1
+        if right[j][1] == end:
+            j += 1
+    return common
+
+
 def _group_incidents(
     looks: Mapping[int, Mapping[str, Any]],
     judged: list[int],
@@ -265,10 +314,7 @@ def _group_incidents(
     status_ws = (status.get("world_size") if isinstance(status, Mapping) else None)
     status_ws = status_ws if isinstance(status_ws, int) and not isinstance(status_ws, bool) and status_ws > 0 else None
 
-    # Cross-rank confirmation of fully empty `loss_mask_empty` updates: even when a rank had an
-    # earlier partial microbatch incident on an earlier step, its `all_empty_steps` records later
-    # complete all-empty rank-steps so we still recognize when every rank was empty on the same step.
-    rank_all_empty_steps: dict[int, set[int]] = {}
+    rank_empty_ranges: dict[int, list[tuple[int, int]]] = {}
     rank_lm_inc: dict[int, dict[str, Any]] = {}
     all_lm_ws: set[int] = set()
     for number in judged:
@@ -279,33 +325,27 @@ def _group_incidents(
             ws = incident.get("world_size")
             if isinstance(ws, int) and not isinstance(ws, bool) and ws > 0:
                 all_lm_ws.add(ws)
-            steps_here = rank_all_empty_steps.setdefault(number, set())
-            raw_steps = incident.get("all_empty_steps")
-            if isinstance(raw_steps, list):
-                for s in raw_steps:
-                    if isinstance(s, int) and not isinstance(s, bool):
-                        steps_here.add(s)
-            if (
-                incident.get("all_microbatches_empty") is True
-                and incident.get("coverage_complete") is True
-                and isinstance(incident.get("step"), int)
-                and not isinstance(incident.get("step"), bool)
-            ):
-                steps_here.add(incident["step"])
+            rank_empty_ranges.setdefault(number, []).extend(_empty_step_ranges(incident))
 
     expected_lm = status_ws if status_ws is not None else (next(iter(all_lm_ws)) if len(all_lm_ws) == 1 else None)
-    common_empty_steps: list[int] = []
+    common: list[tuple[int, int]] = []
     if (
         unknown_count == 0
         and expected_lm is not None
         and len(judged) == expected_lm
-        and len(rank_all_empty_steps) == expected_lm
-        and all(rank_all_empty_steps[r] for r in judged)
+        and len(rank_empty_ranges) == expected_lm
     ):
-        common_empty_steps = sorted(set.intersection(*(rank_all_empty_steps[r] for r in judged)))
+        common = _merge_ranges(rank_empty_ranges[judged[0]])
+        for rank in judged[1:]:
+            if not common:
+                break
+            common = _intersect_ranges(common, _merge_ranges(rank_empty_ranges[rank]))
 
-    if common_empty_steps:
-        first_full = common_empty_steps[0]
+    if common:
+        first_full = common[0][0]
+        history = empty_step_fields(common)
+        history["through_step"] = common[-1][1]
+        history["steps_affected"] = sum(end - start + 1 for start, end in common)
         all_ranks_sorted = sorted(judged)
         matched_group: dict[str, Any] | None = None
         for g in found:
@@ -324,13 +364,13 @@ def _group_incidents(
                 matched_group["numbers_differ"] = True
             matched_group["ranks"] = all_ranks_sorted
             matched_group["incident"] = {
-                **matched_group["incident"],
+                **{k: v for k, v in matched_group["incident"].items() if k != "all_empty_step_ranges"},
                 "entire_update_empty": True,
                 "scope": "update",
                 "ranks_covered": expected_lm,
                 "all_microbatches_empty": True,
                 "coverage_complete": True,
-                "all_empty_steps": common_empty_steps,
+                **history,
             }
         else:
             first_rank = all_ranks_sorted[0]
@@ -344,15 +384,13 @@ def _group_incidents(
                 "kind": "loss_mask_empty",
                 **_class_key("loss_mask_empty"),
                 "step": first_full,
-                "through_step": common_empty_steps[-1],
-                "steps_affected": len(common_empty_steps),
+                **history,
                 "scope": "update",
                 "coverage_complete": True,
                 "all_microbatches_empty": True,
                 "entire_update_empty": True,
                 "ranks_covered": expected_lm,
                 "world_size": expected_lm,
-                "all_empty_steps": common_empty_steps,
             }
             if len(convs) == 1:
                 synth["label_convention"] = next(iter(convs))
