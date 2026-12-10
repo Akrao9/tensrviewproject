@@ -179,6 +179,7 @@ class FlightSender:
         self._said_keepalive = False
         self._said_malformed = False
         self._stopped_for_good: RunIdRefused | None = None
+        self._ended_unsaid = False
         self._life: dict[str, Any] | None = None
         self._location = _location(endpoint)
         self._token = token if token is not None else os.environ.get(TOKEN_ENV)
@@ -347,7 +348,7 @@ class FlightSender:
         self._deadline = time.monotonic() + timeout
         self._closing.set()
         self._thread.join(timeout)
-        if self._stopped_for_good is not None:
+        if self._stopped_for_good is not None or self._ended_unsaid:
             return False
         try:
             shorter = self.path.stat().st_size < self._acked
@@ -427,6 +428,17 @@ class FlightSender:
                     file=sys.stderr,
                 )
         return left == 0 and left_out == 0 and refused == 0 and not unproven and unaccounted == 0
+
+    def _end_unsaid(self) -> None:
+        """End this sender, a close under way included, with no line of its own: the deadline is now, so its thread
+        stops at its next look at the clock, and `close()` returns False without saying what was not confirmed. A
+        thread inside `do_put` looks at the clock only when gRPC gives up on the connection: about 19 s against a
+        listener that takes the connection and never answers (measured Dec 10, 2026 on macOS with pyarrow 26.0.1), at
+        once when that listener is closed; it says nothing then either. For a caller that says itself why the send
+        ended (`send.send_one` when its `stop` is set)."""
+        self._ended_unsaid = True
+        self._deadline = time.monotonic()
+        self._closing.set()
 
     def _run(self) -> None:
         deadline = time.monotonic() + FIRST_BEAT_HOLD_SECONDS + 1.0

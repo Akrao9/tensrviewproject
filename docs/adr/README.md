@@ -556,6 +556,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 - [A file holding records of another run is never confirmed](sdk-send/send-other-run-records.md)
 - [A rank's files go oldest attempt first, one after another, and only the newest attempt's end is told, with that attempt](sdk-send/send-attempt-order-and-end.md)
+- [A send ended at another file's verdict ends its sender at once and silently, without waiting for it](sdk-send/send-ended-sender-ends-unsaid.md)
 - [The send command exits with os._exit when a send was ended at another file's verdict](sdk-send/send-exit-at-once.md)
 - [The send command never sends the run's manifest](sdk-send/send-manifest-not-sent.md)
 - [The send command says what it passes over: folders named like records files, and the gzip twin of a plain file](sdk-send/send-file-selection.md)

@@ -711,6 +711,43 @@ def test_a_send_in_flight_ends_when_another_files_verdict_comes(tmp_path):
     assert result["outcome"] == "not_confirmed" and "ended" in result["words"], result
 
 
+def test_a_send_ended_by_another_files_verdict_leaves_nothing_running_and_says_nothing_later(tmp_path, capfd):
+    """The stop that ends a send ends its sender too, silently: its close returns at once and says no line, and the
+    sender's thread ends at its next look at the clock, which inside a call the server never answers is when gRPC
+    gives up on the connection: here within a moment of the listener's closing, held to 4 s (about 19 s with the
+    listener left open, measured Dec 10, 2026 on macOS). So no line of this send reaches standard error later, in
+    whatever runs next in the process. Before Dec 10, 2026 the close ran on to its timeout and then said the file's
+    bytes were not confirmed, which `test_sender_refused_run_id.py`'s close check, running at that moment, read as
+    its own line."""
+    import threading
+
+    from tensorquill.send import find_files, send_one
+
+    by_hand(tmp_path / "out" / "held.rank0.jsonl", "held", 0, range(5))
+    [file] = find_files([tmp_path / "out"], None)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    stop = threading.Event()
+    timer = threading.Timer(0.5, stop.set)
+    there = set(threading.enumerate())
+    try:
+        timer.start()
+        result = send_one(file, f"grpc://127.0.0.1:{listener.getsockname()[1]}", 10.0, None, stop=stop)
+    finally:
+        timer.cancel()
+        listener.close()
+    assert result["outcome"] == "not_confirmed" and "ended" in result["words"], result
+    started = time.monotonic()
+    running = ["?"]
+    while running and time.monotonic() - started < 4.0:
+        time.sleep(0.05)
+        running = [thread.name for thread in threading.enumerate() if thread not in there and thread.is_alive()
+                   and thread.name in ("tensorquill-send-close", "tensorquill-flight-rank0")]
+    assert running == [], running
+    assert "held.rank0.jsonl" not in capfd.readouterr().err
+
+
 # --- Moved from the second review's file (test_send_and_fallback_review.py, at 8118db3b): its first case, a store
 # that lost the run, is held as decided by test_a_saved_offset_is_named_and_from_start_sends_the_run_again (exit 0
 # stays, the line names the saved offset and --from-start, and --from-start makes the store whole again).

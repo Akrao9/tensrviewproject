@@ -445,6 +445,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         while not closed.wait(0.25):
             flight.keep()
             if stop is not None and stop.is_set():
+                sender._end_unsaid()
                 return result("not_confirmed", "not confirmed: its send was ended when another file's showed the "
                               f"server would not take it (see the line that says not tried); what {endpoint} "
                               "confirmed until then is kept")
