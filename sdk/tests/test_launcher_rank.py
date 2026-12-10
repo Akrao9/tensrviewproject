@@ -26,7 +26,8 @@ import tensorquill
 from tensorquill import tracker
 from tensorquill.sink import MemorySink
 
-LAUNCHER_PREFIXES = ("SLURM_", "OMPI_", "PMI_", "TORCHELASTIC_", "MLFLOW_", "WANDB_", "TENSORQUILL_")
+LAUNCHER_PREFIXES = ("SLURM_", "OMPI_", "PMI_", "PMIX_", "MPI_LOCAL", "TORCHELASTIC_", "MLFLOW_", "WANDB_",
+                     "TENSORQUILL_")
 LAUNCHER_NAMES = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_RANK", "ROLE_RANK",
                   "GROUP_WORLD_SIZE", "MV2_COMM_WORLD_RANK", "MV2_COMM_WORLD_SIZE")
 
@@ -88,6 +89,55 @@ CASES = {
     "an_empty_rank_is_passed_over": ({"RANK": "", "SLURM_PROCID": "1", "SLURM_STEP_NUM_TASKS": "2"}, 1, 2),
     "a_digit_that_is_not_ascii_is_passed_over": ({"RANK": "٣", "PMI_RANK": "1", "PMI_SIZE": "2"}, 1, 2),
 }
+
+
+AS_EACH_LAUNCHER_SETS_THEM = {
+    "mpich_hydra": ({"PMI_RANK": "2", "PMI_SIZE": "4", "PMI_FD": "7", "PMI_HOSTNAME": "node-a",
+                     "MPI_LOCALNRANKS": "2", "MPI_LOCALRANKID": "0"}, 2, 4),
+    "mpich_hydra_pmi_port": ({"PMI_PORT": "node-a:41000", "PMI_ID": "2", "MPI_LOCALNRANKS": "2",
+                              "MPI_LOCALRANKID": "0"}, 0, 1),
+    "intel_mpi_hydra": ({"PMI_RANK": "3", "PMI_SIZE": "4"}, 3, 4),
+    "srun_mpi_pmi2": ({"SLURM_JOB_ID": "7", "SLURM_STEP_ID": "0", "SLURM_PROCID": "5", "SLURM_LOCALID": "1",
+                       "SLURM_NTASKS": "8", "SLURM_STEP_NUM_TASKS": "8", "PMI_FD": "9", "PMI_JOBID": "7.0",
+                       "PMI_RANK": "5", "PMI_SIZE": "8"}, 5, 8),
+    "srun_mpi_pmix": ({"SLURM_JOB_ID": "7", "SLURM_STEP_ID": "0", "SLURM_PROCID": "5", "SLURM_LOCALID": "1",
+                       "SLURM_NTASKS": "8", "SLURM_STEP_NUM_TASKS": "8", "PMIX_RANK": "5",
+                       "PMIX_NAMESPACE": "slurm.pmix.7.0"}, 5, 8),
+    "open_mpi_mpirun": ({"OMPI_COMM_WORLD_RANK": "6", "OMPI_COMM_WORLD_SIZE": "8", "OMPI_COMM_WORLD_LOCAL_RANK": "2",
+                         "OMPI_COMM_WORLD_LOCAL_SIZE": "4", "OMPI_COMM_WORLD_NODE_RANK": "2",
+                         "OMPI_UNIVERSE_SIZE": "16"}, 6, 8),
+}
+
+
+@pytest.mark.parametrize("case", list(AS_EACH_LAUNCHER_SETS_THEM))
+def test_each_launcher_variables_are_read_as_its_documentation_and_source_define_them(clean, case):
+    """Each launcher's variables, as it sets them, and the rank and world size read from them (checked Dec 10, 2026).
+
+    - MPICH's Hydra, in its default PMI_FD mode: `PMI_RANK` is the process's PMI rank and `PMI_SIZE` the
+      process group's `global_process_count`, beside `PMI_FD`, `PMI_HOSTNAME` and the node's `MPI_LOCALNRANKS`
+      and `MPI_LOCALRANKID` (src/pm/hydra/proxy/pmip_cb.c on pmodels/mpich main). With `-pmi-port` Hydra sets
+      `PMI_PORT` and `PMI_ID` instead, which are not read, so such a process reads rank 0 of 1.
+    - Intel MPI's Hydra: "The environment variables you want are PMI_RANK and PMI_SIZE" (an answer by James_T_Intel
+      on the Intel MPI Library forum, Nov 23, 2016); its Developer Reference for Linux names no environment variable
+      of the rank. Only those two are set here.
+    - `srun --mpi=pmi2`: Slurm's pmi2 plugin sets `PMI_RANK` to the task's global ID and `PMI_SIZE` to the step's
+      tasks (src/plugins/mpi/pmi2/mpi_pmi2.c), which are what `SLURM_PROCID` ("The MPI rank (or relative process
+      ID) of the current process") and `SLURM_STEP_NUM_TASKS` ("Number of processes in the job step or whole
+      heterogeneous job step") name in srun(1), so the two agree and SLURM's are read.
+    - `srun --mpi=pmix`: Slurm's pmix plugin has PMIx set `PMIX_RANK` to the task's global ID and `PMIX_NAMESPACE`
+      to "slurm.pmix.<job>.<step>" (src/plugins/mpi/pmix/mpi_pmix.c and pmixp_info.c; OpenPMIx's
+      PMIx_server_setup_fork), beside SLURM's own, which are read; `PMIX_RANK` is not.
+    - Open MPI's mpirun: `OMPI_COMM_WORLD_RANK`, "the MPI rank of this process in MPI_COMM_WORLD", and
+      `OMPI_COMM_WORLD_SIZE`, "the number of processes in this process's MPI_COMM_WORLD", beside the local and node
+      ranks and `OMPI_UNIVERSE_SIZE`, the slots allocated, which "may be different than the number of processes in
+      the job" and is not read (Open MPI 5.0.x, "Environment variables set for MPI applications")."""
+    env, rank, world = AS_EACH_LAUNCHER_SETS_THEM[case]
+    session, said = _init(env, clean, run_id="r", sink=MemorySink())
+    try:
+        assert (session.run.rank, tracker._rank(), tracker._world_size()) == (rank, rank, world)
+        assert said == []
+    finally:
+        session.close()
 
 
 @pytest.mark.parametrize("case", list(CASES))

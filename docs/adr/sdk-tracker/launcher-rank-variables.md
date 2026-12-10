@@ -12,7 +12,7 @@ Used when no process group is initialised (OG4). Under `torchrun` started by `sr
 
 ## Consequences
 
-That srun's own MPI launch sets the SLURM and MPI ranks alike is from recall and not checked (see issue verify-launcher-variables).
+srun's own MPI launch sets the SLURM and MPI ranks alike: checked Dec 10, 2026 in Slurm's source, where the pmi2 plugin sets `PMI_RANK` and `PMI_SIZE`, and the pmix plugin `PMIX_RANK`, from the task's global ID and the step's task count, the values of `SLURM_PROCID` and `SLURM_STEP_NUM_TASKS`. MPICH's Hydra sets `PMI_RANK` and `PMI_SIZE` only in its default mode: under `-pmi-port` it sets `PMI_PORT` and `PMI_ID`, which are not read, so such a process reads rank 0 of 1. tests/test_launcher_rank.py holds one case per launcher, with the pages and source files it was checked against.
 
 ## Where
 
