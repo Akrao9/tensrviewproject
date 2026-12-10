@@ -358,9 +358,6 @@ def _not_indices(idx: Any, device: torch.device) -> str | None:
     return None if wrong is None else wrong[0]
 
 
-_UNCOMPARABLE = tuple(getattr(torch, name) for name in ("uint16", "uint32", "uint64") if hasattr(torch, name))
-
-
 def _unusable(t: torch.Tensor, device: torch.device, what: str) -> tuple[str, str | None] | None:
     """What makes a tensor of indices or logits raise in the counting (`_router_hook`), from
     its type, layout, device and dtype alone: no data, so no sync, and the same under
@@ -380,7 +377,7 @@ def _unusable(t: torch.Tensor, device: torch.device, what: str) -> tuple[str, st
         return f"{what} is a {str(t.layout).removeprefix('torch.')} tensor, not a dense one", None
     if t.device != device:
         return f"{what} is on {t.device}, not on {device} where the counts are", "device"
-    if t.dtype in _UNCOMPARABLE or (t.is_floating_point() and t.dtype.itemsize == 1):
+    if t.is_floating_point() and t.dtype.itemsize == 1:
         return f"{what} is {str(t.dtype).removeprefix('torch.')}, which TensorQuill cannot count", None
     return None
 
@@ -482,7 +479,8 @@ def _count_width(spec: Router) -> int:
 
     - `[0, E)`: assignments per expert (`moe`);
     - `E`: ids below 0, which are no assignment (Megatron's -1 for no route): `moe_unassigned`;
-    - `E + 1`: ids at or above `E`, which match no expert: the router is refused (`_judge_index_ranges`);
+    - `E + 1`: ids at or above `E`, which match no expert, and ids of an unsigned tensor that its cast to int64 took
+      below 0 (a uint64 id above int64's range): the router is refused (`_judge_index_ranges`);
     - `[E + 2, 2E + 2)`: true routing-map entries left out because their paired float is exactly 0,
       per expert, so `moe[e] + moe_left_out[e]` is Megatron's own `routing_map.sum(dim=0)`: `moe_left_out`;
     - `2E + 2`: forwards whose expert ids were checked (the integer and `indices=` paths);
@@ -662,7 +660,8 @@ def _router_hook(
             flat = idx.detach().reshape(-1).to(torch.int64)
             narrow = flat.numel() < 2**31
             if spec.indices is not None or logits is None:
-                slot = torch.where(flat < 0, experts, torch.where(flat >= experts, experts + 1, flat))
+                below = experts if idx.dtype.is_signed else experts + 1
+                slot = torch.where(flat < 0, below, torch.where(flat >= experts, experts + 1, flat))
                 hits = (ids_start32 if narrow else ids_start).clone()
             else:
                 slot = flat

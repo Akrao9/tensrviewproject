@@ -193,7 +193,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [capture.py imports back every name moved into capture_stats, capture_routers, capture_transfer, capture_files and capture_options](sdk-capture/capture-reexports-moved-names.md)
 - [close() and the exit close wait for the writer a bounded time, and what close() would say about late scalars waits for the writer to end](sdk-capture/close-waits-and-what-it-says.md)
 - [every and start_step are turned into int after the checks, so a NumPy integer is written as a plain int](sdk-capture/numpy-int-options.md)
-- [float8 tensors are read through float32 or refused; unsigned 16/32/64-bit indices are refused](sdk-capture/float8-and-unsigned-types.md)
+- [float8 tensors are read through float32 or refused; unsigned expert ids are counted through an int64 cast](sdk-capture/float8-and-unsigned-types.md)
 - [init checks every option before it resolves the run or opens anything, and undoes what it opened on a later failure](sdk-capture/init-checks-before-it-opens.md)
 - [init is wrapped so every warning it gives names the line that called it](sdk-capture/init-warnings-point-at-caller.md)
 - [log takes integers of at most 4300 decimal digits, a fixed limit](sdk-capture/log-int-digit-limit.md)

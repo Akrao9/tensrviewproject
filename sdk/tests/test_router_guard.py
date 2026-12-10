@@ -417,16 +417,6 @@ def test_the_server_reads_an_indices_router_counted_and_then_refused_as_python_d
     assert all(python["kind_checks"][kind]["value"] == "unavailable" for kind in MOE_KINDS)
 
 
-# --- What the counting could not read: refused, never raised into training ---------------------
-#
-# A default router (or a named inner module) whose output the counting cannot read used to raise
-# into the training loop: an integer tensor or logits on another device than the counts (a model
-# split across GPUs), a `top_k` above the number of experts, uint32 indices, float8 logits, a
-# sparse tensor or a DTensor. Logits of another width than `n_experts` raised nothing and wrote
-# zeros that read as a router that routed no token. Each is now refused as the shape guard
-# refuses, from types, devices and shapes alone, so the same under `torch.compile`. On CPU,
-# `meta` stands in for another device; `mps` is a real one where the machine has it.
-
 DEVICE_FIX = (
     "To count it, pass routers={NAME: tensorquill.Router(8, 2, indices=...)} with a function that returns the "
     "chosen expert indices from its output on cpu, where the counts are"
@@ -462,7 +452,15 @@ class Inner(nn.Module):
 
 def _refused(tmp_path, router, name, spec, compile_backend=None, steps=4):
     """Run, expecting `name` refused and said once, never raised: every step trains and is written.
-    Returns the reason as the record gives it."""
+    Returns the reason as the record gives it.
+
+    For the tests of what the counting could not read: a default router (or a named inner module) whose output
+    the counting cannot read used to raise into the training loop (an integer tensor or logits on another device
+    than the counts, a model split across GPUs; a `top_k` above the number of experts; float8 logits; a sparse
+    tensor or a DTensor), and logits of another width than `n_experts` wrote zeros that read as a router that
+    routed no token. Each is refused as the shape guard refuses, from types, devices and shapes alone, so the same
+    under `torch.compile`. On CPU, `meta` stands in for another device; `mps` is a real one where the machine
+    has it."""
     with pytest.warns(RuntimeWarning, match=f"not counting the router {name!r}") as caught:
         records = _run(tmp_path, router, {name: spec}, steps=steps, compile_backend=compile_backend)
     said = [str(w.message) for w in caught if "not counting the router" in str(w.message)]
@@ -542,27 +540,81 @@ def test_a_top_k_above_the_experts_is_refused_with_its_own_fix(tmp_path, compile
 @pytest.mark.parametrize(
     ("make", "start"),
     [
-        (lambda logits: logits.topk(TOP_K, dim=-1).indices.to(torch.uint32),
-         "its output's first integer tensor is uint32, which TensorQuill cannot count"),
         (lambda logits: logits.to(torch.float8_e4m3fn),
          "its output's first floating-point tensor is float8_e4m3fn, which TensorQuill cannot count"),
         (lambda logits: logits.topk(TOP_K, dim=-1).indices.reshape(-1, TOP_K).to_sparse(),
          "its output's first integer tensor is a sparse_coo tensor, not a dense one"),
     ],
-    ids=["uint32", "float8", "sparse"],
+    ids=["float8", "sparse"],
 )
 def test_a_tensor_the_counting_cannot_read_is_refused_not_raised(tmp_path, make, start, compile_backend):
     why = _refused(tmp_path, Emits(make), "router", Router(EXPERTS, TOP_K), compile_backend)
     assert why == f"{start}. {DEFAULT_FIX}"
 
 
-@COMPILED
-def test_an_indices_function_that_returns_uint32_is_refused_not_raised(tmp_path, compile_backend):
-    records, said = _refused_by_indices(tmp_path, lambda out: out.to(torch.uint32), compile_backend=compile_backend)
+UNSIGNED = pytest.mark.parametrize("dtype", [torch.uint8, torch.uint16, torch.uint32, torch.uint64],
+                                   ids=["uint8", "uint16", "uint32", "uint64"])
+BACKENDS = pytest.mark.parametrize("compile_backend", [None, "eager", "aot_eager", "inductor"],
+                                   ids=["eager", "compiled", "aot_eager", "inductor"])
+
+
+def _counts(records, name="router"):
+    assert all("moe_refused" not in r for r in records), [r.get("moe_refused") for r in records]
+    return [r["moe"][name] for r in records]
+
+
+@BACKENDS
+@UNSIGNED
+def test_unsigned_expert_ids_are_counted_as_the_same_ids_in_int64_are(tmp_path, dtype, compile_backend):
+    """uint16, uint32 and uint64 ids were refused by type, for a reason gone since the counting casts ids to int64
+    before it compares or adds them: on PyTorch 2.15.0 and 2.6.0 (CPU, Dec 10, 2026) that cast runs for all three,
+    eager and compiled, while `>=`, `<` and `bincount` on the unsigned tensors themselves are not implemented
+    eagerly on the CPU; the hook calls none of them before the cast. As the default router's first integer tensor."""
+    def run(ids_dtype, where):
+        router = Emits(lambda logits: logits.topk(TOP_K, dim=-1).indices.to(ids_dtype))
+        return _counts(_run(tmp_path / where, router, {"router": Router(EXPERTS, TOP_K)},
+                            compile_backend=compile_backend))
+
+    torch._dynamo.reset()
+    want = run(torch.int64, "signed")
+    torch._dynamo.reset()
+    assert run(dtype, "unsigned") == want
+    assert all(sum(counts) == 120 * TOP_K for counts in want)
+
+
+@BACKENDS
+@UNSIGNED
+def test_unsigned_ids_from_an_indices_function_are_counted_as_the_same_ids_in_int64_are(tmp_path, dtype,
+                                                                                          compile_backend):
+    def run(ids_dtype, where):
+        spec = Router(EXPERTS, TOP_K, indices=lambda out: out.to(ids_dtype))
+        return _counts(_run(tmp_path / where, IndexRouter(16), {"router": spec}, compile_backend=compile_backend))
+
+    torch._dynamo.reset()
+    want = run(torch.int64, "signed")
+    torch._dynamo.reset()
+    assert run(dtype, "unsigned") == want
+
+
+@BACKENDS
+def test_a_uint64_id_above_the_int64_range_refuses_its_router_as_an_id_at_or_above_n_experts_does(
+        tmp_path, compile_backend):
+    """Cast to int64 such an id wraps below 0, which for a signed tensor is no assignment (`moe_unassigned`). An
+    unsigned tensor holds nothing below 0, so a negative id after its cast is one above int64's range, and it is
+    counted as matching no expert: the router is refused from that block with the count of such ids. Here the first
+    of the six sequences, 40 ids, is lifted by 2**63."""
+    lift = torch.iinfo(torch.int64).min
+
+    def lifted(out):
+        ids = out.to(torch.int64)
+        return torch.cat([ids[:1] + lift, ids[1:]]).view(torch.uint64)
+
+    torch._dynamo.reset()
+    records, said = _refused_by_indices(tmp_path, lifted, compile_backend=compile_backend)
     assert _no_entry(records)
-    assert _one_refusal(records) == (
-        f"the tensor its indices= function returned is uint32, which TensorQuill cannot count. {INDICES_FIX}"
-    )
+    why = _one_refusal(records)
+    assert why.startswith("its indices= function returned 40 values outside 0 to 7 at step 0, which match no expert")
+    assert all("moe_unassigned" not in r for r in records)
 
 
 def test_a_dtensor_is_refused_not_raised(tmp_path):

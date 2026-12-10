@@ -341,7 +341,7 @@
 "sdk/tests/test_review_proxy_pieces_grpc_decodes_twice.py": 7,
 "sdk/tests/test_review_two_streams_of_a_rank.py": 6,
 "sdk/tests/test_router_counting.py": 30,
-"sdk/tests/test_router_guard.py": 46,
+"sdk/tests/test_router_guard.py": 37,
 "sdk/tests/test_router_top_k_refusal.py": 49,
 "sdk/tests/test_router_without_tokens.py": 4,
 "sdk/tests/test_routers_auto.py": 28,
