@@ -292,7 +292,7 @@ def test_xc10_the_triggers_and_every_job_of_the_workflow_are_as_written_here():
     assert text.split("\njobs:\n", 1)[0].startswith("name: CI\n\non:\n  push:\n    branches: [main]\n  pull_request:\n")
     jobs = text.split("\njobs:\n", 1)[1]
     expected = ["changes", "docs", "cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package",
-                "gpu"]
+                "gpu", "gate"]
     assert re.findall(r"^  ([\w-]+):", jobs, re.M) == expected
     assert [m.group(1) for m in re.finditer(r"^  ([\w-]+):\n    (?:#.*\n    )*name:", jobs, re.M)] == expected
 
@@ -550,6 +550,96 @@ def test_the_nightly_run_is_not_cancelled_by_a_push_to_main():
     header = ci().split("\njobs:\n", 1)[0]
     group = re.search(r"\nconcurrency:\n(?:  #.*\n)*  group: (.+)\n  cancel-in-progress: true\n", header).group(1)
     assert "github.ref" in group and "github.event_name == 'schedule'" in group, group
+
+
+CODE_JOBS = ["cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package"]
+
+
+def gate_script() -> str:
+    return block_after(job("gate").split("- name: Every job this run needed succeeded", 1)[1], "run: |")
+
+
+def gate_needs() -> list[str]:
+    found = re.search(r"\n    needs: \[([\w, -]+)\]\n", job("gate"))
+    assert found, job("gate")
+    return [name.strip() for name in found.group(1).split(",")]
+
+
+def needs_context(docs_only: bool, changed: "dict[str, str] | None" = None) -> dict:
+    """The needs context as GitHub hands it to the gate (`toJSON(needs)`: each needed job's `result` and
+    `outputs`), with every job's result as a run of that kind leaves it when all goes well: on a change of documents
+    only the docs job succeeds and the code jobs are skipped by their `if`, otherwise the other way round. `changed`
+    sets some results apart. The changes job's outputs are there unless it was skipped or cancelled before it ran, so a
+    failed changes job is told by its result, not by outputs gone missing."""
+    results = {"changes": "success", "docs": "success" if docs_only else "skipped",
+               **{name: "skipped" if docs_only else "success" for name in CODE_JOBS}, **(changed or {})}
+    context = {name: {"result": result, "outputs": {}} for name, result in results.items()}
+    if results["changes"] in ("success", "failure"):
+        context["changes"]["outputs"] = {"docs_only": "true" if docs_only else "false", "full": "false",
+                                         "cpu_matrix": json.dumps({"include": []})}
+    return context
+
+
+def run_gate(tmp_path: Path, needs: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-c", gate_script()], cwd=tmp_path, env={**os.environ, "NEEDS": needs},
+                          capture_output=True, text=True, timeout=60)
+
+
+GATE_CASES = [
+    ("code run, every job succeeded", False, {}, True),
+    ("documents only, docs succeeded", True, {}, True),
+    ("documents only, docs failed", True, {"docs": "failure"}, False),
+    ("documents only, docs cancelled", True, {"docs": "cancelled"}, False),
+    ("documents only, docs skipped", True, {"docs": "skipped"}, False),
+    ("changes failed", False, {"changes": "failure"}, False),
+    ("changes cancelled", False, {"changes": "cancelled"}, False),
+    ("changes skipped", False, {"changes": "skipped"}, False),
+    *[(f"code run, {name} {result}", False, {name: result}, False)
+      for name in CODE_JOBS for result in ("failure", "cancelled", "skipped")],
+]
+
+
+@pytest.mark.parametrize("case, docs_only, changed, passes", GATE_CASES, ids=[case[0] for case in GATE_CASES])
+def test_the_gate_passes_only_when_every_job_the_run_needed_succeeded(tmp_path, case, docs_only, changed, passes):
+    """The gate's own script, run as the runner runs it, on the needs context of each case. A needed job that failed,
+    was cancelled, or was skipped where the run needed it fails the gate; a job skipped by design (docs on a code run,
+    the code jobs on a run of documents only) does not."""
+    done = run_gate(tmp_path, json.dumps(needs_context(docs_only, changed), indent=2))
+    assert (done.returncode == 0) is passes, done.stdout + done.stderr
+    if not passes:
+        assert "::error::" in done.stdout, done.stdout
+
+
+@pytest.mark.parametrize("needs", ["", "null", "[]", "{not json", json.dumps({"changes": {"outputs": {}}})],
+                         ids=["empty", "null", "a list", "not json", "no result"])
+def test_the_gate_fails_on_a_needs_context_it_cannot_read(tmp_path, needs):
+    assert run_gate(tmp_path, needs).returncode != 0
+
+
+def test_the_gate_needs_every_job_of_the_workflow_but_the_gpu_job():
+    """The gate is the one required check for main, so it needs every job but the GPU job, which runs only when
+    started by hand. The list is computed from the workflow: a job added later without the gate fails this."""
+    jobs = re.findall(r"^  ([\w-]+):", ci().split("\njobs:\n", 1)[1], re.M)
+    assert gate_needs() == [name for name in jobs if name not in ("gpu", "gate")]
+    assert [name for name in gate_needs() if name not in ("changes", "docs")] == CODE_JOBS
+
+
+def test_the_gate_is_one_stable_name_that_reports_even_when_a_needed_job_failed_or_was_skipped():
+    """A required check names one check; the other jobs' names carry the matrix. A job skipped by its `if` reports
+    success to a required check, and one whose needed job failed is skipped, so the gate runs with `always()`
+    (GitHub, "Troubleshooting required status checks"). It has no checkout, so it does not run in the workflow's
+    default folder, sdk, and it uses no action: Python from the runner reads the needs context."""
+    gate = job("gate")
+    assert "\n    name: Gate for main\n" in gate
+    assert "\n    if: ${{ always() }}\n" in gate
+    assert "\n        working-directory: ${{ github.workspace }}\n" in gate
+    assert "uses:" not in gate
+    step = gate.split("- name: Every job this run needed succeeded\n", 1)[1]
+    assert step.startswith("        shell: python\n"), step
+    assert step_env(gate, "Every job this run needed succeeded") == {"NEEDS": "${{ toJSON(needs) }}"}
+    named = [line for path in sorted((REPO / ".github" / "workflows").glob("*.y*ml"))
+             for line in path.read_text(encoding="utf-8").splitlines() if "Gate for main" in line]
+    assert named == ["    name: Gate for main"], named
 
 
 

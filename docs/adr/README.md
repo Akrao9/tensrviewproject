@@ -4,6 +4,10 @@ Why the code is the way it is, where the code cannot say so itself. One page a d
 the code it governs. Comments are banned in this repository (tools/comments.py): a new decision gets a page here,
 behaviour goes in a docstring or a test, and a known weakness in an issue.
 
+## ci
+
+- [One job, "Gate for main", is the check that main requires, and it runs with always()](ci/gate-for-main.md)
+
 ## page
 
 - [A class, and the heatmap, are never told by colour alone](page/never-told-by-colour-alone.md)

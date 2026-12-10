@@ -759,3 +759,56 @@ jobs:
           TORCH_LOGS: graph_breaks,recompiles,cudagraphs
         run: python examples/gpu_check.py --skip-overhead
 
+
+  gate:
+    name: Gate for main
+    needs: [changes, docs, cpu, extras, server-binary, server-rust, server, shards-check, package]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+    steps:
+      - name: Every job this run needed succeeded
+        shell: python
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          import json, os, sys
+
+          RESULTS = ("success", "failure", "cancelled", "skipped")
+          wrong = []
+          try:
+              needs = json.loads(os.environ.get("NEEDS") or "null")
+              results = {job: needs[job]["result"] for job in needs}
+          except (TypeError, KeyError, ValueError) as error:
+              needs, results = {}, {}
+              wrong.append(f"the needs context could not be read ({error!r})")
+          for job, result in sorted(results.items()):
+              print(f"{job}: {result}")
+              if result not in RESULTS:
+                  wrong.append(f"{job}: the result {result!r} is none of {', '.join(RESULTS)}")
+          for job in ("changes", "docs"):
+              if results and job not in results:
+                  wrong.append(f"{job}: not among the jobs the gate needs")
+          code_jobs = sorted(job for job in results if job not in ("changes", "docs"))
+          if results and not code_jobs:
+              wrong.append("no code job among the jobs the gate needs")
+          if results.get("changes") != "success":
+              wrong.append(f"changes: {results.get('changes')}, so what this run had to run is not known")
+          else:
+              docs_only = (needs["changes"].get("outputs") or {}).get("docs_only")
+              if docs_only not in ("true", "false"):
+                  wrong.append(f"changes: docs_only is {docs_only!r}, not true or false")
+              required = ["docs"] if docs_only == "true" else code_jobs
+              print(f"documents only: {docs_only}; required: {', '.join(required)}")
+              for job in required:
+                  if results.get(job) != "success":
+                      wrong.append(f"{job}: {results.get(job)}, where this run needed it to succeed")
+              for job, result in sorted(results.items()):
+                  if job not in required and result in ("failure", "cancelled"):
+                      wrong.append(f"{job}: {result}")
+          for line in wrong:
+              print(f"::error::{line}")
+          sys.exit(1 if wrong else 0)
