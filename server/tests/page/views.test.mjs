@@ -4,7 +4,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { element, installFakeDom } from "./fake-dom.mjs";
+import { atFixedClock, element, installFakeDom } from "./fake-dom.mjs";
 import * as L from "../../ui/js/logic.js";
 
 installFakeDom();
@@ -79,6 +79,10 @@ function runData(summaryRanks, status, last, state) {
   };
 }
 
+// The time the tests that check an age in words draw at (atFixedClock): the views read the clock only through Date.now,
+// so their ages are exact and do not depend on how long the machine takes to draw.
+const NOW = Date.UTC(2026, 11, 10, 12, 0, 0);
+
 const HEALTHY = { run_state: { state: "healthy", reasons: [] }, ranks: [{ rank: 0, attempt: 1, state: "finished", last_step: 9 }] };
 
 function drawRun(data, stale) {
@@ -117,87 +121,90 @@ function strip(text) {
 
 export const tests = {
   async "every view drawn as last known shows no check, no live dot and no unqualified judgement"() {
-    serveRun();
-    // The age is taken afresh at each draw and the words round it: 29.6 s reads 30 s for the next 0.9 s, so a slow
-    // machine between a draw and its check still reads 30 s.
-    const stale = { get lastGood() { return Date.now() - 29600; } };
-    const live = runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9, "active");
-    let target = element("div");
-    run.draw(target, live, { view: "run", run: "r" }, null);
-    check(target.querySelectorAll(".stroke-clear").length > 0 && target.textContent.includes("up to date"), "the fresh run view shows its checks");
-    target = element("div");
-    run.draw(target, live, { view: "run", run: "r" }, stale);
-    assertLastKnown(target, "run");
-    // While reports are still being read, with a resume on the ribbon: the bar's note, the notch and its words say last known.
-    const segments = [{ attempt: 1, first: 0, replaced: null }, { attempt: 2, first: 4, replaced: { first: 4, last: 6 } }];
-    const reading = Object.assign({}, live, { reports: [], reading: { total: 1, read: 0, failed: [], pending: 1, omitted: 0 },
-      attempts: [{ rank: 0, segments }], attemptsReading: { total: 1, read: 1, failed: [], pending: 0 }, readAt: Date.now() - 31000 });
-    target = element("div");
-    run.draw(target, reading, { view: "run", run: "r" }, stale);
-    assertLastKnown(target, "run while reading");
-    check(target.querySelector(".freshness").textContent.startsWith("The server is not answering"), target.querySelector(".freshness").textContent);
-    check(target.querySelector("h1").textContent.startsWith("Last known, read 30 s ago: "), target.querySelector("h1").textContent);
-    check(/\(last known, read 30 s ago\)$/.test(target.querySelector(".reports-read").textContent), target.querySelector(".reports-read").textContent);
-    const notch = target.querySelector(".notch");
-    check(/\(last known, read 30 s ago\)$/.test(notch.getAttribute("aria-label")), notch.getAttribute("aria-label"));
-    check(target.querySelector(".ribbon-caption").textContent.startsWith("Last known: "), "the caption with its resume");
-    check(target.querySelector(".ribbon-age").textContent.startsWith("Last known, read 30 s ago"), "the age beside the caption with its resume");
-    // An incident's proven label is drawn as when fresh: it says how the kind's rule was tried, nothing of the run's health.
-    target = element("div");
-    run.draw(target, Object.assign({}, live, { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, proven: "gpu" }] }),
-      { view: "run", run: "r" }, stale);
-    assertLastKnown(target, "run with a proven label");
-    const rowLabel = target.querySelector(".incident-row .proven-label");
-    check(rowLabel && rowLabel.textContent === L.PROVEN_LABELS.gpu, "the row's proven label while last known");
+    await atFixedClock(NOW, async () => {
+      serveRun();
+      // The clock is held at NOW, so every age below is exactly 30 s. On the real clock this test once read "29 s" beside
+      // the caption (CI, Dec 10, 2026): the view takes the time once per draw, and a lastGood read afresh from the clock
+      // at each use fell below 29.5 s whenever 0.1 s passed inside the draw.
+      const stale = { lastGood: NOW - 30000 };
+      const live = runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9, "active");
+      let target = element("div");
+      run.draw(target, live, { view: "run", run: "r" }, null);
+      check(target.querySelectorAll(".stroke-clear").length > 0 && target.textContent.includes("up to date"), "the fresh run view shows its checks");
+      target = element("div");
+      run.draw(target, live, { view: "run", run: "r" }, stale);
+      assertLastKnown(target, "run");
+      // While reports are still being read, with a resume on the ribbon: the bar's note, the notch and its words say last known.
+      const segments = [{ attempt: 1, first: 0, replaced: null }, { attempt: 2, first: 4, replaced: { first: 4, last: 6 } }];
+      const reading = Object.assign({}, live, { reports: [], reading: { total: 1, read: 0, failed: [], pending: 1, omitted: 0 },
+        attempts: [{ rank: 0, segments }], attemptsReading: { total: 1, read: 1, failed: [], pending: 0 }, readAt: NOW - 31000 });
+      target = element("div");
+      run.draw(target, reading, { view: "run", run: "r" }, stale);
+      assertLastKnown(target, "run while reading");
+      check(target.querySelector(".freshness").textContent.startsWith("The server is not answering"), target.querySelector(".freshness").textContent);
+      check(target.querySelector("h1").textContent.startsWith("Last known, read 30 s ago: "), target.querySelector("h1").textContent);
+      check(/\(last known, read 30 s ago\)$/.test(target.querySelector(".reports-read").textContent), target.querySelector(".reports-read").textContent);
+      const notch = target.querySelector(".notch");
+      check(/\(last known, read 30 s ago\)$/.test(notch.getAttribute("aria-label")), notch.getAttribute("aria-label"));
+      check(target.querySelector(".ribbon-caption").textContent.startsWith("Last known: "), "the caption with its resume");
+      check(target.querySelector(".ribbon-age").textContent.startsWith("Last known, read 30 s ago"), "the age beside the caption with its resume");
+      // An incident's proven label is drawn as when fresh: it says how the kind's rule was tried, nothing of the run's health.
+      target = element("div");
+      run.draw(target, Object.assign({}, live, { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, proven: "gpu" }] }),
+        { view: "run", run: "r" }, stale);
+      assertLastKnown(target, "run with a proven label");
+      const rowLabel = target.querySelector(".incident-row .proven-label");
+      check(rowLabel && rowLabel.textContent === L.PROVEN_LABELS.gpu, "the row's proven label while last known");
 
-    const listing = [{ run_id: "r", state: "active", last_step: 9, ranks: 1, incidents: {}, status_written_ms: 1 }];
-    const reads = new Map([["r", { summary: { ranks: [{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }] },
-      status: HEALTHY, incidents: [], first: 0, last: 9, at: Date.now() - 1000, failed: null, written: 1 }]]);
-    target = element("div");
-    runs.draw(target, { current: () => true }, listing, stale, reads);
-    assertLastKnown(target, "runs");
+      const listing = [{ run_id: "r", state: "active", last_step: 9, ranks: 1, incidents: {}, status_written_ms: 1 }];
+      const reads = new Map([["r", { summary: { ranks: [{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }] },
+        status: HEALTHY, incidents: [], first: 0, last: 9, at: NOW - 1000, failed: null, written: 1 }]]);
+      target = element("div");
+      runs.draw(target, { current: () => true }, listing, stale, reads);
+      assertLastKnown(target, "runs");
 
-    target = element("div");
-    ranks.draw(target, { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }, { rank: 1, state: "finished", last_step: 9, attempt: 1 }],
-      token: "more", status: null }, { view: "ranks", run: "r" }, stale);
-    assertLastKnown(target, "ranks");
-    check(!target.textContent.includes("Show more ranks"), "more ranks offered while last known");
-    target = element("div");
-    ranks.draw(target, { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }], token: "more", status: null }, { view: "ranks", run: "r" }, null);
-    check(target.textContent.includes("Show more ranks"), "more ranks offered when fresh");
+      target = element("div");
+      ranks.draw(target, { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }, { rank: 1, state: "finished", last_step: 9, attempt: 1 }],
+        token: "more", status: null }, { view: "ranks", run: "r" }, stale);
+      assertLastKnown(target, "ranks");
+      check(!target.textContent.includes("Show more ranks"), "more ranks offered while last known");
+      target = element("div");
+      ranks.draw(target, { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }], token: "more", status: null }, { view: "ranks", run: "r" }, null);
+      check(target.textContent.includes("Show more ranks"), "more ranks offered when fresh");
 
-    target = element("div");
-    const keys = L.incidentKeys([{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }] }]);
-    await incidentView.render(target, { view: "incident", run: "r", key: keys[0] }, STAND_IN_CTX, false);
-    check(target.querySelector(".ribbon-caption").textContent.startsWith("Every stored step judged."), "the fresh incident's caption");
-    incidentView.stale(target, stale);
-    assertLastKnown(target, "incident");
-    const kickerLabel = target.querySelector(".kicker .proven-label");
-    check(kickerLabel && kickerLabel.textContent === L.PROVEN_LABELS.gpu, "the incident's proven label while last known");
-    check(target.querySelector(".rerun code") !== null, "the Rerun command is drawn, with no mark, while last known");
+      target = element("div");
+      const keys = L.incidentKeys([{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }] }]);
+      await incidentView.render(target, { view: "incident", run: "r", key: keys[0] }, STAND_IN_CTX, false);
+      check(target.querySelector(".ribbon-caption").textContent.startsWith("Every stored step judged."), "the fresh incident's caption");
+      incidentView.stale(target, stale);
+      assertLastKnown(target, "incident");
+      const kickerLabel = target.querySelector(".kicker .proven-label");
+      check(kickerLabel && kickerLabel.textContent === L.PROVEN_LABELS.gpu, "the incident's proven label while last known");
+      check(target.querySelector(".rerun code") !== null, "the Rerun command is drawn, with no mark, while last known");
 
-    // A router's incident: its heatmap and its series (the router's token entropy) say last known, with no mark.
-    server.bodies["./v1/runs/r/incidents"] = { incidents: [{ rank: 0, kind: "routing_entropy_collapse", class: "anomaly", step: 4, router: "g",
-      n_experts: 2, baseline: 0.9, share: 0.3 }] };
-    server.bodies = { "./v1/runs/r/ranks/0/router": null, ...server.bodies };
-    server.bodies["./v1/runs/r/ranks/0/router"] = { router: "g", experts: 2, from_step: 0, to_step: 10, width: 5, downsampled: true, of: 10,
-      left_out: 0, first_left_out: null, columns: [{ first: 0, last: 4, steps: 5, no_tokens: 0, tokens: [5, 5], low: [0.5, 0.5], high: [0.5, 0.5] },
-        { first: 5, last: 9, steps: 5, no_tokens: 0, tokens: [9, 1], low: [0.8, 0.1], high: [0.95, 0.2] }] };
-    target = element("div");
-    const routerKey = L.incidentKeys(server.bodies["./v1/runs/r/incidents"].incidents)[0];
-    await incidentView.render(target, { view: "incident", run: "r", key: routerKey }, STAND_IN_CTX, false);
-    const summaryLines = () => Array.from(target.querySelectorAll(".heatmap-summary li")).map((li) => li.textContent);
-    check(summaryLines()[0].startsWith("Router g: 2 experts"), "the fresh heatmap's summary: " + summaryLines()[0]);
-    check(target.querySelector(".chart-note").textContent.startsWith("The shaded band"), "the fresh series note");
-    incidentView.stale(target, stale);
-    assertLastKnown(target, "router incident");
-    check(summaryLines()[0].startsWith("Last known, read 30 s ago: Router g"), "the heatmap's summary as last known: " + summaryLines()[0]);
-    check(target.querySelector("canvas.heatmap-canvas").getAttribute("aria-label").startsWith("Last known"), "the heatmap's label as last known");
-    check(target.querySelector(".chart-note").textContent.startsWith("Last known, read 30 s ago: The shaded band"),
-      "the series note as last known: " + target.querySelector(".chart-note").textContent);
-    check(target.querySelectorAll(".heatmap-summary [data-last-known]").length === 1 && target.querySelectorAll(".chart-note[data-last-known]").length === 1,
-      "their age is brought up to date each second");
-    serveRun();
+      // A router's incident: its heatmap and its series (the router's token entropy) say last known, with no mark.
+      server.bodies["./v1/runs/r/incidents"] = { incidents: [{ rank: 0, kind: "routing_entropy_collapse", class: "anomaly", step: 4, router: "g",
+        n_experts: 2, baseline: 0.9, share: 0.3 }] };
+      server.bodies = { "./v1/runs/r/ranks/0/router": null, ...server.bodies };
+      server.bodies["./v1/runs/r/ranks/0/router"] = { router: "g", experts: 2, from_step: 0, to_step: 10, width: 5, downsampled: true, of: 10,
+        left_out: 0, first_left_out: null, columns: [{ first: 0, last: 4, steps: 5, no_tokens: 0, tokens: [5, 5], low: [0.5, 0.5], high: [0.5, 0.5] },
+          { first: 5, last: 9, steps: 5, no_tokens: 0, tokens: [9, 1], low: [0.8, 0.1], high: [0.95, 0.2] }] };
+      target = element("div");
+      const routerKey = L.incidentKeys(server.bodies["./v1/runs/r/incidents"].incidents)[0];
+      await incidentView.render(target, { view: "incident", run: "r", key: routerKey }, STAND_IN_CTX, false);
+      const summaryLines = () => Array.from(target.querySelectorAll(".heatmap-summary li")).map((li) => li.textContent);
+      check(summaryLines()[0].startsWith("Router g: 2 experts"), "the fresh heatmap's summary: " + summaryLines()[0]);
+      check(target.querySelector(".chart-note").textContent.startsWith("The shaded band"), "the fresh series note");
+      incidentView.stale(target, stale);
+      assertLastKnown(target, "router incident");
+      check(summaryLines()[0].startsWith("Last known, read 30 s ago: Router g"), "the heatmap's summary as last known: " + summaryLines()[0]);
+      check(target.querySelector("canvas.heatmap-canvas").getAttribute("aria-label").startsWith("Last known"), "the heatmap's label as last known");
+      check(target.querySelector(".chart-note").textContent.startsWith("Last known, read 30 s ago: The shaded band"),
+        "the series note as last known: " + target.querySelector(".chart-note").textContent);
+      check(target.querySelectorAll(".heatmap-summary [data-last-known]").length === 1 && target.querySelectorAll(".chart-note[data-last-known]").length === 1,
+        "their age is brought up to date each second");
+      serveRun();
+    });
   },
 
   async "after the server comes back with unchanged data the view is drawn whole again and the trouble line cleared"() {
@@ -489,74 +496,78 @@ export const tests = {
     if (found.length) throw new Error("drawn without logic.lastKnown: " + found.join("; "));
   },
 
-  "the run view draws what logic decides: healthy, behind, an earlier attempt's report, the latest read failed"() {
-    const healthy = drawRun(runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9));
-    check(healthy.lead === "Nothing fired in 1 kind checked over steps 0 to 9.", healthy.lead);
-    check(healthy.caption === "Every stored step judged.", healthy.caption);
-    check(healthy.text.includes("step 9, up to date"), "the judged fact");
+  async "the run view draws what logic decides: healthy, behind, an earlier attempt's report, the latest read failed"() {
+    await atFixedClock(NOW, async () => {
+      const healthy = drawRun(runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9));
+      check(healthy.lead === "Nothing fired in 1 kind checked over steps 0 to 9.", healthy.lead);
+      check(healthy.caption === "Every stored step judged.", healthy.caption);
+      check(healthy.text.includes("step 9, up to date"), "the judged fact");
 
-    check(healthy.target.querySelectorAll(".fill-clear").length === 1 && healthy.text.includes("1 checked and clear") &&
-      !healthy.text.includes("checked and clear through"), "the clear part drawn whole when judged whole");
+      check(healthy.target.querySelectorAll(".fill-clear").length === 1 && healthy.text.includes("1 checked and clear") &&
+        !healthy.text.includes("checked and clear through"), "the clear part drawn whole when judged whole");
 
-    const behind = drawRun(runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 5 } }], HEALTHY, 9));
-    check(behind.target.querySelectorAll(".fill-clear").length === 0, "no filled clear part while the judge is behind");
-    check(behind.target.querySelectorAll(".checked-legend .stroke-clear").length + behind.target.querySelectorAll(".checked-lists .stroke-clear").length === 0 &&
-      healthy.target.querySelectorAll(".checked-legend .stroke-clear").length === 1, "no check by the clear kinds while behind");
-    check(behind.text.includes("1 checked and clear through step 5; steps 6 to 9 not judged yet"), "the legend says over which steps");
-    check(behind.text.includes("Checked and clear through step 5; steps 6 to 9 not judged yet"), "the heading says over which steps");
-    check(behind.lead === "Nothing fired in 1 kind checked over steps 0 to 5; steps 6 to 9 not judged yet.", behind.lead);
-    check(behind.caption === "Judged through step 5; the dashed outline is not judged yet.", behind.caption);
-    check(behind.text.includes("step 5, 4 steps behind the last stored"), "the judged fact when behind");
+      const behind = drawRun(runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 5 } }], HEALTHY, 9));
+      check(behind.target.querySelectorAll(".fill-clear").length === 0, "no filled clear part while the judge is behind");
+      check(behind.target.querySelectorAll(".checked-legend .stroke-clear").length + behind.target.querySelectorAll(".checked-lists .stroke-clear").length === 0 &&
+        healthy.target.querySelectorAll(".checked-legend .stroke-clear").length === 1, "no check by the clear kinds while behind");
+      check(behind.text.includes("1 checked and clear through step 5; steps 6 to 9 not judged yet"), "the legend says over which steps");
+      check(behind.text.includes("Checked and clear through step 5; steps 6 to 9 not judged yet"), "the heading says over which steps");
+      check(behind.lead === "Nothing fired in 1 kind checked over steps 0 to 5; steps 6 to 9 not judged yet.", behind.lead);
+      check(behind.caption === "Judged through step 5; the dashed outline is not judged yet.", behind.caption);
+      check(behind.text.includes("step 5, 4 steps behind the last stored"), "the judged fact when behind");
 
-    const resumed = { run_state: { state: "unknown", reasons: [{ state: "unknown", code: "ranks_unknown", ranks: [0], detail: "1 rank without a current report" }] },
-      ranks: [{ rank: 0, attempt: 2, state: "active", last_step: 9 }] };
-    const older = drawRun(runData([{ rank: 0, attempt: 2, last_step: 9, report: { attempt: 1, last_step: 9 } }], resumed, 9, "active"));
-    check(older.lead.startsWith("No rank has a current report from the judge"), older.lead);
-    check(older.caption.startsWith("No step judged for the ranks' latest attempts"), older.caption);
-    check(older.text.includes("not judged: no rank has a current report"), "the judged fact for an earlier attempt's report");
-    check(!older.text.includes(L.NOT_YET_TAKEN), "the server's line is true here");
-    check(older.dots === 1, "a live run shows its dot");
+      const resumed = { run_state: { state: "unknown", reasons: [{ state: "unknown", code: "ranks_unknown", ranks: [0], detail: "1 rank without a current report" }] },
+        ranks: [{ rank: 0, attempt: 2, state: "active", last_step: 9 }] };
+      const older = drawRun(runData([{ rank: 0, attempt: 2, last_step: 9, report: { attempt: 1, last_step: 9 } }], resumed, 9, "active"));
+      check(older.lead.startsWith("No rank has a current report from the judge"), older.lead);
+      check(older.caption.startsWith("No step judged for the ranks' latest attempts"), older.caption);
+      check(older.text.includes("not judged: no rank has a current report"), "the judged fact for an earlier attempt's report");
+      check(!older.text.includes(L.NOT_YET_TAKEN), "the server's line is true here");
+      check(older.dots === 1, "a live run shows its dot");
 
-    const live = runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9, "active");
-    const failed = drawRun(live, { lastGood: Date.now() - 40000 });
-    check(failed.lead === "Last known, read 40 s ago: Nothing fired in 1 kind checked over steps 0 to 9.", failed.lead);
-    check(failed.caption === "Last known: Every stored step judged.", failed.caption);
-    check(failed.target.querySelector(".ribbon-age").textContent === "Last known, read 40 s ago.", "the caption's age beside it");
-    check(failed.dots === 0, "no live dot while the latest read failed");
+      const live = runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9, "active");
+      const failed = drawRun(live, { lastGood: NOW - 40000 });
+      check(failed.lead === "Last known, read 40 s ago: Nothing fired in 1 kind checked over steps 0 to 9.", failed.lead);
+      check(failed.caption === "Last known: Every stored step judged.", failed.caption);
+      check(failed.target.querySelector(".ribbon-age").textContent === "Last known, read 40 s ago.", "the caption's age beside it");
+      check(failed.dots === 0, "no live dot while the latest read failed");
+    });
   },
 
-  "the run view draws the reports read so far, the reports that could not be read, and the resumes as notches"() {
-    const summaryRanks = [0, 1].map((rank) => ({ rank, attempt: 2, last_step: 899, report: { attempt: 2, last_step: 899 } }));
-    const status = { run_state: { state: "healthy", reasons: [] }, ranks: summaryRanks.map((rank) => ({ rank: rank.rank, attempt: 2, state: "finished", last_step: 899 })) };
-    const segments = [{ attempt: 1, first: 0, replaced: null }, { attempt: 2, first: 400, replaced: { first: 400, last: 499 } }];
-    const data = Object.assign(runData(summaryRanks, status, 899), {
-      reading: { total: 2, read: 1, failed: [], pending: 1, omitted: 0 },
-      attempts: [{ rank: 0, segments }, { rank: 1, segments }],
-      attemptsReading: { total: 2, read: 2, failed: [], pending: 0 },
+  async "the run view draws the reports read so far, the reports that could not be read, and the resumes as notches"() {
+    await atFixedClock(NOW, async () => {
+      const summaryRanks = [0, 1].map((rank) => ({ rank, attempt: 2, last_step: 899, report: { attempt: 2, last_step: 899 } }));
+      const status = { run_state: { state: "healthy", reasons: [] }, ranks: summaryRanks.map((rank) => ({ rank: rank.rank, attempt: 2, state: "finished", last_step: 899 })) };
+      const segments = [{ attempt: 1, first: 0, replaced: null }, { attempt: 2, first: 400, replaced: { first: 400, last: 499 } }];
+      const data = Object.assign(runData(summaryRanks, status, 899), {
+        reading: { total: 2, read: 1, failed: [], pending: 1, omitted: 0 },
+        attempts: [{ rank: 0, segments }, { rank: 1, segments }],
+        attemptsReading: { total: 2, read: 2, failed: [], pending: 0 },
+      });
+      data.reports = data.reports.slice(0, 1);
+      let drawn = drawRun(data);
+      check(drawn.lead === "No incident in steps 0 to 899, but what was checked is not known whole: 1 of 2 ranks' reports read so far.", drawn.lead);
+      check(drawn.target.querySelector(".reports-read").textContent === "Read from 1 of 2 ranks' reports so far; the others are being read.", "the bar's note");
+      const notch = drawn.target.querySelector(".notch");
+      check(notch && notch.getAttribute("tabindex") === "0", "a notch to tab to");
+      check(notch.getAttribute("aria-label").startsWith("Step 400: a later attempt begins here on ranks 0, 1 (a resume); steps 400 to 499"), notch.getAttribute("aria-label"));
+      check(drawn.caption.includes("A later attempt begins at step 400 (the notch)."), drawn.caption);
+      notch.listeners.focus[0]();
+      check(drawn.target.querySelector(".ribbon-caption").textContent === notch.getAttribute("aria-label"), "the notch says itself on focus");
+      notch.listeners.blur[0]();
+      check(drawn.target.querySelector(".ribbon-caption").textContent === drawn.caption, "and the caption again on blur");
+      data.reading = { total: 2, read: 1, failed: [1], pending: 0, omitted: 0 };
+      data.attemptsReading = { total: 2, read: 1, failed: [1], pending: 0 };
+      data.attempts = data.attempts.slice(0, 1);
+      drawn = drawRun(data);
+      check(drawn.lead.endsWith("the report of rank 1 could not be read."), drawn.lead);
+      check(drawn.caption.includes("The attempts of rank 1 could not be read"), drawn.caption);
+      check(drawn.target.querySelectorAll(".stroke-clear").length === 0 || !drawn.text.includes("Nothing fired"), "no clean verdict");
+      // Drawn again from the reader's pages, the read line keeps the time the run was read.
+      data.readAt = NOW - 30000;
+      drawn = drawRun(data);
+      check(drawn.target.querySelector(".freshness").textContent.includes("read 30 s ago"), drawn.target.querySelector(".freshness").textContent);
     });
-    data.reports = data.reports.slice(0, 1);
-    let drawn = drawRun(data);
-    check(drawn.lead === "No incident in steps 0 to 899, but what was checked is not known whole: 1 of 2 ranks' reports read so far.", drawn.lead);
-    check(drawn.target.querySelector(".reports-read").textContent === "Read from 1 of 2 ranks' reports so far; the others are being read.", "the bar's note");
-    const notch = drawn.target.querySelector(".notch");
-    check(notch && notch.getAttribute("tabindex") === "0", "a notch to tab to");
-    check(notch.getAttribute("aria-label").startsWith("Step 400: a later attempt begins here on ranks 0, 1 (a resume); steps 400 to 499"), notch.getAttribute("aria-label"));
-    check(drawn.caption.includes("A later attempt begins at step 400 (the notch)."), drawn.caption);
-    notch.listeners.focus[0]();
-    check(drawn.target.querySelector(".ribbon-caption").textContent === notch.getAttribute("aria-label"), "the notch says itself on focus");
-    notch.listeners.blur[0]();
-    check(drawn.target.querySelector(".ribbon-caption").textContent === drawn.caption, "and the caption again on blur");
-    data.reading = { total: 2, read: 1, failed: [1], pending: 0, omitted: 0 };
-    data.attemptsReading = { total: 2, read: 1, failed: [1], pending: 0 };
-    data.attempts = data.attempts.slice(0, 1);
-    drawn = drawRun(data);
-    check(drawn.lead.endsWith("the report of rank 1 could not be read."), drawn.lead);
-    check(drawn.caption.includes("The attempts of rank 1 could not be read"), drawn.caption);
-    check(drawn.target.querySelectorAll(".stroke-clear").length === 0 || !drawn.text.includes("Nothing fired"), "no clean verdict");
-    // Drawn again from the reader's pages, the read line keeps the time the run was read.
-    data.readAt = Date.now() - 29600;
-    drawn = drawRun(data);
-    check(drawn.target.querySelector(".freshness").textContent.includes("read 30 s ago"), drawn.target.querySelector(".freshness").textContent);
   },
 
   "an incident's Rerun command is text with a copy button, and none for a run ID a shell would misread"() {
@@ -568,33 +579,35 @@ export const tests = {
     check(none.querySelector("code") === null && none.textContent.includes("No command is shown"), none.textContent);
   },
 
-  "the runs list and the ranks view draw no live dot and no check while the latest read failed"() {
-    const listing = [{ run_id: "r", state: "active", last_step: 9, ranks: 1, incidents: {}, status_written_ms: 1 }];
-    const reads = new Map([["r", { summary: { ranks: [{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }] },
-      status: HEALTHY, incidents: [], first: 0, last: 9, at: Date.now() - 1000, failed: null, written: 1 }]]);
-    const ctx = { current: () => true };
-    let target = element("div");
-    runs.draw(target, ctx, listing, null, reads);
-    check(target.querySelectorAll(".stroke-clear").length === 1, "the check when judged whole");
-    check(target.querySelectorAll("td .live-dot").length === 1, "the row's live dot");
-    target = element("div");
-    runs.draw(target, ctx, listing, { lastGood: Date.now() - 29600 }, reads);
-    check(target.querySelectorAll(".stroke-clear").length === 0, "no check while the latest read failed");
-    check(target.querySelectorAll(".live-dot").length === 0, "no live dot while the latest read failed");
-    check(target.querySelector("h1").textContent.startsWith("Last known, read 30 s ago: "), target.querySelector("h1").textContent);
-    // A kept row that does not reach the listing's last step: not read yet, no check.
-    target = element("div");
-    runs.draw(target, ctx, [Object.assign({}, listing[0], { last_step: 16 })], null, reads);
-    check(target.querySelectorAll(".stroke-clear").length === 0, "no check for a row read before the listing moved");
+  async "the runs list and the ranks view draw no live dot and no check while the latest read failed"() {
+    await atFixedClock(NOW, async () => {
+      const listing = [{ run_id: "r", state: "active", last_step: 9, ranks: 1, incidents: {}, status_written_ms: 1 }];
+      const reads = new Map([["r", { summary: { ranks: [{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }] },
+        status: HEALTHY, incidents: [], first: 0, last: 9, at: NOW - 1000, failed: null, written: 1 }]]);
+      const ctx = { current: () => true };
+      let target = element("div");
+      runs.draw(target, ctx, listing, null, reads);
+      check(target.querySelectorAll(".stroke-clear").length === 1, "the check when judged whole");
+      check(target.querySelectorAll("td .live-dot").length === 1, "the row's live dot");
+      target = element("div");
+      runs.draw(target, ctx, listing, { lastGood: NOW - 30000 }, reads);
+      check(target.querySelectorAll(".stroke-clear").length === 0, "no check while the latest read failed");
+      check(target.querySelectorAll(".live-dot").length === 0, "no live dot while the latest read failed");
+      check(target.querySelector("h1").textContent.startsWith("Last known, read 30 s ago: "), target.querySelector("h1").textContent);
+      // A kept row that does not reach the listing's last step: not read yet, no check.
+      target = element("div");
+      runs.draw(target, ctx, [Object.assign({}, listing[0], { last_step: 16 })], null, reads);
+      check(target.querySelectorAll(".stroke-clear").length === 0, "no check for a row read before the listing moved");
 
-    const model = { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }], token: null, status: null };
-    target = element("div");
-    ranks.draw(target, model, { view: "ranks", run: "r" }, null);
-    check(target.querySelectorAll(".live-dot").length === 2, "the line's dot and the rank's");
-    target = element("div");
-    ranks.draw(target, model, { view: "ranks", run: "r" }, { lastGood: Date.now() - 20000 });
-    check(target.querySelectorAll(".live-dot").length === 0, "no rank's live dot while the latest read failed");
-    check(target.querySelector("h1").textContent.startsWith("Last known, read 20 s ago: "), "the ranks' sentence as last known");
+      const model = { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }], token: null, status: null };
+      target = element("div");
+      ranks.draw(target, model, { view: "ranks", run: "r" }, null);
+      check(target.querySelectorAll(".live-dot").length === 2, "the line's dot and the rank's");
+      target = element("div");
+      ranks.draw(target, model, { view: "ranks", run: "r" }, { lastGood: NOW - 20000 });
+      check(target.querySelectorAll(".live-dot").length === 0, "no rank's live dot while the latest read failed");
+      check(target.querySelector("h1").textContent.startsWith("Last known, read 20 s ago: "), "the ranks' sentence as last known");
+    });
   },
 
   "the read line drawn failing has no dot and says the server is not answering"() {

@@ -205,3 +205,16 @@ export function installFakeDom() {
 export function element(tag) {
   return new FakeElement(tag);
 }
+
+// A stand-in clock: Date.now gives `now` while `body` runs, and the real clock again after, also when it throws. The
+// page reads the time only through Date.now (and Node's timers do not read it), so an age a test checks ("read 30 s
+// ago") is the same however long the machine takes between the test's reading of the clock and the view's.
+export async function atFixedClock(now, body) {
+  const real = Date.now;
+  Date.now = () => now;
+  try {
+    return await body();
+  } finally {
+    Date.now = real;
+  }
+}

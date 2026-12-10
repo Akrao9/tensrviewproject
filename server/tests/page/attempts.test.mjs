@@ -2,7 +2,7 @@
 // route that gives what server/src/read.rs gives: resolved rows, or every attempt's in the attempts' order), and the
 // reader that reads every rank's report and attempts a page of ranks at a time (loadRun, against a stand-in fetch).
 
-import { installFakeDom } from "./fake-dom.mjs";
+import { atFixedClock, installFakeDom } from "./fake-dom.mjs";
 import * as L from "../../ui/js/logic.js";
 
 installFakeDom();
@@ -84,6 +84,8 @@ async function attemptsOf(attempts, hints) {
 
 // A stand-in of the read API for loadRun: `ranks` summary entries; `reports` gives a rank's report or a status to
 // answer; `incidents`, when given, answers the run's incidents (given the answer maker); each read waits `delay` ms; reads of reports and rows are counted, at once and in all.
+// With no `delay` a read answers without a timer, so a whole pass of reads ends before any timer fires, the loader's
+// `wait` included, however long the machine stalls between reads.
 function fakeServer(options) {
   const server = { reads: [], inFlight: 0, most: 0, perRank: new Map(), mostPerRank: 0 };
   globalThis.fetch = async (path) => {
@@ -99,7 +101,8 @@ function fakeServer(options) {
       server.perRank.set(rank, (server.perRank.get(rank) || 0) + 1);
       server.mostPerRank = Math.max(server.mostPerRank, server.perRank.get(rank));
     }
-    await new Promise((resolve) => setTimeout(resolve, options.delay || 0));
+    if (options.delay) await new Promise((resolve) => setTimeout(resolve, options.delay));
+    else await null;
     if (counts) {
       server.inFlight -= 1;
       server.perRank.set(rank, server.perRank.get(rank) - 1);
@@ -221,7 +224,7 @@ export const tests = {
   async "a report that cannot be read, or that the read API does not have, is said and makes the run not judged whole"() {
     data.forgetReaders();
     const ranks = summaryRanks(4);
-    fakeServer({ ranks: () => ranks, reports: (rank) => (rank === 1 ? 503 : rank === 2 ? 404 : reportOf(rank)), delay: 1 });
+    fakeServer({ ranks: () => ranks, reports: (rank) => (rank === 1 ? 503 : rank === 2 ? 404 : reportOf(rank)) });
     const loaded = await data.loadRun("r", { wait: 2000 });
     equal(loaded.reading.failed, [1, 2]);
     equal(loaded.reports.length, 2);
@@ -282,21 +285,25 @@ export const tests = {
   },
 
   async "a read that failed is tried again RETRY_MS later, three times, and then said until the summary changes"() {
-    data.forgetReaders();
-    const ranks = summaryRanks(2);
-    const server = fakeServer({ ranks: () => ranks, reports: (rank) => (rank === 0 ? 503 : reportOf(rank)), delay: 1 });
-    const loaded = await data.loadRun("r", { wait: 2000 });
-    equal(loaded.reading.failed, [0]);
-    equal(server.reads.filter((path) => path.endsWith("/ranks/0/report")).length, 1, "read once, not again at once");
-    const reader = data.readerFor("r");
-    equal(reader.page(Date.now()).length, 0, "not again before RETRY_MS");
-    for (let round = 0; round < 5; round += 1) {
-      const tasks = reader.page(Date.now() + data.RETRY_MS + 1);
-      for (const task of tasks) await task();
-    }
-    equal(server.reads.filter((path) => path.endsWith("/ranks/0/report")).length, 4, "the first read and three again");
-    equal(data.withReads(loaded).reading.failed, [0], "still said");
-    data.forgetReaders();
+    // The clock is held still, so a stall between the failed read and the check below cannot make the retry due.
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+    await atFixedClock(now, async () => {
+      data.forgetReaders();
+      const ranks = summaryRanks(2);
+      const server = fakeServer({ ranks: () => ranks, reports: (rank) => (rank === 0 ? 503 : reportOf(rank)), delay: 1 });
+      const loaded = await data.loadRun("r", { wait: 2000 });
+      equal(loaded.reading.failed, [0]);
+      equal(server.reads.filter((path) => path.endsWith("/ranks/0/report")).length, 1, "read once, not again at once");
+      const reader = data.readerFor("r");
+      equal(reader.page(now + data.RETRY_MS - 1).length, 0, "not again before RETRY_MS");
+      for (let round = 0; round < 5; round += 1) {
+        const tasks = reader.page(now + data.RETRY_MS);
+        for (const task of tasks) await task();
+      }
+      equal(server.reads.filter((path) => path.endsWith("/ranks/0/report")).length, 4, "the first read and three again");
+      equal(data.withReads(loaded).reading.failed, [0], "still said");
+      data.forgetReaders();
+    });
   },
 
 async "an incidents answer whose body cannot be read fails the run's read instead of reading as no incident"() {
@@ -334,7 +341,7 @@ async "an incidents answer whose body cannot be read fails the run's read instea
   async "the run's ranks' attempts are read when asked, and a rank whose rows cannot be read is said"() {
     data.forgetReaders();
     const ranks = summaryRanks(3);
-    const server = fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank), delay: 1,
+    const server = fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank),
       model: (rank) => rankModel([{ attempt: 1, steps: range(0, 499) }, { attempt: 2, steps: range(400 + rank, 899) }]) });
     const realFetch = globalThis.fetch;
     globalThis.fetch = async (path) => (String(path).includes("/ranks/2/rows") && String(path).includes("attempts=all") ? { ok: false, status: 503, json: async () => ({}) } : realFetch(path));
