@@ -80,14 +80,22 @@ def build_model():
 
 
 def granite_routers(model) -> dict[str, tensorquill.Router]:
-    """TensorQuill's router spec for every Granite top-k router, one per decoder layer."""
-    from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeTopKRouter
+    """TensorQuill's router spec for every Granite router, one per decoder layer, as `routers="auto"` reads them
+    (`router_registry.resolve`, made into `Router`s by `capture_options._auto_routers`): on transformers 5.13 and later
+    the `GraniteMoeTopKRouter`, whose chosen ids are the first integer tensor of its output in both of its layouts,
+    `(indices, weights, logits)` to 5.20 and `(logits, weights, indices)` from 5.21, and whose logits the registry's
+    `logits=` finds in either; on 4.46 to 5.12 the `nn.Linear` at `block_sparse_moe.router.layer`, whose output is
+    its logits. Raises RuntimeError for a model that is not a Granite-MoE the registry reads, or one with a router
+    it refuses."""
+    from tensorquill import router_registry
+    from tensorquill.capture_options import _auto_routers
 
-    routers = {
-        name: tensorquill.Router(module.num_experts, top_k=module.top_k, indices=lambda out: out[2])
-        for name, module in model.named_modules()
-        if isinstance(module, GraniteMoeTopKRouter)
-    }
+    found = router_registry.resolve(model)
+    if found.entry is None or found.entry.family != "Granite-MoE":
+        raise RuntimeError(f"{found.model_class} is not a Granite-MoE the router registry reads")
+    if found.refused:
+        raise RuntimeError(f"Granite routers refused: {found.refused}")
+    routers = _auto_routers(found)
     if len(routers) != model.config.num_hidden_layers:
         raise RuntimeError(f"Unexpected Granite router count: {len(routers)}")
     return routers
@@ -100,18 +108,26 @@ def build_pair():
     return models, optimizers, routers
 
 
-def install_collapse(router):
+def install_collapse(router, top_k):
+    """A forward hook on a router of `granite_routers` that, while the returned flag is set, routes every token to
+    experts 1 to `top_k` with equal weights; and the hook's handle. On the router class of transformers 5.13 and
+    later the ids are replaced where its layout keeps them (its first element to 5.20, its third from 5.21: the
+    integer one) and the weights set to `1 / top_k`; on the `nn.Linear` of 4.46 to 5.12, whose logits its gating
+    takes the top-k of, the logits are set to 0 on those experts and -1e4 on the others, which that gating reads as
+    the same choice and weights. Which one is decided from types alone, so it is the same under `torch.compile`."""
     enabled = torch.zeros((), dtype=torch.bool, device=router.weight.device)
-    top_k = router.top_k
     forced_ids = torch.arange(top_k, device=enabled.device)
+    forced_logits = torch.full((router.weight.shape[0],), -1e4, device=enabled.device)
+    forced_logits[:top_k] = 0.0
 
     def inject(_module, _args, output):
-        logits, weights, indices = output
-        return (
-            logits,
-            torch.where(enabled, torch.full_like(weights, 1 / top_k), weights),
-            torch.where(enabled, forced_ids, indices),
-        )
+        if isinstance(output, torch.Tensor):
+            return torch.where(enabled, forced_logits.to(output.dtype), output)
+        first, weights, third = output
+        weights = torch.where(enabled, torch.full_like(weights, 1 / top_k), weights)
+        if first.is_floating_point():
+            return first, weights, torch.where(enabled, forced_ids, third)
+        return torch.where(enabled, forced_ids, first), weights, third
 
     handle = router.register_forward_hook(inject, prepend=True)
     return enabled, handle
@@ -195,7 +211,7 @@ def run_comparison(
             collapse_router = list(routers)[args.collapse_layer - 1]
             collapse_step = args.warmup + (args.rounds - 1) * args.steps
             for model in models:
-                flag, handle = install_collapse(model.get_submodule(collapse_router))
+                flag, handle = install_collapse(model.get_submodule(collapse_router), routers[collapse_router].top_k)
                 collapse_flags.append(flag)
                 stack.callback(handle.remove)
         stack.enter_context(torch._dynamo.config.patch(skip_nnmodule_hook_guards=False))

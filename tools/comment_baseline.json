@@ -48,7 +48,7 @@
 "sdk/examples/megatron_tp_check.py": 10,
 "sdk/examples/moe_dogfood.py": 7,
 "sdk/examples/multi_host_check.py": 60,
-"sdk/examples/overhead_harness.py": 22,
+"sdk/examples/overhead_harness.py": 21,
 "sdk/examples/pinned_flush_check.py": 6,
 "sdk/examples/profile_overhead.py": 5,
 "sdk/examples/replica_check.py": 12,

@@ -142,6 +142,27 @@ class _Plan:
     entropy_refused: Any = None
 
 
+def _auto_routers(found: Any) -> dict[str, Router]:
+    """The routers `routers="auto"` counts, as `Router`s, from what `router_registry.resolve` found: a router of the
+    `INDICES` form reads its chosen ids as the first integer tensor of its output (`_AutoIndices`) and its logits
+    where the registry's 5.x layouts put them (`_AutoLogits`); one of the `LOGITS` form is a gate whose output is its
+    logits, read with no function. `scoring` is the entry's. Also what the examples build their Granite routers from
+    (`examples/moe_dogfood.py`'s `granite_routers`, `examples/overhead_harness.py`'s `registry_routers`), so a
+    router's layout is told apart in one place."""
+    family = found.entry.family if found.entry is not None else found.model_class
+    scoring = found.entry.scoring if found.entry is not None else "softmax"
+    return {
+        name: Router(
+            n,
+            k,
+            indices=_AutoIndices(family) if form == _router_registry.INDICES else None,
+            logits=_AutoLogits(family, n) if form == _router_registry.INDICES else None,
+            scoring=scoring,
+        )
+        for name, (n, k, form) in found.routers.items()
+    }
+
+
 def _plan_session(
     model: nn.Module,
     *,
@@ -224,17 +245,7 @@ def _plan_session(
     auto = None
     if isinstance(routers, str) and routers == "auto":
         auto = _router_registry.resolve(model)
-        family = auto.entry.family if auto.entry is not None else auto.model_class
-        routers = {
-            name: Router(
-                n,
-                k,
-                indices=_AutoIndices(family) if form == _router_registry.INDICES else None,
-                logits=_AutoLogits(family, n) if form == _router_registry.INDICES else None,
-                scoring=auto.entry.scoring if auto.entry is not None else "softmax",
-            )
-            for name, (n, k, form) in auto.routers.items()
-        }
+        routers = _auto_routers(auto)
     if auto is None:
         for name, spec in (routers or {}).items():
             _check_router(name, spec)

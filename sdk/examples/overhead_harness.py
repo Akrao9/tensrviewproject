@@ -18,12 +18,12 @@ sets `"routers"` itself (`null`: none). Every run has two capture-off arms, `off
 and `off-again` (the same arm again), so the noise between identical arms is measured in the same
 run. Ready-made sets (`--arm-set`): `routers` (the default), `capture` (router-only and full
 capture), `grads` (router-only, and `grads=1`, `10`, `50` with it), `token_entropy` (router-only with the routers named
-where their logits are read, `"routers": "logits"`, and `token_entropy=True` over it at 0.5%. On Granite with
-transformers 5.21 and later `logits_routers` gives the router class the registry's `logits=` (`_AutoLogits`), which
-reads the logits it returns; on 5.12 and earlier the routers come from the registry, since
-`moe_dogfood.granite_routers`' class came with 5.13, as the router's `nn.Linear` at `.layer`, kept as they are; on 5.13
-to 5.20 the class returns `(indices, weights, logits)` and `granite_routers`' `indices=` takes the third element, the
-logits, so the router is refused and the arm reads no token entropy. Not run with Granite on any version. An arm
+where their logits are read, `"routers": "logits"`, and `token_entropy=True` over it at 0.5%. On Granite the routers
+are `moe_dogfood.granite_routers`', the registry's own on every version it reads: on transformers 5.13 and later the
+router class with the registry's `indices=` and `logits=` (`_AutoIndices`, `_AutoLogits`), which find the ids and the
+logits in both of its layouts, `(indices, weights, logits)` to 5.20 and `(logits, weights, indices)` from 5.21; on
+5.12 and earlier the router's `nn.Linear` at `.layer`, whose output is its logits; `logits_routers` keeps both as they
+are. Not run with Granite on any version. An arm
 whose capture reads no token entropy is an error, not a figure), `none`. More arms come from
 `--arm NAME=JSON` (repeatable) or `--arms-file` (a JSON list of objects with a `name`), so a switch
 not yet built (a pinned flush, a new detector) needs no change here.
@@ -581,11 +581,7 @@ def build_model(spec: dict, device):
 
         model = granite_model()
         batches = load_batches(SimpleNamespace(batch_size=spec["batch_size"], seq_len=spec["seq_len"]), total)
-        try:
-            routers = granite_routers(model)
-        except ImportError:  # transformers 5.12 and earlier: the router is GraniteMoeTopKGating
-            routers = registry_routers(model)
-        return model, routers, batches
+        return model, granite_routers(model), batches
     from transformers import AutoModelForCausalLM
 
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -607,21 +603,10 @@ def registry_routers(model) -> dict:
     before transformers 5.13, the `nn.Linear` at `block_sparse_moe.router.layer`), its INDICES form through the
     registry's own `indices=` and `logits=` (so `token_entropy=True` reads the returned `router_logits` directly on
     transformers 5.13 and later)."""
-    import tensorquill
     from tensorquill import router_registry
-    from tensorquill.capture import _AutoIndices, _AutoLogits
+    from tensorquill.capture_options import _auto_routers
 
-    found = router_registry.resolve(model)
-    family = found.entry.family if found.entry is not None else found.model_class
-    return {
-        name: tensorquill.Router(
-            n,
-            k,
-            indices=_AutoIndices(family) if form == router_registry.INDICES else None,
-            logits=_AutoLogits(family, n) if form == router_registry.INDICES else None,
-        )
-        for name, (n, k, form) in found.routers.items()
-    }
+    return _auto_routers(router_registry.resolve(model))
 
 
 def logits_routers(model, routers: dict) -> dict:
