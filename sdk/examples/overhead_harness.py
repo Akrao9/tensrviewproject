@@ -18,10 +18,13 @@ sets `"routers"` itself (`null`: none). Every run has two capture-off arms, `off
 and `off-again` (the same arm again), so the noise between identical arms is measured in the same
 run. Ready-made sets (`--arm-set`): `routers` (the default), `capture` (router-only and full
 capture), `grads` (router-only, and `grads=1`, `10`, `50` with it), `token_entropy` (router-only with the routers named
-at their logits, `"routers": "logits"`, and `token_entropy=True` over it at 0.5%; on Granite this needs
-transformers 5.12 or earlier, whose router has an `nn.Linear` at `.layer`, read from the registry there since
-`moe_dogfood.granite_routers`' class came with 5.13 (not run with Granite on those versions), and an arm whose
-capture reads no token entropy is an error, not a figure), `none`. More arms come from
+where their logits are read, `"routers": "logits"`, and `token_entropy=True` over it at 0.5%. On Granite with
+transformers 5.21 and later `logits_routers` gives the router class the registry's `logits=` (`_AutoLogits`), which
+reads the logits it returns; on 5.12 and earlier the routers come from the registry, since
+`moe_dogfood.granite_routers`' class came with 5.13, as the router's `nn.Linear` at `.layer`, kept as they are; on 5.13
+to 5.20 the class returns `(indices, weights, logits)` and `granite_routers`' `indices=` takes the third element, the
+logits, so the router is refused and the arm reads no token entropy. Not run with Granite on any version. An arm
+whose capture reads no token entropy is an error, not a figure), `none`. More arms come from
 `--arm NAME=JSON` (repeatable) or `--arms-file` (a JSON list of objects with a `name`), so a switch
 not yet built (a pinned flush, a new detector) needs no change here.
 
