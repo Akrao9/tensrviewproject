@@ -78,7 +78,25 @@ def test_the_changes_name_the_trees_protocol_kinds_and_flags():
             assert f'"{flag}' in source or f"{flag}" in source, flag
 
 
-USER_PAGES = ("sdk/README.md", "server/README.md", "sdk/AGENT_INSTRUCTIONS.md", "server/fuzz/README.md", "docs/adr/README.md")
+USER_PAGES = (
+    "sdk/README.md",
+    "server/README.md",
+    "sdk/AGENT_INSTRUCTIONS.md",
+    "sdk/RUN_ON_YOUR_JOB.md",
+    "sdk/tests/golden/README.md",
+    "server/fuzz/README.md",
+    "docs/adr/README.md",
+    "GPU_RUN_SHEET.md",
+    "experiments/gate1/README.md",
+    "experiments/moe-bakeoff/README.md",
+    "experiments/nanomoe/README.md",
+    "experiments/read-api/README.md",
+    "experiments/rule-selection/GATE1_AMENDMENT_DRAFT.md",
+    "experiments/rule-selection/RESULTS.md",
+    "experiments/rule-selection/THRESHOLDS.md",
+    "experiments/traincheck-bugs/README.md",
+    "experiments/traincheck-bugs/RESULTS.md",
+)
 ADR_CITATION = re.compile(r"docs/adr/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]*[A-Za-z0-9_-]\.md")
 CITING_FOLDERS = ("sdk", "server", "tools", "experiments", "docs", ".claude/skills")
 SKIPPED_FOLDERS = {".venv", "target", "node_modules", "__pycache__"}

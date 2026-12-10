@@ -470,4 +470,4 @@ The thresholds are first guesses from one model, so treat a report as something 
 - The `.jsonl` file (or files) and the `.evidence.json`.
 - Your job's own log around anything TensorQuill reported, and the tracker run.
 - Training time per step with and without TensorQuill, if you can run both.
-- In the [failure list](../TensorQuill%20failure%20list.md), fill in "Your own failures": what went wrong in this or earlier runs, how you noticed, how long it took, and whether TensorQuill would have caught it sooner.
+- Your own failures: what went wrong in this or earlier runs, how you noticed, how long it took, and whether TensorQuill would have caught it sooner.
