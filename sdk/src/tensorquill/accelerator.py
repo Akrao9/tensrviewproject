@@ -79,8 +79,8 @@ def watch_accelerator(
       once its `backward` returns: one whose `backward` raises is not added to the step.
       Every loss passed to `backward` counts, so with two models trained through
       Accelerate in one process, turn it off and call `session.log` yourself.
-    - **Checkpoints.** After `accelerator.save_state()` and `accelerator.load_state(folder)`, what
-      the folder holds is recorded from its file names (`session.checkpoint_files`), so a resume
+    - **Checkpoints.** After `accelerator.save_state()` and `accelerator.load_state()`, what
+      the folder holds (for a load with no folder, the newest automatically named checkpoint Accelerate loaded) is recorded from its file names (`session.checkpoint_files`), so a resume
       that left a component out is reported (`resume_incomplete`); at a load the model's tensors
       are also compared, from the folder's `.safetensors` headers alone (no tensor is read, and
       a folder with no such file is not compared). `checkpoints=False` turns
@@ -209,7 +209,21 @@ def _save_state(original: Any, self: Any, output_dir: Any = None, *args: Any, **
 
 
 def _load_state(original: Any, self: Any, input_dir: Any = None, *args: Any, **kwargs: Any) -> Any:
-    result = original(self, input_dir, *args, **kwargs)
-    _note_folder(input_dir, "load")
+    """Accelerate's `load_state`, then the folder it loaded recorded as a load. The folder is the one Accelerate's
+    own load-state pre-hook is handed (`register_load_state_pre_hook`, removed again after the call), so a load with
+    no folder records the newest automatically named checkpoint Accelerate picked, and a folder given as `~/...`
+    the expanded one it read (both read in Accelerate 1.0.0 and 1.16.0). An Accelerator that cannot take the hook,
+    or a load that ends before it runs, records the folder passed, as before."""
+    picked = [input_dir]
+    try:
+        handle = self.register_load_state_pre_hook(lambda models, folder: picked.__setitem__(0, folder))
+    except Exception:
+        handle = None
+    try:
+        result = original(self, input_dir, *args, **kwargs)
+    finally:
+        if handle is not None:
+            handle.remove()
+    _note_folder(picked[0], "load")
     _restore_if_unused()
     return result

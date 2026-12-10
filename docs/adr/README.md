@@ -55,6 +55,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [Accelerate's clip_grad_norm_ norm is recorded once on every Accelerate version, and never for a bare tensor](sdk-accelerator/accelerate-clip-norm-recorded-once.md)
 - [The Accelerate watch logs a step's loss as a running 0-dim sum on every backward that returned, with no optimizer hook](sdk-accelerator/accelerate-loss-per-step.md)
 - [The Accelerate watch's wrappers pass everything through and step aside once their patch is gone](sdk-accelerator/accelerate-wrapping.md)
+- [The folder of a load_state() is the one Accelerate hands its load-state pre-hook](sdk-accelerator/load-state-folder-from-accelerate.md)
 
 ## sdk-activation-compare
 

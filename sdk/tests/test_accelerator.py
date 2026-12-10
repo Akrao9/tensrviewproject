@@ -1,3 +1,6 @@
+import time
+from pathlib import Path
+
 import pytest
 import torch
 from torch import nn
@@ -5,6 +8,7 @@ from torch import nn
 pytest.importorskip("accelerate")
 
 import tensorquill  # noqa: E402
+from tensorquill import evidence as ev  # noqa: E402
 from accelerate import Accelerator  # noqa: E402
 from tensorquill.accelerator import watch_accelerator  # noqa: E402
 
@@ -162,3 +166,54 @@ def test_losses_on_two_devices_in_one_step_are_summed_without_raising():
     assert [r["step"] for r in sink.records] == [0, 1]
     expected = [(a + b) / 2 for a, b in zip(losses[::2], losses[1::2])]
     assert [r["scalars"]["train/loss"] for r in sink.records] == pytest.approx(expected, rel=1e-5)
+
+
+def test_load_state_with_no_folder_records_the_folder_accelerate_picks(tmp_path):
+    """With automatic checkpoint naming, `load_state()` with no folder loads the newest `checkpoint_<n>` under the
+    project folder, and the watch records that folder as Accelerate's own load-state pre-hook hands it over
+    (`register_load_state_pre_hook`, read in Accelerate 1.0.0 and 1.16.0): before Dec 10, 2026 nothing was recorded,
+    so the resume checks and the tensor comparison never ran for such a load. The first attempt saves twice; the
+    older checkpoint then loses its optimizer file, so a manifest of that folder would read the optimizer as not
+    restored; the second attempt resumes with `load_state()` before its first step."""
+    from accelerate.utils import ProjectConfiguration
+
+    def attempt(start, steps, *, resume):
+        torch.manual_seed(start)
+        accelerator = Accelerator(cpu=True, project_config=ProjectConfiguration(
+            project_dir=str(tmp_path), automatic_checkpoint_naming=True))
+        model = nn.Linear(4, 1)
+        optimizer = torch.optim.Adam(model.parameters(), 1e-2)
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1, 0.9)
+        model, optimizer, scheduler = accelerator.prepare(model, optimizer, scheduler)
+        sink = tensorquill.MemorySink()
+        session = tensorquill.init(model, run_id="accelerate-automatic-naming", sink=sink, heartbeat_seconds=None,
+                                   start_step=start)
+        watch = watch_accelerator(session, loss_name=None, data_wait=False)
+        saved = []
+        if resume:
+            accelerator.load_state()
+        for step in range(start, start + steps):
+            optimizer.zero_grad()
+            accelerator.backward(((model(torch.randn(8, 4)) - 1) ** 2).mean())
+            optimizer.step()
+            scheduler.step()
+            if not resume and step in (3, 6):
+                saved.append(accelerator.save_state())
+        watch.close()
+        session.close()
+        return sink.records, saved
+
+    first, saved = attempt(0, 8, resume=False)
+    assert [Path(folder).name for folder in saved] == ["checkpoint_0", "checkpoint_1"]
+    (tmp_path / "checkpoints" / "checkpoint_0" / "optimizer.bin").unlink()
+    time.sleep(0.01)
+    second, _ = attempt(7, 4, resume=True)
+    loads = [(r["step"], r["checkpoint"]["load"]) for r in second if "load" in (r.get("checkpoint") or {})]
+    assert [step for step, _ in loads] == [7]
+    manifest = loads[0][1]
+    assert set(manifest["components"]) == {"model", "optimizer", "scheduler", "rng"}
+    assert manifest["tensors"]["state"] == "compared" and manifest["tensors"]["matched"] == 2
+    evidence = ev.build_evidence(first + second)
+    assert evidence["kind_checks"]["resume_incomplete"]["value"] == "checked"
+    assert evidence["kind_checks"]["resume_incomplete"]["records"] == 3
+    assert [i["kind"] for i in evidence["incidents"]] == []
