@@ -4617,8 +4617,10 @@ class Session:
     def _launch(self, moves: _Moves) -> _Transfer:
         """Start moving `moves` to the host, on the training thread, with no host read: each part on the
         session's device packed into one fresh staging tensor (on the current stream, so after whatever
-        wrote the ring), then one copy into a pinned buffer (`_CudaCopies.copy`). A part elsewhere is read
-        at once (a CPU part is cloned). With the copy off, or in a forked process, every part is read now
+        wrote the ring), then one copy into a pinned buffer (`_CudaCopies.copy`). A part on another device is
+        read at once, on the training thread, with `_cpu_copy`'s blocking `.cpu()`, which waits for that device's
+        queued work (a CPU part is cloned, with no wait): the limit sdk/README.md states, kept because a copy per
+        device could not be run on a second device (docs/adr/sdk-capture/pinned-flush-other-devices.md). With the copy off, or in a forked process, every part is read now
         with a blocking copy, as `_flush_ring` reads it; a failure here turns it off, said once."""
         parts = moves.parts
         copier = self._copier

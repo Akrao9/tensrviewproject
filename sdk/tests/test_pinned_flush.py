@@ -644,3 +644,52 @@ def test_the_gpu_scripts_verdict(tmp_path):
     noisy = {**passing, "blocking": [arm("blocking", 0, a), arm("blocking", 1, [{"step": 0, "grad_norm": 3.0}])]}
     assert check.summarize(noisy, tmp_path, False, 2, 5)["state"] == "inconclusive"
     assert check._label(4, 5) == "flush" and check._label(5, 5) == "after_flush" and check._label(6, 5) == "other"
+
+
+class _Elsewhere(torch.Tensor):
+    """A CPU tensor that reports itself on a second CUDA device (`cuda:1`), standing in for a part of a block that is
+    not on the session's device, as a value logged on another GPU of a model split across GPUs is. Its `cpu()`, the
+    blocking read `_cpu_copy` makes of such a part, records the thread it ran on."""
+
+    reads: list[int] = []
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device("cuda", 1)
+
+    def detach(self) -> "_Elsewhere":
+        return self
+
+    def cpu(self, *args, **kwargs) -> torch.Tensor:
+        _Elsewhere.reads.append(threading.get_ident())
+        return self.as_subclass(torch.Tensor).clone()
+
+
+def test_a_part_on_another_device_is_read_on_the_training_thread_with_a_blocking_copy(use_fake):
+    """The pinned flush's stated limit (sdk/README.md, "The pinned flush is off by default"): `_launch` packs and
+    copies to pinned memory only the parts on the session's device. A part on another device is read at once, on
+    the training thread, by `_cpu_copy`'s blocking `.cpu()`, before `_launch` returns, and goes into the transfer as
+    the host tensor it read; on a GPU that read waits for that device's queued work. Kept as it is (Dec 10, 2026,
+    docs/adr/sdk-capture/pinned-flush-other-devices.md): a copy per device could not be run on a second device here."""
+    copies = use_fake(FakeCopies("late"))
+    session = tensorquill.init(nn.Linear(2, 2), sink=tensorquill.MemorySink(), heartbeat_seconds=None,
+                               pinned_flush=True)
+    try:
+        assert session._pinned_mode and session.device == torch.device("cpu")
+        moves = capture_transfer._Moves()
+        moves.add(torch.arange(6, dtype=torch.float32))
+        moves.add(torch.tensor([7.0, 8.0]).as_subclass(_Elsewhere))
+        _Elsewhere.reads.clear()
+        transfer = session._launch(moves)
+        assert _Elsewhere.reads == [threading.get_ident()]
+        assert copies.copies == 1 and transfer.staging is not None and transfer.staging.numel() == 32
+        assert transfer.layout[0] == (0, 24, torch.float32, (6,))
+        read = transfer.layout[1]
+        assert type(read) is torch.Tensor and read.tolist() == [7.0, 8.0]
+        taken: list = []
+        writer = threading.Thread(target=lambda: taken.extend(transfer.take(lambda error: None)))
+        writer.start()
+        writer.join()
+        assert [part.tolist() for part in taken] == [[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [7.0, 8.0]]
+    finally:
+        session.close()

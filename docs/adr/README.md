@@ -161,6 +161,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [The newest step's probe runs again once every optimizer of its iteration has stepped, restoring the buffers it clears](sdk-capture/probe-waits-for-every-optimizer.md)
 - [The one-parameter read judges dtype and device once per parameter and layout every time](sdk-capture/single-gradient-fast-path.md)
 - [The optimizer hooks and the scaler.update wrapper run under torch.compiler.disable](sdk-capture/optimizer-hooks-run-eagerly.md)
+- [The pinned flush copies only the session's device; a part on another device is read with a blocking copy](sdk-capture/pinned-flush-other-devices.md)
 - [The pinned-memory flush: one staging tensor, one async copy on a copy stream, two kept host buffers](sdk-capture/pinned-flush-design.md)
 - [The probe runs after the step is committed, after every optimizer of the iteration has stepped, and its failure never costs the step](sdk-capture/probe-after-commit.md)
 - [The probe runs every 1,000 steps by default, the cadence of wandb.watch's histograms](sdk-capture/probe-every-default.md)
