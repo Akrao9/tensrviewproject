@@ -303,6 +303,11 @@ def test_a_server_that_reads_versions_1_and_2_is_refused_in_one_line_and_never_s
             assert time.monotonic() < deadline
             time.sleep(0.02)
         assert sender.close(timeout=0.3) is False
+        # close() waits 0.3 s for the sender's thread; a call still open then ends after it, and is waited for here,
+        # with the server up, so what is read below is the thread's last word (CI, Dec 8, 2026: read after the shutdown
+        # below, it was the closed connection's).
+        sender._thread.join(10)
+        assert not sender._thread.is_alive()
     assert set(server.refused_versions) == {3} and server.batches == []
     assert isinstance(sender.last_error, flight.OlderServer)
     text = str(sender.last_error)
