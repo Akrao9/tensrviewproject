@@ -655,8 +655,8 @@ def _reported_kinds(evidence: Mapping[str, Any]) -> set[Any]:
 
 
 def checked_line(evidence: Mapping[str, Any]) -> str | None:
-    """`9 of 35 kinds checked, 2 of them without enough history yet (grad_spike 5 of 13
-    records, ...), 23 not configured, 2 unavailable (...)`, for the summary; None for
+    """`3 of 36 kinds checked, 1 of them without enough history yet (grad_spike 3 of 13
+    records), 33 not configured`, and `, N unavailable (...)` when any is, for the summary; None for
     evidence that does not say what was checked. The part about history is there only when a
     checked kind is still warming up, or when the file does not say. A warming-up kind that
     is among the incidents is marked "but reported by a faster rule", so the line is not read

@@ -11,9 +11,11 @@ are left out: nothing built from them is frozen here. Since Dec 1, 2026 one more
 (every stall an incident, a 16-bit weight's too), is frozen on the sets with a weight check, written by this tree; on
 each of those sets it gives what the set's golden file held before the option (`test_stalled_precision.py`).
 
-The files were written by this module's `--write-golden` (`pytest tests/test_golden_options.py --write-golden`)
-run in a checkout of commit 334f3c9, the tree where the two engines were last held equal on these values, so they
-hold the old engine pair's answer and not this tree's own. A file holds, for each record set, the records' count
+The files were first written by this module's `--write-golden` (`pytest tests/test_golden_options.py --write-golden`)
+run in a checkout of commit 334f3c9 (Nov 30, 2026), the tree where the two engines were last held equal on these
+values. They have since been rewritten in this tree as its Python rules and kind table changed (six commits from
+Dec 1 to Dec 8, 2026, the last two 47ee1fd0, when `loss_mask_empty` joined, and 03e6a4d7), and the `top_k` files were
+deleted on Dec 6, 2026, so they hold this tree's own Python answer, not the old engine pair's. A file holds, for each record set, the records' count
 and hash, `incidents`, `kind_checks`, `not_checked`, `run_state`, and of the per-step MoE `samples` their count
 and each one that flags an expert, with its rule (four of the values show only there on these sets), compared
 as `test_golden.py` compares (numbers to 1e-12). `--write-golden` rewrites only these files, and only those that no longer hold.
