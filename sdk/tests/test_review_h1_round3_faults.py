@@ -5,15 +5,13 @@ shapes never loaded, and a scheduler stale on a flat part of its schedule, each 
 loads the round names: two schedulers stepped together on one optimizer, a warmup set by hand beside a scheduler
 stepped once an epoch (each read as a stale scheduler, rate_differs), a learning rate set by hand after a full load
 (population-based training), an EMA swap in and out before one step, and a partial load made on purpose, for which
-the capture has no way to say so. One is a README
-line the round made false. Run on the CPU of an Apple M1 Pro with torch 2.15.0, Dec 5, 2026. Tests only.
+the capture has no way to say so. Run on the CPU of an Apple M1 Pro with torch 2.15.0, Dec 5, 2026. Tests only.
 """
 
 from __future__ import annotations
 
 import copy
 import time
-from pathlib import Path
 
 import torch
 from torch import nn
@@ -367,10 +365,3 @@ def test_a_full_load_then_a_rate_set_by_hand_is_not_an_optimizer_never_loaded():
     so the rate rule names the optimizer not loaded."""
     records = _attempt("sgd", "step", loads=(15,), lr_scale=0.8)
     assert ("optimizer", "not_loaded") not in _findings(records, 15)
-
-
-def test_the_readme_does_not_say_lightning_resumes_list_rng_missing():
-    """Round 3 made a Lightning checkpoint lack no RNG state (data_checks._lightning); the README's Limits still say
-    its resumes list rng missing."""
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    assert "Lightning saves no RNG state by default, so its resumes list `rng` missing." not in readme

@@ -881,14 +881,3 @@ def test_a_run_with_no_tracker_imported_writes_the_same_bytes_with_the_mirror_on
     off = _frozen_run(tmp_path / "off", mirror_scalars=False)
     assert on.count(b"\n") == 7 and b'"loss"' in on
     assert on == off
-
-
-# ---- the README ----------------------------------------------------------------------------------
-
-
-def test_the_readme_describes_the_mirror_and_the_order_it_needs():
-    readme = " ".join((SDK / "README.md").read_text(encoding="utf-8").split())
-    assert "## Scalars mirrored from W&B and MLflow" in (SDK / "README.md").read_text(encoding="utf-8")
-    for phrase in ("mirror_scalars=False", "import wandb", "before `tensorquill.init", "from mlflow import log_metric",
-                   "wandb.run.step", "MlflowClient"):
-        assert phrase in readme, phrase

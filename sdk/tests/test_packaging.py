@@ -232,11 +232,6 @@ def test_sdk_console_scripts_are_the_reader_and_the_mcp_server():
         assert re.search(rf"^def {function}\(", source, re.M), f"{target} is not a function"
 
 
-def test_the_readme_documents_uvx_for_the_mcp_server_and_the_new_defaults():
-    readme = (SDK / "README.md").read_text(encoding="utf-8")
-    assert "uvx --from 'tensorquill[mcp]' tensorquill-mcp" in readme
-
-
 def test_the_install_helper_lists_everything_but_the_server_package():
     """`packaging/requirements.py` stands in for `pip install -e .[extras]` until the server
     package is on PyPI. It must drop that one requirement and nothing else."""

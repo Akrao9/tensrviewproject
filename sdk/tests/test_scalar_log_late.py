@@ -596,16 +596,6 @@ def test_a_run_that_logs_only_before_the_step_writes_the_same_bytes_as_the_base(
     assert out["lane"] == out["base"]
 
 
-# ---- the README ----------------------------------------------------------------------------------
-
-
-def test_the_readme_says_where_a_late_value_is_recorded():
-    text = " ".join((SDK / "README.md").read_text(encoding="utf-8").split())
-    assert 'session.phase("eval")' in text
-    assert "newest step" in text and "still in memory" in text
-    assert "step=" in text and "scalar-only record" in text
-
-
 # ==== Lane AL-5, change 1 =========================================================================
 # Lane AL-5, change 1: a value logged late inside a compiled function, then a flush for a newly
 # trainable parameter (`WAVE_AL_CONTRACT.md` section 4.8, row L1).

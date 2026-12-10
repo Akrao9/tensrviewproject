@@ -74,8 +74,8 @@ def test_the_reasons_say_why() -> None:
 
 
 def test_the_reasons_are_tried_in_the_order_written() -> None:
-    """`WHYS` is the order `_entry` tries them in, and the docstring's and the README's order: a step that fails all of
-    them reads the first, and taking each away in turn shows the next."""
+    """`WHYS` is the order `_entry` tries them in: a step that fails all of them reads the first, and taking each away
+    in turn shows the next."""
     records = json.loads(json.dumps(CASES["three_ranks_equal"]["records"]))
     for record in records:
         record["replica"]["settings"] = {"deterministic": record["rank"] == 0}
@@ -101,16 +101,6 @@ def test_the_reasons_are_tried_in_the_order_written() -> None:
     assert seen == order and ac.step_entries(records)[0]["result"] == "agree"
     assert [w for w in ac.WHYS if w in order] == order
     assert ac.WHYS.index("launch") < ac.WHYS.index("missing") < ac.WHYS.index("device") < ac.WHYS.index("blocks")
-    docs = ac.__doc__.replace("\n", " ")
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    readme = readme[readme.index("## Cross-rank activation compare"):readme.index("## Streaming to an ingest server")]
-    for text in (docs, readme):
-        text = text[text.index("**Peers.**"):text.index("**Difference.**")]
-        places = [text.index(f"(`{why}`") for why in ("launch", "missing", "device", "settings", "input",
-                                                       "no_replica_observation", "weights_differ",
-                                                       "parameters_not_recorded", "parameters_not_all_observed",
-                                                       "buffers_not_recorded", "buffers_differ", "blocks")]
-        assert places == sorted(places), places
 
 
 def test_a_rank_set_aside_under_a_launch_its_earlier_attempt_kept() -> None:

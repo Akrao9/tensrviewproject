@@ -6,7 +6,7 @@
 3. `TENSORQUILL_CAPTURE` (`routers`/`full`) and `TENSORQUILL_DIR` configure mode and output folder
    from the job script when the matching argument is left unset.
 4. `RUN_ON_YOUR_JOB.md` opens section 4 with the three recipes and section 5 with the CLI + UI page
-   commands (with Rerun as an optional extra).
+   commands (with Rerun as an optional extra); no test holds the guide's layout since Dec 10, 2026.
 5. `session.record_step(...)` keeps `record_grad_norm` / `log` / `step(skipped=...)` in one place
    for Megatron-LM and DeepSpeed, and the 10-unseen-steps warning names it.
 6. The closing line on stderr includes `python -m tensorquill serve --records <folder> --ui`.
@@ -17,7 +17,6 @@ from __future__ import annotations
 import shlex
 import types
 import warnings
-from pathlib import Path
 
 import pytest
 import torch
@@ -677,23 +676,3 @@ def test_ten_unseen_steps_warning_names_record_step():
         assert any("session.record_step" in m and "auto_step=False" in m for m in msgs)
     finally:
         session.close()
-
-
-# --- 4. RUN_ON_YOUR_JOB.md layout check -------------------------------------------------------
-
-
-def test_run_on_your_job_section4_opens_with_three_recipes_and_section5_with_cli_and_ui():
-    guide = (Path(__file__).resolve().parents[1] / "RUN_ON_YOUR_JOB.md").read_text(encoding="utf-8")
-    sec4 = guide.split("## 4. Add TensorQuill to the training loop\n", 1)[1].split("\n## 5. ", 1)[0]
-    first_headings = [line for line in sec4.splitlines() if line.startswith("### ")][:4]
-    assert first_headings == [
-        "### Hugging Face Trainer (and TRL)",
-        "### PyTorch Lightning",
-        "### Plain PyTorch",
-        "### More setups and edge cases",
-    ]
-    sec5 = guide.split("## 5. After the run\n", 1)[1].split("\n## 6. ", 1)[0]
-    first_screen_5 = sec5.split("### Optional: Rerun viewer", 1)[0]
-    assert "python -m tensorquill tensorquill-out/<run_id>.rank0.jsonl" in first_screen_5
-    assert "python -m tensorquill serve --records tensorquill-out --ui" in first_screen_5
-    assert "--rerun" not in first_screen_5

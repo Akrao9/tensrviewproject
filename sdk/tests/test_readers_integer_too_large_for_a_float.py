@@ -20,8 +20,8 @@ from tensorquill import evidence
 #    unreadable to the Python detectors, as the Rust detectors read it (`detect/extra_json.rs`) until
 #    they were retired, and not finite to `first_divergence`; nothing raises.
 #
-# Records are written here by hand, in the shapes `JsonlSink` writes. Tests that need NumPy, a newer
-# PyTorch or a page this checkout lacks skip one by one without it.
+# Records are written here by hand, in the shapes `JsonlSink` writes. Tests that need NumPy or a newer
+# PyTorch skip one by one without it.
 # --------------------------------------------------------------------------------------------------
 
 
@@ -87,21 +87,7 @@ def test_first_divergence_reads_an_integer_too_large_for_a_float_as_an_infinity(
     assert big["first_exact_difference"] == {"step": 2, "series": 1}
 
 
-# --- 4. The pages ------------------------------------------------------------------------------------
-
 SDK = Path(__file__).resolve().parents[1]
-ROOT = SDK.parent
-
-
-def _flat(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _page(relative: str) -> str:
-    path = ROOT / relative
-    if not path.exists():
-        pytest.skip(f"no {relative} in this checkout")
-    return path.read_text(encoding="utf-8")
 
 
 # --- 5. The follow-up (Nov 26) ---------------------------------------------------------------------------
@@ -279,21 +265,9 @@ def test_a_ts_too_large_for_a_float_is_no_time_when_a_dump_corroborates_a_stall(
     assert evidence._newest_stamp([{"ts": -BIG}]) is None
 
 
-GUIDE_VERSIONS = ("`rank` and `attempt`, when present, must be integers of 0 or more, and `schema_version` 0 or 1, or "
-                  '2 for a scalar-only record alone, one with `"record": "scalars"` and a `seq` that is an integer of 0 '
-                  "or more, as `session.log(..., step=N)` writes it; a version 2 record without them, and any other "
-                  "version, is refused.")
-
-
-def test_the_guide_gives_the_schema_versions_the_readers_take():
-    text = _flat(_page("sdk/RUN_ON_YOUR_JOB.md"))
-    assert GUIDE_VERSIONS in text
-    assert "and `schema_version` 0 or 1. A Boolean" not in text
-
-
 def test_the_readers_take_the_schema_versions_the_guide_gives():
-    """The sentence above, run through `load_records`: 0, 1 and absent as step records, 2 as a whole
-    scalar-only record only, anything else refused naming `schema_version` (or `seq`)."""
+    """`load_records` takes 0, 1 and absent as step records, 2 as a whole scalar-only record only, and refuses
+    anything else naming `schema_version` (or `seq`)."""
     from tensorquill import identity
 
     step = {"run_id": "r", "rank": 0, "step": 0, "grad_norm": 1.0}

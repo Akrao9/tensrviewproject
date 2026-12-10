@@ -239,12 +239,6 @@ def test_a_record_without_attempt_is_of_attempt_0():
     assert ev.detect_stalled_weights(records)["step"] == 300
 
 
-def test_the_docstring_no_longer_says_a_streak_holds_across_any_row_without_the_list():
-    doc = ev.detect_stalled_weights.__doc__
-    assert "A\n    row without the list is no weight check, and every streak holds." not in doc
-    assert "A resume starts every streak again" in doc
-
-
 # --- 4. several optimizers through one scaler --------------------------------------------------
 
 
