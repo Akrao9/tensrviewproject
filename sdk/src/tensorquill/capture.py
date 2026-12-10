@@ -974,7 +974,7 @@ class Session:
         self._update_moved = False
         self._update_spare: torch.Tensor | None = None
         self._late_spares: dict[str, torch.Tensor] = {}
-        self._late_kept: tuple[int, dict[str, Any]] | None = None
+        self._late_kept: tuple[int, dict[str, Any] | None] | None = None
         self._stopped = False
         self.writer_error: BaseException | None = None
         self._stop_reason: str | None = None
@@ -1356,8 +1356,11 @@ class Session:
         update sizes, its parameters' weight check and drift observation, a snapshot after a load) is all or
         nothing: an exception raised between the first of those writes and the last puts that record back as it
         was when this hook started (`_put_late_back`), so it never holds the update sizes and not the weight check
-        they go with. A `close()` or `flush()` a signal handler makes inside those writes puts the record back first
-        (`_entered_inside_step_end`), so what it hands over is the record without the follower's part."""
+        they go with. A `close()` a signal handler makes inside those writes puts the record back first
+        (`_entered_inside_step_end`), so what it hands over is the record without the follower's part, and if the
+        handler then returns, what the hook goes on to do on the closed session is passed over, an error included
+        (the ring it wrote on is gone). A `flush()` there does nothing, as one inside a hand-over: a handler that
+        returns lets the writes finish and the next flush writes the whole record; one that raises has it put back."""
         try:
             if self._closed or not self._owns(optimizer):
                 return
@@ -1419,8 +1422,10 @@ class Session:
                 self._commit(None)
         except BaseException as error:
             late, self._late_kept = self._late_kept, None
-            if late is not None:
+            if late is not None and late[1] is not None:
                 self._put_late_back(late[1])
+            elif late is not None and self._closed and isinstance(error, Exception) and not _from_signal_handler(error):
+                return
             self._take_back_step()
             if not isinstance(error, Exception) or _from_signal_handler(error):
                 raise
@@ -4287,13 +4292,18 @@ class Session:
         flush or step end throws that away (`_mend_abandoned`): the step is not written, and the next one takes
         its number. In a hand-over, `close()` sets the ring back unless its item was put (`_set_back_unless_put`)
         and closes; what the hand-over does after the handler returns, on a closed session, is passed over
-        (`_queue_ended`). Returns whether to do nothing (a `flush()` inside a hand-over: the hand-over under way
-        hands the ring over, or is set back if the handler raises, and a later flush does it), and the mark the
-        caller sets once its own flush is done (`_commit_abandoned`), or None."""
+        (`_queue_ended`). Inside a later optimizer's writes on the step already ended (`_late_kept`), `close()` puts
+        that record back first (`_put_late_back`) and leaves `_late_kept` holding no record, which tells the hook that
+        what it goes on to do is on a closed session, and a `flush()` does nothing (`_after_optimizer_step`). Returns
+        whether to do nothing (a `flush()` inside a hand-over: the hand-over under way hands the ring over, or is set
+        back if the handler raises, and a later flush does it; a `flush()` inside a later optimizer's writes), and the
+        mark the caller sets once its own flush is done (`_commit_abandoned`), or None."""
         me = threading.get_ident()
         late = self._late_kept
-        if late is not None and late[0] == me:
-            self._late_kept = None
+        if late is not None and late[0] == me and late[1] is not None:
+            if what == "flush()":
+                return True, None
+            self._late_kept = (me, None)
             self._put_late_back(late[1])
         cut = self._commit_cut
         if cut is not None and cut[4] == me:

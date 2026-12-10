@@ -1270,7 +1270,8 @@ def _follower_run(tmp_path: Path, tag: str, cut: tuple | None, *, every: int, be
     pinned flush with the CPU stand-in copier. "closure": the follower steps with `step(closure)`, its closure running
     the forward and backward again, so its gradients are read in its post-step hook, and no weight check, so that
     read is the only write on the step's gradient row. `handler` "close" or "flush": at the cut, what a signal handler does,
-    `session.close()` or `session.flush()`, and then raise `Cut`."""
+    `session.close()` or `session.flush()`, and then raise `Cut`; "close_return" or "flush_return": the same, and then
+    return."""
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 2))
     xs = [torch.randn(3, 4) for _ in range(before + more + 1)]
@@ -1287,8 +1288,9 @@ def _follower_run(tmp_path: Path, tag: str, cut: tuple | None, *, every: int, be
     fired = [False]
 
     def handle() -> None:
-        getattr(session, handler)()
-        raise Cut("the handler's exit")
+        getattr(session, handler.split("_")[0])()
+        if not handler.endswith("_return"):
+            raise Cut("the handler's exit")
 
     with session:
         for it in range(before + more + 1):
@@ -1515,3 +1517,56 @@ def test_the_spares_a_later_optimizers_step_keeps_its_rows_in_are_made_once_what
         assert {cell: made for cell, made in found.items() if made > rows + (2 if cell[1] else 0)} == {}
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("handler", ["flush_return", "close_return"])
+@pytest.mark.parametrize(("variant", "every", "before"), [("adamw", 4, 11), ("adamw", 50, 10), ("pinned", 4, 11)],
+                         ids=["adamw-every4", "adamw-every50", "pinned-every4"])
+def test_a_handler_that_flushes_or_closes_and_returns_inside_a_later_optimizers_writes_does_not_stop_capture(
+        tmp_path, monkeypatch, variant, every, before, handler):
+    """A signal handler that calls `flush()` or `close()` and returns, at each line where a later optimizer writes on
+    the step already ended. On ec26a106, fd88dc38 and b5edc31a the hook went on writing on the ring the handler had
+    emptied, raised IndexError ("list assignment index out of range") and stopped capture, with a warning and the
+    error kept as `writer_error`. Now a `flush()` there does nothing, so the writes finish, training goes on and
+    every record equals the uncut run's; a `close()` hands over the step's record whole or without the follower's
+    part, and what the hook goes on to do on the closed session is passed over: no stop, no warning of one, and the
+    end marker reads closed."""
+    import warnings
+
+    if variant == "pinned":
+        from test_pinned_flush import FakeCopies
+
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
+    kwargs = {"every": every, "before": before, "variant": variant}
+    _, clean, _ = _follower_run(tmp_path, "clean", None, **kwargs)
+    hook, hook_lines = _code_lines("_after_optimizer_step")
+    _, none, _ = _follower_run(tmp_path, "none", (hook, hook_lines[0]), **kwargs)
+    clean_by = {r["scalars"]["it"]: _kept_fields(r) for r in clean}
+    cut_none = {r["scalars"]["it"]: _kept_fields(r) for r in none}[before]
+    reached = 0
+    for name in ("_read_late_updates", "_follow"):
+        code, lines = _code_lines(name)
+        for line in lines:
+            with warnings.catch_warnings(record=True) as said:
+                warnings.simplefilter("always")
+                fired, rows, session = _follower_run(tmp_path, f"{handler}-{name}-{line}", (code, line),
+                                                     handler=handler, **kwargs)
+            if not fired:
+                continue
+            reached += 1
+            where = f"{handler} in {name} before line {line}"
+            stops = [str(w.message) for w in said if "stopped capturing" in str(w.message)]
+            assert session.writer_error is None and not session._stopped and not stops, f"{where}: {stops}"
+            assert read_end_marker(tmp_path / f"follower-{handler}-{name}-{line}.jsonl")["state"] == "closed", where
+            got = {r["scalars"]["it"]: _kept_fields(r) for r in rows}
+            if handler == "flush_return":
+                assert sorted(got) == sorted(clean_by), where
+            else:
+                assert sorted(got) == list(range(before + 1)), where
+            for it, record in got.items():
+                if it != before or handler == "flush_return":
+                    assert not _differences(clean_by[it], record), f"{where}: it={it}"
+            as_clean = _differences(clean_by[before], got[before])
+            as_none = _differences(cut_none, got[before])
+            assert not as_clean or not as_none, f"{where}:\n  " + "\n  ".join((as_none + as_clean)[:12])
+    assert reached >= 10
