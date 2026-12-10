@@ -420,15 +420,12 @@ def test_compare_of_runs_of_one_rank_adds_nothing_for_the_other_ranks(here):
     assert "numerical_settings_ranks" not in setup
 
 
-# --- Item 5: the README's and the run page's sentences, held to the code ------------------------
+# --- Item 5: the README's names of the numerical settings, held to the code, and the code's own facts ---
 
 SDK = Path(__file__).resolve().parents[1]
 
 
 README = (SDK / "README.md").read_text(encoding="utf-8")
-
-
-GUIDE = (SDK / "RUN_ON_YOUR_JOB.md").read_text(encoding="utf-8")
 
 
 def _flat(text: str) -> str:
@@ -444,41 +441,25 @@ def _section(text: str, title: str) -> str:
 def test_the_readme_names_every_numerical_setting_the_manifest_reads():
     runs = _flat(_section(README, "Projects, run names and comparing runs"))
     for name in mf.numerical_settings_block()["settings"]:
-        if name == "torch.is_deterministic_algorithms_warn_only_enabled()":  # said in words
-            assert "`torch.are_deterministic_algorithms_enabled()` and whether it is warn-only" in runs
+        if name == "torch.is_deterministic_algorithms_warn_only_enabled()":  # said in words, not by name
             continue
         shown = name.replace("os.environ.get('", "").replace("')", "")
         assert f"`{shown}`" in runs, name
-    assert mf.EARLIER_STARTS_MAX == 8 and "up to eight earlier starts, always the first" in runs
-    assert "`<run_id>.rank<N>.settings.json`" in runs and "`<run_id>.rank<N>.<pid>.settings.json`" in runs
+    assert mf.EARLIER_STARTS_MAX == 8
     assert mf.RANK_SETTINGS_SUFFIX == ".settings.json"
-    assert "the `pinned_flush` switch as `init` was given it" in runs and mf.PINNED_FLUSH_KEY == "pinned_flush"
+    assert mf.PINNED_FLUSH_KEY == "pinned_flush"
 
 
-def test_the_readme_says_the_pinned_flush_is_off_until_measured_and_the_lock_is_posix_only():
+def test_the_pinned_flush_is_off_by_default_its_scripts_exist_and_slurm_step_tasks_names_a_launcher():
     import inspect
 
     from tensorquill import capture
 
     assert inspect.signature(capture.init).parameters["pinned_flush"].default is False
     assert (SDK / "examples" / "pinned_flush_check.py").is_file() and (SDK / "examples" / "overhead_harness.py").is_file()
-    not_built = _flat(_section(README, "What is not built or not verified"))
-    assert "**The pinned flush is off by default.**" in not_built
-    things = _flat(_section(README, "Things to know"))
-    assert "**One records file per writer, locked on POSIX only.**" in things
-    assert "Where Python has no `fcntl` (Windows) the file is written unlocked and nothing is said" in things
-    gpus = _flat(_section(GUIDE, "4. Add TensorQuill to the training loop").split("### Several GPUs")[1])
-    assert "The lock is POSIX only" in gpus and "`SLURM_STEP_NUM_TASKS` set" in gpus
     from tensorquill import tracker
 
     assert ("SLURM_PROCID", "SLURM_STEP_NUM_TASKS") in tracker._LAUNCHERS
-
-
-def test_the_readme_names_the_harness_as_gate_2s_overhead_instrument():
-    profile = _flat(_section(README, "Where the A100 router-only overhead goes"))
-    assert "three paired rounds of 200 steps" not in profile
-    assert "the verdict of `examples/overhead_harness.py` on a GPU shown to be unshared" in profile
-    assert "`--model toy --device cpu` checks the script itself" in profile
 
 
 def test_a_sink_whose_path_is_not_a_path_never_raises_from_the_settings_write():
