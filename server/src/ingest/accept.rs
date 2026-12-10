@@ -104,8 +104,7 @@ impl Ingest {
                 .or(attempts.first().copied())
                 .or_else(|| self.watchdog.owner(key));
             if known.is_none() && !dropped_rows.is_empty() {
-                let released = proving::abandon(&mut buffer);
-                self.used.fetch_sub(released, Ordering::SeqCst);
+                proving::abandon(&mut buffer);
                 return Err(Status::invalid_argument(
                     "a row of this batch cannot be stored and no attempt is known to record it under: the batch \
                      names no sender_attempt, none of its rows names one, and the rank has none yet; the batch is \
@@ -126,8 +125,7 @@ impl Ingest {
                     dropped.retain(|(_, rows)| *rows > 0);
                 }
                 Err(status) => {
-                    let released = proving::abandon(&mut buffer);
-                    self.used.fetch_sub(released, Ordering::SeqCst);
+                    proving::abandon(&mut buffer);
                     return Err(status);
                 }
             }
@@ -137,8 +135,7 @@ impl Ingest {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(said)) => {
-                    let released = proving::abandon(&mut buffer);
-                    self.used.fetch_sub(released, Ordering::SeqCst);
+                    proving::abandon(&mut buffer);
                     drop(buffer);
                     self.batch_refused(key, "source_lines", refused_at(&sent_batch, metadata))
                         .await;
@@ -147,8 +144,7 @@ impl Ingest {
                     return Err(Status::invalid_argument(said));
                 }
                 Err(status) => {
-                    let released = proving::abandon(&mut buffer);
-                    self.used.fetch_sub(released, Ordering::SeqCst);
+                    proving::abandon(&mut buffer);
                     return Err(status);
                 }
             }
@@ -159,8 +155,7 @@ impl Ingest {
             .take_pieces(key, owner, pieces, scalar_pieces, &mut buffer, &mut taken, &checked)
             .await
         {
-            let released = proving::abandon(&mut buffer);
-            self.used.fetch_sub(released, Ordering::SeqCst);
+            proving::abandon(&mut buffer);
             if !let_go || taken.kept {
                 let attempt = taken.attempt(owner, buffer.attempt);
                 self.told(key, Comeback::Attempt(attempt), || {
@@ -369,12 +364,16 @@ impl Ingest {
                 self.flush(key, buffer).await?;
             }
             let bytes = batch_bytes(&batch)?;
-            if !self.reserve(bytes) {
-                self.flush(key, buffer).await?;
-                if !self.reserve(bytes) {
-                    return Err(Status::resource_exhausted("ingest buffer full"));
+            let reserved = match self.reserve(bytes) {
+                Some(reserved) => reserved,
+                None => {
+                    self.flush(key, buffer).await?;
+                    self.reserve(bytes)
+                        .ok_or_else(|| Status::resource_exhausted("ingest buffer full"))?
                 }
-            }
+            };
+            #[cfg(test)]
+            injected::here(&key.0, injected::Point::Reserved);
             if buffer.batches.is_empty() {
                 buffer.min_step = first;
                 buffer.since = Some(Instant::now());
@@ -386,7 +385,7 @@ impl Ingest {
             buffer.watermarks.insert(attempt, Some(last));
             let rows = batch.num_rows();
             buffer.rows += rows;
-            buffer.bytes += bytes;
+            buffer.bytes.absorb(reserved);
             #[cfg(test)]
             injected::here(&key.0, injected::Point::Accept);
             self.note_kept(&mut buffer.proofs, &mut buffer.buffered, attempt, &batch, checked);
@@ -482,12 +481,16 @@ impl Ingest {
             self.flush(key, buffer).await?;
         }
         let bytes = batch_bytes(&batch)?;
-        if !self.reserve(bytes) {
-            self.flush(key, buffer).await?;
-            if !self.reserve(bytes) {
-                return Err(Status::resource_exhausted("ingest buffer full"));
+        let reserved = match self.reserve(bytes) {
+            Some(reserved) => reserved,
+            None => {
+                self.flush(key, buffer).await?;
+                self.reserve(bytes)
+                    .ok_or_else(|| Status::resource_exhausted("ingest buffer full"))?
             }
-        }
+        };
+        #[cfg(test)]
+        injected::here(&key.0, injected::Point::Reserved);
         buffer.seq_watermarks.insert(attempt, Some(last));
         if buffer.scalars.batches.is_empty() {
             buffer.scalars.first_seq = first;
@@ -505,7 +508,7 @@ impl Ingest {
         scalars.attempt = attempt;
         scalars.last_seq = last;
         scalars.rows += batch.num_rows();
-        scalars.bytes += bytes;
+        scalars.bytes.absorb(reserved);
         scalars.batches.push(batch);
         let (holding, not_newer) = self
             .judge(

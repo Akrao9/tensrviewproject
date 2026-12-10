@@ -334,11 +334,7 @@ impl Ingest {
             }
         }
         for key in keys.iter().filter(|key| evicted.contains_key(&key.0)) {
-            if let Some(buffer) = buffers.remove(key) {
-                if let Ok(mut guard) = buffer.try_lock() {
-                    guard.proofs.release_unacknowledged(&self.used);
-                }
-            }
+            buffers.remove(key);
         }
         let gone = |run: &String| evicted.contains_key(run);
         locked(&self.held).retain(|key, _| !gone(&key.0));

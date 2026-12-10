@@ -672,6 +672,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [An object gone or unreadable leaves its rows unproven and is named once; any other store failure is UNAVAILABLE and retried](server-ingest/unreadable-object-leaves-rows-unproven.md)
 - [An object the server creates is known to its attempt at once, also when the create's reply was lost](server-ingest/created-object-known-to-attempt.md)
 - [Every attempt of a batch is placed in the store's order before any row is taken, in the order the rows first name them](server-ingest/attempt-order-placed-before-rows.md)
+- [Every byte taken from the ingest quota is owned by a reservation that gives it back when dropped](server-ingest/quota-charges-owned-by-reservations.md)
 - [How a DoPut stream's ending is decided: clean close, dropped connection, panic, and the rank's end](server-ingest/how-a-stream-ends.md)
 - [How a batch's byte range, dropped rows and refusals are checked and worded](server-ingest/batch-checks-and-refusals.md)
 - [How a run the server let go of comes back, and what is remembered of it](server-ingest/let-go-runs-come-back.md)

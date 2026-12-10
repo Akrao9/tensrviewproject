@@ -442,7 +442,7 @@ impl AckSender {
 /// or in a timed flush, the buffer is set back to what a restart leaves before the lock is let go
 /// (lane AR-4), so nothing waiting for the lock, another stream of the rank or a flush, is given it
 /// half changed: what the server held of the rank and had not stored is dropped, its bytes given back
-/// to the quota, as a restart drops it, and every other stream of the rank that took a batch is ended
+/// to the quota by the [`Reservation`]s the buffer owns, exactly what was taken, as a restart drops it, and every other stream of the rank that took a batch is ended
 /// at its next batch or at its end, as a restart ends it (`after_a_fault`). Nothing of what is dropped
 /// was acknowledged: an offset is acknowledged only once what it covers is stored, so each sender
 /// sends it again from the offset last acknowledged to it, and the watermarks, read again from the
@@ -456,7 +456,6 @@ impl AckSender {
 /// and the counts that paced those rebuilds were kept too.)
 struct HeldBuffer<'a> {
     guard: tokio::sync::MutexGuard<'a, RankBuffer>,
-    used: &'a AtomicUsize,
 }
 
 impl std::ops::Deref for HeldBuffer<'_> {
@@ -478,11 +477,6 @@ impl Drop for HeldBuffer<'_> {
             return;
         }
         let buffer = &mut *self.guard;
-        let held =
-            buffer.bytes + buffer.scalars.bytes + proving::held_charge(buffer) + buffer.proofs.unacknowledged_charged();
-        let _ = self.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-            Some(used.saturating_sub(held))
-        });
         *buffer = RankBuffer {
             faults: buffer.faults + 1,
             held: buffer.held.clone(),
@@ -501,7 +495,8 @@ struct RankBuffer {
     attempt: i64,
     batches: Vec<RecordBatch>,
     rows: usize,
-    bytes: usize,
+    /// The Arrow bytes of `batches`, taken from the quota.
+    bytes: Reservation,
     min_step: i64,
     max_step: i64,
     /// The start of the buffered work, or the last failed ledger append when only the ledger remains.
@@ -558,8 +553,8 @@ struct ScalarBuffer {
     /// The first and last `seq` buffered: the `seq` rises from one row to the next.
     first_seq: i64,
     last_seq: i64,
-    /// Arrow bytes held, counted in the server's quota as step rows are.
-    bytes: usize,
+    /// Arrow bytes held, taken from the server's quota as step rows' are.
+    bytes: Reservation,
     /// Set when writing these rows failed: a `PUT` that reports failure may have stored the object,
     /// so no row is added until a write of them succeeds (as `RankBuffer::sealed` for a part).
     sealed: bool,
@@ -684,7 +679,7 @@ pub struct Ingest {
     /// The store's ID (L3): read from `store.json` at the store root, or written there, at the first
     /// need, and then held. Every acknowledgement carries it.
     store_id: tokio::sync::OnceCell<String>,
-    used: AtomicUsize,
+    used: Arc<AtomicUsize>,
     closed: AtomicBool,
     /// Set by `stop`: the timed flush and the status writer end after the round they are in.
     stopping: tokio::sync::watch::Sender<bool>,
@@ -791,7 +786,7 @@ impl Ingest {
             intake_lock: tokio::sync::Mutex::new(()),
             intake_version: std::sync::atomic::AtomicU64::new(0),
             messages: AtomicU64::new(0),
-            used: AtomicUsize::new(0),
+            used: Arc::new(AtomicUsize::new(0)),
             closed: AtomicBool::new(false),
             stopping: tokio::sync::watch::Sender::new(false),
             buffers: Mutex::new(HashMap::new()),
@@ -934,15 +929,19 @@ impl Ingest {
         self.used.load(Ordering::SeqCst) + bytes <= self.config.quota_bytes
     }
 
-    /// Takes the batch's bytes out of the quota, or says there is no room. A batch larger
-    /// than the whole quota is let in when nothing else is buffered, so it cannot wait forever.
-    fn reserve(&self, bytes: usize) -> bool {
+    /// Takes the batch's bytes out of the quota, owned by the [`Reservation`] given back, or none when there is
+    /// no room. A batch larger than the whole quota is let in when nothing else is buffered, so it cannot wait forever.
+    fn reserve(&self, bytes: usize) -> Option<Reservation> {
         let quota = self.config.quota_bytes;
         self.used
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
                 (used == 0 || used + bytes <= quota).then_some(used + bytes)
             })
-            .is_ok()
+            .ok()?;
+        Some(Reservation {
+            used: Some(self.used.clone()),
+            bytes,
+        })
     }
 
     /// The rank buffer `buffer`, locked, set back to what a restart leaves if a panic unwinds while it
@@ -950,7 +949,6 @@ impl Ingest {
     async fn hold<'a>(&'a self, buffer: &'a tokio::sync::Mutex<RankBuffer>) -> HeldBuffer<'a> {
         HeldBuffer {
             guard: buffer.lock().await,
-            used: &self.used,
         }
     }
 }
@@ -1269,19 +1267,63 @@ struct DecodedRows {
     dropped_rows: DroppedRows,
 }
 
-/// Bytes charged to the ingest quota, given back when released or dropped (lane S2: the message read ahead).
-struct Charge<'a> {
-    used: &'a AtomicUsize,
+/// Bytes taken from the ingest quota (`Ingest::used`), owned by what they were taken for: a rank's buffered rows
+/// (`RankBuffer::bytes`, `ScalarBuffer::bytes`), the rows held with them (`proving::HeldJudgement`), the table of rows
+/// not acknowledged (`proving::Proofs`) and a message read ahead (lane S2). A charge is taken as one of these
+/// (`Ingest::reserve`, [`Reservation::take`]) and given back when it is released or dropped, so a panic at any
+/// point, and the reset of a rank's buffer after it (`HeldBuffer`), give back exactly what was taken, once
+/// (`docs/adr/server-ingest/quota-charges-owned-by-reservations.md`).
+#[derive(Debug, Default)]
+struct Reservation {
+    used: Option<Arc<AtomicUsize>>,
     bytes: usize,
 }
 
-impl Charge<'_> {
+impl Reservation {
+    /// Takes `bytes` out of the quota `used`, whether or not it has room.
+    fn take(used: &Arc<AtomicUsize>, bytes: usize) -> Self {
+        used.fetch_add(bytes, Ordering::SeqCst);
+        Reservation {
+            used: Some(used.clone()),
+            bytes,
+        }
+    }
+
+    /// The bytes it holds.
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Holds `other`'s bytes too, taken from the same quota.
+    fn absorb(&mut self, mut other: Reservation) {
+        if let (Some(mine), Some(theirs)) = (&self.used, &other.used) {
+            debug_assert!(
+                Arc::ptr_eq(mine, theirs),
+                "a reservation absorbs only one of the same quota"
+            );
+        }
+        if self.used.is_none() {
+            self.used = other.used.take();
+        }
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+
+    /// Gives `bytes` of what it holds back to the quota, at most all of it.
+    fn give_back(&mut self, bytes: usize) {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        if let Some(used) = &self.used {
+            used.fetch_sub(bytes, Ordering::SeqCst);
+        }
+    }
+
+    /// Gives everything it holds back to the quota.
     fn release(&mut self) {
-        self.used.fetch_sub(std::mem::take(&mut self.bytes), Ordering::SeqCst);
+        self.give_back(self.bytes);
     }
 }
 
-impl Drop for Charge<'_> {
+impl Drop for Reservation {
     fn drop(&mut self) {
         self.release();
     }
@@ -1325,6 +1367,12 @@ mod injected {
         /// In `run_stream`, at the stream's first message, while the `streams` mutex is held: it is
         /// poisoned.
         HoldingStreams,
+        /// In `accept_attempt` and `accept_scalars`, once a batch's bytes were taken from the quota and before the
+        /// rank's buffer counts them.
+        Reserved,
+        /// In `flush`, once the stored part's bytes were given back to the quota and before the rank's buffer stops
+        /// counting them.
+        Released,
     }
 
     /// What the injected panic says.

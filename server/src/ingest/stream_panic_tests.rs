@@ -51,10 +51,31 @@ fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     reader.next().unwrap().unwrap()
 }
 
+/// Scalar-only rows of rank 0 for `seqs`: each row's `seq` and step are the same number.
+fn scalar_batch(run: &str, seqs: std::ops::Range<i64>) -> RecordBatch {
+    let text: String = seqs
+        .map(|seq| {
+            let row = json!({"schema_version": 2, "run_id": run, "rank": 0, "attempt": 1, "step": seq,
+                             "seq": seq, "ts": seq as f64, "scalars": {"loss": 1.0}, "record_version": 1});
+            format!("{row}\n")
+        })
+        .collect();
+    let mut reader = arrow::json::ReaderBuilder::new(schema())
+        .with_batch_size(64)
+        .build(Cursor::new(text))
+        .unwrap();
+    reader.next().unwrap().unwrap()
+}
+
 /// The record batch message of `steps`, the bytes `[start, end_byte_offset)` of the source, with the `app_metadata`
 /// the SDK's sender gives it (version 3).
 async fn messages(run: &str, steps: std::ops::Range<i64>, start: i64, end_byte_offset: i64) -> Vec<FlightData> {
-    let batch = proved(&batch(run, steps), start, end_byte_offset);
+    encoded(run, batch(run, steps), start, end_byte_offset).await
+}
+
+/// The record batch message of `batch`, the bytes `[start, end_byte_offset)` of the source, as [`messages`] gives it.
+async fn encoded(run: &str, batch: RecordBatch, start: i64, end_byte_offset: i64) -> Vec<FlightData> {
+    let batch = proved(&batch, start, end_byte_offset);
     let mut metadata = v3_metadata(run, 0, start, end_byte_offset, batch.num_rows());
     metadata["sender_attempt"] = json!(1);
     let metadata = metadata.to_string();
@@ -349,4 +370,79 @@ async fn a_panic_holding_the_streams_mutex_ends_the_call_and_the_server_goes_on(
         assert_eq!(stored_steps(dir.path(), run), [0, 1, 2], "{run}");
         assert_eq!(stream_state(&server.ingest, run), "finished", "{run}");
     }
+}
+
+/// Opens a stream of `run` with its rows of steps 0 to 2 held in the buffer, and gives back the stream and the bytes
+/// the quota holds then, once the batch's `accept` has let go of the rank's buffer.
+async fn holding(server: &Server, run: &str) -> (Put, usize) {
+    let put = open(&server.address, run).await;
+    put.send(messages(run, 0..3, 0, 10).await);
+    let deadline = tokio::time::Instant::now() + BOUND;
+    while server.ingest.held(run, 0).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the batch of {run} was never held"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let buffer = server.ingest.buffer(&(run.to_string(), 0));
+    drop(buffer.lock().await);
+    (put, server.ingest.buffered_bytes())
+}
+
+/// A batch of step rows, or of scalar-only rows, whose stream task panics after its bytes were taken from the quota
+/// and before the rank's buffer counts them. The quota gives back exactly what the batch took: it holds what another
+/// run's held batch took and nothing more. Until Dec 10, 2026 the bytes taken were counted in the buffer in a later
+/// statement than the one that took them, the reset after the panic gave back only what the buffer counted, and the
+/// batch's bytes stayed out of the quota until a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_between_the_quota_charge_and_the_buffer_count_gives_back_exactly_what_was_taken() {
+    for (run, scalar) in [("quota_panic_rows", false), ("quota_panic_scalars", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path()).await;
+        let (_other, before) = holding(&server, &format!("{run}_other")).await;
+        assert!(before > 0, "{run}: the other run's batch took nothing from the quota");
+        let mut put = open(&server.address, run).await;
+        injected::arm(run, Point::Reserved);
+        let batch = if scalar {
+            scalar_batch(run, 0..3)
+        } else {
+            batch(run, 0..3)
+        };
+        put.send(encoded(run, batch, 0, 10).await);
+        let (first, _, seen) = after_the_panic(&mut put, &server.ingest, run).await;
+        assert_the_server_failed(&first, &format!("{run}: {seen}"));
+        assert_eq!(
+            server.ingest.buffered_bytes(),
+            before,
+            "{run}: the quota holds what the other run took and no byte more; {seen}"
+        );
+    }
+}
+
+/// A flush whose task panics after it gave the part's bytes back to the quota and before the rank's buffer stopped
+/// counting them. The quota still holds exactly what another run's held batch took: the bytes are given back once.
+/// Until Dec 10, 2026 the reset after the panic gave back again what the buffer still counted, taking it from what
+/// the other run held, so the quota let in more than its size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_a_flush_after_the_bytes_were_given_back_gives_none_back_twice() {
+    let run = "quota_panic_flush";
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let (_other, before) = holding(&server, &format!("{run}_other")).await;
+    let (_put, both) = holding(&server, run).await;
+    assert!(both > before, "the run's batch took nothing from the quota");
+    injected::arm(run, Point::Released);
+    let ingest = server.ingest.clone();
+    let key = (run.to_string(), 0);
+    let flushed = tokio::spawn(async move { ingest.flush_key(&key).await }).await;
+    assert!(
+        flushed.as_ref().is_err_and(|error| error.is_panic()),
+        "the flush did not panic: {flushed:?}"
+    );
+    assert_eq!(
+        server.ingest.buffered_bytes(),
+        before,
+        "the quota holds what the other run took and no byte less"
+    );
 }

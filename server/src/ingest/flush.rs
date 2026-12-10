@@ -79,10 +79,11 @@ impl Ingest {
             }
             let late = std::mem::take(&mut buffer.late_steps).len() as u64;
             self.watchdog.late_confirmed(key, late, Instant::now());
-            self.used.fetch_sub(buffer.bytes, Ordering::SeqCst);
+            buffer.bytes.release();
+            #[cfg(test)]
+            super::injected::here(&key.0, super::injected::Point::Released);
             buffer.batches = Vec::new();
             buffer.rows = 0;
-            buffer.bytes = 0;
             buffer.since = None;
             buffer.note_held();
         }
@@ -172,7 +173,7 @@ impl Ingest {
             buffer.since.get_or_insert_with(Instant::now);
             return Err(status);
         }
-        self.used.fetch_sub(buffer.scalars.bytes, Ordering::SeqCst);
+        buffer.scalars.bytes.release();
         let attempt = buffer.scalars.attempt;
         buffer.scalars = ScalarBuffer {
             attempt,

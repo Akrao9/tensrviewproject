@@ -134,7 +134,7 @@ use arrow::record_batch::RecordBatch;
 use object_store::path::Path;
 use tonic::Status;
 
-use super::{BatchMetadata, Ingest, Key, RankBuffer, Refused};
+use super::{BatchMetadata, Ingest, Key, RankBuffer, Refused, Reservation};
 use crate::ledger::{Additions, Appended, FileEntry, FileKind, Finding, FindingKind, Ledger, Writer};
 use crate::proof::{self, Compared, Place, Verdict, Verdicts};
 use crate::storage::{name_seqs, name_steps, Created, ObjectFamily, Outcome, PartProofs};
@@ -285,7 +285,7 @@ struct BatchInfo {
 }
 
 /// A row sent at or below the watermark whose twin is in the buffer, held until the buffer's object is created.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct HeldJudgement {
     batch: u64,
     key: i64,
@@ -300,8 +300,8 @@ pub(super) struct HeldJudgement {
     /// has no hash: to compare it with another object's row, so that its verdict is the same whichever way round the
     /// comparison runs (decided Dec 5, 2026).
     row: Option<RecordBatch>,
-    /// The bytes charged to the quota for it (`Ingest::hold_judgements`), given back when it is settled or let go.
-    charged: usize,
+    /// The bytes taken from the quota for it (`Ingest::hold_judgements`), given back when it is settled or let go.
+    charge: Reservation,
 }
 
 impl HeldJudgement {
@@ -326,20 +326,17 @@ pub(super) struct Buffered {
 }
 
 impl Buffered {
-    /// The bytes its held rows have charged to the quota.
-    fn charged(&self) -> usize {
-        self.held.iter().map(|held| held.charged).sum()
+    /// Gives back to the quota what its held rows took, once they are settled.
+    fn release(&mut self) {
+        for held in &mut self.held {
+            held.charge.release();
+        }
     }
 }
 
 /// The rows held against a rank's buffer (both families), which count toward `flush_steps` (decided Dec 5, 2026).
 pub(super) fn held_rows(buffer: &RankBuffer) -> usize {
     buffer.buffered.held.len() + buffer.scalars.buffered.held.len()
-}
-
-/// The bytes the rows held against a rank's buffer have charged to the quota (both families).
-pub(super) fn held_charge(buffer: &RankBuffer) -> usize {
-    buffer.buffered.charged() + buffer.scalars.buffered.charged()
 }
 
 /// An object of the attempt as its folder's listing gives it.
@@ -460,8 +457,8 @@ pub(super) struct Proofs {
     /// ([`UNACKNOWLEDGED_MAX`]) forgets them. A panic's reset, a restart and a run let go of (its rank buffers dropped)
     /// forget them all. Every row forgotten is one whose sending again is counted: over, never under.
     unacknowledged: Received,
-    /// Bytes currently charged to `Ingest::used` for `unacknowledged`.
-    unacknowledged_charged: usize,
+    /// The bytes taken from the quota (`Ingest::used`) for `unacknowledged`.
+    unacknowledged_charged: Reservation,
 }
 
 /// Rows received, by source and place (`[start, end, line]`): each one's hash, whether it was kept, and the stream
@@ -670,36 +667,14 @@ impl Proofs {
         });
     }
 
-    /// Bytes of `unacknowledged` currently charged to `Ingest::used`.
-    pub(super) fn unacknowledged_charged(&self) -> usize {
-        self.unacknowledged_charged
-    }
-
-    /// Reconciles `Ingest::used` with the current size of `unacknowledged`.
-    pub(super) fn reconcile_unacknowledged(&mut self, used: &std::sync::atomic::AtomicUsize) {
+    /// Takes from the quota `used`, or gives back to it, what makes the charge for `unacknowledged` its current size.
+    pub(super) fn reconcile_unacknowledged(&mut self, used: &Arc<std::sync::atomic::AtomicUsize>) {
         let now = self.unacknowledged.len().saturating_mul(UNACKNOWLEDGED_ENTRY_BYTES);
-        let prev = self.unacknowledged_charged;
-        if now > prev {
-            used.fetch_add(now - prev, std::sync::atomic::Ordering::SeqCst);
-        } else if prev > now {
-            let _ = used.try_update(
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-                |cur| Some(cur.saturating_sub(prev - now)),
-            );
-        }
-        self.unacknowledged_charged = now;
-    }
-
-    /// Releases any quota charge held for `unacknowledged` (when a rank buffer is evicted).
-    pub(super) fn release_unacknowledged(&mut self, used: &std::sync::atomic::AtomicUsize) {
-        let prev = std::mem::take(&mut self.unacknowledged_charged);
-        if prev > 0 {
-            let _ = used.try_update(
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-                |cur| Some(cur.saturating_sub(prev)),
-            );
+        let held = self.unacknowledged_charged.bytes();
+        if now > held {
+            self.unacknowledged_charged.absorb(Reservation::take(used, now - held));
+        } else {
+            self.unacknowledged_charged.give_back(held - now);
         }
     }
 
@@ -750,23 +725,16 @@ pub(super) fn forget(buffer: &mut RankBuffer, stream: u64) {
 }
 
 /// The batch being taken failed partway (`Ingest::accept`): its counts go, its replays held with the buffer go, and
-/// its rows already kept stay in the buffer uncounted (the batch sent again judges them against the buffer).
-/// Returns the bytes its held rows had charged to the quota, for the caller to give back.
-pub(super) fn abandon(buffer: &mut RankBuffer) -> usize {
+/// its rows already kept stay in the buffer uncounted (the batch sent again judges them against the buffer). What its
+/// held rows took from the quota goes back with them.
+pub(super) fn abandon(buffer: &mut RankBuffer) {
     buffer.proofs.staged.clear();
     let Some(batch) = buffer.proofs.current.take() else {
-        return 0;
+        return;
     };
     buffer.proofs.counts.retain(|(number, _, _)| *number != batch);
     buffer.proofs.owners.remove(&batch);
-    let mut released = 0;
     for buffered in [&mut buffer.buffered, &mut buffer.scalars.buffered] {
-        released += buffered
-            .held
-            .iter()
-            .filter(|held| held.batch == batch)
-            .map(|held| held.charged)
-            .sum::<usize>();
         buffered.held.retain(|held| held.batch != batch);
         for info in &mut buffered.batches {
             if info.batch == batch {
@@ -774,7 +742,6 @@ pub(super) fn abandon(buffer: &mut RankBuffer) -> usize {
             }
         }
     }
-    released
 }
 
 /// Holds `proofs` of the object `location` among the [`RECENT`] kept, the oldest let go.
@@ -1618,7 +1585,7 @@ impl Ingest {
                     place,
                     source: checked.source_id.clone(),
                     row: None,
-                    charged: 0,
+                    charge: Reservation::default(),
                 });
                 continue;
             }
@@ -1877,9 +1844,10 @@ impl Ingest {
             return Ok(());
         }
         let bytes: usize = holding.iter().map(HeldJudgement::bytes).sum();
-        let charged = self.reserve(bytes);
-        if charged {
-            holding[0].charged = bytes;
+        let reserved = self.reserve(bytes);
+        let charged = reserved.is_some();
+        if let Some(reserved) = reserved {
+            holding[0].charge = reserved;
         }
         let buffered = match family {
             ObjectFamily::Part => &mut buffer.buffered,
@@ -2030,9 +1998,7 @@ impl Ingest {
                 verdicts.push((judged.batch, verdict));
             }
             drop(rows);
-            let charged = buffered.charged();
-            std::mem::take(buffered);
-            self.used.fetch_sub(charged, std::sync::atomic::Ordering::SeqCst);
+            *buffered = Buffered::default();
             for (batch, verdict) in verdicts {
                 proofs_count(&mut proofs.counts, proofs.current, batch, verdict);
             }
@@ -2055,9 +2021,8 @@ impl Ingest {
                 }
             }
         }
-        let buffered = std::mem::take(buffered);
-        self.used
-            .fetch_sub(buffered.charged(), std::sync::atomic::Ordering::SeqCst);
+        let mut buffered = std::mem::take(buffered);
+        buffered.release();
         if created.outcome == Outcome::New {
             held.pending.files.push(FileEntry {
                 key: name.clone(),

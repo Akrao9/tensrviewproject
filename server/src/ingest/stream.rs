@@ -19,7 +19,7 @@ use tonic::{Status, Streaming};
 use super::injected;
 use super::{
     after_a_fault, batch_metadata, check_unique_fields, end_keys, keepalive_of, parse_descriptor, proving, put_result,
-    AckSender, Charge, Comeback, Decoder, Ingest, Key, OpenStream, StreamTally, MANIFEST_MAX_BYTES,
+    AckSender, Comeback, Decoder, Ingest, Key, OpenStream, Reservation, StreamTally, MANIFEST_MAX_BYTES,
 };
 use crate::lock::locked;
 use crate::watchdog::{RankEnd, StreamClose};
@@ -138,10 +138,7 @@ impl Ingest {
         let (mut declared, mut rank_end) = (false, None);
         let tally = &ack.tally;
         let mut queued: Option<Result<DecodedFlightData, Status>> = None;
-        let mut queued_charge = Charge {
-            used: &self.used,
-            bytes: 0,
-        };
+        let mut queued_charge = Reservation::default();
         let mut ended = false;
         loop {
             let message = match queued.take() {
@@ -221,8 +218,7 @@ impl Ingest {
                                         self.answer_keepalive(keepalive, ack);
                                     }
                                     None => {
-                                        self.used.fetch_add(bytes, Ordering::SeqCst);
-                                        queued_charge.bytes = bytes;
+                                        queued_charge = Reservation::take(&self.used, bytes);
                                         queued = Some(Ok(message));
                                     }
                                 }
