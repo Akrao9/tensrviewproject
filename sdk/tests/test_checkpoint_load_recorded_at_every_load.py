@@ -375,3 +375,32 @@ def test_an_optimizer_that_first_steps_after_the_window_closes_is_not_snapshot()
     carried = {r["step"]: len(r["checkpoint"]["optimizers"]) for r in sink.records
                if isinstance(r.get("checkpoint"), dict) and "optimizers" in r["checkpoint"]}
     assert carried == {3: 1}
+
+
+def test_the_checkpoint_helpers_are_read_from_captures_own_namespace(tmp_path, monkeypatch):
+    """`checkpoint()` and `checkpoint_files()` read `shares_live`, `optimizer_state_id`, `trainer_global_step` and
+    `folder_tensor_coverage` from `tensorquill.capture`'s namespace, where the module's import block puts them with
+    its other names from `.data` (Dec 10, 2026; before, each call imported them inside the method, which hid the
+    dependency and left nothing in capture's namespace to replace). A replacement there is what a save and a folder
+    load record."""
+    from tensorquill import capture, data
+
+    names = ("shares_live", "optimizer_state_id", "trainer_global_step", "folder_tensor_coverage")
+    assert all(getattr(capture, name) is getattr(data, name) for name in names)
+    monkeypatch.setattr(capture, "shares_live", lambda state, model, optimizers: {"optimizer": 99})
+    monkeypatch.setattr(capture, "optimizer_state_id", lambda state, serials: "replaced")
+    monkeypatch.setattr(capture, "trainer_global_step", lambda folder, names: 1234)
+    monkeypatch.setattr(capture, "folder_tensor_coverage", lambda folder, model, names: {"state": "replaced"})
+    folder = tmp_path / "checkpoint-7"
+    folder.mkdir()
+    (folder / "optimizer.pt").write_bytes(b"")
+    model = nn.Linear(4, 2)
+    sink, session = _session(model, auto_step=False)
+    session.checkpoint({"model": model.state_dict()}, event="save")
+    session.checkpoint_files(folder, event="load")
+    session.step()
+    session.close()
+    checkpoint = sink.records[0]["checkpoint"]
+    assert checkpoint["save"]["shares_live"] == {"optimizer": 99} and checkpoint["save"]["state_id"] == "replaced"
+    assert checkpoint["load"]["counters"] == {"global_step": 1234}
+    assert checkpoint["load"]["tensors"] == {"state": "replaced"}

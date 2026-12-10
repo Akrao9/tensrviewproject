@@ -54,9 +54,13 @@ from .data import (
     dataset_info,
     explicit_token_stats,
     files_manifest,
+    folder_tensor_coverage,
     load_manifest,
     optimizer_entries,
+    optimizer_state_id,
     optimizer_step_value,
+    shares_live,
+    trainer_global_step,
 )
 from . import datawait
 from .distributed import (
@@ -3204,8 +3208,6 @@ class Session:
         except Exception:  # noqa: BLE001  nothing in the manifest may stop the training (lane H1, round 5)
             return
         try:
-            from .data import optimizer_state_id, shares_live
-
             live = shares_live(state, self._model, self._live_optimizers())
             identity = optimizer_state_id(state, self._tensor_serials)
         except Exception:  # noqa: BLE001  nothing here may stop the training
@@ -3250,8 +3252,6 @@ class Session:
             return
         manifest = files_manifest(names)
         if event == "load":
-            from .data import folder_tensor_coverage, trainer_global_step
-
             step = trainer_global_step(folder, names)
             if step is not None:
                 manifest["counters"] = {"global_step": step}
