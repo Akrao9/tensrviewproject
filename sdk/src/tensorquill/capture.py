@@ -5634,7 +5634,9 @@ class Session:
         session (`_entropy_refused`, written once under `token_entropy_refused` and said once), from the first
         step that shows it, when its expert loads are not counted (`moe_refused`), when a forward was read from
         expert ids or a routing map, which hold no logits, and when every token's row on a step of at least
-        `_PROBABILITIES_TOKENS` tokens read as probabilities (`_token_entropy`): a softmax of probabilities is near uniform whatever the router does. A
+        `_PROBABILITIES_TOKENS` tokens read as probabilities (`_token_entropy`): a softmax of probabilities is near uniform whatever the router does. For a router
+        given `scoring="sigmoid"` that last is every value of every token's row within [0, 1], as its sigmoid scores
+        are: a share read from such values is at least 0.974 whatever they are, logits or scores. A
         step with no token read from its logits has `{"mean": None, "tokens": 0, "called": called}`, `called`
         saying whether any forward of the router was counted on the step, and `"held": True` added where its forwards
         were held as possible evaluations (eval mode or no gradients) and none was counted: a router asked for and
@@ -5678,9 +5680,13 @@ class Session:
                     out[i][name] = {"mean": None, "tokens": 0, "called": bool(scored or logits_forwards > 0)}
                     continue
                 if probabilities >= tokens and tokens >= _PROBABILITIES_TOKENS:
-                    refuse(name, f"its output reads as probabilities, not logits: at step {steps[i]} every token's row "
-                                 f"was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of "
-                                 f"probabilities is near uniform whatever the router does: {_entropy_fix(spec)}")
+                    seen = ("every value of every token's row lay within [0, 1], as sigmoid scores do, and normalised "
+                            "sigmoids of values in [0, 1], each between 0.5 and 0.731, are near uniform"
+                            if spec.scoring == "sigmoid" else
+                            "every token's row was non-negative and summed to 1 within its dtype's rounding, and the "
+                            "entropy of a softmax of probabilities is near uniform")
+                    refuse(name, f"its output reads as probabilities, not logits: at step {steps[i]} {seen} whatever "
+                                 f"the router does: {_entropy_fix(spec)}")
                     break
                 out[i][name] = _entropy_entry(spec, total, tokens, z_loss_sum, max_abs_logit)
         return out

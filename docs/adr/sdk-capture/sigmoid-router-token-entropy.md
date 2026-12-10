@@ -16,7 +16,7 @@ Carried as a field of `Router` (`scoring`, "softmax" or "sigmoid", checked at `i
 
 ## Consequences
 
-Such a share falls only as the losing experts' scores go to 0, not as the winners' saturate: on an 8-expert toy a bias collapse onto two experts was raised, a gate scaled 100-fold was not. A DeepSeek-V3 series that spans an upgrade changes meaning at it (BREAKING.md). A router given by hand that scores with a sigmoid must be given `scoring="sigmoid"`; nothing infers it.
+Such a share falls only as the losing experts' scores go to 0, not as the winners' saturate: on an 8-expert toy a bias collapse onto two experts was raised, a gate scaled 100-fold was not. A DeepSeek-V3 series that spans an upgrade changes meaning at it (BREAKING.md). A router given by hand that scores with a sigmoid must be given `scoring="sigmoid"`; nothing infers it. A `logits=` that finds the sigmoid scores instead of the logits would read near uniform whatever the router does (a fully collapsed router, one score 1.0 and 63 at 0.0, read a share of 0.9997), so such a router is refused, as a softmax router whose output reads as probabilities is, when every value of every token's row of a step of at least 32 tokens lies within [0, 1]: the hook counts those rows in the slot the softmax guard uses, fixed-size and in place. One row cannot tell scores from logits that happen to lie there; 32 tokens all within [0, 1] are the evidence. Logits that truly do are refused with them and lose nothing: their sigmoids lie between 0.5 and 0.731, a share of at least 0.974 at 2 experts, above any collapse the rule flags. A step under 32 tokens never refuses.
 
 ## Where
 

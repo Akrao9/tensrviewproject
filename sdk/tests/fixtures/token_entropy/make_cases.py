@@ -31,6 +31,11 @@ FIX = ("to have it read, name in its place a module whose output is the router's
        "it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two "
        "functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax "
        "logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)")
+FIX_SIGMOID = ("to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate "
+               "inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2, scoring='sigmoid')}, "
+               "or keep it and give it two functions of its output, indices= returning the chosen expert ids and "
+               "logits= returning its pre-sigmoid logits of width 8: tensorquill.Router(8, 2, indices=..., "
+               "logits=..., scoring='sigmoid')")
 
 
 def record(step, share=None, attempt=1, sizes=N, extra=None, **more):
@@ -150,6 +155,9 @@ NO_LOGITS = ("its output at step 0 did not provide a usable logits tensor of wid
 PROBABILITIES = ("its output reads as probabilities, not logits: at step 0 every token's row was non-negative and "
                  "summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever "
                  f"the router does: {FIX}")
+SIGMOID_SCORES = ("its output reads as probabilities, not logits: at step 0 every value of every token's row lay "
+                  "within [0, 1], as sigmoid scores do, and normalised sigmoids of values in [0, 1], each between 0.5 "
+                  f"and 0.731, are near uniform whatever the router does: {FIX_SIGMOID}")
 
 # Flagged records kept out of the baseline: ten at 0.8, then fifteen times two at 0.35 (flagged) and one at 0.8,
 # then three at 0.3. Kept out, the baseline is twenty-five records at 0.8 and the last three are raised. Were the
@@ -231,6 +239,16 @@ CASES = {
         "capture": {"n_experts": 8, "top_k": 2, "indices": False, "output": "probabilities", "phrase": PROBABILITIES},
         "records": refused_run(PROBABILITIES),
         "expected": {"incidents": [], "check": check("unavailable", 0), "not_checked": refused(PROBABILITIES)},
+    },
+    "entropy_sigmoid_scores_refused": {
+        "about": "A router given scoring='sigmoid' whose logits= function finds its sigmoid scores, not its logits, "
+                 "where DeepSeek-V3's router returns its logits: "
+                 "every value of every token's row lies within [0, 1], so it is refused (the guard for sigmoid "
+                 "scores) and nothing is read.",
+        "capture": {"n_experts": 8, "top_k": 2, "indices": True, "logits": True, "scoring": "sigmoid",
+                    "output": "scores_weights_ids", "phrase": SIGMOID_SCORES},
+        "records": refused_run(SIGMOID_SCORES),
+        "expected": {"incidents": [], "check": check("unavailable", 0), "not_checked": refused(SIGMOID_SCORES)},
     },
     "entropy_field_absent_not_configured": {
         "about": "Routers counted and no token entropy asked for: not configured, nothing listed, the run healthy.",

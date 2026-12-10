@@ -436,8 +436,9 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = 
     reach about -1e3: every logit at -1e4 (uniform scores) read 1.19 at 64 experts against ln 64 = 4.16, -1e30 read
     6.3e31. The softmax form `-sum of p_e * log p_e` was within 2.5e-6 of a float64 reference at 256 experts and one
     token, this one within 4.1e-7 (CPU, PyTorch 2.15.0 and 2.6.0, Dec 10, 2026), since `u` is small where `log p` is
-    near ln(n_experts). The z-loss slot gets 0. The check for rows that read as probabilities and `max(|logit|)` read
-    the logits as given either way.
+    near ln(n_experts). The z-loss slot gets 0, and the third slot counts the rows whose every value lies within [0, 1],
+    as sigmoid scores do (a softmax router's counts rows that read as probabilities, `_probabilities_tolerance`).
+    `max(|logit|)` reads the logits as given either way.
 
     A softmax router's H is taken the same way on its logits shifted by their row's maximum `m`, `u = x - m`:
     without it every logit at -1e30 (a large finite mask on every expert) read 0, a full collapse, against ln 64 at 64
@@ -465,10 +466,13 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = 
         h = lse - p.mul_(shifted.clamp_min_(floor)).sum(dim=-1)
         top = top.squeeze(-1)
         z = torch.where(torch.isfinite(top), lse + top, top).square()
-    near = _probabilities_tolerance(logits.dtype)
-    total = x.sum(dim=-1)
-    size = torch.linalg.vector_norm(x, 1, dim=-1)
-    probs = ((total - 1).abs() <= near) & ((size - 1).abs() <= near)
+    if sigmoid:
+        probs = (x.amin(dim=-1) >= 0) & (x.amax(dim=-1) <= 1)
+    else:
+        near = _probabilities_tolerance(logits.dtype)
+        total = x.sum(dim=-1)
+        size = torch.linalg.vector_norm(x, 1, dim=-1)
+        probs = ((total - 1).abs() <= near) & ((size - 1).abs() <= near)
     row_max = torch.where(torch.isneginf(x), 0.0, x.abs()).amax(dim=-1).reshape(-1)
     max_abs = torch.cat((row_max, x.new_zeros(1))).amax().to(entropy.dtype)
     rows = torch.stack((h, torch.ones_like(h), probs.to(h.dtype), z), dim=-1).reshape(-1, 4)
@@ -731,13 +735,16 @@ def _check_router(name: Any, spec: Any) -> None:
 
 
 def _entropy_fix(spec: Router) -> str:
-    """How to have a router's token entropy read, said in each of its refusals for `token_entropy=True`."""
+    """How to have a router's token entropy read, said in each of its refusals for `token_entropy=True`; for a
+    router given `scoring="sigmoid"` the `Router`s it names keep that scoring and its logits are pre-sigmoid."""
+    given, before = (", scoring='sigmoid'", "pre-sigmoid") if spec.scoring == "sigmoid" else ("", "pre-softmax")
+    named = f"tensorquill.Router({spec.n_experts}, {spec.top_k}{given})"
     return (
         "to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside "
-        f"it), with no indices=: routers={{'<that module>': tensorquill.Router({spec.n_experts}, {spec.top_k})}}, or "
-        "keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= "
-        f"returning its pre-softmax logits of width {spec.n_experts}: tensorquill.Router({spec.n_experts}, "
-        f"{spec.top_k}, indices=..., logits=...)"
+        f"it), with no indices=: routers={{'<that module>': {named}}}, "
+        "or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= "
+        f"returning its {before} logits of width {spec.n_experts}: tensorquill.Router({spec.n_experts}, "
+        f"{spec.top_k}, indices=..., logits=...{given})"
     )
 
 
