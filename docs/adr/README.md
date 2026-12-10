@@ -409,7 +409,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [The sender recognises the server's refusals by their exact text, held equal to the server's by tests](sdk-flight/sender-matches-server-refusal-texts.md)
 - [The writing loop reads the closing flag before it reads the file](sdk-flight/close-flag-read-before-file.md)
 - [What each of the server's seven verdicts means, and which five make close() False](sdk-flight/server-verdict-kinds.md)
-- [What the sender says to the user never raises: warnings go through _say and every stderr print is guarded](sdk-flight/sender-messages-never-raise.md)
+- [What the sender says to the user never raises: warnings go through _say and every stderr line through _say_line](sdk-flight/sender-messages-never-raise.md)
 - [Which identity fields the sender checks before sending a line](sdk-flight/sender-identity-fields.md)
 - [While closing, the retry loop stops at once on a file that cannot be read](sdk-flight/closing-retry-stops-on-unreadable-file.md)
 - [With no token given or in the environment, the token a local serve keeps is read again at every stream](sdk-flight/served-token-read-per-stream.md)

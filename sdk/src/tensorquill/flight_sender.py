@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .jsontext import loads as _json_loads
 from .identity import BOUNDS, MAX_EXPECTED_RANKS, MalformedRecordError, _shown
@@ -62,6 +62,16 @@ END_VERSION = 1
 END_VERSION_KEY = "end_version"
 RANK_END_KEY = "rank_end"
 CLOSED_END: dict[str, Any] = {"state": "closed", "outcome": "closed"}
+
+
+def _say_line(words: Callable[[], str]) -> None:
+    """One line on standard error from the sender: `words()` made and printed inside one guard, so that neither making
+    the text (an error's `str()`, an index into the lines read) nor writing it ever raises into the sender's thread or
+    into training. A closed or broken standard error says nothing, and a warning filter set to error changes nothing,
+    since nothing here warns. With `sys.stderr` None the line goes where `print` sends any `file=None`, to
+    `sys.stdout`, and with that None too nothing is said."""
+    with contextlib.suppress(Exception):
+        print(words(), file=sys.stderr)
 
 
 def keepalive_seconds_from_env() -> float:
@@ -355,78 +365,65 @@ class FlightSender:
         except OSError:
             shorter = False
         if shorter:
-            with contextlib.suppress(Exception):
-                print(f"tensorquill: {self.path} is shorter than the {self._acked} bytes {self.endpoint} confirmed (cut or "
-                      "replaced since they were sent), so whether it has all of the file is not known.", file=sys.stderr)
+            _say_line(lambda: (
+                f"tensorquill: {self.path} is shorter than the {self._acked} bytes {self.endpoint} confirmed (cut or "
+                "replaced since they were sent), so whether it has all of the file is not known."
+            ))
             return False
         left = self.unacked_bytes()
         if left is None:
-            with contextlib.suppress(Exception):
-                print(
-                    f"tensorquill: {self.path} cannot be read, so whether {self.endpoint} has all of it is not "
-                    f"known ({self.last_error or 'the file is missing'}).",
-                    file=sys.stderr,
-                )
+            _say_line(lambda: (
+                f"tensorquill: {self.path} cannot be read, so whether {self.endpoint} has all of it is not "
+                f"known ({self.last_error or 'the file is missing'})."
+            ))
             return False
         if left:
             reason = f" ({self.last_error})" if self.last_error is not None else ""
             through = self._through_proxy() if self.last_error is not None else ""
-            with contextlib.suppress(Exception):
-                print(
-                    f"tensorquill: {left} bytes of {self.path} were not confirmed by "
-                    f"{self.endpoint}{reason}. The local file is complete; streaming resumes from "
-                    f"{self.offset_path.name} the next time this run ID streams.{through}",
-                    file=sys.stderr,
-                )
+            _say_line(lambda: (
+                f"tensorquill: {left} bytes of {self.path} were not confirmed by "
+                f"{self.endpoint}{reason}. The local file is complete; streaming resumes from "
+                f"{self.offset_path.name} the next time this run ID streams.{through}"
+            ))
         left_out = self._left_out_acked
         if left_out:
             lines = "1 line" if left_out == 1 else f"{left_out} lines"
-            with contextlib.suppress(Exception):
-                print(
-                    f"tensorquill: {lines} of run {self.run_id} in {self.path} {'was' if left_out == 1 else 'were'} "
-                    f"not sent to {self.endpoint}, which does not have {'it' if left_out == 1 else 'them'}: "
-                    f"{'its' if left_out == 1 else 'their'} identity fields cannot be sent (said when the sender skipped "
-                    f"{'it' if left_out == 1 else 'the first'}). The local file keeps "
-                    f"{'it' if left_out == 1 else 'them'} as written; sender.left_out_lines counts them.",
-                    file=sys.stderr,
-                )
+            _say_line(lambda: (
+                f"tensorquill: {lines} of run {self.run_id} in {self.path} {'was' if left_out == 1 else 'were'} "
+                f"not sent to {self.endpoint}, which does not have {'it' if left_out == 1 else 'them'}: "
+                f"{'its' if left_out == 1 else 'their'} identity fields cannot be sent (said when the sender skipped "
+                f"{'it' if left_out == 1 else 'the first'}). The local file keeps "
+                f"{'it' if left_out == 1 else 'them'} as written; sender.left_out_lines counts them."
+            ))
         refused = self._refused_acked
         if refused and not self.refused_batches:
-            with contextlib.suppress(Exception):
-                print(
-                    f"tensorquill: {refused} batch(es) of {self.path} {'was' if refused == 1 else 'were'} refused for good by "
-                    f"{self.endpoint} when an earlier send of this file reached it, and the server does not hold those "
-                    "steps; the local file has them. sender.refused_in_file counts them.",
-                    file=sys.stderr,
-                )
+            _say_line(lambda: (
+                f"tensorquill: {refused} batch(es) of {self.path} {'was' if refused == 1 else 'were'} refused for good by "
+                f"{self.endpoint} when an earlier send of this file reached it, and the server does not hold those "
+                "steps; the local file has them. sender.refused_in_file counts them."
+            ))
         unproven = {kind: n for kind, n in self._verdicts_acked.items() if n}
         if unproven and not self._said_verdicts:
             counts = ", ".join(f"{n} {kind}" for kind, n in unproven.items())
-            with contextlib.suppress(Exception):
-                print(
-                    f"tensorquill: when an earlier send of {self.path} reached {self.endpoint}, it answered {counts} for "
-                    "records of the file: the store does not hold them as this file has them, or cannot show it does. The "
-                    "local file has them; sender.verdicts_in_file counts them.",
-                    file=sys.stderr,
-                )
+            _say_line(lambda: (
+                f"tensorquill: when an earlier send of {self.path} reached {self.endpoint}, it answered {counts} for "
+                "records of the file: the store does not hold them as this file has them, or cannot show it does. The "
+                "local file has them; sender.verdicts_in_file counts them."
+            ))
         unaccounted = self._rows_acked - self._accounted
         if unaccounted > 0:
             records = "1 record" if unaccounted == 1 else f"{unaccounted} records"
-            with contextlib.suppress(Exception):
-                print(
-                    f"tensorquill: {self.endpoint} acknowledged {records} without saying what it did with them (of "
-                    f"{self._rows_acked} acknowledged records of {self.path}; its answers carried no verdicts, or counts "
-                    "that cannot be read), so the file is not known to be whole there. The local file has them.",
-                    file=sys.stderr,
-                )
+            _say_line(lambda: (
+                f"tensorquill: {self.endpoint} acknowledged {records} without saying what it did with them (of "
+                f"{self._rows_acked} acknowledged records of {self.path}; its answers carried no verdicts, or counts "
+                "that cannot be read), so the file is not known to be whole there. The local file has them."
+            ))
         elif unaccounted < 0:
-            with contextlib.suppress(Exception):
-                print(
-                    f"tensorquill: {self.endpoint}'s verdicts count {self._accounted} records where {self._rows_acked} "
-                    f"were acknowledged of {self.path}, so the file is not known to be whole there. The local file has "
-                    "them.",
-                    file=sys.stderr,
-                )
+            _say_line(lambda: (
+                f"tensorquill: {self.endpoint}'s verdicts count {self._accounted} records where {self._rows_acked} "
+                f"were acknowledged of {self.path}, so the file is not known to be whole there. The local file has "
+                "them."
+            ))
         return left == 0 and left_out == 0 and refused == 0 and not unproven and unaccounted == 0
 
     def _end_unsaid(self) -> None:
@@ -481,11 +478,10 @@ class FlightSender:
                 self._note_stream_end(error)
                 if refused_run is not None:
                     self._stopped_for_good = refused_run
-                    try:
-                        print(f"tensorquill: {refused_run}. This sender stops and sends nothing more; {self.path} "
-                              "keeps every line. Training continues; said once.", file=sys.stderr)
-                    except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-                        pass
+                    _say_line(lambda: (
+                        f"tensorquill: {refused_run}. This sender stops and sends nothing more; {self.path} "
+                        "keeps every line. Training continues; said once."
+                    ))
                     return
             if self._progress:
                 self._progress = False
@@ -495,20 +491,16 @@ class FlightSender:
                 self._reported = True
                 if not self._said_older:
                     self._said_older = True
-                    try:
-                        print(f"tensorquill: {self.last_error}. Training continues; said once.", file=sys.stderr)
-                    except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-                        pass
+                    _say_line(lambda: f"tensorquill: {self.last_error}. Training continues; said once.")
             elif isinstance(self.last_error, MalformedBatch):
                 if not self._said_malformed and not self._closing.is_set():
                     self._said_malformed = True
-                    try:
-                        print(f"tensorquill: {self.last_error}. It is sent again from byte {self.last_error.start} "
-                              f"at the backoff, and {self.path} stays complete. If this repeats, this tensorquill is "
-                              "encoding a record batch the server cannot read: please report it. Training "
-                              "continues; said once.", file=sys.stderr)
-                    except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-                        pass
+                    _say_line(lambda: (
+                        f"tensorquill: {self.last_error}. It is sent again from byte {self.last_error.start} "
+                        f"at the backoff, and {self.path} stays complete. If this repeats, this tensorquill is "
+                        "encoding a record batch the server cannot read: please report it. Training "
+                        "continues; said once."
+                    ))
             elif not self._reported and not self._closing.is_set():
                 self._reported = True
                 if isinstance(self.last_error, LocalFileUnreadable):
@@ -518,8 +510,7 @@ class FlightSender:
                     message = (f"tensorquill: streaming to {self.endpoint} is failing ({self.last_error}). Training "
                                f"continues and {self.path} stays complete; the sender keeps retrying.")
                     message += self._through_proxy()
-                with contextlib.suppress(Exception):
-                    print(message, file=sys.stderr)
+                _say_line(lambda: message)
             if self._closing.is_set():
                 if time.monotonic() >= self._deadline or isinstance(self.last_error, LocalFileUnreadable):
                     return
@@ -605,12 +596,10 @@ class FlightSender:
             self._said_store = True
             saved, named = _store_of(self._binding), self._store_id
             which = f" (store {named}; the offset was saved for store {saved})" if saved else f" (store {named})"
-            with contextlib.suppress(Exception):
-                print(
-                    f"tensorquill: {reason}{which}, so {self.path} is sent to {self.endpoint} again from its start, "
-                    f"once. The server keeps each step once; training is not affected.",
-                    file=sys.stderr,
-                )
+            _say_line(lambda: (
+                f"tensorquill: {reason}{which}, so {self.path} is sent to {self.endpoint} again from its start, "
+                f"once. The server keeps each step once; training is not affected."
+            ))
 
     def _say_cleared(self, reason: str) -> None:
         """Once per sender: the file goes again from its first byte (`reason`) while its offset file counted batches
@@ -620,12 +609,11 @@ class FlightSender:
         if not refused or self._said_cleared:
             return
         self._said_cleared = True
-        try:
-            print(f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the {refused} batch(es) "
-                  f"refused for good where its offset was saved are sent to {self.endpoint} again: "
-                  "sender.refused_in_file counts only what this one refuses.", file=sys.stderr)
-        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-            pass
+        _say_line(lambda: (
+            f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the {refused} batch(es) "
+            f"refused for good where its offset was saved are sent to {self.endpoint} again: "
+            "sender.refused_in_file counts only what this one refuses."
+        ))
 
     def _say_verdicts_dropped(self, reason: str) -> None:
         """Once per sender: the file goes again from its first byte (`reason`) while its offset file kept verdicts
@@ -635,13 +623,14 @@ class FlightSender:
         if not dropped or getattr(self, "_said_verdicts_dropped", False):
             return
         self._said_verdicts_dropped = True
-        try:
+
+        def words() -> str:
             counts = ", ".join(f"{n} {kind}" for kind, n in dropped.items())
-            print(f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the verdicts its offset file "
-                  f"kept from the earlier send ({counts}) are dropped: sender.verdicts_in_file counts only what "
-                  f"{self.endpoint} answers now.", file=sys.stderr)
-        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-            pass
+            return (f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the verdicts its offset "
+                    f"file kept from the earlier send ({counts}) are dropped: sender.verdicts_in_file counts only what "
+                    f"{self.endpoint} answers now.")
+
+        _say_line(words)
 
     def _note_stream_end(self, error: BaseException) -> None:
         """Keep what would explain a stream that ended before this sender said it was done writing,
@@ -807,16 +796,12 @@ class FlightSender:
         self._progress = True
         if not self._said_refused:
             self._said_refused = True
-            try:
-                print(
-                    f"tensorquill: {self.endpoint} refused bytes {start} to {end} of {self.path} for good"
-                    f"{f' (column {column!r})' if isinstance(column, str) else ''}, so those steps are not stored "
-                    f"and are not sent again; the stream goes on from byte {end}. The local file has them. "
-                    "Said once; sender.refused_batches counts them.",
-                    file=sys.stderr,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            _say_line(lambda: (
+                f"tensorquill: {self.endpoint} refused bytes {start} to {end} of {self.path} for good"
+                f"{f' (column {column!r})' if isinstance(column, str) else ''}, so those steps are not stored "
+                f"and are not sent again; the stream goes on from byte {end}. The local file has them. "
+                "Said once; sender.refused_batches counts them."
+            ))
 
     def _say_moved(self, moved: list[tuple[int, str]]) -> None:
         """Count fields sent in `extra_json` because their column cannot hold the value, and say the
@@ -826,16 +811,12 @@ class FlightSender:
             return
         self._said_moved = True
         step, key = moved[0]
-        try:
-            print(
-                f"tensorquill: step {step}'s {key!r} cannot be held by its column in the stream to {self.endpoint} "
-                f"(a number out of range, or text Arrow cannot encode), so it is sent in extra_json with the rest of "
-                f"the step, and the server reads it as absent. {self.path} has it as written. Said once; "
-                "sender.moved_fields counts them.",
-                file=sys.stderr,
-            )
-        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-            pass
+        _say_line(lambda: (
+            f"tensorquill: step {step}'s {key!r} cannot be held by its column in the stream to {self.endpoint} "
+            f"(a number out of range, or text Arrow cannot encode), so it is sent in extra_json with the rest of "
+            f"the step, and the server reads it as absent. {self.path} has it as written. Said once; "
+            "sender.moved_fields counts them."
+        ))
 
     def _say_skipped(
         self, start: int, lines: list[bytes], places: list[int], refused: list[tuple[int, str, Any]],
@@ -848,7 +829,8 @@ class FlightSender:
         if self._said_skipped or not refused:
             return
         self._said_skipped = True
-        try:
+
+        def words() -> str:
             index, field, value = refused[0]
             line_index = places[index]
             offset = start + sum(len(line) + 1 for line in lines[:line_index])
@@ -865,14 +847,13 @@ class FlightSender:
             else:
                 why = "its column in the stream cannot hold it"
             shown_step = "" if step is MalformedRecordError.ABSENT else f" (step {_shown(step)})"
-            print(
+            return (
                 f"tensorquill: the line at {where} of {self.path}{shown_step} is not sent to {self.endpoint}: "
                 f"its {field} is {found}, and {why}. The lines after it are sent, and the file keeps it as written. "
-                "Said once; sender.skipped_lines counts such lines.",
-                file=sys.stderr,
+                "Said once; sender.skipped_lines counts such lines."
             )
-        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-            pass
+
+        _say_line(words)
 
     def _sent(self, data: bytes, end: int, left_out: int = 0) -> int:
         """Move the identity windows past `data`, the bytes just sent, which end at `end`, and return
@@ -1005,11 +986,10 @@ class FlightSender:
                 "dropped": f"could not store {records} of {self.path} (dropped)",
             }.get(kind, f"answered {records} of {self.path} with a verdict this tensorquill does not know ({kind!r}), "
                         "read as not proven")
-            try:
-                print(f"tensorquill: {self.endpoint} {what}. The stream goes on, the local file keeps every line, and "
-                      "close() returns False. Said once; sender.verdicts counts them.", file=sys.stderr)
-            except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-                pass
+            _say_line(lambda: (
+                f"tensorquill: {self.endpoint} {what}. The stream goes on, the local file keeps every line, and "
+                "close() returns False. Said once; sender.verdicts counts them."
+            ))
 
     def _resave(self) -> None:
         """Write the verdict counts an acknowledgement added when it did not move the offset: at the offset this
@@ -1028,13 +1008,11 @@ class FlightSender:
         if self._said_keepalive:
             return
         self._said_keepalive = True
-        try:
-            print(f"tensorquill: {self.endpoint} answered none of the last {KEEPALIVE_MISSED} keep-alives on the quiet "
-                  f"stream of {self.path} ({self._keepalive:g} s apart), so the stream is taken as dead (a proxy "
-                  "between may have cut it) and opened again from the confirmed offset. Training continues; said once.",
-                  file=sys.stderr)
-        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
-            pass
+        _say_line(lambda: (
+            f"tensorquill: {self.endpoint} answered none of the last {KEEPALIVE_MISSED} keep-alives on the quiet "
+            f"stream of {self.path} ({self._keepalive:g} s apart), so the stream is taken as dead (a proxy "
+            "between may have cut it) and opened again from the confirmed offset. Training continues; said once."
+        ))
 
     def _source_at_start(self, start: int) -> str | None:
         """The source ID of a stream that starts at `start`: None at 0 (the first batch's bytes give it); else from
