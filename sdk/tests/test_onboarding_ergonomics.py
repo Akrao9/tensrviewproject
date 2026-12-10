@@ -294,10 +294,17 @@ def test_hf_callback_enables_auto_routers_under_real_fsdp2_and_fsdp1_wrapper():
     if created_pg:
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
+        # The model and its inputs live on the CPU, so the mesh is the CPU's. Left to its default,
+        # fully_shard builds a mesh on torch._C._get_accelerator(), which is "mps" on an Apple
+        # silicon Mac: PyTorch 2.15.0's DeviceMesh._setup_world_group_and_device then calls
+        # torch.mps.is_initialized(), which torch.mps does not define, and raises AttributeError.
+        from torch.distributed.device_mesh import init_device_mesh
+
+        cpu_mesh = init_device_mesh("cpu", (dist.get_world_size(),))
         m_fsdp2 = _make_registered_mixtral()
         for layer in m_fsdp2.model.layers:
-            fully_shard(layer)
-        fully_shard(m_fsdp2)
+            fully_shard(layer, mesh=cpu_mesh)
+        fully_shard(m_fsdp2, mesh=cpu_mesh)
         assert type(m_fsdp2).__name__ == "FSDPMixtralForCausalLM"
 
         sink2 = tensorquill.MemorySink()
