@@ -386,14 +386,14 @@ impl Column {
                 _ => return whole(extra, Type),
             },
             Column::FloatMap(i) => {
-                let (held, counted) = split(key, value, extra, i == 1, float);
+                let (held, counted) = split(key, value, extra, (i == 1).then_some(None), float);
                 if held.is_some() {
                     row.float_maps[i] = held;
                 }
                 return counted;
             }
             Column::TopK => {
-                let (held, counted) = split(key, value, extra, false, |entry| match integer(entry)? {
+                let (held, counted) = split(key, value, extra, None, |entry| match integer(entry)? {
                     Some(number) => i32::try_from(number).map_err(|_| Counted),
                     None => Err(Counted),
                 });
@@ -401,12 +401,12 @@ impl Column {
                 return counted;
             }
             Column::Moe => {
-                let (held, counted) = split(key, value, extra, false, int64s);
+                let (held, counted) = split(key, value, extra, None, int64s);
                 row.moe_counts = held;
                 return counted;
             }
             Column::ReplicaSpread => {
-                let (held, counted) = split(key, value, extra, false, |entry| list(entry, float));
+                let (held, counted) = split(key, value, extra, None, |entry| list(entry, float));
                 row.replica_spread = held;
                 return counted;
             }
@@ -451,20 +451,18 @@ impl Column {
 }
 
 /// `flight._split`, and the whole-map path before it: a map held whole when every entry is held, else
-/// entry by entry, the entries its column cannot hold in `extra` under the map's key (wave AJ); with
-/// `null_refused` (`grad_norms`) a refused entry also stays in the column as null. With no entry held, the
-/// whole value travels and the column is null. Returns the column and whether an entry was refused by
-/// its size or by Arrow.
-fn split<'v, 'a, T>(
+/// entry by entry, the entries its column cannot hold in `extra` under the map's key (wave AJ). `null` is the
+/// value a refused entry also stays in the column as, given only by the column that keeps refused entries
+/// (`grad_norms`, as a null); with none, a refused entry is not in the column. With no entry held, the whole
+/// value travels and the column is null. Returns the column and whether an entry was refused by its size or
+/// by Arrow.
+fn split<'v, 'a, T: Clone>(
     key: &'v Text<'a>,
     value: &'v Value<'a>,
     extra: &mut Vec<(&'v Text<'a>, Out<'v, 'a>)>,
-    null_refused: bool,
+    null: Option<T>,
     item: impl Fn(&'v Value<'a>) -> Result<T, Refusal>,
-) -> (Map<'v, T>, bool)
-where
-    T: NullValue,
-{
+) -> (Map<'v, T>, bool) {
     let Value::Object(entries) = value else {
         extra.push((key, Out::Value(value)));
         return (None, false);
@@ -483,10 +481,8 @@ where
             (_, Err(Type)) => {}
         }
         refused.push((name, Out::Value(entry)));
-        if null_refused {
-            if let Some(text) = name.as_str() {
-                held.push((text, T::null()));
-            }
+        if let (Some(null), Some(text)) = (&null, name.as_str()) {
+            held.push((text, null.clone()));
         }
     }
     if refused.is_empty() {
@@ -498,29 +494,6 @@ where
     }
     extra.push((key, Out::Object(refused)));
     (Some(held), counted)
-}
-
-/// The null a refused entry of `grad_norms` is held as.
-trait NullValue {
-    fn null() -> Self;
-}
-
-impl NullValue for Option<f64> {
-    fn null() -> Self {
-        None
-    }
-}
-
-impl NullValue for i32 {
-    fn null() -> Self {
-        0
-    }
-}
-
-impl<T> NullValue for Vec<T> {
-    fn null() -> Self {
-        Vec::new()
-    }
 }
 
 /// `flight._scalars` (AQ5-D7): a Boolean travels in `extra_json`; an integer a float holds only rounded is
