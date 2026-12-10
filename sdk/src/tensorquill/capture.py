@@ -5636,7 +5636,7 @@ class Session:
         expert ids or a routing map, which hold no logits, and when every token's row on a step of at least
         `_PROBABILITIES_TOKENS` tokens read as probabilities (`_token_entropy`): a softmax of probabilities is near uniform whatever the router does. For a router
         given `scoring="sigmoid"` that last is every value of every token's row within [0, 1], as its sigmoid scores
-        are: a share read from such values is at least 0.974 whatever they are, logits or scores. A
+        are, and no row constant: a share read from such values is at least 0.974 on that step, logits or scores. A
         step with no token read from its logits has `{"mean": None, "tokens": 0, "called": called}`, `called`
         saying whether any forward of the router was counted on the step, and `"held": True` added where its forwards
         were held as possible evaluations (eval mode or no gradients) and none was counted: a router asked for and

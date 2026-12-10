@@ -353,43 +353,45 @@ def test_a_softmax_rows_z_loss_and_mean_where_its_maximum_is_not_finite_are_what
 
 
 class Scores(nn.Module):
-    """A router whose output is (sigmoid scores, chosen ids): its scores fully collapsed, 1.0 on expert 0 and 0.0 on
-    the rest for every token, or the sigmoid of its own logits when `collapsed` is False."""
+    """A router whose output is (sigmoid scores, chosen ids). `mode`: "one-hot", 1.0 on expert 0 and 0.0 on the rest
+    for every token; "near one-hot", 0.999 and 0.001; "spread", the sigmoid of its own logits, about 0.5 each."""
 
-    def __init__(self, experts: int, collapsed: bool = True) -> None:
+    def __init__(self, experts: int, mode: str) -> None:
         super().__init__()
-        self.proj, self.collapsed = nn.Linear(DIM, experts), collapsed
+        self.proj, self.mode = nn.Linear(DIM, experts), mode
 
     def forward(self, x: torch.Tensor):
         scores = self.proj(x).sigmoid()
-        if self.collapsed:
-            scores = (scores * 0).index_fill(-1, torch.tensor([0]), 1.0)
+        if self.mode != "spread":
+            low = 0.0 if self.mode == "one-hot" else 1e-3
+            scores = (scores * 0 + low).index_fill(-1, torch.tensor([0]), 1.0 - low)
         return scores, scores.topk(2, dim=-1).indices
 
 
 class ScoredMoe(nn.Module):
-    def __init__(self, experts: int, collapsed: bool) -> None:
+    def __init__(self, experts: int, mode: str) -> None:
         super().__init__()
-        self.router = Scores(experts, collapsed)
+        self.router = Scores(experts, mode)
         self.out = nn.Linear(DIM, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.out(x) * (1 + self.router(x)[0].mean())
 
 
-def _scores_run(experts: int, collapsed: bool, steps: int = 4) -> list:
+def _scores_run(experts: int, mode: str, steps: int = 4, backend: str | None = None) -> list:
     """Train a `ScoredMoe` whose router is given `logits=` returning its scores, 32 tokens a step; its records."""
     torch.manual_seed(0)
-    model = ScoredMoe(experts, collapsed)
+    model = ScoredMoe(experts, mode)
     sink = tensorquill.MemorySink()
     router = tensorquill.Router(experts, 2, indices=lambda out: out[1], logits=lambda out: out[0], scoring="sigmoid")
     session = tensorquill.init(model, sink=sink, every=2, heartbeat_seconds=None, stack_seconds=None,
                                routers={"router": router}, token_entropy=True)
+    run = model if backend is None else torch.compile(model, backend=backend)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
     data = torch.Generator().manual_seed(1)
     try:
         for _ in range(steps):
-            loss = model(torch.randn(32, DIM, generator=data)).pow(2).mean()
+            loss = run(torch.randn(32, DIM, generator=data)).pow(2).mean()
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -398,15 +400,22 @@ def _scores_run(experts: int, collapsed: bool, steps: int = 4) -> list:
     return sink.records
 
 
-@pytest.mark.parametrize("collapsed", [True, False], ids=["collapsed", "spread"])
-def test_a_sigmoid_router_given_its_scores_as_logits_is_refused_by_name_and_nothing_of_it_is_read(collapsed):
-    """The reviewer's silent false negative (Dec 10, 2026): 64 experts, `logits=` returning the scores, one 1.0 and
-    the rest 0.0, recorded a share of 0.9997 and nothing refused it. Every value of every token's row of a step of
-    32 tokens lies within [0, 1], so the router is refused at its first step, in words that begin as the softmax
-    guard's (the rule then drops what the attempt recorded of it), and nothing of it is read after."""
+@pytest.mark.parametrize("backend", [None, "aot_eager", "inductor"])
+@pytest.mark.parametrize("mode", ["one-hot", "near one-hot", "spread"])
+def test_a_sigmoid_router_given_its_scores_as_logits_is_refused_by_name_and_nothing_of_it_is_read(tmp_path, mode,
+                                                                                                    backend, monkeypatch):
+    """The reviewer's silent false negative (Dec 10, 2026), 64 experts, `logits=` returning the scores. Before this
+    guard (at edcb141b, CPU) the one-hot scores were refused on steps of 32 tokens only because each row summed to 1,
+    in the softmax guard's words, and recorded a share of 0.9997 on steps of 8; the near one-hot scores (0.999 and
+    0.001, a collapse all the same) and an untrained router's scores recorded 0.9997 at 32 tokens and nothing refused
+    them. Every value of every token's row of a step of 32 tokens lies within [0, 1], so the router is now refused
+    at its first step, in words that begin as the softmax guard's (the rule then drops what the attempt recorded of
+    it), and nothing of it is read after; eager, under `aot_eager` and under Inductor on the CPU."""
     from tensorquill.evidence_moe import ENTROPY_PROBABILITIES_WORDS
 
-    records = _scores_run(64, collapsed)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    torch._dynamo.reset()
+    records = _scores_run(64, mode, backend=backend)
     why = records[0]["token_entropy_refused"]["router"]
     assert why.startswith(ENTROPY_PROBABILITIES_WORDS + ", not logits: at step 0 every value of every token's row lay "
                                                          "within [0, 1], as sigmoid scores do"), why
@@ -417,11 +426,12 @@ def test_a_sigmoid_router_given_its_scores_as_logits_is_refused_by_name_and_noth
 
 
 @pytest.mark.parametrize("experts", [2, 3, 8, 64, 256, 4096])
-def test_logits_that_all_lie_within_0_and_1_read_a_share_no_collapse_can_reach_so_refusing_them_loses_nothing(experts):
-    """What the guard for sigmoid scores gives up: logits in [0, 1] have sigmoids between 0.5 and 0.731, whose
-    normalised entropy is least with some at 1 and the rest at 0, and even that is a share of 0.974 at 2 experts and
-    more above (0.991 at 8, 0.996 at 64; CPU, Dec 10, 2026). A collapse is flagged at a share of at most half its
-    baseline, so such a router, were its values truly logits, could never be seen to collapse either."""
+def test_logits_that_all_lie_within_0_and_1_read_a_share_no_collapse_can_reach(experts):
+    """What the guard for sigmoid scores gives up on the step it refuses: logits in [0, 1] have sigmoids between 0.5
+    and 0.731, whose normalised entropy is least with some at 1 and the rest at 0, and even that is a share of 0.974
+    at 2 experts and more above (0.991 at 8, 0.996 at 64; CPU, Dec 10, 2026). A collapse is flagged at a share of at
+    most half its baseline, so no such step could be seen to collapse. The refusal holds for the session, so what is
+    lost is the steps after it (the README's limits)."""
     worst = min(_share_of([[1.0] * k + [0.0] * (experts - k)]) for k in range(1, experts))
     assert worst >= 0.97, worst
 
@@ -431,6 +441,29 @@ def _share_of(rows: list) -> float:
     logits = torch.tensor(rows)
     capture._token_entropy(logits, buffer, sigmoid=True)
     return float(buffer[0]) / float(buffer[1]) / math.log(logits.shape[-1])
+
+
+@pytest.mark.parametrize("rows, counted", [
+    ([[0.0] * 8] * 4, 0), ([[0.5] * 8] * 4, 0), ([[0.5, 0.51, 0.49, 0.5, 0.5, 0.52, 0.5, 0.48]] * 4, 4),
+    ([[0.5, -0.01, 0.49, 0.5, 0.5, 0.52, 0.5, 0.48]] * 4, 0), ([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]] * 4, 4),
+    ([[1.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]] * 4, 0), ([[float("nan")] + [0.5] * 7] * 4, 0),
+], ids=["zeros", "constant", "within", "one below 0", "one-hot", "one above 1", "nan"])
+def test_the_rows_a_sigmoid_router_counts_as_scores_are_those_within_0_and_1_and_not_constant(rows, counted):
+    """A constant row reads uniform whatever its value, so it is no evidence: a gate whose weights start at 0 (every
+    logit 0.0) is not refused, nor a step of padding tokens. What the guard does refuse (CPU, Dec 10, 2026, 500 steps
+    of 32 tokens each): logits centred on 0.5 at a spread of 0.1 or less on every step at 2, 8 and 64 experts, on 0.25
+    at a spread of 0.01 or less; none centred on 0 or 1, nor any at a spread of 0.3 or more."""
+    buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
+    capture._token_entropy(torch.tensor(rows), buffer, sigmoid=True)
+    assert float(buffer[2]) == counted
+
+
+def test_a_sigmoid_router_whose_gate_starts_at_zero_is_read_and_not_refused(tmp_path):
+    """Every logit 0.0 on every step, 32 tokens: uniform scores, read as ln(8), not refused."""
+    records, _, _ = _run(tmp_path, {"gate": tensorquill.Router(E, 2, scoring="sigmoid")}, steps=4, every=2,
+                         flat_from=(0, 0.0))
+    assert all("token_entropy_refused" not in r for r in records)
+    assert all(abs(r["token_entropy"]["gate"]["mean"] - math.log(E)) <= 1e-6 for r in records)
 
 
 def test_a_sigmoid_routers_logits_at_init_scale_are_not_refused(tmp_path):

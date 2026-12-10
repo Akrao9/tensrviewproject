@@ -437,7 +437,9 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = 
     6.3e31. The softmax form `-sum of p_e * log p_e` was within 2.5e-6 of a float64 reference at 256 experts and one
     token, this one within 4.1e-7 (CPU, PyTorch 2.15.0 and 2.6.0, Dec 10, 2026), since `u` is small where `log p` is
     near ln(n_experts). The z-loss slot gets 0, and the third slot counts the rows whose every value lies within [0, 1],
-    as sigmoid scores do (a softmax router's counts rows that read as probabilities, `_probabilities_tolerance`).
+    as sigmoid scores do, and that are not constant: a constant row reads uniform whatever its value, so it is no
+    evidence (a gate whose weights start at 0, or padding). A softmax router's counts rows that read as
+    probabilities (`_probabilities_tolerance`).
     `max(|logit|)` reads the logits as given either way.
 
     A softmax router's H is taken the same way on its logits shifted by their row's maximum `m`, `u = x - m`:
@@ -467,7 +469,8 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = 
         top = top.squeeze(-1)
         z = torch.where(torch.isfinite(top), lse + top, top).square()
     if sigmoid:
-        probs = (x.amin(dim=-1) >= 0) & (x.amax(dim=-1) <= 1)
+        low, high = x.amin(dim=-1), x.amax(dim=-1)
+        probs = (low >= 0) & (high <= 1) & (high > low)
     else:
         near = _probabilities_tolerance(logits.dtype)
         total = x.sum(dim=-1)
