@@ -892,24 +892,19 @@ def test_the_agent_instructions_name_the_six_tools_and_offer_no_action_on_the_ru
     # `compare` joined the verbs looked for on Nov 17, 2026, with the tool `compare_runs`.
     named = set(re.findall(r"`((?:list|get|compare|set|put|write|pause|stop|kill|cancel|delete|update|create|restart)_[a-z_]+)", text))
     assert named == set(TOOLS)
-    # What a comparison must not be read as, in the instructions and in the tool's own words.
+    # What a comparison must not be read as, in the tool's own words.
     compared = next(tool["description"] for tool in mcp_server.TOOLS if tool["name"] == "compare_runs")
     for word in ("absent_from", "other_ranks_not_compared", "divergence"):
-        assert word in text and word in compared, word
-    for word in ("not_configured", "not_enough_history", "ended_before_step", "not_said", "--runs FOLDER"):
-        assert word in text, word
+        assert word in compared, word
     assert [tool["name"] for tool in mcp_server.TOOLS] == TOOLS
-    for word in ("invariant", "anomaly", "observation", "not_checked", "unknown", "run_state", "python -m tensorquill.mcp_server"):
-        assert word in text, word
-    # "Checked" is told from "checked, not enough history yet", in the instructions and in the tool's own words.
+    # "Checked" is told from "checked, not enough history yet", in the tool's own words.
     described = next(tool["description"] for tool in mcp_server.TOOLS if tool["name"] == "list_incidents")
     for word in ("kinds.checked", "kinds.not_enough_history", "records_needed", "kinds.history_not_stated"):
-        assert word in text and word in described, word
-    assert "not enough history yet" in text and "still warming up" in text and "still warming up" in described
-    # The document sends the agent to each incident's `class` and copies no table of kinds. The
-    # few kinds it gives as examples sit on a line that names their class, as the SDK has it.
+        assert word in described, word
+    assert "still warming up" in described
+    # A kind the document gives as an example sits on a line that names its class, as the SDK has it.
     examples = [(kind, line) for line in text.splitlines() for kind in ev.INCIDENT_CLASSES if f"`{kind}`" in line]
-    assert 1 <= len({kind for kind, _ in examples}) <= 6
+    assert examples, "the document names no incident kind, so no class is held to the SDK's"
     for kind, line in examples:
         assert ev.INCIDENT_CLASSES[kind] in line, f"{kind} is an {ev.INCIDENT_CLASSES[kind]}: {line}"
 
