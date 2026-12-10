@@ -808,6 +808,46 @@ export const tests = {
     if (hits.length < 2) throw new Error("the check missed a decision");
   },
 
+  async "a view's release that throws is reported once, the releases after it still run, and the next view shows"() {
+    const reported = [];
+    const before = console.error;
+    console.error = (...args) => reported.push(args);
+    try {
+      const failure = new Error("cannot release");
+      let released = 0;
+      const leaving = {
+        async render(target, route, ctx) {
+          ctx.onTeardown(() => { throw failure; });
+          ctx.onTeardown(() => { released += 1; });
+          target.replaceChildren(element("p"));
+          ctx.read(false);
+        },
+      };
+      const next = {
+        async render(target, route, ctx) {
+          const line = element("p");
+          line.textContent = "the next view";
+          target.replaceChildren(line);
+          ctx.read(false);
+        },
+      };
+      const main = element("main");
+      const shell = makeShell({ main, crumbs: element("ol"), forRoute: (route) => (route.view === "next" ? next : leaving), visible: () => false });
+      await shell.show({ view: "leaving" });
+      await shell.show({ view: "next" });
+      check(released === 1, "the release after the failing one ran: " + released);
+      check(main.textContent.includes("the next view"), "the next view shows: " + main.textContent);
+      check(reported.length === 1 && reported[0].includes(failure), "the failure is reported with its error: " + reported.length);
+      await shell.show({ view: "leaving" });
+      await shell.show({ view: "next" });
+      check(released === 2, "released again: " + released);
+      check(reported.length === 1, "the same failure is not reported again: " + reported.length);
+      shell.leave();
+    } finally {
+      console.error = before;
+    }
+  },
+
   async "a visibility refresh asked while a read is in flight runs once that read ends"() {
     let isVisible = false;
     let release;

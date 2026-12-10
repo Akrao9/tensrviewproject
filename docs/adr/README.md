@@ -20,6 +20,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [A view drawn after a failed read says what it shows as last known: no live dot, no check, its lead with its age; marks and dots pass only through lastKnown](page/last-known-never-healthier.md)
 - [A view has one read at a time; a refresh asked during a read is queued once](page/one-read-at-a-time.md)
 - [A view that cannot draw what it read is said above the view and drawn as last known, and each failure is reported once on the console](page/failed-draw-said-and-reported.md)
+- [A view's release that fails is reported once on the console, and the page goes on leaving it](page/release-failure-reported.md)
 - [An attempt is shown as the time it started](page/attempt-shown-as-start-time.md)
 - [An incident page finds its incident by identity, never by its place in the list](page/incident-found-by-identity.md)
 - [An incident's address key follows the SDK's incident identity, and a liveness incident is keyed by how it stopped](page/incident-key-in-address.md)

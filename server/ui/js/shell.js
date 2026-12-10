@@ -146,6 +146,7 @@ export function makeShell(options) {
       try {
         release();
       } catch (error) {
+        report(failureReport("release", error), error);
       }
     }
   }
