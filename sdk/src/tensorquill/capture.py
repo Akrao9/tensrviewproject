@@ -973,6 +973,8 @@ class Session:
         self._launched: Any = None
         self._update_moved = False
         self._update_spare: torch.Tensor | None = None
+        self._late_spares: list[torch.Tensor] = []
+        self._late_kept: tuple[int, dict[str, Any]] | None = None
         self._stopped = False
         self.writer_error: BaseException | None = None
         self._stop_reason: str | None = None
@@ -1348,6 +1350,14 @@ class Session:
             self._stop(error, f"its hook before an optimizer's step raised {_short(error)}")
 
     def _after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
+        """After every optimizer step (`auto_step`). An exception raised into it (a signal handler's) takes the step
+        in progress back (`_take_back_step`). For an optimizer that steps after the one that ended the step
+        (`follows`), what it writes on that step's record (`_keep_late`: its gradients under `step(closure)`, its
+        update sizes, its parameters' weight check and drift observation, a snapshot after a load) is all or
+        nothing: an exception raised between the first of those writes and the last puts that record back as it
+        was when this hook started (`_put_late_back`), so it never holds the update sizes and not the weight check
+        they go with. A `close()` or `flush()` a signal handler makes inside those writes puts the record back first
+        (`_entered_inside_step_end`), so what it hands over is the record without the follower's part."""
         try:
             if self._closed or not self._owns(optimizer):
                 return
@@ -1370,9 +1380,12 @@ class Session:
                 if self._leading and not self._commit_on_update:
                     self._count_stopped(None)
                 return
+            follows = not self._leading and not self._commit_on_update and bool(self._steps) and self._ends_step is None
+            if follows:
+                closure = callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
+                self._late_kept = (threading.get_ident(), self._keep_late(optimizer, closure))
             if not self._leading and callable(kwargs.get("closure", args[1] if len(args) > 1 else None)):
                 self._read_own_grads(optimizer)
-            follows = not self._leading and not self._commit_on_update and bool(self._steps) and self._ends_step is None
             if self.updates:
                 if follows and not self._update_recorded:
                     self._read_late_updates(optimizer)
@@ -1389,6 +1402,7 @@ class Session:
                 else:
                     row = self._ring_checkpoint[-1] or {}
                     self._ring_checkpoint[-1] = {**row, "optimizers": [*row.get("optimizers", ()), taken]}
+            self._late_kept = None
             if not self._leading:
                 return
             if self._grads_after_step and not self._grads_recorded and self._grads_wanted():
@@ -1404,10 +1418,84 @@ class Session:
             if not self._commit_on_update:
                 self._commit(None)
         except BaseException as error:
+            late, self._late_kept = self._late_kept, None
+            if late is not None:
+                self._put_late_back(late[1])
             self._take_back_step()
             if not isinstance(error, Exception) or _from_signal_handler(error):
                 raise
             self._stop(error, f"its hook after an optimizer's step raised {_short(error)}")
+
+    def _keep_late(self, optimizer: Any, closure: bool) -> dict[str, Any]:
+        """Before an optimizer that steps after the step ended writes on that step's record (`_after_optimizer_step`):
+        the rows of that step this call can write, copied on the device into spares made once for their shapes
+        (`_late_spares`; one `_foreach_copy_`, no sync, no transfer), and the host state it may change, by
+        reference (each is replaced, never changed in place). A row is kept only where this call writes it: the
+        update ring's row when the update is read late (`_read_late_updates`), the gradient ring's row of the step
+        when its weight check is made again (`_recheck`, `_follow`), the row its gradients are read into under
+        `step(closure)` (`_newest_row`, `_read_own_grads`), and the drift observation's row and sums when the step
+        was observed (`_observe_again`). A step with none of those copies nothing; the update row's copy is the size of
+        the merge `_read_late_updates` already makes."""
+        last, newest = len(self._steps) - 1, self._newest_row()
+        views: list[torch.Tensor] = []
+        if (self.updates and not self._update_recorded and self._ring_update is not None
+                and self._ring_update.numel()):
+            views.append(self._ring_update[last])
+        if self._ring_grad is not None and self._ring_grad.numel():
+            rows = ([last] if self._recheck else []) + ([newest] if closure else [])
+            views.extend(self._ring_grad[row] for row in dict.fromkeys(rows))
+        obs_seen = self._ring_obs_seen[-1] if self._ring_obs_seen else None
+        if isinstance(obs_seen, dict) and self._ring_obs is not None and self._ring_obs_sig is not None:
+            views.extend((self._ring_obs[newest], self._ring_obs_sig[newest]))
+        spares = self._late_spares
+        for i, view in enumerate(views):
+            if i == len(spares):
+                spares.append(torch.empty_like(view))
+            elif spares[i].shape != view.shape or spares[i].dtype != view.dtype or spares[i].device != view.device:
+                spares[i] = torch.empty_like(view)
+        if views:
+            torch._foreach_copy_(spares[: len(views)], views)
+        each = self._each_snapshot
+        return {
+            "views": views,
+            "followers": self._followers, "probe_owed": self._probe_owed, "prev_weight": self._prev_weight,
+            "not_exact": self.__dict__.get("_weights_not_exact"), "dtypes": self._weight_dtypes,
+            "sixteen": self._weight_16bit,
+            "update_seen": self._ring_update_seen[-1] if self._ring_update_seen else None,
+            "weight_seen": self._ring_weight_seen[-1] if self._ring_weight_seen else None,
+            "obs_seen": obs_seen,
+            "checkpoint": self._ring_checkpoint[-1] if self._ring_checkpoint else None,
+            "snapshot": (optimizer, each.get(id(optimizer))) if each is not None and id(optimizer) in each else None,
+            "dirty": set(self._held["dirty"]) if self._held is not None else None,
+        }
+
+    def _put_late_back(self, kept: dict[str, Any]) -> None:
+        """Put the step's record back as `_keep_late` found it, for an exception raised part way through a later
+        optimizer's writes on it: the rows copied back from the spares on the device, the host state set back,
+        and the kept-back step's changed rows (`_mark_held`) as they were. Never raises: a row that cannot be put
+        back is said in a warning (`_warn` never raises)."""
+        try:
+            views = kept["views"]
+            if views:
+                torch._foreach_copy_(views, self._late_spares[: len(views)])
+            self._followers, self._probe_owed, self._prev_weight = (kept["followers"], kept["probe_owed"],
+                                                                    kept["prev_weight"])
+            if kept["not_exact"] is not None:
+                self._weights_not_exact = kept["not_exact"]
+            self._weight_dtypes, self._weight_16bit = kept["dtypes"], kept["sixteen"]
+            for name, key in (("_ring_update_seen", "update_seen"), ("_ring_weight_seen", "weight_seen"),
+                              ("_ring_obs_seen", "obs_seen"), ("_ring_checkpoint", "checkpoint")):
+                rows = getattr(self, name)
+                if rows:
+                    rows[-1] = kept[key]
+            if kept["snapshot"] is not None and self._each_snapshot is not None:
+                optimizer, value = kept["snapshot"]
+                self._each_snapshot[id(optimizer)] = value
+            if kept["dirty"] is not None and self._held is not None:
+                self._held["dirty"] = kept["dirty"]
+        except Exception as error:  # noqa: BLE001  the training's own exception is what goes on
+            _warn(f"TensorQuill could not put a step's record back as it was before a later optimizer's step wrote on "
+                  f"it ({_short(error)}); that record may hold part of what that optimizer's step adds.", stacklevel=3)
 
     def _takes_lead(self, optimizer: Any, lead: Any) -> bool:
         """Whether `optimizer`, which is not the lead, replaces it from this step on (L9): it holds a
@@ -4013,7 +4101,9 @@ class Session:
         then on (the drift check pairs ranks by step number). A handler's `close()` that lands just outside the
         window (before the mark in `_commit`, in `_release_held`, in the post-step hook) finds no step to take back,
         and puts the interrupted iteration's logged value on the previous step's record, by `close()`'s rule for a
-        value pending at close. A second signal whose exception comes out of that `close()` before the writer was
+        value pending at close. A cut in the post-step hook of an optimizer that steps after the step ended (a follower)
+        takes nothing of that ended step back; what the follower had written on its record is put back first
+        (`_put_late_back`), so that record is as it was before the hook. A second signal whose exception comes out of that `close()` before the writer was
         told to end undoes the close (`close()`), so a later one writes what is left. Never raises: the host
         stores cannot fail, and a device buffer that cannot be zeroed is said in a warning (`_warn` never raises)."""
         locked = None
@@ -4196,6 +4286,10 @@ class Session:
         hands the ring over, or is set back if the handler raises, and a later flush does it), and the mark the
         caller sets once its own flush is done (`_commit_abandoned`), or None."""
         me = threading.get_ident()
+        late = self._late_kept
+        if late is not None and late[0] == me:
+            self._late_kept = None
+            self._put_late_back(late[1])
         cut = self._commit_cut
         if cut is not None and cut[4] == me:
             current, committed = cut[1], cut[2]

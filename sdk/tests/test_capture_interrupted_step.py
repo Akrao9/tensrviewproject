@@ -1258,3 +1258,190 @@ def test_a_handler_that_closes_or_flushes_inside_a_log_under_eval_raises_nothing
     session.close()
     steps = [r for r in _records(path) if r.get("seq") is None]
     assert [r["step"] for r in steps] == [0, 1, 2] and "eval/loss" not in steps[-1].get("scalars", {})
+
+
+def _follower_run(tmp_path: Path, tag: str, cut: tuple | None, *, every: int, before: int, variant: str,
+                  more: int = 4, handler: str | None = None) -> tuple[bool, list[dict], tensorquill.Session]:
+    """Two optimizers on two halves of a model, `lead.step(); follower.step()` each iteration, so the follower steps
+    after the lead ended the step and what it brings (its update sizes, its parameters' weight check, and with
+    `variant` "replica" their drift observation, with "load" its snapshot after a checkpoint load) is written on that
+    step's record. `cut` (code, line) raises `Cut` in the follower's `step()` of iteration `before` only; training goes
+    on. "sgd": a lead whose update is not read, so the record's update row is the follower's alone. "pinned": the
+    pinned flush with the CPU stand-in copier. "closure": the follower steps with `step(closure)`, its closure running
+    the forward and backward again, so its gradients are read in its post-step hook, and no weight check, so that
+    read is the only write on the step's gradient row. `handler` "close" or "flush": at the cut, what a signal handler does,
+    `session.close()` or `session.flush()`, and then raise `Cut`."""
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 2))
+    xs = [torch.randn(3, 4) for _ in range(before + more + 1)]
+    lead = (torch.optim.SGD if variant == "sgd" else torch.optim.AdamW)(model[0].parameters(), lr=0.001)
+    follower = torch.optim.AdamW(model[1].parameters(), lr=0.002)
+    path = tmp_path / f"follower-{tag}.jsonl"
+    path.unlink(missing_ok=True)
+    options: dict = {"capture": "full", "updates": True, "grads": 1, "weights": 0 if variant == "closure" else 1,
+                     "pinned_flush": variant == "pinned"}
+    if variant == "replica":
+        options.update(replica_group=torch.distributed.group.WORLD, replica_every=1, stack_seconds=None)
+    session = tensorquill.init(model, run_id="follower", every=every, sink=JsonlSink(path), heartbeat_seconds=None,
+                               **options)
+    fired = [False]
+
+    def handle() -> None:
+        getattr(session, handler)()
+        raise Cut("the handler's exit")
+
+    with session:
+        for it in range(before + more + 1):
+            if session._closed:
+                break
+            session.log(it=it)
+            if variant == "load" and it == before:
+                session.checkpoint({"model": model.state_dict(), "optimizer": [lead.state_dict(), follower.state_dict()]},
+                                   event="load",
+                                   model_state=model.state_dict())
+            lead.zero_grad()
+            follower.zero_grad()
+            ((it + 1) * model(xs[it])).sum().backward()
+            lead.step()
+
+            def closure(it: int = it) -> torch.Tensor:
+                follower.zero_grad()
+                loss = ((it + 1) * model(xs[it])).sum()
+                loss.backward()
+                return loss
+
+            given = (closure,) if variant == "closure" else ()
+            try:
+                if it == before and cut is not None:
+                    with _cut_at(cut[0], cut[1], fired, action=handle if handler else None):
+                        follower.step(*given)
+                else:
+                    follower.step(*given)
+            except Cut:
+                pass
+    rows = [r for r in _records(path) if r.get("seq") is None]
+    return fired[0], rows, session
+
+
+def _kept_fields(record: dict) -> dict:
+    out = {k: v for k, v in record.items() if k not in _VOLATILE}
+    if isinstance(out.get("replica"), dict):
+        out["replica"] = {k: v for k, v in out["replica"].items() if k != "launch"}
+    return out
+
+
+FOLLOWER_SWEEPS = [("adamw", 4, 11), ("adamw", 50, 10), ("sgd", 4, 11), ("sgd", 50, 10), ("pinned", 4, 11),
+                   ("replica", 4, 11), ("replica", 50, 10), ("load", 4, 11), ("load", 50, 10), ("closure", 4, 11),
+                   ("closure", 50, 10)]
+
+
+@pytest.mark.parametrize(("variant", "every", "before"), FOLLOWER_SWEEPS,
+                         ids=[f"{v}-every{e}" for v, e, _ in FOLLOWER_SWEEPS])
+def test_a_cut_in_a_later_optimizers_step_leaves_the_ended_steps_record_whole_or_without_it(tmp_path, monkeypatch,
+                                                                                             variant, every, before):
+    """A cut at each line of a later optimizer's post-step hook and of what it calls to write on the step already
+    ended (`_keep_late`, `_read_late_updates`, `_follow`, `_observe_again`): that step's record equals the uncut run's
+    (all of the follower's part) or the run cut at the hook's first line (none of it), never a mix, and every other
+    record equals the uncut run's. With every=4 the ended step is the one kept back when the ring filled; with 50 it
+    is still in the ring. On ec26a106 a cut after the update sizes were merged and before the weight check was made
+    gave a record with the follower's `update_rms` and its parameters' `weight_norms` from before its step, listed
+    in `weights_unchanged`; with the drift observation on, the weight check without the observation; with an SGD lead
+    and the step kept back, an `update_rms` key read from the row as it was before the merge. Under `step(closure)`
+    the closure's forward runs after the step ended, so the step after a cut may hold its activations as the uncut
+    run's does or not, as the run cut at the hook's first line does (a step taken back clears them)."""
+    if variant == "pinned":
+        from test_pinned_flush import FakeCopies
+
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
+    dist = torch.distributed
+    if variant == "replica":
+        if not dist.is_available() or dist.is_initialized():
+            pytest.skip("needs torch.distributed with no process group yet")
+        from datetime import timedelta
+
+        dist.init_process_group("gloo", store=dist.FileStore(str(tmp_path / "store"), 1), rank=0, world_size=1,
+                                timeout=timedelta(seconds=15))
+    try:
+        kwargs = {"every": every, "before": before, "variant": variant}
+        _, clean, _ = _follower_run(tmp_path, "clean", None, **kwargs)
+        hook, hook_lines = _code_lines("_after_optimizer_step")
+        fired, none, _ = _follower_run(tmp_path, "none", (hook, hook_lines[0]), **kwargs)
+        assert fired
+        clean_by = {r["scalars"]["it"]: _kept_fields(r) for r in clean}
+        none_by = {r["scalars"]["it"]: _kept_fields(r) for r in none}
+        assert sorted(clean_by) == sorted(none_by) == list(range(len(clean)))
+        cut_clean, cut_none = clean_by[before], none_by[before]
+        assert cut_clean["update_rms"].get("1.weight") and "1.weight" not in (cut_none.get("update_rms") or {})
+        if variant == "closure":
+            assert "1.weight" in cut_clean["grad_norms"] and "1.weight" not in (cut_none.get("grad_norms") or {})
+        else:
+            assert "1.weight" in cut_none["weights_unchanged"] and "1.weight" not in cut_clean["weights_unchanged"]
+        if variant == "replica":
+            assert _differences(cut_clean["replica"], cut_none["replica"])
+        if variant == "load":
+            assert len(cut_clean["checkpoint"]["optimizers"]) > len(cut_none["checkpoint"].get("optimizers") or ())
+        reached = 0
+        for name in ("_after_optimizer_step", "_keep_late", "_read_late_updates", "_follow", "_observe_again"):
+            code, lines = _code_lines(name)
+            for line in lines:
+                fired, rows, session = _follower_run(tmp_path, f"{name}-{line}", (code, line), **kwargs)
+                if not fired:
+                    continue
+                reached += 1
+                where = f"{name} cut before line {line}"
+                assert session.writer_error is None, where
+                got = {r["scalars"]["it"]: _kept_fields(r) for r in rows}
+                assert sorted(got) == sorted(clean_by), where
+                for it, record in got.items():
+                    if it != before:
+                        assert (not _differences(clean_by[it], record)
+                                or (variant == "closure" and not _differences(none_by[it], record))), f"{where}: it={it}"
+                as_clean = _differences(cut_clean, got[before])
+                as_none = _differences(cut_none, got[before])
+                assert not as_clean or not as_none, f"{where}:\n  " + "\n  ".join((as_none + as_clean)[:12])
+        assert reached >= 20
+    finally:
+        if variant == "replica":
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("handler", ["close", "flush"])
+@pytest.mark.parametrize(("variant", "every", "before"), [("adamw", 4, 11), ("adamw", 50, 10), ("pinned", 4, 11)],
+                         ids=["adamw-every4", "adamw-every50", "pinned-every4"])
+def test_a_handler_that_closes_or_flushes_inside_a_later_optimizers_writes_hands_over_the_record_whole_or_without(
+        tmp_path, monkeypatch, variant, every, before, handler):
+    """A signal handler that calls `close()` or `flush()` and then raises, at each line where a later optimizer
+    writes on the step already ended: the record handed over is the uncut run's or the one without the follower's
+    part, never a mix, and every other record written equals the uncut run's. On ec26a106 the handler handed over
+    the record as far as the writes had got (the follower's `update_rms` with its parameters' weight check from
+    before its step)."""
+    if variant == "pinned":
+        from test_pinned_flush import FakeCopies
+
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
+    kwargs = {"every": every, "before": before, "variant": variant}
+    _, clean, _ = _follower_run(tmp_path, "clean", None, **kwargs)
+    hook, hook_lines = _code_lines("_after_optimizer_step")
+    _, none, _ = _follower_run(tmp_path, "none", (hook, hook_lines[0]), **kwargs)
+    clean_by = {r["scalars"]["it"]: _kept_fields(r) for r in clean}
+    cut_none = {r["scalars"]["it"]: _kept_fields(r) for r in none}[before]
+    reached = 0
+    for name in ("_read_late_updates", "_follow"):
+        code, lines = _code_lines(name)
+        for line in lines:
+            fired, rows, session = _follower_run(tmp_path, f"{handler}-{name}-{line}", (code, line), handler=handler,
+                                                 **kwargs)
+            if not fired:
+                continue
+            reached += 1
+            where = f"{handler}() in {name} before line {line}"
+            assert session.writer_error is None, where
+            got = {r["scalars"]["it"]: _kept_fields(r) for r in rows}
+            assert before in got, where
+            for it, record in got.items():
+                if it != before:
+                    assert not _differences(clean_by[it], record), f"{where}: it={it}"
+            as_clean = _differences(clean_by[before], got[before])
+            as_none = _differences(cut_none, got[before])
+            assert not as_clean or not as_none, f"{where}:\n  " + "\n  ".join((as_none + as_clean)[:12])
+    assert reached >= 10

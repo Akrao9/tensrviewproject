@@ -77,6 +77,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [A block is decoded with the parameter list and column width it was made with; a parameter added mid-run starts with "not known"](sdk-capture/new-parameters-and-block-layout.md)
 - [A block's notes are decided on the training thread as it is queued; on the pinned path the transfer is launched before the ring changes](sdk-capture/block-decided-on-training-thread.md)
 - [A bool routing map is counted as it routes, leaving out entries whose paired float is exactly zero](sdk-capture/routing-map-counting.md)
+- [A cut in a later optimizer's post-step hook puts the ended step's record back as it was before that hook](sdk-capture/later-optimizer-writes-all-or-nothing.md)
 - [A forked child inherits the session but not its writer; the records file and end marker stay the parent's](sdk-capture/fork-child-not-owner.md)
 - [A full ring is written at once except its newest step, which is kept back until the next step ends, a flush or close](sdk-capture/ring-holds-newest-step.md)
 - [A hook's refusal reason is built once, lazily](sdk-capture/refusal-reason-built-once.md)
