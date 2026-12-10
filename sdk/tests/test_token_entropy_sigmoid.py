@@ -112,10 +112,29 @@ def test_a_masked_expert_adds_nothing_to_the_sigmoid_mean_and_a_nan_logit_makes_
     buffer.zero_()
     capture._token_entropy(torch.tensor([[1.0, 2.0, 3.0, float("-inf")]]), buffer, sigmoid=True)
     assert abs(float(buffer[0]) - _sigmoid_entropy(torch.tensor([[1.0, 2.0, 3.0]]))) <= 1e-6
+    buffer.zero_()
+    capture._token_entropy(torch.tensor([[float("-inf")] * 4]), buffer, sigmoid=True)
+    assert torch.isnan(buffer[0])
 
 
-@pytest.mark.parametrize("backend", [None, "aot_eager"])
-def test_a_router_given_scoring_sigmoid_records_the_entropy_of_its_normalised_sigmoid_scores(tmp_path, backend):
+def test_a_positive_infinite_logit_is_a_score_of_one_and_leaves_the_sigmoid_mean_finite():
+    """Unlike a softmax, whose row holding +inf has no distribution (NaN), sigmoid(+inf) is 1."""
+    buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
+    capture._token_entropy(torch.tensor([[1.0, float("inf"), 0.0, 2.0]]), buffer, sigmoid=True)
+    s = torch.tensor([[torch.sigmoid(torch.tensor(1.0, dtype=torch.float64)), 1.0,
+                       torch.sigmoid(torch.tensor(0.0, dtype=torch.float64)),
+                       torch.sigmoid(torch.tensor(2.0, dtype=torch.float64))]], dtype=torch.float64)
+    p = s / s.sum()
+    assert abs(float(buffer[0]) - float(-(p * p.log()).sum())) <= 1e-6
+
+
+@pytest.mark.parametrize("backend", [None, "aot_eager", "inductor"])
+def test_a_router_given_scoring_sigmoid_records_the_entropy_of_its_normalised_sigmoid_scores(tmp_path, backend,
+                                                                                               monkeypatch):
+    """Eager, under `aot_eager` and under Inductor on the CPU (a cache of its own, as the softmax mean's Inductor
+    test has)."""
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    torch._dynamo.reset()
     records, references, _ = _run(tmp_path, {"gate": tensorquill.Router(E, 2, scoring="sigmoid")}, backend=backend)
     entries = [r["token_entropy"]["gate"] for r in records]
     assert all(abs(e["mean"] - want) <= 1e-6 for e, want in zip(entries, references)), (entries, references)

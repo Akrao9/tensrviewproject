@@ -26,7 +26,7 @@ The GPU proofs run on the revision that passes Linux CI, not on this one if a fi
 | 1 CUDA GPU for the single-GPU set; at least 2 for the two-GPU set; 8 on one node for sections 3 and 6 | | |
 | Rust toolchain, to build `tensorquill-server` | rustup, or a server wheel from CI | section 3 |
 | `torch` with CUDA and NCCL, `pyarrow`, `transformers`, `accelerate`, `huggingface_hub` | pip, per `sdk/pyproject.toml` extras | sections 1 to 4 |
-| **`transformers` 5.21 or later** in the main environment (5.22.1 on the A100): `moe_dogfood.py` reads Granite's routers as `routers="auto"` does, on every layout the registry reads (5.13 to 5.20 included, held with stand-ins on CPU), and the SDK + `overhead_harness.py` now compute Granite router logits directly for `token_entropy=True`, `max_abs_logit` and `z_loss`, so no second `transformers<5.13` environment is needed | pip | sections 1 and 2, all Granite lines including token entropy |
+| **`transformers` 5.13 or later** in the main environment (5.22.1 on the A100; 5.21 or later was asked before Dec 10, 2026): `moe_dogfood.py` reads Granite's routers as `routers="auto"` does, on every layout the registry reads (5.13 to 5.20 included, held with stand-ins on CPU), and the SDK + `overhead_harness.py` now compute Granite router logits directly for `token_entropy=True`, `max_abs_logit` and `z_loss`, so no second `transformers<5.13` environment is needed | pip | sections 1 and 2, all Granite lines including token entropy |
 | nanochat: the clone at `../nanochat`, with its own data and tokenizer steps | sibling clone | section 2b |
 | `lightning` (2.6.6 was used here) | pip, the `lightning` extra | section 4 |
 | `ibm-granite/granite-3.0-1b-a400m-base` | Hugging Face | sections 1 and 2 |

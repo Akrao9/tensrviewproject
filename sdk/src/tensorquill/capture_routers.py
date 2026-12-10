@@ -102,7 +102,7 @@ class Router:
     scoring: str = "softmax"
 
 
-SCORINGS = ("softmax", "sigmoid")
+_SCORINGS = ("softmax", "sigmoid")
 
 
 def _detached(output: Any) -> Any:
@@ -703,7 +703,7 @@ def _check_router(name: Any, spec: Any) -> None:
     `2 * n_experts + 7` slots), and a `top_k` of 0 was written into every record as `moe_top_k`, which no share
     can be judged against. A `top_k` above the count is not refused here: the hook refuses that router by name."""
     if isinstance(spec, Router):
-        if not isinstance(spec.scoring, str) or spec.scoring not in SCORINGS:
+        if not isinstance(spec.scoring, str) or spec.scoring not in _SCORINGS:
             raise ValueError(f"routers[{name!r}]: scoring must be 'softmax' or 'sigmoid', not {spec.scoring!r}")
         checked = (("n_experts", spec.n_experts), ("top_k", spec.top_k))
     else:
