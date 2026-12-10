@@ -5155,6 +5155,562 @@
    }
   }
  },
+ "entropy_logits_function_found_none_refused": {
+  "about": "A router given indices= and logits= whose output holds no logits, (ids, weights), as DeepSeek-V3's router returns on transformers 4.51 to 4.57: its loads are counted from the ids, and its token entropy is refused at the first step its logits= found none, never written as zeros; the kind is unavailable.",
+  "capture": {
+   "n_experts": 8,
+   "top_k": 2,
+   "indices": true,
+   "logits": true,
+   "output": "ids_weights",
+   "phrase": "its output at step 0 did not provide a usable logits tensor of width 8, so token_entropy cannot read it: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
+  },
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 0,
+    "ts": 0.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    },
+    "token_entropy_refused": {
+     "r": "its output at step 0 did not provide a usable logits tensor of width 8, so token_entropy cannot read it: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 1,
+    "ts": 1.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 2,
+    "ts": 2.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 3,
+    "ts": 3.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 4,
+    "ts": 4.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 5,
+    "ts": 5.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 6,
+    "ts": 6.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 7,
+    "ts": 7.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 8,
+    "ts": 8.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 9,
+    "ts": 9.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 10,
+    "ts": 10.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 11,
+    "ts": 11.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 12,
+    "ts": 12.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 13,
+    "ts": 13.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 14,
+    "ts": 14.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 15,
+    "ts": 15.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 16,
+    "ts": 16.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 17,
+    "ts": 17.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 18,
+    "ts": 18.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "entropy",
+    "rank": 0,
+    "attempt": 1,
+    "step": 19,
+    "ts": 19.0,
+    "lr": [
+     0.001
+    ],
+    "moe": {
+     "r": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200,
+      200
+     ]
+    },
+    "moe_top_k": {
+     "r": 2
+    }
+   }
+  ],
+  "expected": {
+   "incidents": [],
+   "check": {
+    "value": "unavailable",
+    "records": 0,
+    "enough_history": false
+   },
+   "not_checked": {
+    "check": "token_entropy",
+    "kinds": [
+     "routing_entropy_collapse"
+    ],
+    "routers": [
+     "r"
+    ],
+    "routers_read": 0,
+    "reason": "router r is not read: its output at step 0 did not provide a usable logits tensor of width 8, so token_entropy cannot read it: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)",
+    "step": 0
+   }
+  }
+ },
  "entropy_routing_map_refused": {
   "about": "A router given with no indices= whose output is Megatron's (probabilities, routing map): its counts come from the map and it has no logits, so its token entropy is refused at the first step.",
   "capture": {

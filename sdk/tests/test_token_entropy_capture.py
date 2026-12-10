@@ -467,6 +467,8 @@ class Shaped(nn.Module):
             return ids
         if self.output == "logits_ids":
             return logits, ids
+        if self.output == "ids_weights":
+            return ids, weights
         if self.output == "probs_routing_map":
             routing_map = torch.zeros_like(probs, dtype=torch.bool).scatter(1, ids, True)
             return torch.zeros_like(probs).scatter(1, ids, weights), routing_map
@@ -495,8 +497,10 @@ def _refused_run(tmp_path, router: nn.Module, spec: tensorquill.Router, steps: i
 @pytest.mark.parametrize("name", sorted(name for name, case in CASES.items() if "capture" in case))
 def test_each_refused_router_of_the_shared_cases_is_refused_by_the_capture_in_its_words(tmp_path, name):
     made = CASES[name]["capture"]
-    indices = {"logits_weights_ids": lambda out: out[2], "ids": lambda out: out}.get(made["output"]) if made["indices"] else None
-    spec = tensorquill.Router(made["n_experts"], made["top_k"], indices=indices)
+    indices = {"logits_weights_ids": lambda out: out[2], "ids": lambda out: out,
+               "ids_weights": lambda out: out[0]}.get(made["output"]) if made["indices"] else None
+    logits = capture._AutoLogits("case", made["n_experts"]) if made.get("logits") else None
+    spec = tensorquill.Router(made["n_experts"], made["top_k"], indices=indices, logits=logits)
     records = _refused_run(tmp_path, Shaped(made["n_experts"], made["top_k"], made["output"]), spec, name=name)
     assert records[0]["token_entropy_refused"] == {"router": made["phrase"]}
     assert all("token_entropy" not in r for r in records) and all("token_entropy_refused" not in r for r in records[1:])

@@ -112,7 +112,7 @@ def test_the_shared_cases_are_the_ones_named_and_their_generator_wrote_them():
         "entropy_steady_router_quiet", "entropy_collapse_sustained_three", "entropy_collapse_two_records_not_raised",
         "entropy_short_history_not_enough", "entropy_uniform_router_quiet", "entropy_one_expert_refused",
         "entropy_indices_router_logits_first_read", "entropy_indices_router_no_logits_refused",
-        "entropy_routing_map_refused", "entropy_probabilities_refused", "entropy_field_absent_not_configured",
+        "entropy_routing_map_refused", "entropy_logits_function_found_none_refused", "entropy_probabilities_refused", "entropy_field_absent_not_configured",
         "entropy_new_attempt_baseline", "entropy_flagged_kept_out_of_baseline", "entropy_negative_mean_not_judged",
         "entropy_mean_above_log_n_not_judged", "entropy_nan_and_infinite_means_not_judged",
         "entropy_one_expert_in_the_counts", "entropy_size_changes_mid_run", "entropy_router_never_called",
@@ -450,3 +450,19 @@ def test_a_seeded_collapse_of_a_toy_routers_logits_is_raised_where_it_was_plante
     assert [(i["step"], i["confirmed_step"], i["router"]) for i in _incidents(records)] == [(150, 152, "gate")]
     records, _ = _toy_run(tmp_path, 0, 200, seed_at=150, scale=2.0)
     assert _incidents(records) == []
+
+
+@pytest.mark.parametrize("name", sorted(name for name, case in CASES.items() if "capture" in case))
+def test_each_refused_router_of_the_shared_cases_is_listed_as_not_checked_by_the_mcp_server(tmp_path, name):
+    """The MCP server's `list_incidents` names the refused router with the capture's reason under `not_checked`, and
+    lists the kind as unavailable with it: never read, and never zeros."""
+    from tensorquill import mcp_server
+
+    case = CASES[name]
+    path = tmp_path / "records.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in case["records"]), encoding="utf-8")
+    reply = mcp_server.call_tool(mcp_server.Source(path), 1, {"name": "list_incidents", "arguments": {}})
+    answer = json.loads(reply["result"]["content"][0]["text"])
+    assert [n for n in answer["not_checked"] if n["check"] == ev.ENTROPY_CHECK] == [case["expected"]["not_checked"]]
+    assert answer["kinds"]["unavailable"][KIND] == case["expected"]["not_checked"]["reason"]
+    assert answer["run_state"]["state"] == "degraded"

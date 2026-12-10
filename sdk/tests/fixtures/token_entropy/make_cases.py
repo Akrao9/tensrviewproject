@@ -12,7 +12,8 @@ no refusal reads `not_configured`.
 Every case is `records` and `expected`, written by hand from the rule, not by running it: the incidents (numbers to
 1e-12), the kind's check (value, records, enough history) and the `not_checked` entry (None for none). The cases
 whose router the capture refuses also carry `capture`: the router a toy model is built with (its number of experts,
-its top_k, whether it is read through `indices=`, and what its hooked module returns) and a phrase its
+its top_k, whether it is read through `indices=`, whether it is given `logits=` (`logits`, absent for no), and what
+its hooked module returns) and a phrase its
 `token_entropy_refused` reason holds, so the capture test builds that router and checks the capture's own words;
 their records carry the reason as the capture writes it.
 
@@ -144,6 +145,8 @@ THROUGH_INDICES = ("its chosen experts are read through its indices= function, n
                    f"token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: {FIX}")
 ROUTING_MAP = ("its output at step 0 held a routing map, not logits, and token_entropy reads only a router whose "
                f"hooked module's output is its logits or that is given logits=: {FIX}")
+NO_LOGITS = ("its output at step 0 did not provide a usable logits tensor of width 8, so token_entropy cannot read it: "
+             f"{FIX}")
 PROBABILITIES = ("its output reads as probabilities, not logits: at step 0 every token's row was non-negative and "
                  "summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever "
                  f"the router does: {FIX}")
@@ -204,6 +207,16 @@ CASES = {
         "capture": {"n_experts": 8, "top_k": 2, "indices": True, "output": "ids", "phrase": THROUGH_INDICES},
         "records": refused_run(THROUGH_INDICES),
         "expected": {"incidents": [], "check": check("unavailable", 0), "not_checked": refused(THROUGH_INDICES)},
+    },
+    "entropy_logits_function_found_none_refused": {
+        "about": "A router given indices= and logits= whose output holds no logits, (ids, weights), as DeepSeek-V3's "
+                 "router returns on transformers 4.51 to 4.57: its loads are counted from the ids, and its token "
+                 "entropy is refused at the first step its logits= found none, never written as zeros; the kind is "
+                 "unavailable.",
+        "capture": {"n_experts": 8, "top_k": 2, "indices": True, "logits": True, "output": "ids_weights",
+                    "phrase": NO_LOGITS},
+        "records": refused_run(NO_LOGITS),
+        "expected": {"incidents": [], "check": check("unavailable", 0), "not_checked": refused(NO_LOGITS)},
     },
     "entropy_routing_map_refused": {
         "about": "A router given with no indices= whose output is Megatron's (probabilities, routing map): its counts "

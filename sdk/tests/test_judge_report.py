@@ -599,3 +599,19 @@ def test_a_report_with_or_without_sentences_reads_back_the_same(tmp_path):
     assert looks[0][0] == looks[1][0]
     assert looks[0][1]["incidents"] == looks[1][1]["incidents"]
     assert not any("sentence" in i for i in looks[0][1]["incidents"])
+
+
+ENTROPY_CASES = json.loads((Path(__file__).parent / "fixtures" / "token_entropy" / "cases.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("name", sorted(name for name, case in ENTROPY_CASES.items() if "capture" in case))
+def test_each_refused_router_of_the_token_entropy_cases_reads_back_from_the_report_as_not_checked(tmp_path, name):
+    """A router whose token entropy the capture refused (`fixtures/token_entropy/cases.json`'s cases with a
+    `capture` field) is read back from the judge's report as the case's `not_checked` entry, with the kind
+    unavailable, as `build_evidence` gives it."""
+    case = ENTROPY_CASES[name]
+    got, want, _ = _read_back(tmp_path, case["records"])
+    entries = [n for n in got["not_checked"] if n.get("check") == "token_entropy"]
+    assert entries == [case["expected"]["not_checked"]]
+    assert got["kind_checks"]["routing_entropy_collapse"]["value"] == "unavailable"
+    assert got["not_checked"] == want["not_checked"]
