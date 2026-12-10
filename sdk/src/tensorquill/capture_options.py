@@ -231,6 +231,7 @@ def _plan_session(
                 k,
                 indices=_AutoIndices(family) if form == _router_registry.INDICES else None,
                 logits=_AutoLogits(family, n) if form == _router_registry.INDICES else None,
+                scoring=auto.entry.scoring if auto.entry is not None else "softmax",
             )
             for name, (n, k, form) in auto.routers.items()
         }

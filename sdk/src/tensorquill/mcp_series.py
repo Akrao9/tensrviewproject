@@ -229,7 +229,9 @@ def _entropy_columns(record: Mapping[str, Any], name: str, experts: int) -> dict
     `token_entropy` (mean over the step's tokens in nats), `token_entropy_share` (that over ln(n_experts), 1.0 is
     uniform, which `routing_entropy_collapse` judges), and where recorded, `max_abs_logit` (largest `|logit|`
     ignoring `-inf` masks) and `z_loss` (mean squared logsumexp). A mean that is not a finite number is shown as
-    recorded, with no share; older captures lacking `max_abs_logit` or `z_loss` omit those keys."""
+    recorded, with no share; older captures lacking `max_abs_logit` or `z_loss` omit those keys, and so does a
+    sigmoid-scored router's entry (`Router(..., scoring="sigmoid")`), which has no `z_loss`: the answer names its
+    scoring (`_entropy_scoring`)."""
     entropy = record.get("token_entropy")
     entry = entropy.get(name) if isinstance(entropy, Mapping) else None
     if not isinstance(entry, Mapping) or "mean" not in entry:
@@ -244,6 +246,17 @@ def _entropy_columns(record: Mapping[str, Any], name: str, experts: int) -> dict
         if field in entry:
             out[field] = entry[field]
     return out
+
+
+def _entropy_scoring(records: Iterable[Mapping[str, Any]], name: str) -> str | None:
+    """"sigmoid" when a record's `token_entropy` entry for the router says its mean is over its normalised sigmoid
+    scores (`"scoring": "sigmoid"`); None otherwise, a softmax's entry having no such key."""
+    for record in records:
+        entropy = record.get("token_entropy")
+        entry = entropy.get(name) if isinstance(entropy, Mapping) else None
+        if isinstance(entry, Mapping) and isinstance(entry.get("scoring"), str):
+            return entry["scoring"]
+    return None
 
 
 def _rows(kind: str, name: str, records: Iterable[Mapping[str, Any]], expert: int | None) -> list[tuple[int, dict[str, Any]]]:
@@ -537,6 +550,9 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
                          if isinstance(r.get("moe_source"), Mapping) and name in r["moe_source"]),
                         (evidence or {}).get("moe_source"))
             answer.update(_routing(said, [name]))
+            scoring = _entropy_scoring(records if held is not None else (), name)
+            if scoring is not None:
+                answer["token_entropy_scoring"] = scoring
             flagged = [step for step, point in inside if point.get("overloaded") or point.get("dead")]
             if flagged:
                 answer["first_flagged_step"] = flagged[0]

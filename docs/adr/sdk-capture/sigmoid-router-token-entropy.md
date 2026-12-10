@@ -1,0 +1,26 @@
+# A sigmoid-scored router's token entropy is the entropy of its normalised sigmoid scores
+
+Status: accepted. Dec 10, 2026.
+
+## Context
+
+`token_entropy=True` recorded, for every router read from its logits, the entropy of softmax(logits). DeepSeek-V3's router (transformers' `DeepseekV3TopkRouter`, read in 5.23.0) does not route by a softmax: `scores = sigmoid(router_logits)`, the choice adds `e_score_correction_bias` and a group limit to those scores, and the weights are the chosen experts' scores divided by their sum (`norm_topk_prob`). The DeepSeek-V3 technical report (arXiv 2412.19437, section 2.1.2) defines the affinity `s_i = sigmoid(u^T e_i)`, the gate `g_i = s_i / sum of s_j` over the chosen experts only, and, for its complementary sequence-wise balance loss, the normalised affinity `s'_i = s_i / sum of s_j` over all routed experts. The softmax of the raw logits is none of these.
+
+## Decision
+
+A router given `scoring="sigmoid"` records the entropy of `p_e = sigmoid(l_e) / sum of sigmoid(l_e')` over all its experts: the report's `s'`, a per-token distribution the model itself defines, whose restriction to the chosen experts, renormalised, is the model's gate. The gate `g` itself was not taken: it lives on the top-k experts only, so its entropy is bounded by ln(top_k) and needs the choice, which depends on the bias and the group limit, while `routing_entropy_collapse` judges a share of ln(n_experts). The bias is left out, as the report leaves it out of the weights and of `s'`.
+
+Carried as a field of `Router` (`scoring`, "softmax" or "sigmoid", checked at `init`) and of the registry's `Entry` (DeepSeek-V3 is "sigmoid"); not in the registry's `(n_experts, top_k, form)` tuple, which callers unpack. The hook reads it once when it is made, so the formula is fixed per router and each traces once. The entropy is taken as `H = logsumexp(y) - sum of p_e y_e` with `y = logsigmoid(l)` (`p` is the softmax of `y`): at 256 experts and one token this was within 5.4e-7 of a float64 computation of the definition, where `-sum of p_e log p_e` was within 2.5e-6 (CPU, PyTorch 2.15.0).
+
+`z_loss` (the squared logsumexp of the logits) is a softmax quantity: a sigmoid router's entry omits it, its buffer slot holds 0, and the entry carries `"scoring": "sigmoid"`. A softmax entry carries no `scoring` key, so records written before are read as softmax, and golden files of softmax routers are unchanged.
+
+## Consequences
+
+Such a share falls only as the losing experts' scores go to 0, not as the winners' saturate: on an 8-expert toy a bias collapse onto two experts was raised, a gate scaled 100-fold was not. A DeepSeek-V3 series that spans an upgrade changes meaning at it (BREAKING.md). A router given by hand that scores with a sigmoid must be given `scoring="sigmoid"`; nothing infers it.
+
+## Where
+
+- sdk/src/tensorquill/capture_routers.py (`Router.scoring`, `_token_entropy`, `_entropy_entry`, `_check_router`)
+- sdk/src/tensorquill/router_registry.py (`Entry.scoring`)
+- sdk/src/tensorquill/capture_options.py, sdk/src/tensorquill/capture.py (`_entropy_entries`), sdk/src/tensorquill/mcp_series.py
+- sdk/tests/test_token_entropy_sigmoid.py

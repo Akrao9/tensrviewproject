@@ -122,7 +122,7 @@ from .capture_routers import (
     Router, _detached, _routing_map, _tokens, _index_range_problem, _refusal, _AutoIndices, _AutoLogits, _auto_refusal,
     _not_indices, _UNCOMPARABLE, _unusable, _ids_per_token, _ids_per_token_why, _PROBABILITIES_TOKENS, _ENTROPY_WIDTH,
     _probabilities_tolerance, _token_entropy, _count_width, _router_hook, _check_router, _entropy_fix,
-    _entropy_refusal, _router_stats,
+    _entropy_refusal, _router_stats, _entropy_entry,
 )
 from .capture_transfer import (
     _cpu_copy, _checkpoints_to_cpu, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES, _record_stream, _CudaCopies,
@@ -5571,12 +5571,7 @@ class Session:
                                  f"was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of "
                                  f"probabilities is near uniform whatever the router does: {_entropy_fix(spec)}")
                     break
-                out[i][name] = {
-                    "mean": total / tokens,
-                    "tokens": int(tokens),
-                    "max_abs_logit": max_abs_logit,
-                    "z_loss": z_loss_sum / tokens,
-                }
+                out[i][name] = _entropy_entry(spec, total, tokens, z_loss_sum, max_abs_logit)
         return out
 
     def _decode(

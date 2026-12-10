@@ -161,7 +161,11 @@ class Entry:
     """One model family: its matched classes, each with the path of its decoder ("model." under a
     causal-LM head, "" for the base model), the configuration names of `n_experts` and `top_k`, the
     rule for which decoder layers hold a router (and the configuration names it reads), and its
-    layouts, newest first."""
+    layouts, newest first.
+
+    `scoring` is how the family's routers score their experts from their logits, which `token_entropy=True`
+    reads (`Router.scoring`): "softmax", or "sigmoid" for DeepSeek-V3, whose `DeepseekV3TopkRouter` routes by
+    `router_logits.sigmoid()` at every tag read (4.51 to 5.23 and 5.24.0.dev0)."""
 
     family: str
     heads: Mapping[str, str]
@@ -170,6 +174,7 @@ class Entry:
     layers: Callable[[Any], list[int]]
     layers_from: str
     layouts: Sequence[Layout]
+    scoring: str = "softmax"
 
 
 @dataclass
@@ -233,10 +238,10 @@ _READ_5 = ("read at the last patch of 5.0 to 5.23 and at 5.24.0.dev0, run on 5.0
 
 
 def _entry(family: str, module: str, prefix: str, n_experts: str, top_k: str, layers: Callable[[Any], list[int]],
-           layers_from: str, layouts: Sequence[Layout]) -> Entry:
+           layers_from: str, layouts: Sequence[Layout], scoring: str = "softmax") -> Entry:
     base = f"transformers.models.{module}.modeling_{module}.{prefix}"
     return Entry(family=family, heads={f"{base}ForCausalLM": "model.", f"{base}Model": ""}, n_experts=n_experts,
-                 top_k=top_k, layers=layers, layers_from=layers_from, layouts=tuple(layouts))
+                 top_k=top_k, layers=layers, layers_from=layers_from, layouts=tuple(layouts), scoring=scoring)
 
 
 def _at(module: str, name: str) -> str:
@@ -282,7 +287,7 @@ ENTRIES: tuple[Entry, ...] = (
                       "4.51 to 4.57 and 5.13 and later, returns the chosen indices, and 5.0 to 5.12 return logits "
                       "only and are refused, read at the last patch of 4.51 to 5.23 and at 5.24.0.dev0, counted on "
                       "4.51.3, 4.57.6, 5.13.1, 5.20.2 and 5.23.0 and refused on 5.0.0, 5.6.2 and 5.12.1"),
-           ]),
+           ], scoring="sigmoid"),
     _entry("Granite-MoE", "granitemoe", "GraniteMoe", "num_local_experts", "num_experts_per_tok", _every_layer,
            "num_hidden_layers", [
                Layout("layers.{i}.block_sparse_moe.router", _at("granitemoe", "GraniteMoeTopKRouter"), INDICES,

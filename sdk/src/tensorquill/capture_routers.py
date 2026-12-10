@@ -85,12 +85,24 @@ class Router:
 
     `n_experts` and `top_k` are integers of 1 or more: `init` refuses any other value, a bool included,
     with a ValueError before anything is made.
+
+    `scoring` says how the router turns its logits into the scores it routes by, for its token entropy
+    (`token_entropy=True`) only: `"softmax"` (the default) records the entropy of softmax(logits), and
+    `"sigmoid"`, for a router that scores each expert with sigmoid(logit) as DeepSeek-V3's does, the entropy of
+    its normalised scores, p_e = sigmoid(l_e) / sum over e' of sigmoid(l_e'), and no `z_loss`, a softmax quantity
+    such a router does not have; its entry says `"scoring": "sigmoid"` (`_entropy_entry`). `routers="auto"` sets
+    it from the registry entry (`router_registry.Entry.scoring`). `init` refuses any other value with a
+    ValueError. Counting the router's experts does not read it.
     """
 
     n_experts: int
     top_k: int = 1
     indices: Callable[[Any], torch.Tensor] | None = None
     logits: Callable[[Any], torch.Tensor | None] | None = None
+    scoring: str = "softmax"
+
+
+SCORINGS = ("softmax", "sigmoid")
 
 
 def _detached(output: Any) -> Any:
@@ -413,11 +425,18 @@ def _probabilities_tolerance(dtype: torch.dtype) -> float:
 _ENTROPY_WIDTH = 6
 
 
-def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor) -> None:
+def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = False) -> None:
     """Add one forward's token entropy, z-loss (`logsumexp(logits)^2`), and largest `|logit|`
     to a router's `_ENTROPY_WIDTH`-slot `entropy` buffer (`token_entropy=True`), in place, with
     no sync: `[sum of H, tokens, tokens whose row reads as probabilities, sum of logsumexp^2,
     max(|logit|) ignoring -inf masks, forwards read]`.
+
+    `sigmoid` (a router given `scoring="sigmoid"`, fixed when its hook is made, so one trace per router): H is
+    the entropy of the normalised sigmoid scores, sigmoid(l_e) / sum of sigmoid(l_e'), which is the softmax of
+    `y = logsigmoid(l)`, taken as `H = logsumexp(y) - sum of p_e * y_e`: the softmax form `-sum of p_e * log p_e`
+    was within 2.5e-6 of a float64 reference at 256 experts and one token, this one within 5.4e-7 (CPU, PyTorch
+    2.15.0, Dec 10, 2026), since `y` is small where `log p` is near ln(n_experts). The z-loss slot gets 0. The
+    check for rows that read as probabilities and `max(|logit|)` read the logits as given either way.
 
     One `logsumexp` in float32 gives both `log_softmax` (`x - lse`) and `z_loss` (`lse^2`),
     avoiding a second reduction over experts. `max(|logit|)` excludes `-inf` masked experts
@@ -425,11 +444,19 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor) -> None:
     microbatches; empty batches (`0` tokens) trace without data-dependent branches.
     Under `torch.compile` the write goes through `_entropy_update_compiled`."""
     x = logits.float()
-    lse = torch.logsumexp(x, dim=-1)
-    lp = x - lse.unsqueeze(-1)
-    p = lp.exp()
-    h = p.mul_(lp.clamp_min_(torch.finfo(torch.float32).min)).sum(dim=-1).neg_()
-    z = lse.square()
+    floor = torch.finfo(torch.float32).min
+    if sigmoid:
+        scored = torch.nn.functional.logsigmoid(x)
+        lse = torch.logsumexp(scored, dim=-1)
+        p = (scored - lse.unsqueeze(-1)).exp()
+        h = lse - p.mul_(scored.clamp_min(floor)).sum(dim=-1)
+        z = torch.zeros_like(lse)
+    else:
+        lse = torch.logsumexp(x, dim=-1)
+        lp = x - lse.unsqueeze(-1)
+        p = lp.exp()
+        h = p.mul_(lp.clamp_min_(floor)).sum(dim=-1).neg_()
+        z = lse.square()
     near = _probabilities_tolerance(logits.dtype)
     total = x.sum(dim=-1)
     size = torch.linalg.vector_norm(x, 1, dim=-1)
@@ -493,8 +520,9 @@ def _router_hook(
     `entropy` (`token_entropy=True`, a router given with no `indices=`): the router's token entropy is
     added to it on the top-k-of-logits path only, the one path where the hooked module's output is its
     logits (`_token_entropy`). Without it the hook is the one it was: the choice is made here, before
-    any trace, not inside the hook."""
+    any trace, not inside the hook. So is the entropy's formula: `spec.scoring` is read here, once."""
     phase = phase or _Evaluating()
+    sigmoid = spec.scoring == "sigmoid"
     traced = _Traced() if traced is None else traced
     traced.problems = problems
     experts = spec.n_experts
@@ -560,7 +588,7 @@ def _router_hook(
                     and extracted.shape[-1] == spec.n_experts
                     and _unusable(extracted, entropy.device, "its logits tensor") is None
                 ):
-                    _token_entropy(extracted.detach(), entropy)
+                    _token_entropy(extracted.detach(), entropy, sigmoid)
         else:
             idx = _first_tensor(output, integer=True)
             if idx is not None:
@@ -629,7 +657,7 @@ def _router_hook(
                     else logits.topk(spec.top_k, dim=-1).indices
                 )
                 if entropy is not None:
-                    _token_entropy(logits, entropy)
+                    _token_entropy(logits, entropy, sigmoid)
         if idx is not None:
             flat = idx.detach().reshape(-1).to(torch.int64)
             narrow = flat.numel() < 2**31
@@ -676,6 +704,8 @@ def _check_router(name: Any, spec: Any) -> None:
     `2 * n_experts + 7` slots), and a `top_k` of 0 was written into every record as `moe_top_k`, which no share
     can be judged against. A `top_k` above the count is not refused here: the hook refuses that router by name."""
     if isinstance(spec, Router):
+        if not isinstance(spec.scoring, str) or spec.scoring not in SCORINGS:
+            raise ValueError(f"routers[{name!r}]: scoring must be 'softmax' or 'sigmoid', not {spec.scoring!r}")
         checked = (("n_experts", spec.n_experts), ("top_k", spec.top_k))
     else:
         checked = (("its expert count", spec),)
@@ -715,6 +745,20 @@ def _entropy_refusal(name: str, spec: Router, auto: Any) -> str | None:
             f"{_entropy_fix(spec)}"
         )
     return None
+
+
+def _entropy_entry(spec: Router, total: float, tokens: float, z_loss_sum: float, max_abs_logit: float) -> dict[str, Any]:
+    """A step's `token_entropy` entry for one router read on some tokens, from its buffer's numbers on the CPU
+    (`Session._entropy_entries`): the mean, the tokens and the largest `|logit|`, with the mean squared logsumexp
+    (`z_loss`) for a softmax router; for a sigmoid one (`scoring="sigmoid"`) no `z_loss` and `"scoring":
+    "sigmoid"`, so a reader can tell which distribution the mean is over. A softmax entry has no `scoring` key, as
+    every entry written before the key existed, so an entry without it is a softmax's."""
+    entry: dict[str, Any] = {"mean": total / tokens, "tokens": int(tokens), "max_abs_logit": max_abs_logit}
+    if spec.scoring == "sigmoid":
+        entry["scoring"] = "sigmoid"
+    else:
+        entry["z_loss"] = z_loss_sum / tokens
+    return entry
 
 
 def _router_stats(counts: list[int]) -> dict[str, Any]:

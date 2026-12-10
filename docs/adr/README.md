@@ -92,6 +92,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [A router whose hook finds a problem is refused for the rest of the session, not per step](sdk-capture/router-refused-for-session.md)
 - [A router whose top_k is above its number of experts is refused on every path](sdk-capture/top-k-above-experts-refused.md)
 - [A scalar-only record left with no value is not written, and its seq is not reused](sdk-capture/scalar-only-records.md)
+- [A sigmoid-scored router's token entropy is the entropy of its normalised sigmoid scores](sdk-capture/sigmoid-router-token-entropy.md)
 - [A step record is schema_version 1 and a scalar-only record is version 2; a record without the key is version 0](sdk-capture/record-schema-versions.md)
 - [A step's step_time leaves out pauses that ended before the step ended; a committed step ends any pause still under way](sdk-capture/step-time-and-pauses.md)
 - [A stop sets values only on the training thread, keeps the heartbeat calls live, and drops what was not handed over](sdk-capture/capture-stop.md)
