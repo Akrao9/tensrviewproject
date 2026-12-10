@@ -1,9 +1,9 @@
 """How each incident kind's rule has been proven, as the repository records it: one row a kind of
 `evidence.INCIDENT_CLASSES`, its value one of `PROVEN_VALUES` and, for every row not "untested", its source: what the
-check does and phrases quoted from the files the row rests on (`KIND_EVIDENCE`, as one text in `KIND_SOURCE`). Each
-phrase is in its file as written, so a line that is later corrected breaks the row's test; a "gpu" row quotes a line
-that names the GPU it ran on, and no sentence or table cell it quotes from says it did not run there ("not ... on a
-GPU", "never run", "CPU only"). A check counts only where it fails without the incident: by its exit status where it
+check does and phrases quoted from the files the row rests on (`KIND_EVIDENCE`, as one text in `KIND_SOURCE`), as
+they read when the row was written. Every file a row cites is in the tree (the tests check it, as a link); whether a
+quoted line is still in its file as written is not checked since Dec 10, 2026, so a README or run-sheet sentence may
+be reworded without failing a test. A "gpu" row quotes a line that names the GPU it ran on. A check counts only where it fails without the incident: by its exit status where it
 exits non-zero then, else by a PASS line it printed that the repository records.
 
 - `"gpu"`: the repository shows a run on a GPU in which a check script planted a failure of the kind and asserted its

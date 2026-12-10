@@ -230,7 +230,7 @@
 "sdk/tests/test_judge_report.py": 15,
 "sdk/tests/test_judge_worker.py": 20,
 "sdk/tests/test_kind_checks.py": 121,
-"sdk/tests/test_kind_support.py": 16,
+"sdk/tests/test_kind_support.py": 8,
 "sdk/tests/test_lane_ad11_costs.py": 25,
 "sdk/tests/test_lane_ad1_readers.py": 51,
 "sdk/tests/test_lane_ai1_compiler_gate.py": 20,
