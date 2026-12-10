@@ -122,7 +122,7 @@ function rankNumbers(list) {
   return list.map((item) => (item && typeof item === "object" ? item.rank : item)).filter((value) => typeof value === "number" && Number.isFinite(value));
 }
 
-export function incidentKey(incident) {
+function addressKey(incident) {
   const where = typeof incident.rank === "number" ? "rank" + incident.rank : "run";
   if (LIVENESS_KINDS.includes(incident.kind)) {
     return [where, incident.kind, String(incident.assessment || "")].join(":");
@@ -151,18 +151,38 @@ export function incidentKey(incident) {
   return [where, incident.kind, String(incident.step), ...shown].join(":");
 }
 
+function ownParts(incident) {
+  const parts = [];
+  for (const key of ["collective", "launch", "source"]) {
+    if (typeof incident[key] === "number" || typeof incident[key] === "string") parts.push(key + "=" + incident[key]);
+  }
+  const group = incident.group;
+  if (Array.isArray(group)) parts.push("group=" + rankNumbers(group).join(","));
+  else if (group && typeof group === "object") parts.push("group=" + [group.id, group.desc, group.size].map((part) => (part === undefined || part === null ? "" : String(part))).join("/"));
+  if (Array.isArray(incident.violations)) {
+    const names = [...new Set(incident.violations.filter((item) => item && typeof item === "object").map((item) => String(item.display_name)))].sort();
+    parts.push("violations=" + names.join(","));
+  }
+  return parts.sort();
+}
+
+export function incidentKey(incident) {
+  const own = LIVENESS_KINDS.includes(incident.kind) ? [] : ownParts(incident);
+  return own.length ? addressKey(incident) + "~" + own.join(":") : addressKey(incident);
+}
+
 export function incidentKeys(incidents) {
-  const seen = new Map();
-  return incidents.map((incident) => {
-    const key = incidentKey(incident);
-    const count = (seen.get(key) || 0) + 1;
-    seen.set(key, count);
-    return count === 1 ? key : key + "~" + count;
-  });
+  return incidents.map(incidentKey);
 }
 
 export function findIncident(incidents, key) {
-  return incidentKeys(incidents).indexOf(key);
+  const exact = incidents.findIndex((incident) => incidentKey(incident) === key);
+  if (exact >= 0 || /~\d+$/.test(key)) return exact;
+  const named = [];
+  incidents.forEach((incident, at) => {
+    if (addressKey(incident) === key) named.push(at);
+  });
+  return named.length === 1 ? named[0] : -1;
 }
 
 export function rankText(incident) {

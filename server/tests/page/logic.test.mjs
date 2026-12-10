@@ -644,7 +644,6 @@ export const tests = {
     const early = { kind: "stalled_weights", rank: 1, step: 10, parameters: ["v"] };
     const key = L.incidentKeys([a, b])[1];
     equal(key, "rank0:moe_imbalance:450:r");
-    // Two of one kind on one rank are told apart by what their records name before any counter.
     const s1 = { kind: "starved_experts", rank: 0, step: 49, experts: [{ router: "r", expert: 3 }] };
     const s2 = { kind: "starved_experts", rank: 0, step: 49, experts: [{ router: "r", expert: 7 }] };
     equal(L.incidentKeys([s1, s2]), ["rank0:starved_experts:49:r#3", "rank0:starved_experts:49:r#7"]);
@@ -658,7 +657,38 @@ export const tests = {
     equal(L.findIncident([a], key), -1, "gone: not another incident");
     equal(L.incidentKey({ kind: "job_stalled", step: 29, assessment: "lost_connection", ranks: [] }), "run:job_stalled:lost_connection");
     equal(L.incidentKey({ kind: "job_stalled", step: 31, assessment: "lost_connection", ranks: [] }), "run:job_stalled:lost_connection", "the step moves, the key does not");
-    equal(L.incidentKeys([a, Object.assign({}, a)]), ["rank0:grad_spike:250:w", "rank0:grad_spike:250:w~2"]);
+  },
+
+  "the same incident keeps its address when an earlier duplicate arrives or leaves"() {
+    const drift = (group) => ({ step: 5, parameters: ["w"], source: "replica", launch: "L", group });
+    const later = drift([2, 3]);
+    const earlier = drift([0, 1]);
+    const alone = L.mergeIncidents([], { replica: { replica_drift: [later] } });
+    const both = L.mergeIncidents([], { replica: { replica_drift: [earlier, later] } });
+    const key = L.incidentKeys(alone)[0];
+    const keys = L.incidentKeys(both);
+    equal(keys[1], key, "an earlier duplicate arrived");
+    equal(keys[0] === keys[1], false, "two incidents told apart by their groups");
+    equal(L.findIncident(both, key), 1, "opens the same incident after the arrival");
+    equal(L.incidentKeys(L.mergeIncidents([], { replica: { replica_drift: [later] } }))[0], key, "the earlier one left");
+    equal(L.findIncident(alone, keys[0]), -1, "the one that left names no other incident");
+  },
+
+  "an address made before incidents carried their own identity opens only what it named unambiguously"() {
+    const drift = (group) => ({ kind: "replica_drift", step: 5, parameters: ["w"], source: "replica", launch: "L", group });
+    const one = [drift([0, 1])];
+    const two = [drift([0, 1]), drift([2, 3])];
+    equal(L.findIncident(one, "run:replica_drift:5:w"), 0, "the old key of the only incident with it");
+    equal(L.findIncident(two, "run:replica_drift:5:w"), -1, "the old key of two incidents names neither");
+    equal(L.findIncident(two, "run:replica_drift:5:w~2"), -1, "an old counter address names no incident");
+    equal(L.findIncident(one, "run:replica_drift:5:w~2"), -1, "an old counter address names no incident, even with one left");
+    const a = { kind: "grad_spike", rank: 0, step: 250, parameters: [{ name: "w" }] };
+    equal(L.incidentKeys([a, Object.assign({}, a)]), ["rank0:grad_spike:250:w", "rank0:grad_spike:250:w"], "equal in every identity field: one address");
+    equal(L.findIncident([a, Object.assign({}, a)], "rank0:grad_spike:250:w"), 0);
+    const hang = (id) => ({ kind: "collective_hang", step: 7, collective: "all_reduce", group: { id, desc: "default_pg", size: 8 } });
+    const hangs = L.incidentKeys([hang("0"), hang("1")]);
+    equal(hangs[0] === hangs[1], false, "collectives told apart by their process group");
+    equal(L.incidentKeys([hang("1")])[0], hangs[1]);
   },
 
   "a report's sentence longer than 1,000 characters is cut"() {

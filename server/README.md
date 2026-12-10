@@ -630,7 +630,8 @@ checked other reads can be refused. Work for a request whose client has gone is 
 The page leads with whether anything is wrong and then to the evidence. It has four views, each with an address of
 its own (`#/runs`, `#/runs/<id>`, `#/runs/<id>/incidents/<key>`, `#/runs/<id>/ranks`, where `<key>` is the
 percent-encoded incident identity key, `rank<N>:<kind>:<step>:<names>`, or `run:<kind>:<assessment>` for liveness
-incidents):
+incidents, with `~` and the incident's collective, launch, source, group or violations after it where it has them, so
+that two of the run's incidents at one step are told apart by their own fields, not by their place in the list):
 
 - **Runs**: how many need a look, then one row a run (those with an incident first, then live ones, then the newest)
   with a small ribbon of its incidents, its counts by class, last step, ranks and when it last moved.

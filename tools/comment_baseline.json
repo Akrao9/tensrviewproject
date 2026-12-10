@@ -562,7 +562,7 @@
 "server/tests/ledger/support.rs": 1,
 "server/tests/page/attempts.test.mjs": 16,
 "server/tests/page/fake-dom.mjs": 10,
-"server/tests/page/logic.test.mjs": 33,
+"server/tests/page/logic.test.mjs": 32,
 "server/tests/page/proven.test.mjs": 6,
 "server/tests/page/run.mjs": 2,
 "server/tests/page/style.test.mjs": 30,
