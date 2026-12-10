@@ -17,6 +17,7 @@ from tensorquill import compact as compact_module
 from tensorquill import compact, mcp_server
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
+from tensorquill import mcp_render
 from tensorquill import mcp_source
 
 from test_mcp_server import store  # noqa: F401  (a fixture: a run folder of two ranks, written by hand)
@@ -325,3 +326,41 @@ def test_l8_another_ranks_router_is_read_from_the_store_with_no_flags(tmp_path):
     own = mcp_server.get_series(source, {"name": ROUTER, "rank": 0, "expert": 1})
     assert own["values"]["expert_share"] == [1.0, 1.0, 1.0] and "evidence_file" not in own
     assert "overloaded" in own["values"]
+
+
+OLDER_EVIDENCE = Path(__file__).resolve().parent / "fixtures" / "older_evidence"
+
+
+def _list_incidents(path: Path) -> dict[str, Any]:
+    return mcp_server.call_tool(mcp_server.Source(path), 1, {"name": "list_incidents", "arguments": {}})["result"]
+
+
+@pytest.mark.parametrize("name", ["moe-edges.json", "update-size-left-out.json"])
+def test_list_incidents_summarises_an_evidence_file_written_by_the_oldest_version(name):
+    """The files in fixtures/older_evidence are evidence as the build of Nov 13, 2026 (9aaf88da, the package then
+    named tensorlens) wrote it for two record sets of _cases.py, in the form its command line wrote: compact JSON,
+    with no `run_state`, `kind_checks`, `not_checked` or `rank`. The summary reads them and is given.
+    Measured Dec 10, 2026: the evidence, compact evidence and two-rank view written by the last commit of main on
+    each day from Nov 13 to Dec 9, 2026, for every record set of _cases.py (5,180 documents), and every evidence
+    document in the repository's history (apart from trimmed projections inside case files), are all summarised by today's `incident_summary` without an error; the Rust
+    engine's `moe_imbalance` (last at 9cf4507) carried `overloaded` and `dead` as the summary reads them. So no
+    older shape is excused, and an error of the summary is the server's failure (the next test)."""
+    path = OLDER_EVIDENCE / name
+    result = _list_incidents(path)
+    assert result["isError"] is False
+    answer = json.loads(result["content"][0]["text"])
+    assert answer["incident_count"] >= 1
+    assert answer["summary"] == ev.incident_summary(json.loads(path.read_text(encoding="utf-8")))
+
+
+def test_an_error_of_the_summary_is_the_tools_failure_and_not_an_answer_without_a_summary(monkeypatch):
+    """Until Dec 10, 2026 `mcp_render._summary` answered every error of `incident_summary` with no summary, so a bug
+    in it on any evidence went unseen. An error now reaches `call_tool`'s failure path, which names it."""
+    def planted(evidence):
+        raise RuntimeError("a planted fault of the summary")
+
+    monkeypatch.setattr(mcp_render, "incident_summary", planted)
+    result = _list_incidents(OLDER_EVIDENCE / "update-size-left-out.json")
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert "list_incidents failed inside the server" in text and "a planted fault of the summary" in text

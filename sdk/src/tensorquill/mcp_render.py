@@ -180,10 +180,10 @@ def _kinds(opened: Mapping[str, Any], answer: dict[str, Any]) -> None:
 
 
 def _summary(evidence: Mapping[str, Any]) -> str | None:
-    try:
-        return incident_summary(evidence)
-    except Exception:
-        return None
+    """The evidence's text summary. Every evidence shape an earlier version wrote is read by `incident_summary`
+    (held by test_mcp_answers.py), so an error here is a fault of the summary and reaches `call_tool`'s failure
+    path, which names it, instead of an answer that silently lacks the summary."""
+    return incident_summary(evidence)
 
 
 def _rank_counts(evidence: Mapping[str, Any]) -> dict[str, Any]:
