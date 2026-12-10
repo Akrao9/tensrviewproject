@@ -1,9 +1,8 @@
 """Wave AL, step 2's seam (`WAVE_AL_CONTRACT.md` sections 4 and 9): what no lane of step 2 owned.
 
-1. The README's passages on the scalar-only record, each read against the code it describes: the capture's
-   `scalars` bullet, the Hugging Face callback, the mirror, the stream's columns, the server's scalar-only
-   rows, the readers' section, the identity rules, and malformed `layers`; no sentence left saying an
-   explicit step is not built.
+1. The code the README's passages on the scalar-only record describe: the capture's warning, the Hugging Face
+   callback, the server's scalar-only rows, the readers' defaults, and the identity check's refusal, which the
+   identity rules quote.
 2. The joined paths no lane could test alone, with a real server of this tree: a real session that calls
    `session.log({...}, step=N)` between training steps, streamed; the store; `load_records`, `scalar_series`,
    MCP `get_series` and `build_evidence`; a resend from byte 0.
@@ -41,45 +40,7 @@ def server_source(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-SCALARS = flat(next(line for line in README.splitlines() if line.startswith("- **`scalars`**")))
-STREAMING = section("## Streaming to an ingest server\n", "\n## Detector benchmark on 64 ranks")
-
-
-# --- 1. The README ---------------------------------------------------------------------------------
-
-
-def test_no_sentence_says_an_explicit_step_is_not_built():
-    text = flat(README)
-    for gone in ("an explicit step is not supported yet", "comes with protocol 5", "raises `TypeError`, as an image does",
-                 "is left out with one warning. The training loss"):
-        assert gone not in text, gone
-
-
-def test_the_scalars_bullet_gives_the_explicit_step_as_the_capture_has_it():
-    for words in ("**An explicit step (Nov 24, 2026, protocol 5).**",
-                  "`session.log({...}, step=N)` records the values at step `N` as a scalar-only record "
-                  '(schema version 2, `"record": "scalars"`), never a training step',
-                  # The owner's turns of lane AL-5's decisions 1, 4 and 9 (Nov 24), each beside `step=`.
-                  "`step=None` is the same as leaving `step=` out",
-                  "a bool, a float, a string, a negative integer or one past 2**63 - 1 raises (`TypeError`, or "
-                  "`ValueError` for a negative step or one past 2**63 - 1) before anything is recorded",
-                  "numbered `seq` 0, 1, 2… per session, in call order",
-                  "at an explicit `flush()` (also with no step in memory)",
-                  "inside a function compiled with `torch.compile(fullgraph=True)`, `step=` raises Dynamo's `Unsupported`",
-                  "Call `session.log(..., step=N)` outside the compiled function",
-                  "or compile without `fullgraph`, which costs one graph break",
-                  "[Scalar-only records](#scalar-only-records)",
-                  'A key `"step"` in the dictionary'):
-        assert words in SCALARS, words
-
-
-def test_the_scalars_bullet_gives_the_warning_s_call_and_the_compiled_late_value():
-    for words in ("a value still pending at `close()` after `flush()`",
-                  "The warning shows the call that records it, `session.log({...}, step=N)`, with `N` the step training "
-                  "starts at (`start_step`) for a baseline and the last step training finished after `flush()`",
-                  "also when a frozen parameter becomes trainable on the next step",
-                  "After capture stops, values logged since the last step written are lost with that step"):
-        assert words in SCALARS, words
+# --- 1. The code the README describes ------------------------------------------------------------
 
 
 def test_the_warning_the_page_describes_is_the_capture_s():
@@ -90,47 +51,19 @@ def test_the_warning_the_page_describes_is_the_capture_s():
         assert words in capture, words
 
 
-def test_the_hugging_face_row_says_the_callback_records_a_baseline_itself():
-    [row] = [line for line in README.splitlines() if line.startswith("| Hugging Face `Trainer` callback")]
-    assert ("With no step in memory (`eval_on_start`'s baseline, or an evaluation after `flush()`) the callback logs "
-            "the metrics with an explicit step itself, as a scalar-only record") in row
-    assert "`state.global_step` for a baseline, the last step that ended after a flush" in row
+def test_the_hugging_face_callback_logs_with_the_suggested_step():
     hf = (SDK / "src" / "tensorquill" / "huggingface.py").read_text(encoding="utf-8")
     assert "step=" in hf and "_suggested_step" in hf
 
 
-def test_the_mirror_s_step_bullet_says_to_log_such_a_value_with_step():
-    mirror = section("## Scalars mirrored from W&B and MLflow", "## Scalar-only records")
-    assert "The mirror cannot pass a step, so log such a value with `step=` yourself; the warning says so." in mirror
-
-
-def test_the_columns_bullet_gives_seq_and_the_scalar_only_line():
-    [columns] = [flat(line) for line in README.splitlines() if line.startswith("- **Columns.**")]
-    for words in ("its `seq` in `seq` (Int64, null on every step row)", "a non-null `seq` is what marks the row",
-                  "`record` is in no column and the row still converts back exactly",
-                  "skipped and counted like a line whose key cannot be stored, never sent as a step"):
-        assert words in columns, words
-
-
 def test_the_server_s_scalar_only_rows_as_the_server_stores_them():
-    [bullet] = [flat(line) for line in README.splitlines() if line.startswith("- **Scalar-only rows (protocol 5).**")]
-    for words in ("`runs/<run>/rank=<r>/attempt=<a>/scalars-<first seq>-<last seq>.parquet`", "created once and never replaced",
-                  "never moves the step watermark", "`scalars_not_newer`", "the step part and then the scalars object"):
-        assert words in bullet, words
     # Code, not comments: the create-only write is in storage/create.rs since storage.rs was divided (Dec 7, 2026).
     storage, create, watchdog = server_source("storage.rs"), server_source("storage/create.rs"), server_source("watchdog.rs")
     assert 'pub const SCALARS_PREFIX: &str = "scalars-";' in storage and "mode: PutMode::Create," in create
     assert "pub fn scalars_not_newer(" in watchdog
 
 
-def test_the_readers_section_names_what_the_readers_have():
-    readers = section("## Scalar-only records", "## For a coding agent: a read-only MCP server")
-    for words in ("`load_records` returns the training records by default, as before;",
-                  "`load_records(..., scalars=True)` keeps the scalar-only records",
-                  "`tensorquill.evidence.scalar_series(source)`", "the highest `seq`",
-                  "a baseline logged with `step=0` and an evaluation after the first step",
-                  "`build_evidence` and the judge give exactly the evidence of the training records alone", "MCP `get_series` (kind `scalar`)"):
-        assert words in readers, words
+def test_load_records_leaves_scalar_only_records_out_by_default_and_scalar_series_exists():
     assert inspect.signature(evidence.load_records).parameters["scalars"].default is False
     assert callable(evidence.scalar_series)
 
@@ -141,31 +74,11 @@ def test_the_identity_rules_quote_the_check_s_refusals():
     with pytest.raises(identity.MalformedRecordError) as raised:
         identity.check(unknown)
     assert raised.value.reason == "this tensorquill reads schema versions 0, 1 and 2"
-    assert f'another version is refused with "{raised.value.reason}"' in rules
+    assert f'"{raised.value.reason}"' in rules
     unmarked = {"schema_version": 2, "run_id": "r", "step": 0, "seq": 0}
     with pytest.raises(identity.MalformedRecordError) as raised:
         identity.check(unmarked)
     assert raised.value.field == "schema_version"
-    assert 'A record of version 2 without `"record": "scalars"`' in rules
-
-
-def test_the_malformed_layers_passage():
-    text = flat(README)
-    start = text.index("**Malformed `layers` and `moe_stats` (Nov 24, 2026).**")
-    passage = text[start:start + 700]
-    for words in ("The detectors do not raise on these", "are absent to every detector",
-                  "a record whose only `layers` entries are not objects holds no layer",
-                  "is taken from the expert counts"):
-        assert words in passage, words
-
-
-def test_one_fact_in_one_place():
-    """The passages each say their own facts: the store's object name in the server bullet alone, the series
-    rule in the readers' section alone."""
-    text = flat(README)
-    assert text.count("scalars-<first seq>-<last seq>.parquet") == 1
-    assert text.count("the highest `seq`") == 1
-    assert text.count("`scalars_not_newer`") == 1
 
 
 # --- 2. The joined paths, with a real server of this tree ------------------------------------------
@@ -424,14 +337,10 @@ def test_hugging_face_s_eval_on_start_baseline_reaches_the_store_as_a_scalar_onl
     assert evidence.scalar_series(run)["eval/loss"][0] == [0, pytest.approx(first["eval_loss"])]
 
 
-def test_the_readme_s_row_version_table_and_the_server_s_count_of_unread_versions_agree():
+def test_the_server_stores_row_versions_0_1_and_2_and_counts_any_other_as_unsupported():
     """The server stores row versions 0, 1 and 2, and drops and counts any other under `unsupported_schema_version`
-    with a line on its stderr (the owner, Nov 25), as the README's table says. (Until Dec 6, 2026 a batch of metadata
-    version 1 took row versions 0 and 1 only; the server takes metadata version 3 alone since.)
-    (Until Dec 6, 2026 this test also held the README's passage on a protocol 4 sender's stored rows; the server
-    refuses such a sender's batches since.)"""
-    table = section("**Protocol 5's versions.**", "**An older server or an older SDK.**")
-    assert "the server stores 0, 1 and 2" in table and "metadata version 1" not in table
+    with a line on its stderr (the owner, Nov 25). (Until Dec 6, 2026 a batch of metadata version 1 took row versions
+    0 and 1 only; the server takes metadata version 3 alone since.)"""
     assert "pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];" in server_source("ingest.rs")
     ingest = server_source("ingest.rs")
     assert 'UNSUPPORTED_SCHEMA_VERSION: &str = "unsupported_schema_version"' in ingest

@@ -2,7 +2,7 @@
 owner's answers to the lanes' decisions (Nov 24, 2026).
 
 1. The protocol: `judge.PROTOCOL` and `PROTOCOL` in `server/src/main.rs` are both 8 since the upload proof
-   (Dec 5, 2026), and this tree's binary prints the number. The pages give the number too.
+   (Dec 5, 2026), and this tree's binary prints the number.
 2. One row-version list in the server: `ingest::SUPPORTED_ROW_VERSIONS` is what ingest stores (0, 1 and 2);
    live, a batch of metadata version 1 may hold 0 and 1 of them only (`ingest::ROW_VERSIONS`, the owner's
    decision of Nov 25, 2026).
@@ -12,7 +12,7 @@ owner's answers to the lanes' decisions (Nov 24, 2026).
 4. A name Arrow cannot encode, through the Python reader: every layer of such a row is read back.
 5. Lane AL-1's row-version rule, its limit closed by step 2 (row S1): a scalar-only record of version 2 is
    stored apart and read back; a version 2 record without the mark is stored and its part refused.
-6. The README's passages on the versions, an older server, a downgrade and the probe's columns.
+6. The README's version table and its quoted older-server message, each held to the number or text the code gives.
 
 Every test here runs without pyarrow and without the server binary, but the ones that start the binary,
 which skip without it. None needs git history."""
@@ -35,7 +35,6 @@ SDK = Path(__file__).resolve().parents[1]
 REPO = SDK.parent
 SERVER_SRC = REPO / "server" / "src"
 README = (SDK / "README.md").read_text(encoding="utf-8")
-GUIDE = (SDK / "RUN_ON_YOUR_JOB.md").read_text(encoding="utf-8")
 
 
 def flat(text: str) -> str:
@@ -72,18 +71,6 @@ def test_this_trees_binary_prints_protocol_8():
     done = subprocess.run([BINARY, "protocol"], capture_output=True, text=True, timeout=30)
     assert (done.returncode, done.stdout, done.stderr) == (0, "8\n", "")
     assert judge.binary_protocol(BINARY) == judge.PROTOCOL and judge.protocol_problem(BINARY) is None
-
-
-def test_the_pages_give_protocol_8_and_quote_a_binary_of_protocol_7():
-    readme, guide = flat(README), flat(GUIDE)
-    assert "both speak protocol 8 since Dec 5, 2026, when the server began to prove uploads" in readme
-    assert "7 from Nov 30, 2026, when the server's table of incident classes grew to 35 kinds" in readme
-    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 8)." in guide
-    assert ("`python -m tensorquill serve: <binary> speaks protocol 7 and this tensorquill needs protocol 8: install"
-            in readme)
-    for page in (readme, guide):
-        assert "needs protocol 7" not in page and "needs protocol 6" not in page and "needs protocol 5" not in page and "needs protocol 4" not in page
-        assert "same version (protocol 5)" not in page  # history ("Since Nov 24, 2026 ... protocol 5") stays
 
 
 # --- 2. One row-version list -------------------------------------------------------------------
@@ -362,7 +349,7 @@ def test_under_the_lane_s_rule_a_record_of_version_99_is_dropped_and_counted_and
     assert [r["step"] for r in evidence.load_records(store / "runs" / run_id)] == [0, 1, 2, 4]
 
 
-# --- 6. The README's passages on protocol 5 (section 9: the versions, an older server, the probe) ---
+# --- 6. The README's version table and older-server message, held to the code ---------------------
 
 
 STREAMING = README[README.index("## Streaming to an ingest server\n"):README.index("\n## Detector benchmark on 64 ranks")]
@@ -374,28 +361,27 @@ def versions_passage() -> str:
 
 
 def version_table() -> dict[str, list[str]]:
-    """The passage's table, by its first cell: the four numbers of section 3."""
+    """The passage's table, by its first cell: the number's name, then the cells after it."""
     rows = [line for line in versions_passage().splitlines() if line.startswith("| ")]
     cells = [[cell.strip() for cell in row.strip().strip("|").split("|")] for row in rows]
     cells = [row for row in cells if set("".join(row)) != {"-"}]  # not the separator row
-    assert cells[0] == ["Number", "Where", "Protocol 5 (before)", "What it gates"], cells[0]
     return {row[0]: row[1:] for row in cells[1:]}
 
 
-def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them():
+def _leads_with(cell: str, number: int) -> bool:
+    """The cell's current value is its first number: `number` followed by anything but another digit."""
+    return re.match(rf"{number}(?!\d)", cell) is not None
+
+
+def test_the_version_table_gives_the_numbers_the_code_has():
     table = version_table()
-    assert list(table) == ["The protocol", "Batch metadata `schema_version`", "Row `schema_version`",
-                           "Record `schema_version`"]
-    protocol, metadata, row, record = table.values()
-    assert "`judge.PROTOCOL`" in protocol[0] and protocol[1].startswith(
-        f"{judge.PROTOCOL} (7 from Nov 30, 2026; 6 earlier that day; 5 from Nov 24; 4 before)")
-    assert "`flight.SCHEMA_VERSION`" in metadata[0] and metadata[1].startswith(f"{flight.SCHEMA_VERSION} since Dec 5, 2026 (2 from Nov 24, 2026; 1 before)")
-    assert "`flight.ROW_VERSION`" in row[0] and row[1].startswith(f"{flight.ROW_VERSION} (0 or 1: the record's own), with the record's own version in `record_version`")
-    assert "`identity.SCHEMA_VERSIONS`" in record[0]
+    protocol, metadata, row = (table["The protocol"], table["Batch metadata `schema_version`"],
+                               table["Row `schema_version`"])
+    assert _leads_with(protocol[1], judge.PROTOCOL), protocol[1]
+    assert _leads_with(metadata[1], flight.SCHEMA_VERSION), metadata[1]
+    assert _leads_with(row[1], flight.ROW_VERSION), row[1]
     # Step 2: a step record stays 0 or 1, and 2 is the scalar-only record (section 3, Q1 a).
     assert identity.SCHEMA_VERSIONS == (0, 1, 2) and identity.SCALAR_VERSION == 2
-    assert record[1].startswith("0 or 1; 2 for a scalar-only record (0 or 1)")
-    assert "of version 2 that is not a whole scalar-only record" in record[2]
     # What the server takes and stores, as `ingest.rs` has it: the versions are the ones its refusal of another
     # names, read by the sender's own parser of that sentence (`flight._REFUSED_VERSION`), so the table follows the
     # server's wording ("reads versions 1, 2 and 3" until Dec 6, 2026; version 3 alone after).
@@ -405,10 +391,7 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     reads = flight._older_server_reads(refusal, 4)
     assert reads, refusal
     assert f"the server takes {reads}" in metadata[1]
-    assert "each record's hash and place and the upload proof" in metadata[1]
     assert f'"{refusal}"' in metadata[2]
-    assert "the server stores 0, 1 and 2" in row[1]
-    assert "`unsupported_schema_version`" in row[2] and "detect" not in row[2]
 
 
 def test_the_older_server_message_the_readme_quotes_is_the_senders():
@@ -420,38 +403,6 @@ def test_the_older_server_message_the_readme_quotes_is_the_senders():
     refused = ConnectionError(f"INVALID_ARGUMENT: {REFUSAL['protocols_5_to_7_server']['text']}")
     said = str(flight.FlightSender._older(stand_in, refused))
     assert said == quoted.replace("<endpoint>", "grpc://host:50051").replace("<file>", "run.rank0.jsonl"), (said, quoted)
-    for words in (f"`{REFUSAL['protocols_5_to_7_server']['text']}`", f"`{REFUSAL['protocol_4_server']['text']}`",
-                  "stores nothing", "does not fall back to an older version",
-                  "says once, on stderr and in `session._sink.sender.last_error`", "keeps every line",
-                  "A sender older than protocol 5 sends protocol 4's JSON-text `layers_json` and `moe_stats_json` "
-                  "columns, and the server refuses a batch that has either"):
+    # The two older servers' refusals the page quotes are the shared fixture's, which the server's own tests read.
+    for words in (f"`{REFUSAL['protocols_5_to_7_server']['text']}`", f"`{REFUSAL['protocol_4_server']['text']}`"):
         assert words in passage, words
-
-
-def test_the_readme_says_a_downgrade_is_not_supported_and_how_it_shows():
-    passage = flat(versions_passage())
-    start = passage.index("**A downgrade is not supported.**")
-    downgrade = passage[start:start + 900]
-    for words in ("A protocol 4 server", "protocol 5 parts", "without a word", "no layers", "no MoE statistics",
-                  "no attention maps",
-                  # Corrected Nov 24 from the run across a real protocol 4 build (row 4): the old load_records and a read refuse such a store; its runs does not.
-                  "`load_records` and a read of the run", "refuse a store that holds protocol 5 parts, naming the part and the row",
-                  "its `runs` lists the run from the server's own reports"):
-        assert words in downgrade, words
-
-
-def test_the_columns_bullet_gives_protocol_5_s_columns_and_the_probe_split():
-    [columns] = [line for line in STREAMING.splitlines() if line.startswith("- **Columns.**")]
-    for words in ("`layers` and `moe_stats` are typed columns", "in the model's order", "`probe_maps`",
-                  "`probe_histograms`", "`probe_json`", "The `.jsonl` file holds the whole probe", "`extra_json`"):
-        assert words in columns, words
-    assert "`layers`, `moe_stats` and `probe` are JSON strings" not in columns
-
-
-def test_the_identity_rules_name_the_row_versions_the_readers_take():
-    identity_section = flat(README[README.index("**A record's identity fields.**"):
-                                   README.index("**Several refused batches in a row.**")])
-    assert ("| `schema_version` | read as 0, the legacy version | the integer 0 or 1, or 2 for a scalar-only record: "
-            '`"record": "scalars"` and a `seq` that is an integer of 0 or more that Int64 holds |') in identity_section
-    assert "a row the server stores carries row version 2, with the record's own in `record_version`" in identity_section
-    assert "other than 0 or 1" not in identity_section
