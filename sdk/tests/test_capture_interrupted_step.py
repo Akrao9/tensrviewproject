@@ -1445,3 +1445,73 @@ def test_a_handler_that_closes_or_flushes_inside_a_later_optimizers_writes_hands
             as_none = _differences(cut_none, got[before])
             assert not as_clean or not as_none, f"{where}:\n  " + "\n  ".join((as_none + as_clean)[:12])
     assert reached >= 10
+
+
+def _spares_made(tmp_path: Path, monkeypatch, *, weights: int, replica_every: int | None, updates: bool,
+                 pinned: bool, steps: int = 23) -> int:
+    """How many tensors `_keep_late` made, over `steps` iterations of a lead and a later optimizer
+    (`opt1.step(); opt2.step()`), counted by wrapping `torch.empty_like` and taking the calls made from `_keep_late`."""
+    made = [0]
+    real = torch.empty_like
+
+    def counted(*args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_keep_late":
+            made[0] += 1
+        return real(*args, **kwargs)
+
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 2))
+    lead = torch.optim.AdamW(model[0].parameters(), lr=0.001)
+    follower = torch.optim.AdamW(model[1].parameters(), lr=0.002)
+    options: dict = {"capture": "full", "updates": updates, "grads": 1, "weights": weights, "pinned_flush": pinned}
+    if replica_every is not None:
+        options.update(replica_group=torch.distributed.group.WORLD, replica_every=replica_every, stack_seconds=None)
+    session = tensorquill.init(model, run_id="spares", every=4, sink=JsonlSink(tmp_path / "spares.jsonl"),
+                               heartbeat_seconds=None, **options)
+    monkeypatch.setattr(torch, "empty_like", counted)
+    try:
+        with session:
+            for it in range(steps):
+                lead.zero_grad()
+                follower.zero_grad()
+                model(torch.randn(3, 4)).sum().backward()
+                lead.step()
+                follower.step()
+    finally:
+        monkeypatch.setattr(torch, "empty_like", real)
+    assert session.writer_error is None
+    return made[0]
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["blocking", "pinned"])
+@pytest.mark.parametrize("updates", [True, False], ids=["updates", "no_updates"])
+def test_the_spares_a_later_optimizers_step_keeps_its_rows_in_are_made_once_whatever_the_cadences(tmp_path, monkeypatch,
+                                                                                                 updates, pinned):
+    """`_keep_late` keeps each row it may write (the update row, the gradient row of the weight check, the gradient row
+    read under `step(closure)`, the drift observation's row and sums) in a spare of its own, made the first time that
+    row is kept and reused after: no more tensors made than there are such rows, over a grid of weight-check and
+    observation cadences, with the drift observation on and off. On fd88dc38 the spares were held by position in the
+    list of rows kept that step, so where the cadences differ the list changed from step to step and a spare was made
+    again on the training thread (weights=3 with replica_every=2: on 15 of 23 steps, an independent review's count)."""
+    if pinned:
+        from test_pinned_flush import FakeCopies
+
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
+    dist = torch.distributed
+    if not dist.is_available() or dist.is_initialized():
+        pytest.skip("needs torch.distributed with no process group yet")
+    from datetime import timedelta
+
+    dist.init_process_group("gloo", store=dist.FileStore(str(tmp_path / "store"), 1), rank=0, world_size=1,
+                            timeout=timedelta(seconds=15))
+    try:
+        found = {}
+        for weights in (1, 2, 3, 5):
+            for replica_every in (None, 1, 2, 3):
+                found[(weights, replica_every)] = _spares_made(tmp_path, monkeypatch, weights=weights,
+                                                               replica_every=replica_every, updates=updates,
+                                                               pinned=pinned)
+        rows = (1 if updates else 0) + 1
+        assert {cell: made for cell, made in found.items() if made > rows + (2 if cell[1] else 0)} == {}
+    finally:
+        dist.destroy_process_group()

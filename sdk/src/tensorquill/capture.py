@@ -973,7 +973,7 @@ class Session:
         self._launched: Any = None
         self._update_moved = False
         self._update_spare: torch.Tensor | None = None
-        self._late_spares: list[torch.Tensor] = []
+        self._late_spares: dict[str, torch.Tensor] = {}
         self._late_kept: tuple[int, dict[str, Any]] | None = None
         self._stopped = False
         self.writer_error: BaseException | None = None
@@ -1428,36 +1428,41 @@ class Session:
 
     def _keep_late(self, optimizer: Any, closure: bool) -> dict[str, Any]:
         """Before an optimizer that steps after the step ended writes on that step's record (`_after_optimizer_step`):
-        the rows of that step this call can write, copied on the device into spares made once for their shapes
-        (`_late_spares`; one `_foreach_copy_`, no sync, no transfer), and the host state it may change, by
+        the rows of that step this call can write, copied on the device into spares (`_late_spares`; one
+        `_foreach_copy_`, no sync, no transfer), and the host state it may change, by
         reference (each is replaced, never changed in place). A row is kept only where this call writes it: the
         update ring's row when the update is read late (`_read_late_updates`), the gradient ring's row of the step
         when its weight check is made again (`_recheck`, `_follow`), the row its gradients are read into under
         `step(closure)` (`_newest_row`, `_read_own_grads`), and the drift observation's row and sums when the step
         was observed (`_observe_again`). A step with none of those copies nothing; the update row's copy is the size of
-        the merge `_read_late_updates` already makes."""
+        the merge `_read_late_updates` already makes. Each of those five rows has a spare of its own, made the first
+        time that row is kept and again only when the ring's rows change shape or device (parameters added to the
+        session), so the steps of differing cadences (weight checks, drift observations) make none."""
         last, newest = len(self._steps) - 1, self._newest_row()
-        views: list[torch.Tensor] = []
+        roles: list[tuple[str, torch.Tensor]] = []
         if (self.updates and not self._update_recorded and self._ring_update is not None
                 and self._ring_update.numel()):
-            views.append(self._ring_update[last])
+            roles.append(("update", self._ring_update[last]))
         if self._ring_grad is not None and self._ring_grad.numel():
-            rows = ([last] if self._recheck else []) + ([newest] if closure else [])
-            views.extend(self._ring_grad[row] for row in dict.fromkeys(rows))
+            if self._recheck:
+                roles.append(("grad", self._ring_grad[last]))
+            if closure and not (self._recheck and newest == last):
+                roles.append(("gradread", self._ring_grad[newest]))
         obs_seen = self._ring_obs_seen[-1] if self._ring_obs_seen else None
         if isinstance(obs_seen, dict) and self._ring_obs is not None and self._ring_obs_sig is not None:
-            views.extend((self._ring_obs[newest], self._ring_obs_sig[newest]))
+            roles.extend((("obs", self._ring_obs[newest]), ("obs_sig", self._ring_obs_sig[newest])))
         spares = self._late_spares
-        for i, view in enumerate(views):
-            if i == len(spares):
-                spares.append(torch.empty_like(view))
-            elif spares[i].shape != view.shape or spares[i].dtype != view.dtype or spares[i].device != view.device:
-                spares[i] = torch.empty_like(view)
-        if views:
-            torch._foreach_copy_(spares[: len(views)], views)
+        pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for role, view in roles:
+            spare = spares.get(role)
+            if spare is None or spare.shape != view.shape or spare.dtype != view.dtype or spare.device != view.device:
+                spare = spares[role] = torch.empty_like(view)
+            pairs.append((view, spare))
+        if pairs:
+            torch._foreach_copy_([spare for _, spare in pairs], [view for view, _ in pairs])
         each = self._each_snapshot
         return {
-            "views": views,
+            "rows": pairs,
             "followers": self._followers, "probe_owed": self._probe_owed, "prev_weight": self._prev_weight,
             "not_exact": self.__dict__.get("_weights_not_exact"), "dtypes": self._weight_dtypes,
             "sixteen": self._weight_16bit,
@@ -1475,9 +1480,9 @@ class Session:
         and the kept-back step's changed rows (`_mark_held`) as they were. Never raises: a row that cannot be put
         back is said in a warning (`_warn` never raises)."""
         try:
-            views = kept["views"]
-            if views:
-                torch._foreach_copy_(views, self._late_spares[: len(views)])
+            pairs = kept["rows"]
+            if pairs:
+                torch._foreach_copy_([view for view, _ in pairs], [spare for _, spare in pairs])
             self._followers, self._probe_owed, self._prev_weight = (kept["followers"], kept["probe_owed"],
                                                                     kept["prev_weight"])
             if kept["not_exact"] is not None:
