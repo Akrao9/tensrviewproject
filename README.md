@@ -14,7 +14,7 @@ The two speak one protocol number (8): `serve` refuses a server binary that repo
 
 ## Install
 
-Neither package is on PyPI. From a clone, in the training job's environment (Python 3.10 or later, PyTorch 2.6 or later), as CI installs it:
+Both packages declare version 0.1.0 (`sdk/pyproject.toml`, `server/Cargo.toml`), which is not yet published: there is no release and neither package is on PyPI. From a clone, in the training job's environment (Python 3.10 or later, PyTorch 2.6 or later), as CI installs it:
 
 ```bash
 python -c "import tomllib" 2>/dev/null || python -m pip install tomli   # Python 3.10 only

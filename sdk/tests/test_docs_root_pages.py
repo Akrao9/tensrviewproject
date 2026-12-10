@@ -214,3 +214,27 @@ def test_every_decision_record_a_file_cites_exists():
     assert cited
     missing = {citation: where for citation, where in cited.items() if not (ROOT / citation).is_file()}
     assert not missing, missing
+
+
+def declared_version(path: Path, section: str) -> str:
+    """The `version = "..."` of one table of a TOML file, read by pattern since Python 3.10 has no tomllib."""
+    text = path.read_text(encoding="utf-8")
+    table = re.search(rf"^\[{re.escape(section)}\]\n(.*?)(?=^\[|\Z)", text, re.S | re.M)
+    assert table, f"{path} has no [{section}] table"
+    return re.search(r'^version = "([^"]+)"', table.group(1), re.M).group(1)
+
+
+def test_the_root_pages_state_the_version_the_packages_declare():
+    """sdk/pyproject.toml and server/Cargo.toml declare one version (server/pyproject.toml takes the crate's); the
+    root README's install section states it, and so do the first lines of CHANGELOG.unreleased.md and BREAKING.md.
+    """
+    if not (ROOT / "server" / "Cargo.toml").is_file():
+        pytest.skip("server/ not in this checkout")
+    version = declared_version(SDK / "pyproject.toml", "project")
+    assert declared_version(ROOT / "server" / "Cargo.toml", "package") == version
+    assert 'dynamic = ["version"]' in (ROOT / "server" / "pyproject.toml").read_text(encoding="utf-8")
+    text = page("README.md")
+    install = text.split("## Install", 1)[1].split("\n## ", 1)[0]
+    assert re.search(rf"(?<![\w.]){re.escape(version)}(?![\w.]*\d)", install), install
+    for name in ("CHANGELOG.unreleased.md", "BREAKING.md"):
+        assert re.search(rf"(?<![\w.]){re.escape(version)}(?![\w.]*\d)", page(name).splitlines()[0]), name
