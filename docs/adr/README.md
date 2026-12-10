@@ -454,7 +454,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 ## sdk-kind-support
 
-- [activation_drift is "untested" although dense_outlier_check.py records it beside the spike](sdk-kind-support/activation-drift-untested.md)
+- [activation_drift is "untested": the dense outlier runs showed it, but no check asserts it](sdk-kind-support/activation-drift-untested.md)
 
 ## sdk-lightning
 
