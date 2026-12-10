@@ -430,10 +430,14 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = 
 
     `sigmoid` (a router given `scoring="sigmoid"`, fixed when its hook is made, so one trace per router): H is
     the entropy of the normalised sigmoid scores, sigmoid(l_e) / sum of sigmoid(l_e'), which is the softmax of
-    `y = logsigmoid(l)`, taken as `H = logsumexp(y) - sum of p_e * y_e`: the softmax form `-sum of p_e * log p_e`
-    was within 2.5e-6 of a float64 reference at 256 experts and one token, this one within 5.4e-7 (CPU, PyTorch
-    2.15.0, Dec 10, 2026), since `y` is small where `log p` is near ln(n_experts). The z-loss slot gets 0. The
-    check for rows that read as probabilities and `max(|logit|)` read the logits as given either way.
+    `y = logsigmoid(l)`. `y` is first shifted by its row's maximum, `u = y - max(y)`, which the softmax does not
+    see, and H taken as `logsumexp(u) - sum of p_e * u_e`: both terms are at least 0, so H is never negative, and an
+    exactly uniform row reads ln(n_experts) in float32. Without the shift float32 rounds `logsumexp(y)` once the logits
+    reach about -1e3: every logit at -1e4 (uniform scores) read 1.19 at 64 experts against ln 64 = 4.16, -1e30 read
+    6.3e31. The softmax form `-sum of p_e * log p_e` was within 2.5e-6 of a float64 reference at 256 experts and one
+    token, this one within 4.1e-7 (CPU, PyTorch 2.15.0 and 2.6.0, Dec 10, 2026), since `u` is small where `log p` is
+    near ln(n_experts). The z-loss slot gets 0. The check for rows that read as probabilities and `max(|logit|)` read
+    the logits as given either way.
 
     One `logsumexp` in float32 gives both `log_softmax` (`x - lse`) and `z_loss` (`lse^2`),
     avoiding a second reduction over experts. `max(|logit|)` excludes `-inf` masked experts
@@ -444,9 +448,10 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = 
     floor = torch.finfo(torch.float32).min
     if sigmoid:
         scored = torch.nn.functional.logsigmoid(x)
-        lse = torch.logsumexp(scored, dim=-1)
-        p = (scored - lse.unsqueeze(-1)).exp()
-        h = lse - p.mul_(scored.clamp_min(floor)).sum(dim=-1)
+        shifted = scored - scored.amax(dim=-1, keepdim=True)
+        lse = torch.logsumexp(shifted, dim=-1)
+        p = (shifted - lse.unsqueeze(-1)).exp()
+        h = lse - p.mul_(shifted.clamp_min_(floor)).sum(dim=-1)
         z = torch.zeros_like(lse)
     else:
         lse = torch.logsumexp(x, dim=-1)

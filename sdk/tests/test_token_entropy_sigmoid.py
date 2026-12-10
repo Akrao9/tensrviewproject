@@ -12,6 +12,7 @@ MCP series reading such a router; and a tiny DeepSeek-V3 read with `routers="aut
 from __future__ import annotations
 
 import json
+import math
 
 import pytest
 import torch
@@ -32,31 +33,35 @@ def _sigmoid_entropy(logits: torch.Tensor) -> float:
 
 
 class SigmoidMoe(nn.Module):
-    """A gate, an `nn.Linear` whose output is its logits, choosing two of eight experts a token by their sigmoid
-    scores, the chosen scores normalised to sum to 1, as DeepSeek-V3's router weighs its experts."""
+    """A gate, an `nn.Linear` whose output is its logits, choosing two of `experts` experts a token by their sigmoid
+    scores, the chosen scores normalised to sum to 1 (plus 1e-20, so scores that are all 0 weigh nothing), as
+    DeepSeek-V3's router weighs its experts."""
 
-    def __init__(self) -> None:
+    def __init__(self, experts: int = E) -> None:
         super().__init__()
         self.pre = nn.Linear(DIM, DIM)
-        self.gate = nn.Linear(DIM, E)
-        self.experts = nn.ModuleList(nn.Linear(DIM, DIM) for _ in range(E))
+        self.gate = nn.Linear(DIM, experts)
+        self.experts = nn.ModuleList(nn.Linear(DIM, DIM) for _ in range(experts))
         self.out = nn.Linear(DIM, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.pre(x)
         scores, chosen = self.gate(h).sigmoid().topk(2, dim=-1)
-        weights = scores / scores.sum(-1, keepdim=True)
+        weights = scores / (scores.sum(-1, keepdim=True) + 1e-20)
         stacked = torch.stack([expert(h) for expert in self.experts], 1)
         return self.out((stacked.gather(1, chosen[:, :, None].expand(-1, -1, DIM)) * weights[..., None]).sum(1))
 
 
-def _run(tmp_path, routers, *, steps=6, backend=None, every=3, scale_at=None, bias_from=None):
+def _run(tmp_path, routers, *, steps=6, backend=None, every=3, scale_at=None, bias_from=None, experts=E,
+         flat_from=None):
     """Train a `SigmoidMoe` for `steps` with `token_entropy=True`; the records, and each step's float64 reference
     of the gate's sigmoid entropy on that step's batch. `scale_at`: (step, factor) multiplies the gate's weights.
     `bias_from`: (step, value) sets the gate's bias to +value on experts 0 and 1 and -value on the rest before every
-    step from that one on, a collapse onto two experts that training cannot undo."""
+    step from that one on, a collapse onto two experts that training cannot undo. `flat_from`: (step, value) sets the
+    gate's weights to 0 and every bias to `value` before every step from that one on, so every logit is `value` and
+    the scores are exactly uniform."""
     torch.manual_seed(0)
-    model = SigmoidMoe()
+    model = SigmoidMoe(experts)
     path = tmp_path / "sigmoid.jsonl"
     session = tensorquill.init(model, sink=tensorquill.JsonlSink(path), every=every, heartbeat_seconds=None,
                                stack_seconds=None, routers=routers, token_entropy=True)
@@ -72,6 +77,10 @@ def _run(tmp_path, routers, *, steps=6, backend=None, every=3, scale_at=None, bi
             if bias_from is not None and step >= bias_from[0]:
                 with torch.no_grad():
                     model.gate.bias.copy_(torch.tensor([bias_from[1]] * 2 + [-bias_from[1]] * (E - 2)))
+            if flat_from is not None and step >= flat_from[0]:
+                with torch.no_grad():
+                    model.gate.weight.zero_()
+                    model.gate.bias.fill_(flat_from[1])
             x = torch.randn(32, DIM, generator=data)
             with torch.no_grad():
                 h = torch.nn.functional.linear(x, model.pre.weight, model.pre.bias)
@@ -88,8 +97,8 @@ def _run(tmp_path, routers, *, steps=6, backend=None, every=3, scale_at=None, bi
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("tokens", [1, 4096])
 def test_the_sigmoid_mean_is_within_1e_6_of_a_float64_computation_of_its_definition(dtype, tokens):
-    """1e-6 at 256 experts whatever the logits' dtype (5.0e-7 the worst seen, at one token, CPU, PyTorch 2.15.0,
-    Dec 10, 2026), and no z-loss summed."""
+    """1e-6 at 256 experts whatever the logits' dtype (4.1e-7 the worst seen, at one token, CPU, PyTorch 2.15.0 and
+    2.6.0, Dec 10, 2026), and no z-loss summed."""
     within = 1e-6
     torch.manual_seed(1)
     worst = 0.0
@@ -237,3 +246,88 @@ def test_a_sigmoid_routers_collapse_onto_two_experts_is_raised_and_its_gate_scal
     assert _collapses(collapsed) == [(150, 152)]
     scaled, _, _ = _run(tmp_path / "scaled", sigmoid, steps=300, every=50, scale_at=(150, 10.0))
     assert _collapses(scaled) == []
+
+
+def _entropy64(logits: torch.Tensor, sigmoid: bool = True) -> torch.Tensor:
+    """Each row's entropy in float64 of the normalised sigmoid scores (`sigmoid`) or of the softmax of `logits`, in
+    log space: the softmax of `logsigmoid(l)`, `p log p` taken as 0 where p is 0. Unlike `_sigmoid_entropy` it holds
+    logits below -745, where a float64 sigmoid is 0; a row with no finite logit is NaN, as a softmax of it is."""
+    y = logits.double()
+    if sigmoid:
+        y = torch.nn.functional.logsigmoid(y)
+    p = torch.log_softmax(y, dim=-1).exp()
+    return -torch.special.xlogy(p, p).sum(-1)
+
+
+def _alternating(tokens: int, experts: int) -> torch.Tensor:
+    """-1 and +1 by index, the same on every PyTorch: `(token + expert)` odd is +1."""
+    t = torch.arange(tokens)[:, None] + torch.arange(experts)[None, :]
+    return (t % 2).double() * 2 - 1
+
+
+FAR = {
+    "all -1e3": lambda: torch.full((8, 64), -1e3, dtype=torch.float64),
+    "all -1e4": lambda: torch.full((8, 64), -1e4, dtype=torch.float64),
+    "all -1e5": lambda: torch.full((8, 64), -1e5, dtype=torch.float64),
+    "-1e5 +- 1": lambda: -1e5 + _alternating(8, 64),
+    "all -1e30": lambda: torch.full((8, 64), -1e30, dtype=torch.float64),
+    "-1e4 + 20 * (+-1)": lambda: -1e4 + 20 * _alternating(8, 64),
+    "-1e5 +- 1, half masked": lambda: torch.where(torch.arange(64) < 32, -1e5 + _alternating(8, 64), float("-inf")),
+    "all +1e4": lambda: torch.full((8, 64), 1e4, dtype=torch.float64),
+}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("case", sorted(FAR))
+def test_the_sigmoid_mean_of_large_logits_is_within_1e_6_of_float64(case, dtype):
+    """64 experts, 8 tokens, the reviewer's table (Dec 10, 2026) and three more rows, against `_entropy64` of the
+    logits as rounded to `dtype`. 1e-6 is the bound the near-uniform test holds at 256 experts; the worst seen here
+    is 1.9e-7 (-1e5 +- 1, float32, CPU, PyTorch 2.6.0; 6.9e-8 on 2.15.0, Dec 10, 2026). float16 holds nothing below
+    -65504, so its -1e5 and -1e30 rows are all -inf: those means are NaN, as a softmax gives, and the rule names such
+    a step not judged. bfloat16 rounds -1e5 +- 1 to -1e5 (its spacing there is 512), so that row is uniform."""
+    logits = FAR[case]().to(dtype)
+    buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
+    capture._token_entropy(logits, buffer, sigmoid=True)
+    want = float(_entropy64(logits).mean())
+    got = float(buffer[0]) / float(buffer[1])
+    if want != want:
+        assert got != got, got
+    else:
+        assert abs(got - want) <= 1e-6, (got, want)
+
+
+@pytest.mark.parametrize("experts", [2, 8, 64, 256, 4096])
+def test_the_sigmoid_entropy_of_a_row_is_never_negative_nor_above_ln_n_by_more_than_the_rules_slack(experts):
+    """One token at a time, over offsets from 0 to -1e30 and spreads from 1e-3 to 1e30, and exactly uniform rows at
+    every offset: each row's H in [0, ln(n) + ENTROPY_ABOVE], so the rule judges every finite row, and a uniform row
+    within 1e-6 of ln(n)."""
+    from tensorquill.evidence_moe import ENTROPY_ABOVE
+
+    torch.manual_seed(2)
+    top = math.log(experts) + ENTROPY_ABOVE
+    for offset in (0.0, -1e2, -1e3, -1e4, -1e5, -1e8, -1e15, -1e30, 1e4):
+        uniform = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
+        capture._token_entropy(torch.full((1, experts), offset), uniform, sigmoid=True)
+        assert abs(float(uniform[0]) - math.log(experts)) <= 1e-6, (offset, float(uniform[0]))
+        assert float(uniform[0]) <= top
+        for spread in (1e-3, 1.0, 1e2, 1e5, 1e30):
+            for _ in range(4):
+                buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
+                capture._token_entropy((offset + torch.randn(1, experts, dtype=torch.float64) * spread).float(),
+                                       buffer, sigmoid=True)
+                assert 0.0 <= float(buffer[0]) <= top, (offset, spread, float(buffer[0]))
+
+
+@pytest.mark.parametrize("backend", [None, "aot_eager", "inductor"])
+def test_a_sigmoid_router_whose_logits_drift_to_minus_1e4_reads_uniform_and_raises_no_collapse(tmp_path, backend,
+                                                                                                monkeypatch):
+    """The reviewer's false incident (Dec 10, 2026), through the hook: 64 experts, every logit -1e4 from step 12 on,
+    which are exactly uniform scores (share 1). Before the row's maximum was taken out ahead of the logsumexp, each
+    such step read a mean of 1.194 (share 0.287), and the collapse was raised at step 12."""
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    torch._dynamo.reset()
+    records, _, _ = _run(tmp_path, {"gate": tensorquill.Router(64, 2, scoring="sigmoid")}, steps=16, every=4,
+                         backend=backend, experts=64, flat_from=(12, -1e4))
+    flat = [r["token_entropy"]["gate"]["mean"] for r in records if r["step"] >= 12]
+    assert len(flat) == 4 and all(abs(mean - math.log(64)) <= 1e-6 for mean in flat), flat
+    assert _collapses(records) == []
