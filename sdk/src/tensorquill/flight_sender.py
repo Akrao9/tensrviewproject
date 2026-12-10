@@ -558,7 +558,15 @@ class FlightSender:
                 # line below, once per outage, instead of gRPC's text.
                 closed = (self._closed(error) if older is None and malformed is None and refused_run is None
                           and self.refused_batches == refused else None)
-                self.last_error = older or malformed or refused_run or closed or found
+                # From the close's deadline on, close() has read `last_error` to say why the file was not confirmed, and
+                # `tensorquill send` reads it after the close: what a stream meets from then on (a call the server has
+                # not answered, which the sender lets go of at the deadline, or a server shut down after the close
+                # returned) is no news about that and leaves it as the close read it. The server's own word on the
+                # stream (an older protocol, a batch it could not decode, a run ID refused for good) still replaces it.
+                # (CI nightly of Dec 8, 2026: an older server's reason became a closed connection's.)
+                if (older or malformed or refused_run) is not None or not (
+                        self._closing.is_set() and time.monotonic() >= self._deadline):
+                    self.last_error = older or malformed or refused_run or closed or found
                 self._note_stream_end(error)
                 if refused_run is not None:
                     # A refusal for good: no stream of this sender can be taken, so it stops here, said once, and

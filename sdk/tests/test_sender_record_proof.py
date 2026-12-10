@@ -312,6 +312,48 @@ def test_a_server_that_reads_versions_1_and_2_is_refused_in_one_line_and_never_s
     assert len(said) == 1
 
 
+class _HeldAfterThreeRefusals(ProofServer):
+    """Reads versions 1 and 2, as `ProofServer(reads=(1, 2))`, and holds each call after the third refusal before it
+    reads a batch, until `let_go` is set: an older server slow to answer when the sender's close runs out."""
+
+    def __init__(self) -> None:
+        super().__init__(reads=(1, 2))
+        self.holding = threading.Event()
+        self.let_go = threading.Event()
+
+    def do_put(self, context, descriptor, reader, writer):
+        with self.lock:
+            refused = len(self.refused_versions)
+        if refused >= 3:
+            self.holding.set()
+            self.let_go.wait(30)
+        return super().do_put(context, descriptor, reader, writer)
+
+    def shutdown(self):
+        self.let_go.set()
+        super().shutdown()
+
+
+def test_a_call_an_older_server_still_holds_when_the_close_runs_out_leaves_the_reason_the_close_gave(tmp_path, capfd):
+    """The sender lets go of a call the server has not answered by the close's deadline. That is no news about why
+    the file was not confirmed: `last_error` stays what close() said (the older server), for every reader after the
+    close (`tensorquill send` reads it then), instead of becoming "the server ended the stream before confirming every
+    batch", which the server did not do (Dec 10, 2026; the flake of the test above, CI nightly of Dec 8, 2026)."""
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(b"".join(step(n) for n in range(3)))
+    with _Serving(_HeldAfterThreeRefusals()) as server:
+        sender = _sender(path, server.endpoint)
+        assert server.holding.wait(10)  # the fourth call is in the server, unanswered
+        assert sender.close(timeout=0.3) is False
+        sender._thread.join(10)  # the held call is let go at the close's deadline; the server still holds it
+        assert not sender._thread.is_alive()
+        assert isinstance(sender.last_error, flight.OlderServer), repr(sender.last_error)
+    assert isinstance(sender.last_error, flight.OlderServer), repr(sender.last_error)
+    err = capfd.readouterr().err
+    not_confirmed = [line for line in err.splitlines() if "were not confirmed by" in line]
+    assert len(not_confirmed) == 1 and "speaks an older protocol" in not_confirmed[0], err
+
+
 # The base server's refusal of a version-3 batch (`batch_metadata` in `server/src/ingest.rs` at the base of the upload
 # proof, Dec 4, 2026), as pyarrow's Flight client gives it: held here as text, so the test does not depend on which
 # server is built. A live run against that binary gave the same `OlderServer` line on Dec 4, 2026.
