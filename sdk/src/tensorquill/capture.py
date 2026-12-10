@@ -6224,7 +6224,7 @@ class Session:
                     if ids or maps:
                         what = "an integer tensor, read as the chosen experts" if ids else "a routing map"
                         refuse(name, f"its output at step {steps[i]} held {what}, not logits, and token_entropy reads only a "
-                                     f"router whose hooked module's output is its logits: {_entropy_fix(spec)}")
+                                     f"router whose hooked module's output is its logits or that is given logits=: {_entropy_fix(spec)}")
                         break
                 elif (ids or maps or scored) and not logits_forwards > 0:
                     refuse(name, f"its output at step {steps[i]} did not provide a usable logits tensor of width "
@@ -7266,15 +7266,14 @@ def init(
         token_entropy: also record each router's mean token entropy over the step (`token_entropy`: the
             mean of `H = -sum_e p_e log p_e` in nats over the step's training tokens, and their number), which
             `routing_entropy_collapse` judges. Off by default: its cost under compile on a GPU (the 0.5%
-            target) has not been measured. Computed inside the router's existing hook from one `log_softmax`
-            of the logits, with no new hook and no sync. Read only for a router whose hooked module's output
-            is its logits: one given with no `indices=`, and `routers="auto"`'s `nn.Linear` gates. A router
-            read through `indices=` (yours, or `routers="auto"`'s for the newer Hugging Face router classes,
-            which return the chosen ids) is refused by name: yours with how to name a logits module by hand where
-            your model has one; the registry's saying the router computes its logits inline on this transformers
-            version, as all six registry families do on transformers 5 (read in 5.23.0), so
-            `routing_entropy_collapse` is not checked on them. Refused too are
-            a router with fewer than two experts, one whose output turns out to hold expert ids or a routing map,
+            target) has not been measured. Computed inside the router's existing hook from one `logsumexp`
+            of the logits, with no new hook and no sync. Read for a router whose hooked module's output is its
+            logits (one given with no `indices=`, and `routers="auto"`'s `nn.Linear` gates), and for one given
+            `logits=`, a function of its output that returns them (`routers="auto"` gives one to the Hugging Face
+            router classes of transformers 5, which return their logits beside the chosen ids). A router read
+            through `indices=` with no `logits=` is refused by name, with how to name a logits module by hand or
+            give it `logits=`. Refused too are a router with fewer than two experts, one whose output turns out
+            to hold expert ids or a routing map, one given `logits=` whose output held no usable logits,
             one whose output reads as probabilities, and one whose loads are not counted (with `routers="auto"`,
             one the registry refused, or the model's class when it found none). Each refusal is said once and
             written under `token_entropy_refused`, and the kind reads it as not checked. With no router named,

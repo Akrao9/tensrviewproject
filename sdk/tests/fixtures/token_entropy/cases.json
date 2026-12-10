@@ -4052,7 +4052,7 @@
    "top_k": 2,
    "indices": true,
    "output": "logits_weights_ids",
-   "phrase": "its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module"
+   "phrase": "its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
   },
   "records": [
    {
@@ -4081,7 +4081,7 @@
      "r": 2
     },
     "token_entropy_refused": {
-     "r": "its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module"
+     "r": "its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
     }
    },
    {
@@ -4595,7 +4595,7 @@
      "r"
     ],
     "routers_read": 0,
-    "reason": "router r is not read: its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module",
+    "reason": "router r is not read: its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)",
     "step": 0
    }
   }
@@ -4607,7 +4607,7 @@
    "top_k": 2,
    "indices": true,
    "output": "ids",
-   "phrase": "its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module"
+   "phrase": "its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
   },
   "records": [
    {
@@ -4636,7 +4636,7 @@
      "r": 2
     },
     "token_entropy_refused": {
-     "r": "its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module"
+     "r": "its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
     }
    },
    {
@@ -5150,7 +5150,7 @@
      "r"
     ],
     "routers_read": 0,
-    "reason": "router r is not read: its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module",
+    "reason": "router r is not read: its chosen experts are read through its indices= function, not from its logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)",
     "step": 0
    }
   }
@@ -5162,7 +5162,7 @@
    "top_k": 2,
    "indices": false,
    "output": "probs_routing_map",
-   "phrase": "its output at step 0 held a routing map, not logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module"
+   "phrase": "its output at step 0 held a routing map, not logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
   },
   "records": [
    {
@@ -5191,7 +5191,7 @@
      "r": 2
     },
     "token_entropy_refused": {
-     "r": "its output at step 0 held a routing map, not logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module"
+     "r": "its output at step 0 held a routing map, not logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
     }
    },
    {
@@ -5705,7 +5705,7 @@
      "r"
     ],
     "routers_read": 0,
-    "reason": "router r is not read: its output at step 0 held a routing map, not logits, and token_entropy reads only a router whose hooked module's output is its logits: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module",
+    "reason": "router r is not read: its output at step 0 held a routing map, not logits, and token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)",
     "step": 0
    }
   }
@@ -5717,7 +5717,7 @@
    "top_k": 2,
    "indices": false,
    "output": "probabilities",
-   "phrase": "its output reads as probabilities, not logits: at step 0 every token's row was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever the router does: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module"
+   "phrase": "its output reads as probabilities, not logits: at step 0 every token's row was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever the router does: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
   },
   "records": [
    {
@@ -5746,7 +5746,7 @@
      "r": 2
     },
     "token_entropy_refused": {
-     "r": "its output reads as probabilities, not logits: at step 0 every token's row was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever the router does: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module"
+     "r": "its output reads as probabilities, not logits: at step 0 every token's row was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever the router does: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)"
     }
    },
    {
@@ -6260,7 +6260,7 @@
      "r"
     ],
     "routers_read": 0,
-    "reason": "router r is not read: its output reads as probabilities, not logits: at step 0 every token's row was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever the router does: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module",
+    "reason": "router r is not read: its output reads as probabilities, not logits: at step 0 every token's row was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever the router does: to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)",
     "step": 0
    }
   }

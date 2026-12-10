@@ -796,9 +796,10 @@ def _entropy_fix(spec: Router) -> str:
     """How to have a router's token entropy read, said in each of its refusals for `token_entropy=True`."""
     return (
         "to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside "
-        f"it), with no indices=: routers={{'<that module>': tensorquill.Router({spec.n_experts}, {spec.top_k})}}. A "
-        "router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 "
-        "do, has no such module"
+        f"it), with no indices=: routers={{'<that module>': tensorquill.Router({spec.n_experts}, {spec.top_k})}}, or "
+        "keep it and give it two functions of its output, indices= returning the chosen expert ids and logits= "
+        f"returning its pre-softmax logits of width {spec.n_experts}: tensorquill.Router({spec.n_experts}, "
+        f"{spec.top_k}, indices=..., logits=...)"
     )
 
 
@@ -812,7 +813,8 @@ def _entropy_refusal(name: str, spec: Router, auto: Any) -> str | None:
     if spec.indices is not None and spec.logits is None:
         return (
             "its chosen experts are read through its indices= function, not from its logits, and token_entropy "
-            f"reads only a router whose hooked module's output is its logits: {_entropy_fix(spec)}"
+            "reads only a router whose hooked module's output is its logits or that is given logits=: "
+            f"{_entropy_fix(spec)}"
         )
     return None
 

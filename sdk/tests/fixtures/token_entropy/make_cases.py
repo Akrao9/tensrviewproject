@@ -27,8 +27,9 @@ N = 8  # experts of the router "r"
 TOKENS = 800
 RUN = "entropy"
 FIX = ("to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside "
-       "it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}. A router that computes its logits "
-       "inside its own forward, as the Hugging Face router classes of transformers 5 do, has no such module")
+       "it), with no indices=: routers={'<that module>': tensorquill.Router(8, 2)}, or keep it and give it two "
+       "functions of its output, indices= returning the chosen expert ids and logits= returning its pre-softmax "
+       "logits of width 8: tensorquill.Router(8, 2, indices=..., logits=...)")
 
 
 def record(step, share=None, attempt=1, sizes=N, extra=None, **more):
@@ -140,9 +141,9 @@ def refused_run(why, steps=20):
 
 ONE_EXPERT = "it has 1 expert, and a token's entropy over fewer than two says nothing"
 THROUGH_INDICES = ("its chosen experts are read through its indices= function, not from its logits, and "
-                   f"token_entropy reads only a router whose hooked module's output is its logits: {FIX}")
+                   f"token_entropy reads only a router whose hooked module's output is its logits or that is given logits=: {FIX}")
 ROUTING_MAP = ("its output at step 0 held a routing map, not logits, and token_entropy reads only a router whose "
-               f"hooked module's output is its logits: {FIX}")
+               f"hooked module's output is its logits or that is given logits=: {FIX}")
 PROBABILITIES = ("its output reads as probabilities, not logits: at step 0 every token's row was non-negative and "
                  "summed to 1 within its dtype's rounding, and the entropy of a softmax of probabilities is near uniform whatever "
                  f"the router does: {FIX}")
