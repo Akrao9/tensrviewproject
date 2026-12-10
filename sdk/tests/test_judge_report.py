@@ -88,7 +88,7 @@ def _by_rank(records: list[dict]) -> dict[tuple, list[dict]]:
     """The records of each run and rank, in their order (a rank's report is of one run and one rank)."""
     out: dict[tuple, list[dict]] = {}
     for record in records:
-        out.setdefault((ev._run_of(record), record.get("rank", 0)), []).append(record)
+        out.setdefault((ev.run_of(record), record.get("rank", 0)), []).append(record)
     return out
 
 
@@ -154,7 +154,7 @@ def _usable(records: list[dict]) -> bool:
         tensorquill.build_evidence(records)
     except (ValueError, MalformedRecordError, TypeError, KeyError):
         return False
-    run = ev._run_of(records[0])
+    run = ev.run_of(records[0])
     return any(not is_scalar_record(r) for r in records) and re.fullmatch(r"[A-Za-z0-9._-]+|None", str(run)) is not None
 
 
@@ -219,7 +219,7 @@ def test_what_json_cannot_carry_is_made_safe_for_every_reader_of_the_server():
 
 def _cross_lists() -> list[str]:
     return sorted(where for where, records in RECORD_LISTS.items()
-                  if len({r.get("rank", 0) for r in records}) > 1 and len({ev._run_of(r) for r in records}) == 1)
+                  if len({r.get("rank", 0) for r in records}) > 1 and len({ev.run_of(r) for r in records}) == 1)
 
 
 @pytest.mark.parametrize("where", _cross_lists())

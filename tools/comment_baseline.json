@@ -232,7 +232,7 @@
 "sdk/tests/test_kind_checks.py": 121,
 "sdk/tests/test_kind_support.py": 16,
 "sdk/tests/test_lane_ad11_costs.py": 25,
-"sdk/tests/test_lane_ad1_readers.py": 54,
+"sdk/tests/test_lane_ad1_readers.py": 51,
 "sdk/tests/test_lane_ai1_compiler_gate.py": 20,
 "sdk/tests/test_lane_aj1_rust_paths.py": 2,
 "sdk/tests/test_lane_gz_kill.py": 15,

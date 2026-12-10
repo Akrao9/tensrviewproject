@@ -70,7 +70,6 @@ def test_a_stopped_session_tells_its_heartbeat_the_last_step_it_committed(tmp_pa
 def test_divergence_reads_the_public_name():
     source = inspect.getsource(divergence)
     assert "_run_of" not in source and "run_of(" in source
-    assert ev.run_of({"run_id": "a"}) == ev._run_of({"run_id": "a"})
 
 
 # --- 3 ------------------------------------------------------------------------------------------

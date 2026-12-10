@@ -39,7 +39,7 @@ def _hidden_attempts(path: Path, before: int, tail: list[dict[str, Any]], by_ran
     while a newer one, of the same run, is in the part of the file before it (L21): the newest is
     the last to first appear in the file (contract 1), and only reading the file whole says where
     such a rank stands. `scanned` is `_attempts_in_file(path, before)` when it was read already."""
-    from .evidence import _run_of
+    from .evidence import run_of
 
     order = {rank: list(keys) for rank, keys in (scanned if scanned is not None else _attempts_in_file(path, before)).items()}
     for record in tail:
@@ -47,7 +47,7 @@ def _hidden_attempts(path: Path, before: int, tail: list[dict[str, Any]], by_ran
         if rank is None or is_scalar_record(record):
             continue
         try:
-            key = (_run_of(record), record.get("attempt", 0))
+            key = (run_of(record), record.get("attempt", 0))
             if key not in order.setdefault(rank, []):
                 order[rank].append(key)
         except TypeError:
@@ -69,7 +69,7 @@ def _attempts_by_rank(tail: list[dict[str, Any]]) -> dict[int, set[Any]]:
     an attempt that a later one replaced (XC4), and the rank's last line is then not where it
     stands. One means its last line stands: a resume whose new attempt fills the last megabyte is
     not read again (a late row of the old attempt after it would be in the tail too)."""
-    from .evidence import _run_of
+    from .evidence import run_of
 
     found: dict[int, set[Any]] = {}
     for record in tail:
@@ -77,7 +77,7 @@ def _attempts_by_rank(tail: list[dict[str, Any]]) -> dict[int, set[Any]]:
         if rank is None or is_scalar_record(record):
             continue
         try:
-            key = (_run_of(record), record.get("attempt", 0))
+            key = (run_of(record), record.get("attempt", 0))
             hash(key)
         except TypeError:
             continue
@@ -138,7 +138,7 @@ def _rank_across_files(paths: list[Path], rank: int, run_id: str | None = None) 
     from array import array
     from bisect import bisect_left
 
-    from .evidence import _run_of, attempt_order_report, resolve_attempts
+    from .evidence import run_of, attempt_order_report, resolve_attempts
 
     seen: set[int] = set()
     firsts: list[list[dict[str, Any]]] = []
@@ -153,7 +153,7 @@ def _rank_across_files(paths: list[Path], rank: int, run_id: str | None = None) 
                 continue
             attempt = record.get("attempt", 0)
             try:
-                found = (_run_of(record), attempt)
+                found = (run_of(record), attempt)
                 hash(found)
             except TypeError:
                 continue

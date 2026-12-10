@@ -16,6 +16,7 @@ None needs the server binary: the stores are written by hand. One test writes re
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -320,15 +321,17 @@ def test_item3_the_combined_view_says_which_ranks_were_judged_with_which_thresho
     assert "thresholds" not in quiet and "thresholds_by_rank" not in quiet and ev.thresholds_line(quiet) is None
 
 
-# --- Item 7: `run_of`, the public name of `_run_of` ------------------------------------------------
-
-def test_item7_run_of_is_public_and_the_private_name_still_works():
-    # fail-before: AttributeError, no `run_of`
+def test_item7_run_of_is_the_one_name_and_the_private_alias_is_gone():
+    """`run_of` is the public name lane AD1 gave `_run_of`. The alias kept for its importers is gone since
+    Dec 10, 2026: no module of the package defines, imports or calls `_run_of`, and evidence gives no such name."""
     assert ev.run_of({"run_id": "a"}) == "a" and ev.run_of({}) == "" and ev.run_of({"run_id": 7}) == ""
-    assert ev._run_of is ev.run_of
-    from tensorquill.evidence import _run_of  # what divergence.py imports until the merge
+    import tensorquill
+    import tensorquill.evidence_records as records
 
-    assert _run_of({"run_id": "b"}) == "b"
+    assert not hasattr(ev, "_run_of") and not hasattr(records, "_run_of")
+    alias = re.compile(r"(?<!\w)_run_of\b")
+    package = Path(tensorquill.__file__).parent
+    assert [p.name for p in sorted(package.rglob("*.py")) if alias.search(p.read_text(encoding="utf-8"))] == []
 
 
 # --- Item 5: steps newer than the last judgment (CLI-10) --------------------------------------------

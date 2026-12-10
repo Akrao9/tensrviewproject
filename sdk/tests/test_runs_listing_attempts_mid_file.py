@@ -154,7 +154,7 @@ def full_parse_order(path: Path) -> dict[int, list[tuple[str, Any]]]:
         rank = runs_module._record_rank(record)
         if rank is None:
             continue
-        key = (ev._run_of(record), record.get("attempt", 0))
+        key = (ev.run_of(record), record.get("attempt", 0))
         try:
             hash(key)
         except TypeError:

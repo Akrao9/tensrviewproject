@@ -1763,7 +1763,7 @@ class _Whole:
         for record in records:
             if is_scalar_record(record) or record.get("rank", 0) != rank:
                 continue
-            key, step = (_ev._run_of(record), record.get("attempt", 0)), int(record["step"])
+            key, step = (_ev.run_of(record), record.get("attempt", 0)), int(record["step"])
             first = self.firsts.get(key)
             if first is None:
                 first = self.firsts[key] = {"run_id": record.get("run_id"), "rank": rank, "attempt": key[1], "step": step}

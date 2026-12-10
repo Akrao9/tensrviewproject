@@ -31,7 +31,7 @@ from .evidence_common import (
 )
 from .evidence_kinds import INCIDENT_CLASSES, with_classes
 from .evidence_records import (
-    _Superseded, _load_counted, _run_of, _whole_attempt, check_one_run, in_attempt_order, set_apart_scalars,
+    _Superseded, _load_counted, run_of, _whole_attempt, check_one_run, in_attempt_order, set_apart_scalars,
 )
 from .evidence_moe import (
     _LastTopK, _MoeSamples, _MoeSource, _NegativeCounts, _RouterStarts, _RoutersRead, _RoutingEntropy, _Said,
@@ -345,8 +345,8 @@ class RankJudge:
             scalar_only = [r for r in scalar_only if r.get("rank", 0) == self.rank]
         ranks.update(int(r.get("rank", 0)) for r in training)
         for record in scalar_only:
-            self._scalar_runs.setdefault(record.get("rank", 0), set()).add(_run_of(record))
-        runs.update(_run_of(r) for r in training)
+            self._scalar_runs.setdefault(record.get("rank", 0), set()).add(run_of(record))
+        runs.update(run_of(r) for r in training)
         return training
 
     def _check_ranks(self, ranks: set[int], runs: set[Any]) -> None:
@@ -580,7 +580,7 @@ class RankJudge:
                         same[0].get(record.get("attempt", 0)) != attempts[place]
                         or same[2].get(_whole_run_fact(record)) != same[1][place]
                         or _arrival_mark(record) != same[3][place]
-                        or int(record.get("rank", 0)) != rank or _run_of(record) not in self._runs)):
+                        or int(record.get("rank", 0)) != rank or run_of(record) not in self._runs)):
                     raise RuntimeError("feed_all's chunks gave other records the second time they were read")
                 number = attempts[place]
                 place += 1

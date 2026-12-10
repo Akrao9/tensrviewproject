@@ -169,7 +169,7 @@ def _scan_block(block: bytes, found: dict[int, dict[Any, None]], decoded: dict[A
     starts with the same bytes, to the character after the attempt, is of the same rank, run and
     attempt: they are passed over by one search for the next line that does not (in C). A line
     that does not start as a record is parsed whole."""
-    from .evidence import _run_of
+    from .evidence import run_of
 
     at, size = 0, len(block)
     while at < size:
@@ -180,7 +180,7 @@ def _scan_block(block: bytes, found: dict[int, dict[Any, None]], decoded: dict[A
             record = _record_of(block[at:end])
             rank = _record_rank(record)
             if record is not None and rank is not None and not is_scalar_record(record):
-                key = (rank, (_run_of(record), record.get("attempt", 0)))
+                key = (rank, (run_of(record), record.get("attempt", 0)))
             at = end
         else:
             start = block[at:head.end()]

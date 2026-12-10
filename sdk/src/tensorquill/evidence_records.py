@@ -109,7 +109,7 @@ def attempts_first_seen(records: Iterable[Mapping[str, Any]]) -> dict[tuple[str,
     scalar-only records alone can show a newer attempt first (BUG-20)."""
     order: dict[tuple[str, Any], dict[Any, None]] = {}
     for record in records:
-        order.setdefault((_run_of(record), record.get("rank", 0)), {}).setdefault(record.get("attempt", 0))
+        order.setdefault((run_of(record), record.get("rank", 0)), {}).setdefault(record.get("attempt", 0))
     return {key: list(attempts) for key, attempts in order.items()}
 
 
@@ -332,7 +332,7 @@ def resolve_attempts(
     place of first appearance after those it does.
 
     An attempt is of one run: a later attempt of another run ID never rolls back this one's
-    records (lane U7, Nov 19, 2026). A record with no `run_id` is of no named run (`_run_of`).
+    records (lane U7, Nov 19, 2026). A record with no `run_id` is of no named run (`run_of`).
 
     Scalar-only records (`identity.is_scalar_record`) are resolved with the training records'
     cutoffs (WAVE_AL_CONTRACT.md section 4.6): one is left out where a later attempt's first
@@ -344,7 +344,7 @@ def resolve_attempts(
     first_step: dict[tuple[str, Any, int], int] = {}
     appeared_keys: dict[tuple[str, Any, int], None] = {}
     for record in records:
-        key = (_run_of(record), record.get("rank", 0), record.get("attempt", 0))
+        key = (run_of(record), record.get("rank", 0), record.get("attempt", 0))
         appeared_keys.setdefault(key)
         if is_scalar_record(record):
             continue
@@ -363,7 +363,7 @@ def resolve_attempts(
             cut = min(cut, first_step.get((run, rank, attempt), math.inf))
     return [
         record for record in records
-        if int(record["step"]) < cutoff[(_run_of(record), record.get("rank", 0), record.get("attempt", 0))]
+        if int(record["step"]) < cutoff[(run_of(record), record.get("rank", 0), record.get("attempt", 0))]
     ]
 
 
@@ -387,7 +387,7 @@ class _Superseded:
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Superseded":
         newest, places = self.newest, self.places
         for record in records:
-            key = (_run_of(record), record.get("rank", 0))
+            key = (run_of(record), record.get("rank", 0))
             known = places.setdefault(key, {})
             place = known.setdefault(record.get("attempt", 0), len(known))
             if place < newest.get(key, -1):
@@ -423,7 +423,7 @@ def attempt_order_report(
     for label, records in zip(labels, listed):
         places: dict[tuple[str, Any], list[Any]] = {}
         for record in records:
-            key, attempt = (_run_of(record), record.get("rank", 0)), record.get("attempt", 0)
+            key, attempt = (run_of(record), record.get("rank", 0)), record.get("attempt", 0)
             here = places.setdefault(key, [])
             if attempt in here:
                 continue
@@ -505,9 +505,9 @@ def in_attempt_order(
     for key, attempts in order.items():
         places[key] = {attempt: at for at, attempt in enumerate(attempts)}
     for record in listed:
-        known = places.setdefault((_run_of(record), record.get("rank", 0)), {})
+        known = places.setdefault((run_of(record), record.get("rank", 0)), {})
         known.setdefault(record.get("attempt", 0), len(known))
-    return sorted(listed, key=lambda r: places[(_run_of(r), r.get("rank", 0))][r.get("attempt", 0)])  # type: ignore[return-value]
+    return sorted(listed, key=lambda r: places[(run_of(r), r.get("rank", 0))][r.get("attempt", 0)])  # type: ignore[return-value]
 
 
 def resolve_attempts_across(files: Iterable[Iterable[Mapping[str, Any]]]) -> list[dict[str, Any]]:
@@ -526,7 +526,7 @@ def check_one_run(records: Iterable[Mapping[str, Any]]) -> None:
     """Raise `ValueError` when `records` are of more than one run. Checked before attempts are
     resolved or any rule runs (lane U7, Nov 19, 2026): two jobs appending to one file gave evidence
     for the first run showing the second's incidents."""
-    runs = sorted({_run_of(r) for r in records})
+    runs = sorted({run_of(r) for r in records})
     if len(runs) > 1:
         raise ValueError(
             f"these records come from more than one run ({', '.join(repr(run) if run else 'no run_id' for run in runs)}):"
@@ -542,8 +542,6 @@ def run_of(record: Mapping[str, Any]) -> str:
     run = record.get("run_id")
     return run if isinstance(run, str) else ""
 
-
-_run_of = run_of
 
 
 _PART_NAME = re.compile(r"part-(-?\d+)-(-?\d+)\.parquet$")

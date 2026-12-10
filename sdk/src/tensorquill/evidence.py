@@ -108,7 +108,7 @@ from .evidence_records import (
     ATTEMPT_ORDER_FILE, _PART_NAME, _RANK_FOLDER, _SAMPLES_HERE, _SCALARS_NAME, _Superseded, _Tail, _WHOLE,
     _attempt_number, _attempt_place, _checked_part, _copies, _evidence_text, _json_text, _jsonl_lines, _load_counted,
     _newest_part, _newest_stamp, _other_rank_folder, _own_rank, _parquet_parts, _rank_dirs, _rank_folder, _read_part,
-    _run_of, _sink_member_length, _whole_attempt, _whole_pieces, _write_evidence_text, _write_output,
+    _sink_member_length, _whole_attempt, _whole_pieces, _write_evidence_text, _write_output,
     attempt_order_across, attempt_order_report, attempts_first_seen, check_one_run, default_evidence_path,
     in_attempt_order, json_safe, lines_left_out_line, load_records, merged_scalar_points, rank_number, read_jsonl,
     records_refusal, replace_atomically, resolve_attempts, resolve_attempts_across, run_of, scalar_points_in_order,
