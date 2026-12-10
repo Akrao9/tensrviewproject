@@ -691,6 +691,19 @@ export const tests = {
     equal(L.incidentKeys([hang("1")])[0], hangs[1]);
   },
 
+  "a view that could not draw its reads says so, and a failure is told apart by where it was, its name and its message"() {
+    const error = new TypeError("x is undefined");
+    equal(L.drawTroubleText({ error, wait: 5000, lastGoodClock: "8:00:00 PM", kept: true }),
+      "This view could not be drawn from the latest reads (x is undefined); reading and drawing it again in 5 s. What is shown is from before: the last good read was at 8:00:00 PM.");
+    equal(L.drawTroubleText({ error, wait: 10000, lastGoodClock: "", kept: false }),
+      "This view could not be drawn from the latest reads (x is undefined); reading and drawing it again in 10 s. Nothing of it is shown until then: no read has been drawn yet.");
+    equal(L.failureReport("listener", error).key, L.failureReport("listener", new TypeError("x is undefined")).key, "the same failure again");
+    equal(L.failureReport("listener", error).key === L.failureReport("listener", new TypeError("y is undefined")).key, false);
+    equal(L.failureReport("listener", error).key === L.failureReport("release", error).key, false);
+    const words = L.freshnessWords({ state: "finished", live: false, readMs: 0, now: 30000, failing: true, drawFailed: true, lastGood: 0, lastGoodClock: "8:00:00 PM" });
+    equal([words.dot, words.text.startsWith("The latest reads could not be drawn; the last good read was at 8:00:00 PM")], [false, true], words.text);
+  },
+
   "a report's sentence longer than 1,000 characters is cut"() {
     const long = "x".repeat(5000);
     const shown = L.incidentSentence({ kind: "grad_spike", step: 1, sentence: long });

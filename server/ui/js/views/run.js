@@ -45,18 +45,17 @@ function follow(target, route, ctx) {
     const data = withReads(lastDrawn.data);
     if (JSON.stringify(signature(data)) === lastDrawn.signature) return;
     draw(target, data, route, lastDrawn.stale);
-  }));
+  }, (error) => ctx.failedDraw(error)));
 }
 
 export function draw(target, data, route, stale) {
-  lastDrawn = { data, route, stale, signature: JSON.stringify(signature(data)) };
   const known = lastKnown(stale, Date.now());
   const live = known.live(isLive(data.summary.state));
   target.replaceChildren(...build(data, route, live, known));
   if (typeof data.readAt === "number") {
     for (const line of target.querySelectorAll(".freshness")) {
       line.setAttribute("data-read-ms", String(data.readAt));
-      drawFreshness(line, known.stale ? { failing: true, lastGood: known.info.lastGood } : null);
+      drawFreshness(line, known.stale ? Object.assign({ failing: true }, known.info) : null);
     }
   }
   const holder = target.querySelector(".ribbon-holder");
@@ -66,6 +65,7 @@ export function draw(target, data, route, stale) {
       notches: resumeNotches(data.attempts), say: known.fact });
   }
   if (known.stale) markLastKnown(target);
+  lastDrawn = { data, route, stale, signature: JSON.stringify(signature(data)) };
 }
 
 export function stale(target, info) {

@@ -27,7 +27,8 @@ export {
 } from "./logic/verdict.js";
 export { checkedParts, checkedShapes, clearStanding, groupNotChecked } from "./logic/checked.js";
 export {
-  captionLastKnown, freshnessWords, isLastKnownText, lastKnown, lastKnownAge, retimeLastKnown, retryDelay, troubleText,
+  captionLastKnown, drawTroubleText, failureReport, freshnessWords, isLastKnownText, lastKnown, lastKnownAge, retimeLastKnown,
+  retryDelay, troubleText,
 } from "./logic/freshness.js";
 export { rowView, runsCounts, runsReadNote, runsSentence, sortRuns } from "./logic/runs.js";
 export { HEATMAP_CLIP, HEATMAP_SCALE, heatmapColour } from "./logic/heatmap-colour.js";

@@ -4,7 +4,7 @@ import { freshnessWords, isLastKnownText, retimeLastKnown } from "../logic.js";
 export function freshness(state, live, note, stale) {
   const line = h("p", { class: "freshness", "data-freshness": JSON.stringify({ state: state || null, live: Boolean(live), note: note || "" }),
     "data-read-ms": String(Date.now()) });
-  drawFreshness(line, stale ? { failing: true, lastGood: stale.lastGood } : null);
+  drawFreshness(line, stale ? Object.assign({ failing: true }, stale) : null);
   return line;
 }
 
@@ -16,9 +16,10 @@ export function drawFreshness(line, trouble) {
     given = {};
   }
   const failing = Boolean(trouble && trouble.failing);
+  const drawFailed = Boolean(trouble && trouble.drawFailed);
   const lastGood = trouble && typeof trouble.lastGood === "number" ? trouble.lastGood : null;
   const words = freshnessWords({ state: given.state, live: given.live, note: given.note, readMs: Number(line.getAttribute("data-read-ms")),
-    now: Date.now(), failing, lastGood, lastGoodClock: lastGood ? new Date(lastGood).toLocaleTimeString() : "" });
+    now: Date.now(), failing, drawFailed, lastGood, lastGoodClock: lastGood ? new Date(lastGood).toLocaleTimeString() : "" });
   line.replaceChildren(...(words.dot ? [h("span", { class: "live-dot", "aria-hidden": "true" })] : []), h("span", null, words.text));
 }
 

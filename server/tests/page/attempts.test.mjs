@@ -10,6 +10,7 @@ const data = await import("../../ui/js/run-data.js");
 const { ReadFailure } = await import("../../ui/js/api.js");
 const runView = await import("../../ui/js/views/run.js");
 const { element } = await import("./fake-dom.mjs");
+const { makeShell } = await import("../../ui/js/shell.js");
 
 function equal(actual, expected, what) {
   const a = JSON.stringify(actual);
@@ -267,6 +268,108 @@ export const tests = {
     for (const release of teardowns) release();
     check(data.readerFor("r").listeners.size === 0, "the owner let go of the reader");
     data.forgetReaders();
+  },
+
+  async "a listener that throws stops neither the reads nor the other listeners, and its failure is reported once"() {
+    data.forgetReaders();
+    const ranks = summaryRanks(40);
+    const server = fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank), delay: 5 });
+    const reported = [];
+    const before = console.error;
+    console.error = (...args) => reported.push(args);
+    try {
+      const told = [];
+      let calls = 0;
+      const failure = new Error("cannot draw");
+      const stopBad = data.listenReads("r", () => { throw failure; }, (error) => told.push(error));
+      const stopGood = data.listenReads("r", () => { calls += 1; });
+      await data.loadRun("r", { wait: 0 });
+      await until(() => server.reads.filter((path) => path.endsWith("/report")).length === 40 && !data.readerFor("r").pass, "every page read");
+      check(calls >= 3, "the other listener was called after each page: " + calls);
+      equal(told.length, calls, "the failing listener's owner is told of each failure");
+      check(told.every((error) => error === failure), "with the error");
+      equal(reported.length, 1, "the same failure is reported once");
+      check(reported[0].includes(failure), "the report carries the error");
+      stopBad();
+      stopGood();
+    } finally {
+      console.error = before;
+      data.forgetReaders();
+    }
+  },
+
+  async "a run view that fails to draw a page of reads is said above the view and shown as last known, and the next good read draws it whole"() {
+    data.forgetReaders();
+    const ranks = summaryRanks(40);
+    const server = fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank), delay: 60 });
+    const reported = [];
+    const before = console.error;
+    console.error = (...args) => reported.push(args);
+    const shell = makeShell({ main: element("main"), crumbs: element("ol"), forRoute: () => runView, visible: () => false, clock: () => "8:00:00 PM" });
+    try {
+      const token = await shell.show({ view: "run", run: "r" });
+      const target = token.target;
+      const lead = () => target.querySelector("h1").textContent;
+      check(/read so far\.$/.test(lead()), "drawn before every report was read: " + lead());
+      const failure = new Error("cannot draw");
+      const drawn = target.replaceChildren;
+      let throws = 1;
+      target.replaceChildren = function (...nodes) {
+        if (throws > 0) {
+          throws -= 1;
+          throw failure;
+        }
+        return drawn.apply(this, nodes);
+      };
+      await until(() => !token.trouble.hidden, "the failed drawing said above the view");
+      equal(token.trouble.textContent, L.drawTroubleText({ error: failure, wait: 5000, lastGoodClock: "8:00:00 PM", kept: true }));
+      check(/^Last known/.test(lead()), "the view is drawn as last known: " + lead());
+      check(target.querySelectorAll(".live-dot").length === 0 && target.querySelectorAll(".stroke-clear").length === 0, "no live dot or check mark");
+      check(/could not be drawn/.test(target.querySelector(".freshness").textContent), "the read line says the reads were not drawn: " + target.querySelector(".freshness").textContent);
+      await until(() => server.reads.filter((path) => path.endsWith("/report")).length === 40 && !data.readerFor("r").pass, "the reads went on");
+      check(/^Last known/.test(lead()), "a later page does not draw the view as current: " + lead());
+      equal(reported.length, 1, "reported once");
+      check(reported[0].includes(failure), "the report carries the error");
+      await shell.refresh();
+      check(token.trouble.hidden, "the next good read clears the trouble line");
+      check(lead().startsWith("Nothing fired"), "and draws the view whole: " + lead());
+    } finally {
+      console.error = before;
+      shell.leave();
+      data.forgetReaders();
+    }
+  },
+
+  async "a run view whose last-known drawing fails too is emptied, not left looking current"() {
+    data.forgetReaders();
+    const ranks = summaryRanks(40);
+    fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank), delay: 60 });
+    const before = console.error;
+    const reported = [];
+    console.error = (...args) => reported.push(args);
+    const shell = makeShell({ main: element("main"), crumbs: element("ol"), forRoute: () => runView, visible: () => false, clock: () => "8:00:00 PM" });
+    try {
+      const token = await shell.show({ view: "run", run: "r" });
+      const target = token.target;
+      const failure = new Error("cannot draw");
+      const drawn = target.replaceChildren;
+      let throws = 2;
+      target.replaceChildren = function (...nodes) {
+        if (throws > 0) {
+          throws -= 1;
+          throw failure;
+        }
+        return drawn.apply(this, nodes);
+      };
+      await until(() => !token.trouble.hidden, "the failed drawing said above the view");
+      equal(target.childElementCount, 0, "nothing of the old drawing is left");
+      equal(token.trouble.textContent, L.drawTroubleText({ error: failure, wait: 5000, lastGoodClock: "8:00:00 PM", kept: false }));
+      equal(reported.length, 2, "the failed page and the failed last-known drawing, each once");
+    } finally {
+      console.error = before;
+      shell.leave();
+      data.forgetReaders();
+    }
   },
 
   async "a page keeps ranks for attempts while reports wait, so a run whose reports keep changing still has its resumes read"() {

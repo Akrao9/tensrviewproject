@@ -1,5 +1,6 @@
 import { apiPath, limited, read } from "./api.js";
-import { firstStepRank, hasCurrentReport, joinRanks, judgedThrough, mergeIncidents } from "./logic.js";
+import { reporter } from "./dom.js";
+import { failureReport, firstStepRank, hasCurrentReport, joinRanks, judgedThrough, mergeIncidents } from "./logic.js";
 
 export const PAGE_RANKS = 16;
 const WIDTH = 2;
@@ -59,8 +60,8 @@ export function withReads(data) {
   });
 }
 
-export function listenReads(runId, listener) {
-  return readerFor(runId).listen(listener);
+export function listenReads(runId, listener, failed) {
+  return readerFor(runId).listen(listener, failed);
 }
 
 const readers = new Map();
@@ -96,14 +97,15 @@ class RunReader {
     this.attempts = new Map();
     this.wanted = { reports: [], attempts: [] };
     this.pass = null;
-    this.listeners = new Set();
+    this.listeners = new Map();
+    this.report = reporter();
     this.hints = { starts: [], ends: [] };
     this.timer = null;
     this.waiting = 0;
   }
 
-  listen(listener) {
-    this.listeners.add(listener);
+  listen(listener, failed) {
+    this.listeners.set(listener, typeof failed === "function" ? failed : null);
     return () => {
       this.listeners.delete(listener);
     };
@@ -146,10 +148,18 @@ class RunReader {
       const page = this.page(Date.now());
       if (!page.length) return;
       await limited(page, WIDTH);
-      for (const listener of [...this.listeners]) {
+      for (const [listener, failed] of [...this.listeners]) {
         try {
           listener();
         } catch (error) {
+          this.report(failureReport("listener", error), error);
+          if (failed) {
+            try {
+              failed(error);
+            } catch (again) {
+              this.report(failureReport("draw", again), again);
+            }
+          }
         }
       }
     }

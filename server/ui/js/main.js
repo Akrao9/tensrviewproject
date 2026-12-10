@@ -69,7 +69,7 @@ window.addEventListener("hashchange", () => {
 document.addEventListener("visibilitychange", () => {
   const token = shell.shown();
   if (!token) return;
-  if (document.visibilityState === "visible" && (token.live || token.failures)) shell.refresh();
+  if (document.visibilityState === "visible" && (token.live || token.failures || token.drawFailures)) shell.refresh();
   else shell.pause();
 });
 

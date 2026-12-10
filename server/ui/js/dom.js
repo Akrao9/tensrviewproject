@@ -30,6 +30,16 @@ export function s(tag, props, ...children) {
   return element;
 }
 
+export function reporter(most) {
+  const seen = new Set();
+  return (report, error) => {
+    if (seen.has(report.key)) return;
+    if (seen.size >= (most || 64)) seen.delete(seen.values().next().value);
+    seen.add(report.key);
+    console.error(report.text, error);
+  };
+}
+
 export function on(element, type, handler) {
   element.addEventListener(type, handler);
   return element;

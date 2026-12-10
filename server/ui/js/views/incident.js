@@ -351,5 +351,5 @@ export function stale(target, info) {
     note.replaceChildren(known.lead(note.getAttribute("data-fresh")));
   }
   markLastKnown(target);
-  for (const line of target.querySelectorAll(".freshness")) drawFreshness(line, { failing: true, lastGood: info && info.lastGood });
+  for (const line of target.querySelectorAll(".freshness")) drawFreshness(line, Object.assign({ failing: true }, info));
 }
