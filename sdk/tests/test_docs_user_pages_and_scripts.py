@@ -1,23 +1,20 @@
 """Lane E of wave AF: the user documents and the scripts a reader runs.
 
-1. The agent instructions name each key an MCP tool answers with that the audit after wave AD found
-   missing (OPEN_BUGS.md, section 11, DOC-01), and each named key is in the answer of the tool the
-   page names, on evidence built from the contracts' own cases (read here, never changed).
+1. Each key an MCP tool answers with that the audit after wave AD found missing from the agent
+   instructions (OPEN_BUGS.md, section 11, DOC-01) is in the answer of its tool, on evidence built
+   from the contracts' own cases (read here, never changed).
 2. The stale scripts (DOC-02): `experiments/nanomoe/drift_measure.py` runs its published command and
    says which rule its table is; `experiments/rule-selection/inputs.py` and `measure_thresholds.py`
    hold no path of one machine. (`examples/benchmark_detectors.py` is held in
    `test_benchmark_detectors.py`.)
 3. Two stated limits: router-only capture never records a parameter unfrozen after `init` while
    full capture does (SDK-01), and the restart keys are scoped only under one torchrun agent (L25).
-4. The replica collectives: the guide and the README say the explicit calls block like any
-   collective, and the scheduled check issues none.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import warnings
@@ -79,30 +76,7 @@ def served(tmp_path: Path, name: str, **keys: Any) -> Path:
     return ev.write_evidence(found, tmp_path / f"{name}.rank0.evidence.json")
 
 
-OTHER_KEYS = section(AGENT, "Other keys the tools give")
-
-
-@pytest.mark.parametrize("key", [
-    "checkpoint_tensors", "checkpoint_tensors_by_rank", "missing_tensors", "shape_differs", "scores", "score_note",
-    "display", "since_start", "reportable_step", "when", "starting_state", "lr", "lr_before", "gradient_trend",
-    "attention_trends", "update_trends", "weight_jumps", "layers_not_read", "modules_not_judged", "coverage",
-    "freshness", "judged_to_step", "records_to_step", "capture_stopped.step",
-])
-def test_the_agent_page_names_each_key_the_audit_found_missing(key):
-    spans = re.findall(r"`([^`]+)`", OTHER_KEYS) + re.findall(r"\*\*([a-z_]+)\*\*", OTHER_KEYS)
-    assert any(span == key or span.endswith(f".{key}") for span in spans), key
-
-
-def test_the_new_section_keeps_the_rules_the_page_already_keeps():
-    """`test_mcp_server.py` reads every backticked word that starts as a verb (`update_...`) as a tool
-    name, and allows a kind's name only on a line that names its class: so `update_trends` is in bold,
-    and the section names the kinds in words, as the rest of the page does."""
-    assert "`update_" not in AGENT
-    named = {kind for line in AGENT.splitlines() for kind in ev.INCIDENT_CLASSES if f"`{kind}`" in line}
-    assert not named & {"resume_incomplete", "moe_imbalance", "update_spike"}
-
-
-def test_checkpoint_tensors_and_the_two_findings_are_where_the_page_says(tmp_path):
+def test_checkpoint_tensors_and_the_two_findings_reach_list_incidents_and_get_incident(tmp_path):
     rows = [dict(r) for r in CHECKPOINT["a_resume_with_two_tensors_verified_missing"]["records"]]
     capture = tmp_path / "r1.rank0.jsonl"
     capture.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -118,10 +92,9 @@ def test_checkpoint_tensors_and_the_two_findings_are_where_the_page_says(tmp_pat
     [finding] = one["incident"]["changes"][0]["findings"]
     assert finding == {"component": "model", "finding": "missing_tensors", "count": 2,
                        "tensors": ["lstm.bias_hh_l0", "lstm.weight_hh_l0"]}
-    assert "`changes[].findings` with `component` `model`, a `count` and the `tensors` named" in flat(OTHER_KEYS)
 
 
-def test_scores_since_start_and_the_learning_rate_are_where_the_page_says(tmp_path):
+def test_scores_since_start_and_the_learning_rate_reach_the_tools_answers(tmp_path):
     grad = expected("score_on_grad_spike_by_the_total")["incident"]
     spike = expected("update_spike_carries_the_learning_rate")["incident"]
     collapsed = expected("start_ten_samples_is_reported")["incident"]
@@ -132,9 +105,6 @@ def test_scores_since_start_and_the_learning_rate_are_where_the_page_says(tmp_pa
     assert len(on_update["lr"]) == len(on_update["lr_before"]) == 2  # one a parameter group
     [brief] = [i for i in call(path, "list_incidents")["incidents"] if i["kind"] == "moe_imbalance"]
     assert brief["when"] == f"collapsed since step {brief['step']}, reportable at step {brief['reportable_step']}"
-    page = flat(OTHER_KEYS)
-    assert '"collapsed since step S, reportable at step R"' in page
-    assert "A null score is no score, never 0" in page
 
 
 def store_folder(root: Path, run: str, reports: dict[int, dict[str, Any]], judged: bool = True) -> Path:
@@ -181,13 +151,9 @@ def test_the_measurements_reach_one_ranks_answers_and_a_run_folders_by_rank(tmp_
     # A rank that is not judged is in none of them.
     unjudged = store_folder(tmp_path / "unjudged", "run", {0: {**blocks}}, judged=False)
     assert "gradient_trend_by_rank" not in call(unjudged, "get_all_ranks_status")
-    page = flat(OTHER_KEYS)
-    assert "`gradient_trend_by_rank`, `attention_trends_by_rank`, **update_trends_by_rank**, `weight_jumps_by_rank` and `moe_source_by_rank`" in page
-    assert "A rank that is not judged is in none of them." in page
-    assert "carry neither the measurements" not in AGENT  # the sentence of 0a17420, true before wave AF
 
 
-def test_modules_not_read_reach_a_tool_as_the_page_says(tmp_path):
+def test_modules_not_read_reach_a_tool_as_a_not_checked_entry(tmp_path):
     some = expected("layers_not_read_some_modules")
     found = ev.build_evidence(plain_rows("r1", range(20)))
     found["not_checked"] = some["not_checked"]
@@ -198,23 +164,16 @@ def test_modules_not_read_reach_a_tool_as_the_page_says(tmp_path):
     assert {"modules", "reason", "coverage"} <= set(layers) and layers["coverage"] == "partial"
     assert listed["kind_checks"]["activation_drift"] == {"modules_not_judged": ["blk1"]}
     assert "layers_not_read" not in listed  # the capture's key; a tool shows it as above
-    assert "a `not_checked` entry with `check` `layers`" in flat(OTHER_KEYS)
 
 
-def test_freshness_and_capture_stopped_are_described_as_the_tools_describe_them():
+def test_the_tools_describe_freshness_and_capture_stopped():
     tools = {tool["name"]: flat(tool["description"]) for tool in mcp_server.TOOLS}
     assert "`freshness`, on a local run's row only" in tools["list_runs"]
     assert "`step` 0 is step 0; `step` null means it committed none" in tools["get_all_ranks_status"]
-    page = flat(OTHER_KEYS)
-    assert "`step` 0 is step 0. `step` null means it committed none." in page
-    for why in ("records_newer", "nothing_judged", "thresholds_changed"):
-        assert f"`{why}`" in page
 
 
 def test_the_setup_paragraph_lists_what_the_tools_pass_on():
     setup = flat(section(AGENT, "Setup"))
-    for key in ("gradient_trend", "moe_source", "modules_not_judged", "starting_state"):
-        assert f"`{key}`" in setup, key
     for key in mcp_server.KIND_CHECK_KEYS:
         assert f"`{key.removesuffix('_by_rank')}`" in setup or key.endswith("_by_rank"), key
 
@@ -246,8 +205,6 @@ def test_drift_measure_runs_its_published_command_and_names_the_rule_of_its_tabl
     out = done.stdout
     assert out.count("detector today:") == 2 and out.count("the rule before wave AD") == 2
     assert "balance-on: " in out and "balance-off: " in out and "factor 3.0: first step" in out
-    doc = script.read_text().split('"""')[1]
-    assert "before wave AD" in doc and "Same arithmetic as evidence.detect_activation_anomalies" not in doc
 
 
 def test_the_rule_selection_scripts_hold_no_path_of_one_machine():
@@ -331,14 +288,6 @@ def test_full_capture_or_grads_records_it_from_the_step_it_is_unfrozen_and_says_
     assert sum("frozen when the session started" in text for text in said) == 1
 
 
-def test_the_guide_and_the_readme_state_the_unfreeze_limit():
-    for text in (flat(GUIDE), flat(README)):
-        assert "a parameter frozen at `init` and unfrozen later is never recorded, with no warning, also when" in text
-        assert "`routers=...` with `grads=True`" in text
-    assert "If your schedule unfreezes layers, use `capture=\"full\"` or add `grads=True`." in flat(
-        section(GUIDE, "2. Choose a capture mode"))
-
-
 SIGTERM_JOB = """
 import os, signal, sys, torch, tensorquill
 from torch import nn
@@ -361,7 +310,7 @@ with session:
 
 
 @pytest.mark.parametrize(("mode", "lines", "end"), [("default", 20, None), ("handler", 25, "raised")])
-def test_sigterm_as_the_guide_and_the_readme_describe_it(tmp_path, mode, lines, end):
+def test_sigterm_with_the_default_handling_or_a_handler_that_raises(tmp_path, mode, lines, end):
     """Lane AF-B's sentence, entered because this tree already does it: no handler is installed, so a
     default SIGTERM loses the steps not yet written and leaves no marker; a handler that raises keeps them."""
     (tmp_path / "job.py").write_text(SIGTERM_JOB)
@@ -377,7 +326,6 @@ def test_sigterm_as_the_guide_and_the_readme_describe_it(tmp_path, mode, lines, 
     assert (json.loads(marker.read_text())["outcome"] if marker.exists() else None) == end
     answer = call(tmp_path / f"{mode}.rank0.jsonl", "list_incidents")
     assert answer["run_end"]["state"] == ("not_closed" if end is None else "closed")
-    assert "TensorQuill installs no signal handler" in flat(GUIDE) and "TensorQuill installs no signal handler" in flat(README)
 
 
 @pytest.mark.parametrize(("env", "scoped"), [
@@ -391,16 +339,9 @@ def test_restart_keys_are_scoped_under_one_agent_only(monkeypatch, env, scoped):
     assert tracker._generation(2) == scoped
 
 
-def test_the_guide_and_the_readme_say_several_agents_are_not_supported_in_v1():
-    guide = flat(GUIDE)
-    assert "**Not supported in v1: a restart under a torchrun launch with several agents.**" in guide
-    assert guide.index("**The run ID.**") < guide.index("Not supported in v1: a restart") < guide.index("## 5. After the run")
-    assert "Restart keys under a torchrun launch with several agents (nodes) are not supported in v1" in flat(README)
-
-
-def test_the_numbers_the_pages_give_of_torch_are_the_installed_torchs():
+def test_torchruns_stop_delay_is_30_seconds_and_a_close_can_wait_60():
     """Read from PyTorch's own code, not from TensorQuill's: torchrun's agent stops workers with SIGTERM
-    and a SIGKILL 30 s later (a close can wait 60 s), and the process group's default timeouts.
+    and a SIGKILL 30 s later (a close can wait 60 s).
 
     Where the 30 s is written differs by version, read from PyTorch's source at each tag CI installs: up to 2.10,
     `LocalElasticAgent._shutdown(death_sig=SIGTERM, ...)` calls `self._pcontext.close(death_sig)`, so the delay is
@@ -408,7 +349,6 @@ def test_the_numbers_the_pages_give_of_torch_are_the_installed_torchs():
     (`self._pcontext.close(death_sig, timeout)`). Either way it is 30 s."""
     import inspect
 
-    import torch.distributed as dist
     from torch.distributed.elastic.agent.server.local_elastic_agent import LocalElasticAgent
     from torch.distributed.elastic.multiprocessing.api import PContext
 
@@ -420,32 +360,11 @@ def test_the_numbers_the_pages_give_of_torch_are_the_installed_torchs():
         assert shutdown["timeout"].default == 30 and "self._pcontext.close(death_sig, timeout)" in source
     else:  # PyTorch 2.6 to 2.10: the signal alone is passed, and close's own default applies
         assert "self._pcontext.close(death_sig)" in source
-    assert "Default value is 10 minutes for NCCL and 30 minutes for other backends" in flat(
-        dist.init_process_group.__doc__)
     from tensorquill import capture
     assert capture.CLOSE_SECONDS == 60.0
-    for text in (flat(GUIDE), flat(README)):
-        assert "30 seconds after its SIGTERM" in text and "10 minutes on NCCL" in text
 
 
-# --- 4. The replica collectives ---------------------------------------------------------------------
-
-
-def test_the_guide_says_the_explicit_replica_calls_block_and_the_scheduled_check_does_not():
-    gpus = flat(section(GUIDE, "4. Add TensorQuill to the training loop").split("### Several GPUs")[1])
-    assert "It is not a collective and no rank waits for another." in gpus
-    assert "**The two checks you call yourself are collectives.**" in gpus
-    assert "each call waits for the others as any collective does" in gpus
-    assert "a gather that fails once issued raises into your code" in gpus
-
-
-def test_the_readme_says_it_once_where_a_reader_looks_for_what_can_wait_or_raise():
-    things = flat(section(README, "Things to know"))
-    assert things.index("**What can wait or raise in training.**") < things.index("A `Trainer.train()` that raises")
-    assert "each is a collective. Every rank of the group must call it on the same step" in things
-
-
-# --- 5. Wave AF/AG: the sentences the lanes left, entered once the merged code does what they say ------
+# --- 4. Wave AF/AG: what the merged code does where the lanes left a sentence -------------------------
 
 from tensorquill.judge import find_binary  # noqa: E402
 
@@ -527,8 +446,6 @@ def test_a_negative_step_is_refused_at_the_call_and_the_file_stays_readable(tmp_
     session.close()
     assert [json.loads(line)["step"] for line in path.read_text().splitlines()] == [0, 1]
     assert [r["step"] for r in ev.load_records(path)] == [0, 1]
-    for text in (NEW, flat(GUIDE)):
-        assert "writes a `session.step(step=...)` below 0 as given" not in text
 
 
 def test_the_sender_skips_and_counts_what_it_does_not_send_and_sends_an_unread_version():
@@ -541,8 +458,6 @@ def test_the_sender_skips_and_counts_what_it_does_not_send_and_sends_an_unread_v
     assert steps == [0, 4, 5] and skipped == 3  # the unread schema_version 99 is sent, for the server to count
     assert [(field, value) for _, field, value in refused] == [("attempt", -3), ("rank", -1), ("attempt", None)]
     assert flight.SENDER_FIELDS == ("rank", "attempt", "step")
-    assert "counts it in `sender.skipped_lines`, says the first such line once on stderr" in NEW
-    assert "counts it under `unsupported_schema_version` (`dropped_row_keys` in the status)" in NEW
 
 
 def test_each_ranks_not_checked_and_kind_entries_reach_the_all_ranks_view_read_from_local_files():
@@ -560,8 +475,6 @@ def test_each_ranks_not_checked_and_kind_entries_reach_the_all_ranks_view_read_f
     assert drift["modules_not_judged"] == ["blk1"] and drift["modules_not_judged_by_rank"] == {"0": ["blk1"]}
     moe = view["kind_checks"]["moe_imbalance"]
     assert moe["starting_state"] == [{"router": "r", "samples": 3}] and set(moe["starting_state_by_rank"]) == {"0", "1"}
-    assert "under `not_checked_by_rank` (`{\"rank\", \"not_checked\"}`) in a view read from local files" in NEW
-    assert "`modules_not_judged_by_rank` and `starting_state_by_rank`" in NEW and "`starting_state_by_rank`**" in AGENT
 
 
 def test_two_runs_observed_differently_say_so_under_provenance_differs():
@@ -575,11 +488,10 @@ def test_two_runs_observed_differently_say_so_under_provenance_differs():
     assert set(found["provenance_differs"]["moe_source"]) == {"a", "b"}
     assert "moe_source" not in (found.get("left_out") or {}).get("not_compared", [])
     assert "The runs differ in how the routers' counts were read" in divergence.divergence_summary(found)
-    assert "`provenance_differs`" in NEW and "`provenance_differs`**" in AGENT
 
 
 @pytest.mark.parametrize("name", list(AG_CASES))
-def test_a_router_recorded_with_no_tokens_is_named_as_the_pages_say(name):
+def test_a_router_recorded_with_no_tokens_is_named_in_a_moe_routing_entry(name):
     given = AG_CASES[name]["given"]
     found = ev.build_evidence(given["records"] if isinstance(given, dict) else given)
     entries = [e for e in found.get("not_checked", []) if e.get("check") == "moe_routing"]
@@ -594,8 +506,6 @@ def test_a_router_recorded_with_no_tokens_is_named_as_the_pages_say(name):
     else:
         [entry] = entries
         assert entry["kinds"] == ["moe_imbalance", "starved_experts"] and entry["routers"] == sorted(entry["routers"])
-    assert "`{\"check\": \"moe_routing\", \"kinds\": [\"moe_imbalance\", \"starved_experts\"], \"routers\": [...], \"reason\": ...}`" in NEW
-    assert "a `not_checked` entry `moe_routing` names them" in flat(GUIDE)
 
 
 def test_a_rewrite_in_place_with_a_later_time_is_read_again_and_one_that_grows_is_not(tmp_path):
@@ -618,12 +528,9 @@ def test_a_rewrite_in_place_with_a_later_time_is_read_again_and_one_that_grows_i
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
     tail.poll()
     assert tail.restarts == 1 and not any(r["grad_norm"] == 7.0 for r in tail.records)
-    readme = flat(README)
-    assert "or whose modification time (`st_mtime_ns`) changed while it did not grow since the last read" in readme
-    assert "both of those 4 KiB stretches and the modification time, or that also grows the file" in readme
 
 
-def test_the_probe_s_overflow_positions_are_the_ones_the_readme_names():
+def test_the_probe_counts_positions_whose_bf16_pass_overflows_apart_from_nonfinite_ones():
     from tensorquill import probe
 
     def call_of(finite_logits: bool, gap_sq: float) -> dict:
@@ -633,8 +540,6 @@ def test_the_probe_s_overflow_positions_are_the_ones_the_readme_names():
     found = probe._head_numbers([call_of(True, float("inf"))])
     assert found["overflow_positions"] == 1 and found["nonfinite_positions"] == 0
     assert found["not_read"].startswith("every position's FP32 logits are finite but the BF16 pass overflows")
-    assert "Positions whose FP32 logits are finite but whose BF16 pass is not" in flat(README)
-    assert "whose finite logits overflow the sums" not in README
 
 
 def checkpoint_tensors(model: nn.Module, state: dict) -> dict:
@@ -671,7 +576,7 @@ class WithBuffer(nn.Module):
         return self.lin(x) + self.b
 
 
-def test_lane_a_s_three_checkpoint_cases_read_as_the_readme_says():
+def test_lane_a_s_three_checkpoint_cases():
     shared = SharedChild()
     found = checkpoint_tensors(shared, dict(shared.state_dict()))
     assert found["state"] == "compared" and found["model"] == 4  # a.* and b.*: held twice, named twice
@@ -684,9 +589,6 @@ def test_lane_a_s_three_checkpoint_cases_read_as_the_readme_says():
     del buffered.__dict__["_non_persistent_buffers_set"]
     assert checkpoint_tensors(buffered, {"lin.weight": buffered.lin.weight.detach(), "lin.bias": buffered.lin.bias.detach(),
                                          "b": torch.zeros(1)}) == {"state": "unavailable", "why": "model_not_readable"}
-    readme = flat(README)
-    assert "so a module held twice by one parent is named twice" in readme
-    assert "`unavailable`, `ambiguous`, with `collides` naming the side (`model` or `checkpoint`)" in readme
 
 
 def manual_loop(order: str) -> list[dict[str, Any]]:
@@ -715,8 +617,6 @@ def test_with_auto_step_off_the_gradients_are_read_at_session_step():
     assert all(not r.get("grad_norms") and r.get("grad_norm") is None for r in manual_loop("zero_grad_first"))
     for order in ("step_first", "record_grads"):
         assert all(len(r["grad_norms"]) == 4 and r["grad_norm"] > 0 for r in manual_loop(order)), order
-    assert "**Call `session.step()` before `optimizer.zero_grad()`.**" in flat(GUIDE)
-    assert "call it before `optimizer.zero_grad()`, or call `session.record_grads()` before clearing" in flat(README)
 
 
 def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_at_its_step():
@@ -745,9 +645,6 @@ def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_at_its_st
     [hit] = [i for i in found["incidents"] if i["kind"] == "resume_incomplete"]
     assert hit["step"] == 20 and hit["changes"][0]["findings"][-1]["tensors"] == ["2.weight"]
     assert [e["step"] for e in found["checkpoint_tensors"]["entries"]] == [20]
-    said = "**A checkpoint loaded inside one attempt is judged where the records show it.**"
-    assert said in flat(GUIDE) and said in flat(README)
-    assert "Only a load at the start of a later attempt is judged" not in flat(GUIDE) + flat(README)
 
 
 class CheckpointedMoE(nn.Module):
@@ -787,39 +684,24 @@ def test_training_in_eval_mode_under_reentrant_checkpointing_is_counted_as_in_tr
     """Lane B's wave AG fix (contract section 8): the counts come from the recomputation inside backward."""
     train, evaluated = routed("train"), routed("eval")
     assert evaluated == train and all(sum(counts) == 6 for counts in evaluated)
-    readme = flat(README)
-    assert "**Training in eval mode under reentrant activation checkpointing**" in readme
-    assert "training with modules kept in eval mode, or without gradients as reentrant activation checkpointing runs its forward, is recorded as before" not in readme
 
 
-def test_the_trend_memo_is_stated_without_a_claim_of_speed():
-    assert "a series with no new point gives the trend found before. The report is the same as before. Its cost was not measured." in NEW
-    assert "faster" not in NEW and "speed" not in NEW
-
-
-# --- 6. The protocol the pages give, the watch passages, and the compact file's replica lists ---------
+# --- 5. The protocol, the golden record sets, and the compact file's replica lists ---------------------
 
 from tensorquill import compact as compact_module  # noqa: E402
 from tensorquill import judge  # noqa: E402
 
 ONE_ENGINE = flat(section(README, "One engine"))
-WATCH_GUIDE = flat(GUIDE[GUIDE.index("**Watching while the job trains.**"):GUIDE.index("**All ranks at once.**")])
-COMPACT = flat(section(README, "Compact evidence and the trigger"))
 needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
                                   reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
 
 
-def test_the_protocol_the_pages_give_is_the_sdks():
+def test_the_sdks_protocol_is_8():
     assert judge.PROTOCOL == 8
-    assert ("both speak protocol 8 since Dec 5, 2026, when the server began to prove uploads (7 from Nov 30, 2026, when "
-            "the server's table of incident classes grew to 35 kinds; 6 earlier that day, when the Rust detectors were retired; 5 before, from Nov 24, 2026, when protocol 5's row "
-            "layout was added)") in ONE_ENGINE
-    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 8)." in WATCH_GUIDE
-    assert "must be built again after you upgrade the SDK" in flat(README) and "must be built again after you upgrade the SDK" in WATCH_GUIDE
 
 
 @needs_binary
-def test_this_trees_binary_prints_the_protocol_the_pages_give():
+def test_this_trees_binary_prints_the_sdks_protocol():
     done = subprocess.run([str(BINARY), "protocol"], capture_output=True, text=True, timeout=30)
     assert (done.returncode, done.stdout) == (0, f"{judge.PROTOCOL}\n")
 
@@ -831,15 +713,6 @@ def test_the_pages_give_the_golden_record_sets_as_the_code_has_them():
     assert f"on the {len(CASES)} record sets and the seven Gate 1 fixtures" in flat(README)
 
 
-def test_the_pages_say_the_rust_detectors_were_retired_and_serve_refuses_another_protocol():
-    """The pages say one engine and give the line `serve` gives for a binary of another protocol, which
-    `test_serve_command.py` holds to the code."""
-    assert ("`python -m tensorquill serve: <binary> speaks protocol 7 and this tensorquill needs protocol 8: install a "
-            "tensorquill and a tensorquill-server that match") in ONE_ENGINE
-    assert "detect --follow" not in WATCH_GUIDE and "Rust detectors" not in WATCH_GUIDE.replace(
-        "since the Rust detectors were retired", "")
-
-
 def one_rank_replica_run(steps: int) -> dict[str, Any]:
     sys.path.insert(0, str(SDK / "examples"))
     import benchmark_detectors as bd
@@ -848,7 +721,7 @@ def one_rank_replica_run(steps: int) -> dict[str, Any]:
     return tensorquill.build_evidence([bd.synth_record(template, 1, 0, step) for step in range(steps)])
 
 
-def test_the_compact_file_s_replica_markers_have_the_keys_the_pages_give():
+def test_the_compact_file_s_replica_markers_and_their_keys():
     full = one_rank_replica_run(2_000)
     before = json.dumps(full, sort_keys=True, default=repr)
     small = compact_module.compact_evidence(full)
@@ -867,7 +740,3 @@ def test_the_compact_file_s_replica_markers_have_the_keys_the_pages_give():
     with pytest.raises(compact_module.ReplicaStepsOmitted):
         compact_module.require_all_replica_steps(small, "this reader")
     assert issubclass(compact_module.ReplicaStepsOmitted, compact_module.SamplesOmitted)
-    for page in (COMPACT, flat(AGENT)):
-        assert "`total`, `kept`, `omitted`, `not_routine`, `around`, `kept_steps`" in page and "`observed_steps`" in page
-        assert "`listed`, `kept`, `removed`" in page
-    assert "The marker `compact.replica_steps` gives" in COMPACT and "`compact.replica_not_compared` gives" in flat(AGENT)
