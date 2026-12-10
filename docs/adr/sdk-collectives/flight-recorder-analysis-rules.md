@@ -1,0 +1,19 @@
+# How PyTorch's Flight Recorder analyzer is run and read: rank order, its errors, the ring buffers' edge, and its report lines
+
+Status: accepted. Recorded Dec 10, 2026 from the comments of the files below, which were then deleted.
+
+## Context
+
+(Flight Recorder dumps are given to the analyzer in rank order) The loader lists the dumps in the order the file system gives (`os.walk`), and the analyzer takes the first rank it reads as the reference: where two ranks disagree, the culprit it names and the collective it names followed that order, which differs between machines. (An error inside PyTorch's Flight Recorder analyzer is reported as dumps not read, never let through) PyTorch 2.15's Gloo dumps name the process group in their entries and not in `pg_config`, and `build_db` raises `KeyError: ('0', 2)` (fixed upstream after 2.15). Until wave AI (Nov 22, 2026) such an error escaped as a traceback. (Collectives older than the newest first entry of any rank in their group are left out) Each rank's Flight Recorder buffer is a ring of the last N entries (2000 by default), and ranks dump at different moments, so the oldest collectives of one rank may have been overwritten on another; the analyzer then calls them unmatched. (The analyzer's report for the first problem is found by whole-line matches on its sequence number and group) Each line of an analyzer report is its own log record; a report starts at "sequence number: N" and names its group in a line of its own, "group info: <pg_desc>" (`Op.log`): the uid, followed by ":<description>" only when the group has one other than "undefined", PyTorch's word for none.
+
+## Decision
+
+(Flight Recorder dumps are given to the analyzer in rank order) The `{file name: dump}` mapping is sorted by the dump's rank, then the name (`_by_rank`), before `build_db`. (An error inside PyTorch's Flight Recorder analyzer is reported as dumps not read, never let through) Any exception from `build_db` is raised as a `ValueError` naming the directory and the error; a reader given such dumps says they were not checked, and why. (Collectives older than the newest first entry of any rank in their group are left out) For each group the edge is the largest, over ranks, of the smallest non-p2p `collective_seq_id` in that rank's dump; a flagged collective below its group's edge cannot be judged and is left out, counted under `ignored_before_buffer_start`, with `buffer_start` in the problem. (The analyzer's report for the first problem is found by whole-line matches on its sequence number and group) Messages are cut into blocks at "sequence number:"; the block whose first line matches the sequence number whole (not #12 for #1) and that holds the whole "group info: <pg_desc>" line (so group "1" is not taken for "10" or "1:tp") gives the culprit line. The problem's `group` carries the description as the analyzer prints it ("0", "0:default_pg"), whether or not the group was found, with the size the group's.
+
+## Consequences
+
+(Flight Recorder dumps are given to the analyzer in rank order) The same dumps give the same answer on every machine. It is no more right for that: with two ranks that disagree, nothing says which is at fault. (An error inside PyTorch's Flight Recorder analyzer is reported as dumps not read, never let through) A reader never fails on dumps PyTorch's own analyzer cannot put together; the collective check reads not checked for them. (Collectives older than the newest first entry of any rank in their group are left out) No false hang or desync is raised for collectives a ring overwrote; a real problem older than the edge is not reported either. (The analyzer's report for the first problem is found by whole-line matches on its sequence number and group) A change of the analyzer's report format leaves `mismatch` None rather than naming the wrong problem.
+
+## Where
+
+- sdk/src/tensorquill/collectives.py
