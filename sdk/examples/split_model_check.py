@@ -457,13 +457,20 @@ def timed(args, model, tokens, first: torch.device, out: Path) -> dict[str, Any]
     return verdict
 
 
+def chosen_ids(output) -> torch.Tensor:
+    """A Granite router's chosen expert ids: the first integer tensor of its output, in both of its layouts,
+    `(indices, weights, logits)` on transformers 5.13 to 5.20 and `(logits, weights, indices)` from 5.21, as
+    `routers="auto"` reads them."""
+    return next(t for t in output if isinstance(t, torch.Tensor) and not t.is_floating_point() and not t.is_complex())
+
+
 def moe_arm(args, model, tokens, first, second, second_half, c: Checks, document) -> None:
     from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeTopKRouter
 
     routers = {name: m for name, m in model.named_modules() if isinstance(m, GraniteMoeTopKRouter)}
     # The routers whose chosen indices are on another device than the counts, which are on the session's
     # device, the first trainable parameter's (`first`), seen in one forward before any session.
-    where = output_devices(model, tokens[0].to(first), routers, pick=lambda out: out[2])
+    where = output_devices(model, tokens[0].to(first), routers, pick=chosen_ids)
     document["moe"] = {"router_devices": where}
     on_second = sorted(n for n, d in where.items() if d != str(first))
     tokens_per_step = tokens.shape[1] * tokens.shape[2]
@@ -474,7 +481,7 @@ def moe_arm(args, model, tokens, first, second, second_half, c: Checks, document
     results = {}
     for label, fixed in (("plain", False), ("fixed", True)):
         spec = {
-            name: tensorquill.Router(m.num_experts, m.top_k, indices=(lambda out, d=first: out[2].to(d)) if fixed else None)
+            name: tensorquill.Router(m.num_experts, m.top_k, indices=(lambda out, d=first: chosen_ids(out).to(d)) if fixed else None)
             for name, m in routers.items()
         }
         jsonl = args.out / f"{'moe' if not fixed else 'fixed'}.jsonl"

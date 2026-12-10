@@ -140,3 +140,10 @@ def test_the_moe_arm_with_its_second_half_on_mps_refuses_those_routers_and_count
     assert verdict["failures"] == [], json.dumps(verdict["lines"], indent=1)
     assert code == smc.EXIT_PASS  # the arm has no sync count; a router really is on another device
     assert verdict["moe"]["refused_without_fix"] == verdict["moe"]["on_second"] != []
+
+
+@pytest.mark.parametrize("ids_first", [True, False], ids=["transformers 5.13 to 5.20", "transformers 5.21 on"])
+def test_the_chosen_ids_are_the_integer_tensor_in_both_layouts_of_the_granite_router(ids_first):
+    ids, weights, logits = torch.tensor([[0, 3]]), torch.rand(1, 2), torch.rand(1, 4)
+    output = (ids, weights, logits) if ids_first else (logits, weights, ids)
+    assert smc.chosen_ids(output) is ids
