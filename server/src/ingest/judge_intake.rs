@@ -139,17 +139,11 @@ impl Ingest {
             .ok_or_else(no_part)?;
         let (listed, order) = (parts.newest, &parts.order);
         let (attempt, last_step) = (facts.attempt, facts.last_step);
-        // I5b (the coordinator, Nov 30, 2026): a report ahead of the store is refused, and nothing is held or written.
-        // A report with no last step judged no step: it is before every stored one, never ahead.
         if let Some(refusal) = ahead_of_store(attempt, last_step, &parts) {
             return Err(refusal);
         }
         let taken = RankReport::of_names(attempt, last_step, facts.kinds, facts.checks);
-        // An attempt the rank has no part of is placed before every attempt it has (`None` before `Some`): the judge
-        // reads stored parts only, so such a report is a judge's fault, and never holds back one of a stored attempt.
         let place = |at: (i64, i64)| (order.position(at.0), at.1);
-        // What is held, or with nothing held (before the first status pass after a start, a run let go of, the
-        // status file off), the report the store holds.
         let in_memory = locked(&self.reports).get(&key).map(reported);
         let held = match in_memory {
             Some(held) => Some(held),
@@ -174,8 +168,6 @@ impl Ingest {
             .write_incidents_text(&key.0, key.1, text)
             .await
             .map_err(store_refusal)?;
-        // A run let go of comes back (its status written again with this report); one this server has no status
-        // of is not held.
         if let Err(error) = self.recall(&key).await {
             crate::say_err!(
                 "tensorquill-server: the judge's report of {} rank {} is stored; the run's status is not read: {}",
@@ -196,9 +188,6 @@ impl Ingest {
                 newest: listed,
                 behind_since: None,
             });
-            // Today's rule (I4): a report that covers the newest part clears the rank's time behind; one that
-            // trails it is behind from when the rank first fell behind, at once when that is not known (a
-            // part stored before this server started).
             if !behind(at, entry.newest) {
                 entry.behind_since = None;
             }
@@ -231,7 +220,6 @@ impl Ingest {
         }
         check_cross_rank(&object)?;
         let no_part = || Refusal::not_found(format!("no part is stored for run {run_id:?}"));
-        // A run ID no run can have has nothing stored: refused before the store is touched.
         if !crate::read::possible_run_id(run_id) {
             return Err(no_part());
         }
@@ -365,12 +353,9 @@ impl Ingest {
         };
         let newest = parts.newest;
         let report = RankReport::of_names(facts.attempt, facts.last_step, facts.kinds, facts.checks);
-        // Current: of the newest part's attempt and stopping at its last step, no earlier (behind) and no later
-        // (ahead of the store, I5b).
         if reported(&report) != newest {
             return Ok(());
         }
-        // Under the teller's lock, so a pass that lets the run go is before or after this, never between.
         let _telling = self.telling.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.watchdog.holds(key) {
             locked(&self.stored).entry(key.clone()).or_insert(Stored {

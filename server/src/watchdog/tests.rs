@@ -6,7 +6,6 @@ use crate::storage::AttemptOrder;
 
 #[test]
 fn a_stopped_ranks_stack_becomes_stuck_at_the_way_python_reads_it() {
-    // The same cases as `test_watchdog.py`: Python's `stuck_at` is the reference.
     let site = "/venv/lib/python3.12/site-packages/torch/distributed/distributed_c10d.py";
     let frame = |function: &str, file: &str, line: i64| json!({"function": function, "file": file, "line": line});
     let stack = |frames: Vec<Value>| {
@@ -60,7 +59,6 @@ fn a_stopped_ranks_stack_becomes_stuck_at_the_way_python_reads_it() {
         .unwrap()
         .iter()
         .all(|rank| rank.get("stack").is_none()));
-    // A stack that is not one gives no `stuck_at`, and nothing else changes.
     for bad in [
         json!("frames"),
         json!([]),
@@ -75,7 +73,6 @@ fn a_stopped_ranks_stack_becomes_stuck_at_the_way_python_reads_it() {
         let hit = &incidents(&status(vec![rank(0, "silent", bad)]))[0];
         assert!(hit.get("stuck_at").is_none(), "{hit}");
     }
-    // Names and numbers that are not: `?` for the function, the seconds left out.
     let odd = json!({"still_seconds": true, "unchanged_seconds": "9", "threads": [{"main": true, "frames": [{"file": "a.py", "function": 7}]}]});
     assert_eq!(
         incidents(&status(vec![rank(0, "silent", odd)]))[0]["stuck_at"],
@@ -85,7 +82,6 @@ fn a_stopped_ranks_stack_becomes_stuck_at_the_way_python_reads_it() {
 
 #[test]
 fn a_lost_rank_labels_the_stall_when_it_explains_it() {
-    // The same cases as `test_watchdog.py`'s `test_a_lost_rank_labels_the_stall_when_it_explains_it`.
     let rank = |rank: i64, state: &str, last_step: i64| json!({"rank": rank, "state": state, "severity": "critical", "last_step": last_step});
     let status = |summary: &str, ranks: Vec<Value>| json!({"summary": summary, "ranks": ranks, "missing_ranks": [], "written_at_ms": 7});
     let read = |found: Vec<Value>| {
@@ -95,8 +91,6 @@ fn a_lost_rank_labels_the_stall_when_it_explains_it() {
             found[0].get("lost_ranks").cloned(),
         )
     };
-    // One rank killed and the others blocked in a collective waiting for it: the job stopped,
-    // and the lost rank explains it.
     assert_eq!(
         read(incidents(&status(
             "stalled",
@@ -104,7 +98,6 @@ fn a_lost_rank_labels_the_stall_when_it_explains_it() {
         ))),
         (json!("job_stalled"), json!("lost_connection"), Some(json!([1])))
     );
-    // Every stopped rank lost, the rest stepping: a lost connection too.
     assert_eq!(
         read(incidents(&status(
             "degraded",
@@ -112,8 +105,6 @@ fn a_lost_rank_labels_the_stall_when_it_explains_it() {
         ))),
         (json!("rank_silent"), json!("lost_connection"), Some(json!([1])))
     );
-    // A lost rank beside a silent one while another steps: the silent rank does not wait for
-    // the lost one, so it is a suspected hang, and the lost rank is still named.
     assert_eq!(
         read(incidents(&status(
             "degraded",
@@ -121,13 +112,11 @@ fn a_lost_rank_labels_the_stall_when_it_explains_it() {
         ))),
         (json!("rank_silent"), json!("suspected_hang"), Some(json!([1])))
     );
-    // `rank_silent` lists the ranks that are not stopped, briefly, as Python does.
     let silent = incidents(&status("degraded", vec![rank(0, "active", 90), rank(2, "silent", 60)]));
     assert_eq!(
         silent[0]["other_ranks"],
         json!([{"rank": 0, "state": "active", "last_step": 90, "attempt": null}])
     );
-    // No lost rank: a suspected hang, with no `lost_ranks`.
     assert_eq!(
         read(incidents(&status("stalled", vec![rank(0, "silent", 40)]))),
         (json!("job_stalled"), json!("suspected_hang"), None)
@@ -141,7 +130,6 @@ fn a_status_is_read_as_incidents_the_way_python_reads_it() {
         json!({"summary": summary, "ranks": ranks, "missing_ranks": missing, "written_at_ms": 7,
                    "silent_floor_seconds": 300.0, "critical_seconds": 900.0, "world_size": 3})
     };
-    // Nothing to report while the run is active, finished or the server stopped.
     for summary in ["active", "finished", "server_stopped"] {
         assert!(incidents(&status(
             summary,
@@ -150,7 +138,6 @@ fn a_status_is_read_as_incidents_the_way_python_reads_it() {
         ))
         .is_empty());
     }
-    // One rank lost and one silent while a third goes on: the oldest of the stopped steps.
     let found = incidents(&status(
         "degraded",
         vec![
@@ -178,7 +165,6 @@ fn a_status_is_read_as_incidents_the_way_python_reads_it() {
         )
     );
     assert_eq!(found[0]["ranks"].as_array().unwrap().len(), 2);
-    // Every rank stopped: the newest step, and the finished ranks are left out.
     let found = incidents(&status(
         "stalled",
         vec![
@@ -203,7 +189,6 @@ fn a_status_is_read_as_incidents_the_way_python_reads_it() {
     );
     assert_eq!(found[0]["ranks"].as_array().unwrap().len(), 1);
     assert!(found[0].get("newest_step").is_none());
-    // A rank that never connected and has no step yet.
     let found = incidents(&status(
         "degraded",
         vec![rank(0, "starting", Value::Null, Value::Null)],
@@ -260,7 +245,6 @@ fn a_hung_rank_keeps_its_stream_open_and_goes_silent() {
         }
     }
     assert_eq!(summary(&dog, at(t0, 40)), "active");
-    // Rank 1 stops; rank 0 goes on.
     for second in [40, 50, 60, 70, 80, 90, 100, 110] {
         dog.batch(&key(0), 1, Some(second as i64 * 5), Some(2), at(t0, second));
     }
@@ -285,7 +269,6 @@ fn when_every_rank_goes_quiet_the_job_is_stalled() {
 
 #[test]
 fn the_threshold_follows_the_rank_s_own_cadence() {
-    // Batches 400 s apart (slow steps): 5 x 400 s is the threshold, not the 60 s floor.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -302,7 +285,7 @@ fn resent_rows_are_not_progress() {
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
-    dog.batch(&key(0), 1, None, Some(1), at(t0, 100)); // every row already stored
+    dog.batch(&key(0), 1, None, Some(1), at(t0, 100));
     assert_eq!(summary(&dog, at(t0, 100)), "stalled");
 }
 
@@ -320,7 +303,6 @@ fn a_clean_end_is_finished_and_a_dropped_stream_becomes_lost() {
     assert_eq!(summary(&dog, at(t0, 10)), "active");
     assert_eq!(states(&dog, at(t0, 100)), ["finished", "lost"]);
     assert_eq!(summary(&dog, at(t0, 100)), "stalled");
-    // The sender comes back: the rank is active again.
     dog.stream_opened(&key(1), at(t0, 101));
     dog.batch(&key(1), 1, Some(19), Some(2), at(t0, 102));
     assert_eq!(states(&dog, at(t0, 103)), ["finished", "active"]);
@@ -334,7 +316,6 @@ fn ranks_that_never_connected_are_missing_by_world_size_or_by_gap_after_the_grac
         dog.stream_opened(&key(rank), t0);
         dog.batch(&key(rank), 1, Some(9), Some(6), at(t0, 1));
     }
-    // Ranks start a moment apart: inside the floor nothing is missing yet.
     let status = &dog.statuses(at(t0, 5), true)["run"];
     assert_eq!(status["missing_ranks"], json!([]));
     assert_eq!(status["summary"], "active");
@@ -342,9 +323,8 @@ fn ranks_that_never_connected_are_missing_by_world_size_or_by_gap_after_the_grac
         dog.batch(&key(rank), 1, Some(19), Some(6), at(t0, 70));
     }
     let status = &dog.statuses(at(t0, 71), true)["run"];
-    assert_eq!(status["missing_ranks"], json!([2, 4, 5])); // world_size 6 names 4 and 5 too
+    assert_eq!(status["missing_ranks"], json!([2, 4, 5]));
     assert_eq!(status["summary"], "degraded");
-    // Without a world size only gaps below the highest rank can be seen.
     let dog = Watchdog::new(config(60));
     for rank in [0, 3] {
         dog.stream_opened(&key(rank), t0);
@@ -375,8 +355,6 @@ fn a_run_is_finished_only_when_every_rank_and_the_whole_world_finished() {
         dog.batch(&key(rank), 1, Some(9), Some(3), at(t0, 1));
         dog.stream_ended(&key(rank), true, at(t0, 2));
     }
-    // Rank 2 is not missing yet (inside the grace), and the run has not finished without it
-    // (until Nov 19, 2026 this read "finished": RS02).
     let early = dog.statuses(at(t0, 3), true)["run"].clone();
     assert_eq!(
         (&early["summary"], &early["missing_ranks"]),
@@ -386,7 +364,7 @@ fn a_run_is_finished_only_when_every_rank_and_the_whole_world_finished() {
         dog.stream_opened(&key(rank), at(t0, 4));
         dog.stream_ended(&key(rank), true, at(t0, 70));
     }
-    assert_eq!(summary(&dog, at(t0, 71)), "degraded"); // rank 2 never connected
+    assert_eq!(summary(&dog, at(t0, 71)), "degraded");
     let dog = Watchdog::new(config(60));
     for rank in 0..2 {
         dog.stream_opened(&key(rank), t0);
@@ -407,7 +385,6 @@ fn a_declared_pause_with_heartbeats_is_paused_and_is_measured() {
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
     dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 2));
-    // Evaluation starts; nothing steps for four minutes but the heartbeats go on.
     dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, 10));
     for second in (25..250).step_by(15) {
         dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, second));
@@ -416,26 +393,24 @@ fn a_declared_pause_with_heartbeats_is_paused_and_is_measured() {
     assert_eq!(summary(&dog, at(t0, 250)), "active");
     assert_eq!(rank_field(&dog, at(t0, 250), "phase"), "eval");
     assert_eq!(rank_field(&dog, at(t0, 250), "severity"), Value::Null);
-    // Training resumes: the pause is on record and sizes a threshold.
     dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 250));
     dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 251));
     let status = &dog.statuses(at(t0, 252), true)["run"];
     assert_eq!(status["pauses"]["eval"]["count"], 1);
     assert_eq!(status["pauses"]["eval"]["max_seconds"], 240.0);
-    assert_eq!(status["recommended_silent_seconds"], 480.0); // twice the longest pause
+    assert_eq!(status["recommended_silent_seconds"], 480.0);
     assert_eq!(status["summary"], "active");
 }
 
 #[test]
 fn a_rank_in_training_with_live_heartbeats_that_stops_stepping_is_silent_then_critical() {
     let t0 = Instant::now();
-    let dog = Watchdog::new(config(60)); // critical after 180 s
+    let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
     for second in (5..400).step_by(15) {
         dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, second));
     }
-    // The process is alive and says it is training, yet no step: a suspected hang.
     assert_eq!(states(&dog, at(t0, 100)), ["silent"]);
     assert_eq!(rank_field(&dog, at(t0, 100), "severity"), "warning");
     assert_eq!(rank_field(&dog, at(t0, 200), "severity"), "critical");
@@ -459,18 +434,14 @@ fn heartbeats_that_stop_make_a_quiet_rank_unresponsive() {
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
     dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 5));
-    // A frozen process: no step and, past three intervals, no heartbeat either.
     assert_eq!(states(&dog, at(t0, 70)), ["unresponsive"]);
     assert_eq!(summary(&dog, at(t0, 70)), "stalled");
-    // A heartbeat missing while steps continue is not a problem for the job.
     dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 71));
     assert_eq!(states(&dog, at(t0, 72)), ["active"]);
 }
 
 #[test]
 fn before_its_first_step_a_rank_is_starting_for_the_start_limit_then_silent() {
-    // No training step yet (compiling, loading data, its first collective): starting for the
-    // start limit (600 s here), then a suspected hang, critical 180 s after that.
     let t0 = Instant::now();
     let new = |beats_until: u64| {
         let dog = Watchdog::new(config(60));
@@ -505,14 +476,11 @@ fn before_its_first_step_a_rank_is_starting_for_the_start_limit_then_silent() {
             &json!("suspected_hang")
         )
     );
-    // The first stored batch ends it, however late.
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 800));
     assert_eq!(states(&dog, at(t0, 801)), ["active"]);
     assert_eq!(rank_field(&dog, at(t0, 801), "severity"), Value::Null);
-    // A process that froze during startup is still caught by its heartbeats stopping.
     let dog = new(100);
     assert_eq!(states(&dog, at(t0, 200)), ["unresponsive"]);
-    // A rank that sends no heartbeat has no counter: the same limit.
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     assert_eq!(states(&dog, at(t0, 590)), ["starting"]);
@@ -522,36 +490,31 @@ fn before_its_first_step_a_rank_is_starting_for_the_start_limit_then_silent() {
 
 #[test]
 fn a_rank_that_steps_and_then_stops_before_its_first_batch_is_silent_then_critical() {
-    // 40 steps, then nothing, with `every` at 50: no batch was ever stored. The heartbeats go
-    // on and their counter stands at 40.
     let t0 = Instant::now();
-    let dog = Watchdog::new(config(60)); // critical after 180 s
+    let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     for second in (5..1000).step_by(15) {
         let work = if second < 35 { 0 } else { 40 };
         dog.heartbeat(&key(0), "train", 15.0, Some(work), None, at(t0, second));
     }
-    // The counter last moved at 35 s; the threshold is the 60 s floor.
     assert_eq!(states(&dog, at(t0, 90)), ["starting"]);
     assert_eq!(rank_field(&dog, at(t0, 90), "severity"), Value::Null);
     assert_eq!(states(&dog, at(t0, 100)), ["silent"]);
     assert_eq!(rank_field(&dog, at(t0, 100), "severity"), "warning");
     assert_eq!(summary(&dog, at(t0, 100)), "stalled");
-    assert_eq!(rank_field(&dog, at(t0, 210), "severity"), "warning"); // 175 s still
-    assert_eq!(rank_field(&dog, at(t0, 220), "severity"), "critical"); // 185 s
+    assert_eq!(rank_field(&dog, at(t0, 210), "severity"), "warning");
+    assert_eq!(rank_field(&dog, at(t0, 220), "severity"), "critical");
     let status = &dog.statuses(at(t0, 220), true)["run"];
     assert_eq!(
         (&status["ranks"][0]["last_step"], &status["ranks"][0]["work"]),
         (&Value::Null, &json!(40))
     );
     assert_eq!(status["incidents"][0]["kind"], "job_stalled");
-    // It was not the start limit that caught it (600 s here).
     assert!(dog.statuses(at(t0, 220), true)["run"]["restart"][0]["stepped"] == true);
 }
 
 #[test]
 fn a_first_report_above_zero_is_a_rank_that_has_stepped() {
-    // The steps were taken before the first heartbeat arrived.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -564,8 +527,6 @@ fn a_first_report_above_zero_is_a_rank_that_has_stepped() {
 
 #[test]
 fn a_floor_shorter_than_the_heartbeats_does_not_call_a_stepping_rank_silent_between_them() {
-    // The server sees the counter once a beat (15 s here): with a floor of 2 s the threshold
-    // is three beats, or a healthy rank would be silent between any two.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(2));
     dog.stream_opened(&key(0), t0);
@@ -579,8 +540,6 @@ fn a_floor_shorter_than_the_heartbeats_does_not_call_a_stepping_rank_silent_betw
 #[test]
 fn a_slow_first_batch_is_not_a_stop_while_the_counter_moves() {
     let t0 = Instant::now();
-    // A step every 30 s: 50 of them take 1,500 s, far past the start limit (600 s) and the
-    // critical time (180 s), and nothing is said.
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     for second in (5..1500).step_by(15) {
@@ -590,8 +549,6 @@ fn a_slow_first_batch_is_not_a_stop_while_the_counter_moves() {
     assert_eq!(summary(&dog, at(t0, 1500)), "active");
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1500));
     assert_eq!(states(&dog, at(t0, 1501)), ["active"]);
-    // A step every 400 s, slower than the floor: the time to the first step sets the threshold
-    // (5 x 410 s as the server saw it), so the waits between steps are not stops.
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     for second in (5..3000).step_by(15) {
@@ -605,7 +562,6 @@ fn a_slow_first_batch_is_not_a_stop_while_the_counter_moves() {
         );
         assert_eq!(states(&dog, at(t0, second + 14)), ["starting"], "at {second} s");
     }
-    // It stopped at step 3, seen at 1,205 s: silent 5 x 400 s later, critical after three of those.
     for second in (3005..9000).step_by(15) {
         dog.heartbeat(&key(0), "train", 15.0, Some(3), None, at(t0, second));
     }
@@ -617,8 +573,6 @@ fn a_slow_first_batch_is_not_a_stop_while_the_counter_moves() {
 
 #[test]
 fn a_slow_first_step_is_warned_of_and_not_called_critical_early() {
-    // 700 s to the first step (a long compilation), with a start limit of 600 s: a warning from
-    // 600 s that the first step ends. Critical would have come at 780 s.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -641,10 +595,8 @@ fn a_slow_first_step_is_warned_of_and_not_called_critical_early() {
 
 #[test]
 fn work_in_another_phase_before_the_first_step_is_a_sign_of_work_and_not_a_step() {
-    // Lightning's sanity validation: ticks in `eval` for 1,000 s, then `train` and a first step
-    // that takes long. The ticks keep it starting; the limit counts from the last of them.
     let t0 = Instant::now();
-    let dog = Watchdog::new(config(60)); // start limit 600 s
+    let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     for second in (5..1000).step_by(15) {
         dog.heartbeat(&key(0), "eval", 15.0, Some(second as i64), None, at(t0, second));
@@ -654,16 +606,15 @@ fn work_in_another_phase_before_the_first_step_is_a_sign_of_work_and_not_a_step(
         dog.heartbeat(&key(0), "train", 15.0, Some(990), None, at(t0, second));
     }
     assert_eq!(dog.statuses(at(t0, 1500), true)["run"]["restart"][0]["stepped"], false);
-    assert_eq!(states(&dog, at(t0, 1590)), ["starting"]); // 600 s from the change of phase at 1,000 s
+    assert_eq!(states(&dog, at(t0, 1590)), ["starting"]);
     assert_eq!(states(&dog, at(t0, 1610)), ["silent"]);
     assert_eq!(rank_field(&dog, at(t0, 1610), "severity"), "warning");
 }
 
 #[test]
 fn a_declared_pause_before_the_first_batch_is_a_pause() {
-    // 30 steps, then an evaluation that does not tick: paused up to the pause limit, as later on.
     let t0 = Instant::now();
-    let dog = Watchdog::new(config(60)); // pause limit 600 s
+    let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, 5));
     dog.heartbeat(&key(0), "train", 15.0, Some(30), None, at(t0, 20));
@@ -678,7 +629,6 @@ fn a_declared_pause_before_the_first_batch_is_a_pause() {
 
 #[test]
 fn a_rank_that_had_not_stored_a_batch_gets_a_fresh_window_at_a_restart() {
-    // config(60): floor 60 s, critical 180 s, start limit 600 s.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -688,22 +638,18 @@ fn a_rank_that_had_not_stored_a_batch_gets_a_fresh_window_at_a_restart() {
     }
     let before = dog.statuses(at(t0, 80), true)["run"].clone();
     assert_eq!(before["ranks"][0]["state"], "starting");
-    assert_eq!(before["restart"][0]["step_seconds"], json!([0.875])); // 35 s over 40 steps
+    assert_eq!(before["restart"][0]["step_seconds"], json!([0.875]));
     let now = Instant::now();
     let fresh = restarted(&before, 60, now);
     fresh.stream_opened(&key(0), now);
     for second in (1..400).step_by(15) {
         fresh.heartbeat(&key(0), "train", 15.0, Some(40), None, at(now, second));
     }
-    // It has stepped (the counter rose in training), so its window is its own threshold (60 s)
-    // from the restart, not what was left of it when the server stopped (15 s).
     assert_eq!(states(&fresh, at(now, 10)), ["starting"]);
     assert_eq!(states(&fresh, at(now, 55)), ["starting"]);
     assert_eq!(states(&fresh, at(now, 65)), ["silent"]);
     assert_eq!(rank_field(&fresh, at(now, 170), "severity"), "warning");
     assert_eq!(rank_field(&fresh, at(now, 190), "severity"), "critical");
-    // A status written before these were kept is still taken up, as a rank that has not
-    // stepped: the start limit from the restart.
     let mut older = before.clone();
     for field in ["stepped", "step_seconds"] {
         older["restart"][0].as_object_mut().unwrap().remove(field);
@@ -716,9 +662,6 @@ fn a_rank_that_had_not_stored_a_batch_gets_a_fresh_window_at_a_restart() {
     assert_eq!(states(&fresh, at(now, 20)), ["starting"]);
     assert_eq!(states(&fresh, at(now, 590)), ["starting"]);
     assert_eq!(states(&fresh, at(now, 610)), ["silent"]);
-    // Silent at warning when the server stopped, 85 s after the counter last moved (critical
-    // was due at 180 s, 95 s later). The first file of the new server has no stopped rank, and
-    // the warning's clock starts again: silent 60 s after the restart, critical 180 s after.
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     for second in (5..180).step_by(15) {
@@ -745,9 +688,6 @@ fn a_rank_that_had_not_stored_a_batch_gets_a_fresh_window_at_a_restart() {
     assert_eq!(states(&fresh, at(now, 65)), ["silent"]);
     assert_eq!(rank_field(&fresh, at(now, 170), "severity"), "warning");
     assert_eq!(rank_field(&fresh, at(now, 190), "severity"), "critical");
-    // A rank that never stepped: a warning from the start limit (600 s), critical at 780 s,
-    // and a restart at 650 s. It gets the start limit again from the restart, whether its
-    // sender comes back (silent at 600 s) or not (lost at 600 s), and is critical 180 s later.
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     for second in (5..650).step_by(15) {
@@ -779,10 +719,6 @@ fn a_rank_that_had_not_stored_a_batch_gets_a_fresh_window_at_a_restart() {
 
 #[test]
 fn the_cost_of_the_fresh_window_with_the_default_timings() {
-    // The defaults: floor 300 s, critical 900 s, start limit 1,800 s. A rank hung for 800 s
-    // (a warning, 100 s short of critical) when the server restarts: its sender comes back at
-    // once and nothing more arrives. Critical 900 s after the restart instead of 100 s: called
-    // 800 s later, the time it had already been quiet.
     let defaults = WatchdogConfig::default();
     let t0 = Instant::now();
     let dog = Watchdog::new(defaults);
@@ -803,18 +739,15 @@ fn the_cost_of_the_fresh_window_with_the_default_timings() {
     for second in (2..1000).step_by(15) {
         fresh.heartbeat(&key(0), "train", 15.0, Some(50), None, at(now, second));
     }
-    assert_eq!(states(&fresh, at(now, 100)), ["active"]); // critical here before the change
+    assert_eq!(states(&fresh, at(now, 100)), ["active"]);
     assert_eq!(states(&fresh, at(now, 299)), ["active"]);
     assert_eq!(states(&fresh, at(now, 301)), ["silent"]);
     assert_eq!(rank_field(&fresh, at(now, 899), "severity"), "warning");
     assert_eq!(rank_field(&fresh, at(now, 901), "severity"), "critical");
-    // What the status shows is kept: 800 s since its last progress at the restart.
     assert_eq!(
         fresh.statuses(now, true)["run"]["ranks"][0]["seconds_since_progress"],
         800.0
     );
-    // A job killed 800 s before the restart (lost, a warning): lost again 300 s after it and
-    // critical 900 s after, where it was due 100 s after; 800 s later too.
     let dog = Watchdog::new(defaults);
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 10));
@@ -830,7 +763,6 @@ fn the_cost_of_the_fresh_window_with_the_default_timings() {
     assert_eq!(states(&fresh, at(now, 301)), ["lost"]);
     assert_eq!(rank_field(&fresh, at(now, 899), "severity"), "warning");
     assert_eq!(rank_field(&fresh, at(now, 901), "severity"), "critical");
-    // A rank that never stepped: 1,800 s from the restart, then critical 900 s after that.
     let dog = Watchdog::new(defaults);
     dog.stream_opened(&key(0), t0);
     let before = dog.statuses(at(t0, 100), true)["run"].clone();
@@ -856,10 +788,8 @@ fn a_rank_remembers_at_most_refusals_kept_places_and_counts_every_refusal_past_t
     for n in 0..50 {
         assert!(dog.refused(&key(0), "step", &source(n), [i64::MAX, i64::from(i32::MAX)], t0));
     }
-    // Remembered: the same bytes again are not counted. Past the bound: counted again.
     assert!(!dog.refused(&key(0), "step", &source(0), [0, 0], t0));
     assert!(dog.refused(&key(0), "step", &source(49), [0, 0], t0));
-    // Another column of a remembered source is a new place, past the bound: counted, not remembered.
     assert!(dog.refused(&key(0), "attempt", &source(0), [0, 0], t0));
     assert!(dog.refused(&key(0), "attempt", &source(0), [0, 0], t0));
     let status = dog.statuses(t0, true)["run"].clone();
@@ -882,7 +812,6 @@ fn a_rank_remembers_at_most_refusals_kept_places_and_counts_every_refusal_past_t
     settled["summary"] = json!("finished");
     let ranks = let_go_ranks(&settled).unwrap();
     assert!(ranks[&0].refused_before("step", &source(0), [0, 0]));
-    // Once the settled rank already filled REFUSALS_KEPT places, an unremembered source past the cap does not wake it.
     assert!(ranks[&0].refused_before("step", &source(49), [0, 0]));
 }
 
@@ -896,14 +825,14 @@ fn a_refused_batch_is_counted_by_where_it_begins_also_after_a_restart() {
     let dog = Watchdog::new(WatchdogConfig::default());
     dog.stream_opened(&key(0), t0);
     let refused = |dog: &Watchdog, source: &str, at: [i64; 2]| dog.refused(&key(0), "step", source, at, t0);
-    assert!(refused(&dog, "a", [100, 0])); // a gzip span's batch, from its first member's first line
-    assert!(refused(&dog, "a", [200, 3])); // a line of a later member, put alone
-    assert!(!refused(&dog, "a", [100, 0])); // the span's batch read again
-    assert!(!refused(&dog, "a", [200, 3])); // and its line
+    assert!(refused(&dog, "a", [100, 0]));
+    assert!(refused(&dog, "a", [200, 3]));
+    assert!(!refused(&dog, "a", [100, 0]));
+    assert!(!refused(&dog, "a", [200, 3]));
     assert!(!refused(&dog, "a", [200, 1]));
     assert!(refused(&dog, "a", [200, 4]));
-    assert!(refused(&dog, "b", [0, 0])); // another source
-    assert!(dog.refused(&key(0), "attempt", "a", [100, 0], t0)); // another column at a place counted for step
+    assert!(refused(&dog, "b", [0, 0]));
+    assert!(dog.refused(&key(0), "attempt", "a", [100, 0], t0));
     let before = dog.statuses(t0, true)["run"].clone();
     assert_eq!(before["ranks"][0]["refused_batches"], 5);
     let fresh = Watchdog::new(WatchdogConfig::default());
@@ -923,25 +852,17 @@ fn a_refused_batch_is_counted_by_where_it_begins_also_after_a_restart() {
 
 #[test]
 fn a_job_started_again_by_a_sender_without_attempts_reads_stalled_until_it_stores_a_batch() {
-    // A sender from before Nov 17, 2026 names no attempt in its heartbeats: the server learns a
-    // new attempt only from its first stored batch. Until then a rank whose new process has
-    // connected is judged from the old attempt's last batch, so it reads silent and critical at
-    // once. The trigger does not fire for it: the status's `attempt` and `last_step` are still
-    // the old attempt's, the stall episode that already fired.
     let t0 = Instant::now();
-    let dog = Watchdog::new(config(60)); // critical after 180 s
+    let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 5));
-    dog.stream_ended(&key(0), false, at(t0, 6)); // killed
+    dog.stream_ended(&key(0), false, at(t0, 6));
     assert_eq!(rank_field(&dog, at(t0, 300), "severity"), "critical");
-    // Started again: a new process connects and beats, and has stored nothing yet.
     dog.stream_opened(&key(0), at(t0, 400));
     dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, 401));
     assert_eq!(states(&dog, at(t0, 402)), ["silent"]);
     assert_eq!(rank_field(&dog, at(t0, 402), "severity"), "critical");
     assert_eq!(rank_field(&dog, at(t0, 402), "attempt"), 1);
-    // Its first batch, of attempt 2 and below the old highest step: active, attempt 2, and its
-    // step (until Nov 18, 2026 the status kept the old attempt's 99).
     dog.batch(&key(0), 2, Some(29), Some(1), at(t0, 450));
     assert_eq!(states(&dog, at(t0, 451)), ["active"]);
     assert_eq!(rank_field(&dog, at(t0, 451), "attempt"), 2);
@@ -950,15 +871,13 @@ fn a_job_started_again_by_a_sender_without_attempts_reads_stalled_until_it_store
 
 #[test]
 fn a_new_attempt_seen_in_its_heartbeats_gets_a_start_window_of_its_own() {
-    // config(60): floor 60 s, critical 180 s, start limit 600 s.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, 1));
     dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 5));
-    dog.stream_ended(&key(0), false, at(t0, 6)); // killed
+    dog.stream_ended(&key(0), false, at(t0, 6));
     assert_eq!(rank_field(&dog, at(t0, 300), "severity"), "critical");
-    // Started again: the new process's first beat comes before its stream is open.
     assert!(dog.attempt_seen(&key(0), 2, at(t0, 400)));
     dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, 400));
     let status = &dog.statuses(at(t0, 401), true)["run"];
@@ -970,12 +889,8 @@ fn a_new_attempt_seen_in_its_heartbeats_gets_a_start_window_of_its_own() {
         (&json!(2), &json!(true))
     );
     assert_eq!(status["ranks"][0]["state"], "reconnecting");
-    // No step of its own yet: the earlier attempt's 99 is not shown as this one's (contract 1,
-    // decided Nov 19, 2026; until then `last_step` stayed 99).
     assert_eq!(status["ranks"][0]["last_step"], json!(null));
     assert!(status["incidents"].as_array().unwrap().is_empty());
-    // Its stream opens; it beats and takes no step: starting for the start limit from its first
-    // beat, a warning after it, critical 180 s later.
     dog.stream_opened(&key(0), at(t0, 402));
     for second in (415..1500).step_by(15) {
         dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, second));
@@ -986,8 +901,6 @@ fn a_new_attempt_seen_in_its_heartbeats_gets_a_start_window_of_its_own() {
     assert_eq!(rank_field(&dog, at(t0, 1001), "severity"), "warning");
     assert_eq!(rank_field(&dog, at(t0, 1179), "severity"), "warning");
     assert_eq!(rank_field(&dog, at(t0, 1181), "severity"), "critical");
-    // A reconnect of the same attempt, and a beat of the earlier attempt's process still alive,
-    // change nothing; the earlier attempt's rows sent late are kept and are not its progress.
     assert!(dog.attempt_seen(&key(0), 2, at(t0, 1182)));
     assert!(!dog.attempt_seen(&key(0), 1, at(t0, 1183)));
     dog.batch(&key(0), 1, Some(120), Some(1), at(t0, 1184));
@@ -998,18 +911,14 @@ fn a_new_attempt_seen_in_its_heartbeats_gets_a_start_window_of_its_own() {
             &status["ranks"][0]["attempt_without_steps"],
             &status["ranks"][0]["last_step"]
         ),
-        // The late rows do not raise `last_step` either (contract 1; until Nov 19, 2026 it read 120).
         (&json!(2), &json!(true), &json!(null))
     );
     assert_eq!(status["ranks"][0]["severity"], "critical");
-    // Its first batch, below the old highest step: active, and judged by its batches from now;
-    // its step is the rank's from here on, below the late rows' 120.
     dog.batch(&key(0), 2, Some(29), Some(1), at(t0, 1200));
     let status = &dog.statuses(at(t0, 1201), true)["run"];
     assert_eq!(status["ranks"][0]["state"], "active");
     assert!(status["ranks"][0].get("attempt_without_steps").is_none());
     assert_eq!(status["ranks"][0]["last_step"], 29);
-    // Its first gap is from its first beat (800 s), not from the earlier attempt's last batch.
     assert_eq!(status["restart"][0]["gaps_seconds"], json!([5.0, 800.0]));
     dog.batch(&key(0), 2, Some(59), Some(1), at(t0, 1230));
     assert_eq!(rank_field(&dog, at(t0, 1231), "last_step"), 59);
@@ -1023,13 +932,12 @@ fn a_new_attempt_seen_in_its_heartbeats_gets_a_start_window_of_its_own() {
 /// incident said none of its ranks had sent a step for the whole downtime.
 #[test]
 fn a_new_attempts_time_since_progress_counts_from_when_it_took_the_rank() {
-    // config(60): floor 60 s, critical 180 s, start limit 600 s.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, 1));
     dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 5));
-    dog.stream_ended(&key(0), false, at(t0, 6)); // killed
+    dog.stream_ended(&key(0), false, at(t0, 6));
     assert_eq!(rank_field(&dog, at(t0, 300), "seconds_since_progress"), json!(295.0));
     assert!(dog.attempt_seen(&key(0), 2, at(t0, 400)));
     dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, 400));
@@ -1038,26 +946,21 @@ fn a_new_attempts_time_since_progress_counts_from_when_it_took_the_rank() {
     for second in (415..1100).step_by(15) {
         dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, second));
     }
-    // Silent after its start limit: quiet for as long as its time since progress says.
     let entry = &dog.statuses(at(t0, 1001), true)["run"]["ranks"][0];
     assert_eq!(
         (&entry["state"], &entry["seconds_since_progress"]),
         (&json!("silent"), &json!(601.0))
     );
-    // Kept over a restart.
     let before = as_file(&dog.statuses(at(t0, 1001), true)["run"]);
     let now = Instant::now();
     let fresh = restarted(&before, 60, now);
     assert_eq!(rank_field(&fresh, at(now, 10), "seconds_since_progress"), json!(611.0));
-    // Its first batch ends it.
     dog.batch(&key(0), 2, Some(29), Some(1), at(t0, 1200));
     assert_eq!(rank_field(&dog, at(t0, 1203), "seconds_since_progress"), json!(3.0));
 }
 
 #[test]
 fn last_step_is_the_newest_attempts_once_it_stores_rows_and_stall_timing_is_unchanged() {
-    // config(60): floor 60 s, critical 180 s. Attempt 1 reaches step 119; attempt 2 resumes
-    // from the checkpoint at step 100, with no attempt in its heartbeats (an older sender).
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1070,19 +973,13 @@ fn last_step_is_the_newest_attempts_once_it_stores_rows_and_stall_timing_is_unch
         (&status["ranks"][0]["attempt"], &status["ranks"][0]["last_step"]),
         (&json!(2), &json!(109))
     );
-    // The same gaps, states and severities as before last_step followed the attempt: a batch
-    // is progress whatever its step, and the clocks are those of the batches.
     assert_eq!(status["restart"][0]["gaps_seconds"], json!([10.0, 10.0, 10.0, 10.0]));
     assert_eq!(states(&dog, at(t0, 99)), ["active"]);
     assert_eq!(states(&dog, at(t0, 101)), ["silent"]);
     assert_eq!(rank_field(&dog, at(t0, 219), "severity"), "warning");
     assert_eq!(rank_field(&dog, at(t0, 221), "severity"), "critical");
-    // A resend of rows already stored (no step kept) changes nothing.
     dog.batch(&key(0), 2, None, Some(1), at(t0, 230));
     assert_eq!(rank_field(&dog, at(t0, 231), "last_step"), 109);
-    // A late row of the earlier attempt, once the newer one owns the rank, is not progress,
-    // whatever its number (contract 1, decided Nov 19, 2026; until then a lower attempt with
-    // rows stored after the newer one's took the rank back: RS05).
     dog.batch(&key(0), 1, Some(5), Some(1), at(t0, 240));
     assert_eq!(
         (
@@ -1096,9 +993,6 @@ fn last_step_is_the_newest_attempts_once_it_stores_rows_and_stall_timing_is_unch
 
 #[test]
 fn a_new_attempt_seen_while_its_stream_is_open_and_then_killed_is_lost_after_the_floor() {
-    // The stream opened before the beat that names the attempt; the new process is killed 30 s
-    // later, before its first batch. It is lost after the floor from the drop, not held as
-    // reconnecting for the start window.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1117,9 +1011,6 @@ fn a_new_attempt_seen_while_its_stream_is_open_and_then_killed_is_lost_after_the
 
 #[test]
 fn a_restart_with_a_lower_attempt_number_is_watched_as_before() {
-    // A job restarted on a host whose clock is behind: its attempt sorts below the stored one.
-    // It is not seen as a new attempt before it stores a step, and its beats and batches are
-    // taken as those of a sender that names no attempt: it is active as it steps.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1152,7 +1043,6 @@ fn a_new_attempt_without_steps_keeps_its_window_over_a_server_restart() {
     let now = Instant::now();
     let fresh = restarted(&before, 60, now);
     assert_eq!(rank_field(&fresh, now, "attempt_without_steps"), true);
-    // The same process reconnects: not a new attempt, and the start limit from the restart.
     fresh.stream_opened(&key(0), now);
     assert!(fresh.attempt_seen(&key(0), 2, at(now, 1)));
     for second in (1..700).step_by(15) {
@@ -1160,7 +1050,6 @@ fn a_new_attempt_without_steps_keeps_its_window_over_a_server_restart() {
     }
     assert_eq!(states(&fresh, at(now, 590)), ["starting"]);
     assert_eq!(states(&fresh, at(now, 610)), ["silent"]);
-    // A status written before the field was kept restores as an attempt that has stored steps.
     let mut older = before.clone();
     older["restart"][0]
         .as_object_mut()
@@ -1191,7 +1080,6 @@ fn a_new_attempt_that_hangs_before_its_first_step_is_critical_2700_s_after_its_f
 
 #[test]
 fn a_rank_whose_heartbeats_had_stopped_stays_unresponsive_after_its_window() {
-    // A frozen process cannot reconnect: after its window it is not called a lost connection.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1205,13 +1093,11 @@ fn a_rank_whose_heartbeats_had_stopped_stays_unresponsive_after_its_window() {
     assert_eq!(states(&fresh, at(now, 61)), ["unresponsive"]);
     let status = &fresh.statuses(at(now, 200), true)["run"];
     assert_eq!(status["incidents"][0]["assessment"], "suspected_hang");
-    assert_eq!(status["ranks"][0]["severity"], "critical"); // 180 s after the restart
+    assert_eq!(status["ranks"][0]["severity"], "critical");
 }
 
 #[test]
 fn the_time_to_the_first_batch_sets_the_cadence_and_the_critical_point_scales() {
-    // 400 s to the first batch: the rank is slow, so its threshold is 5 x 400 = 2000 s and its
-    // critical point 3 x that, not the configured 180 s.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1226,12 +1112,11 @@ fn the_time_to_the_first_batch_sets_the_cadence_and_the_critical_point_scales() 
 fn a_pause_is_bounded_unless_its_work_counter_moves() {
     let t0 = Instant::now();
     let new = || {
-        let dog = Watchdog::new(config(60)); // pause limit 600 s
+        let dog = Watchdog::new(config(60));
         dog.stream_opened(&key(0), t0);
         dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
         dog
     };
-    // No work reported, or no sign of it: paused up to the limit, then a suspected hang.
     let dog = new();
     for second in (10..900).step_by(15) {
         dog.heartbeat(&key(0), "eval", 15.0, Some(7), None, at(t0, second));
@@ -1239,13 +1124,11 @@ fn a_pause_is_bounded_unless_its_work_counter_moves() {
     assert_eq!(states(&dog, at(t0, 300)), ["paused"]);
     assert_eq!(states(&dog, at(t0, 500)), ["paused"]);
     assert_eq!(states(&dog, at(t0, 800)), ["silent"]);
-    // Work that keeps moving (an evaluation batch per beat) is not limited.
     let dog = new();
     for (n, second) in (10..5000).step_by(15).enumerate() {
         dog.heartbeat(&key(0), "eval", 15.0, Some(7 + n as i64), None, at(t0, second));
     }
     assert_eq!(states(&dog, at(t0, 4900)), ["paused"]);
-    // Work that moved and then stopped is a stuck evaluation, whatever the limit.
     let dog = new();
     for (n, second) in (10..400).step_by(15).enumerate() {
         let work = if second < 100 { 7 + n as i64 } else { 12 };
@@ -1271,14 +1154,12 @@ fn a_stalled_ranks_stack_is_kept_until_it_works_again_and_over_a_restart() {
         {"name": "MainThread", "main": true, "frames": [{"file": "train.py", "line": 7, "function": "step"}]},
     ]});
     dog.heartbeat(&key(0), "train", 15.0, Some(10), Some(stack.clone()), at(t0, 70));
-    // The heartbeats stop: the rank is unresponsive and still says where it was.
     assert_eq!(states(&dog, at(t0, 200)), ["unresponsive"]);
     assert_eq!(rank_field(&dog, at(t0, 200), "stack"), stack);
     let before = dog.statuses(at(t0, 200), true)["run"].clone();
     let now = Instant::now();
     let fresh = restarted(&before, 60, now);
     assert_eq!(rank_field(&fresh, now, "stack"), stack);
-    // A beat with no stack is the rank at work again.
     dog.heartbeat(&key(0), "train", 15.0, Some(11), None, at(t0, 210));
     assert_eq!(rank_field(&dog, at(t0, 211), "stack"), Value::Null);
 }
@@ -1293,30 +1174,22 @@ fn restarted(status: &Value, floor: u64, now: Instant) -> Watchdog {
 #[test]
 fn a_stalled_run_gets_a_fresh_window_at_a_restart_and_keeps_the_quiet_time_it_shows() {
     let t0 = Instant::now();
-    let dog = Watchdog::new(config(60)); // critical after 180 s
+    let dog = Watchdog::new(config(60));
     for rank in 0..2 {
         dog.stream_opened(&key(rank), t0);
         dog.batch(&key(rank), 1, Some(9), Some(2), at(t0, 5));
     }
-    // Both ranks have been quiet for 200 s: silent, critical, the job stalled.
     for running in [true, false] {
-        // `false` is the file a clean stop leaves (`server_stopped`, no incidents); `true` the
-        // last file of a server that was killed.
         let before = dog.statuses(at(t0, 205), running)["run"].clone();
         assert_eq!(before["summary"], if running { "stalled" } else { "server_stopped" });
         let now = Instant::now();
         let fresh = restarted(&before, 60, now);
-        // The first status after the restart, before any sender has reconnected: no stall and
-        // no incident, while the senders have their window (the threshold, 60 s); the quiet
-        // time it shows is the one it had.
         let status = &fresh.statuses(now, true)["run"];
         assert_eq!(status["summary"], "active");
         assert_eq!(states(&fresh, now), ["reconnecting", "reconnecting"]);
         assert!(status["incidents"].as_array().unwrap().is_empty());
         assert_eq!(status["ranks"][0]["seconds_since_progress"], 200.0);
         assert_eq!(status["ranks"][0]["last_step"], 9);
-        // A sender that comes back with nothing new is judged from the restart: active for its
-        // threshold, then silent. A new batch keeps the other active.
         fresh.stream_opened(&key(0), now);
         fresh.stream_opened(&key(1), now);
         fresh.batch(&key(1), 1, Some(19), Some(2), at(now, 2));
@@ -1325,7 +1198,6 @@ fn a_stalled_run_gets_a_fresh_window_at_a_restart_and_keeps_the_quiet_time_it_sh
         assert_eq!(fresh.statuses(at(now, 61), true)["run"]["summary"], "degraded");
         assert_eq!(rank_field(&fresh, at(now, 179), "severity"), "warning");
         assert_eq!(rank_field(&fresh, at(now, 181), "severity"), "critical");
-        // A rank whose sender never returns is reconnecting for the window, then lost.
         let away = restarted(&before, 60, now);
         assert_eq!(states(&away, at(now, 59)), ["reconnecting", "reconnecting"]);
         assert_eq!(states(&away, at(now, 61)), ["lost", "lost"]);
@@ -1347,17 +1219,15 @@ fn time_the_server_was_not_running_is_not_held_against_a_rank() {
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(9), Some(1), at(t0, 5));
-    let before = dog.statuses(at(t0, 8), true)["run"].clone(); // active, 3 s since progress
+    let before = dog.statuses(at(t0, 8), true)["run"].clone();
     let now = Instant::now();
     let fresh = restarted(&before, 60, now);
-    // However long the outage was, the file says only how long things had lasted.
     let status = &fresh.statuses(now, true)["run"];
     assert_eq!(status["ranks"][0]["seconds_since_progress"], 3.0);
     assert_eq!(
         (status["summary"].as_str(), states(&fresh, now)),
         (Some("active"), vec!["reconnecting".to_string()])
     );
-    // Its sender comes back: active at once. If nobody does, it is lost after the floor.
     assert_eq!(states(&fresh, at(now, 59)), ["reconnecting"]);
     assert_eq!(states(&fresh, at(now, 61)), ["lost"]);
     fresh.stream_opened(&key(0), at(now, 10));
@@ -1366,7 +1236,6 @@ fn time_the_server_was_not_running_is_not_held_against_a_rank() {
 
 #[test]
 fn a_slow_ranks_cadence_survives_a_restart() {
-    // Batches 400 s apart: the threshold is 5 x 400 s, not the 60 s floor.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1378,8 +1247,6 @@ fn a_slow_ranks_cadence_survives_a_restart() {
     let now = Instant::now();
     let fresh = restarted(&before, 60, now);
     fresh.stream_opened(&key(0), now);
-    // Its threshold (5 x 400 s) is kept, and is its window from the restart: 1,600 s quiet
-    // when the server stopped, active until 2,000 s after the restart, silent after that.
     assert_eq!(states(&fresh, at(now, 600)), ["active"]);
     assert_eq!(states(&fresh, at(now, 1999)), ["active"]);
     assert_eq!(states(&fresh, at(now, 2001)), ["silent"]);
@@ -1388,11 +1255,11 @@ fn a_slow_ranks_cadence_survives_a_restart() {
 #[test]
 fn a_pause_in_progress_and_the_pauses_measured_survive_a_restart() {
     let t0 = Instant::now();
-    let dog = Watchdog::new(config(60)); // pause limit 600 s
+    let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
     dog.heartbeat(&key(0), "checkpoint", 15.0, None, None, at(t0, 2));
-    dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 62)); // a 60 s checkpoint, on record
+    dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 62));
     dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, 100));
     for second in (115..250).step_by(15) {
         dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, second));
@@ -1406,8 +1273,6 @@ fn a_pause_in_progress_and_the_pauses_measured_survive_a_restart() {
     assert_eq!(status["recommended_silent_seconds"], 120.0);
     assert_eq!(status["ranks"][0]["phase"], "eval");
     assert_eq!(status["ranks"][0]["phase_seconds"], 150.0);
-    // Its sender and heartbeats come back: active for its window (60 s from the restart),
-    // then paused, not silent. Training resumes and the pause is measured without the outage.
     fresh.stream_opened(&key(0), now);
     fresh.heartbeat(&key(0), "eval", 15.0, None, None, at(now, 15));
     assert_eq!(states(&fresh, at(now, 16)), ["active"]);
@@ -1438,7 +1303,6 @@ fn missing_ranks_and_the_world_size_survive_a_restart() {
     assert_eq!(before["missing_ranks"], json!([2, 3]));
     let now = Instant::now();
     let fresh = restarted(&before, 60, now);
-    // The run was seen for longer than the floor: the missing ranks are still named at once.
     let status = &fresh.statuses(now, true)["run"];
     assert_eq!(
         (&status["world_size"], &status["missing_ranks"]),
@@ -1449,7 +1313,7 @@ fn missing_ranks_and_the_world_size_survive_a_restart() {
 #[test]
 fn finished_abandoned_and_unusable_runs_are_not_taken_up() {
     let t0 = Instant::now();
-    let fresh = || Watchdog::new(config(60)); // abandoned after 6,000 s
+    let fresh = || Watchdog::new(config(60));
     let new_run = || {
         let dog = fresh();
         for rank in 0..2 {
@@ -1463,7 +1327,6 @@ fn finished_abandoned_and_unusable_runs_are_not_taken_up() {
         let result = dog.restore("run", &as_file(status), t0);
         (result, dog.statuses(t0, true).len())
     };
-    // Finished: nothing to watch.
     let dog = new_run();
     for rank in 0..2 {
         dog.stream_ended(&key(rank), true, at(t0, 2));
@@ -1471,7 +1334,6 @@ fn finished_abandoned_and_unusable_runs_are_not_taken_up() {
     let status = dog.statuses(at(t0, 3), true)["run"].clone();
     assert_eq!(status["summary"], "finished");
     assert_eq!(restore(&status), (Ok(false), 0));
-    // Both streams dropped long ago: abandoned. With one stream open and hung, never.
     let dog = new_run();
     for rank in 0..2 {
         dog.stream_ended(&key(rank), false, at(t0, 2));
@@ -1486,13 +1348,11 @@ fn finished_abandoned_and_unusable_runs_are_not_taken_up() {
     let dog = new_run();
     dog.stream_ended(&key(0), false, at(t0, 2));
     let status = dog.statuses(at(t0, 100_000), true)["run"].clone();
-    assert_eq!(status["abandoned"], false); // rank 1 is hung with its stream open
+    assert_eq!(status["abandoned"], false);
     assert_eq!(restore(&status).0, Ok(true));
-    // A status an older server wrote has no `restart`.
     let mut old = status.clone();
     old.as_object_mut().unwrap().remove("restart");
     assert_eq!(restore(&old), (Ok(false), 0));
-    // A status that cannot be read takes up none of the run's ranks.
     let mut bad = status.clone();
     bad["restart"][1]["gaps_seconds"] = json!("x");
     let (result, ranks) = restore(&bad);
@@ -1526,8 +1386,6 @@ fn a_rank_that_connected_before_the_restore_is_left_alone() {
 #[test]
 fn an_age_longer_than_the_host_has_been_up_is_never_taken_for_zero() {
     let now = Instant::now();
-    // Whatever the platform's clock reaches back to, the age is positive, never above what was
-    // asked, and nothing panics for absurd values.
     for seconds in [
         1.0,
         86_400.0 * 5.0,
@@ -1587,14 +1445,10 @@ fn the_run_state_is_healthy_only_when_every_rank_is_judged_and_clean() {
     let clean = [(0, none, none), (1, none, none)];
     assert_eq!(state_of(&two_ranks("active"), &clean), ("healthy".into(), vec![]));
     assert_eq!(state_of(&two_ranks("finished"), &clean), ("healthy".into(), vec![]));
-    // Rank 1 not judged: no current report from the judge for it.
     assert_eq!(
         state_of(&two_ranks("active"), &clean[..1]),
         ("unknown".into(), vec!["ranks_unknown".into()])
     );
-    // No report at all (a bare server, or no judge has reported yet): no rank is judged, and the reason says
-    // why in one sentence that names the judge's command and no `--no-detect` (since
-    // Nov 30, 2026; until then a server with `--no-detect` said so here).
     assert_eq!(
         state_of(&two_ranks("active"), &[]),
         ("unknown".into(), vec!["no_steps".into(), "ranks_unknown".into()])
@@ -1611,8 +1465,6 @@ fn the_run_state_is_healthy_only_when_every_rank_is_judged_and_clean() {
         detail.contains("python -m tensorquill serve") && !detail.contains("--no-detect"),
         "{detail}"
     );
-    // With the judge's intake on, a judge is attached and has not reported yet: the words say so and do not
-    // send the user to start one; both sentences hold "the judge", which Python's readers look for.
     let pending = run_state_with_intake(&two_ranks("active"), &BTreeMap::new(), true)["reasons"][1]["detail"]
         .as_str()
         .unwrap()
@@ -1628,11 +1480,9 @@ fn the_run_state_is_healthy_only_when_every_rank_is_judged_and_clean() {
         "{pending}"
     );
     assert!(detail.contains("the judge"), "{detail}");
-    // A rank below world_size that never connected, before the status calls it missing.
     let mut early = two_ranks("active");
     early["world_size"] = json!(3);
     assert_eq!(state_of(&early, &clean).1, vec!["ranks_unknown".to_string()]);
-    // A rank the status calls missing, with no world_size to expect it by.
     let mut missing = two_ranks("active");
     missing["world_size"] = Value::Null;
     missing["missing_ranks"] = json!([5]);
@@ -1669,8 +1519,6 @@ fn an_incident_on_a_rank_or_in_the_stream_is_unhealthy() {
     let spike: &[&str] = &["grad_spike"];
     let (state, codes) = state_of(&two_ranks("active"), &[(0, none, none), (1, spike, none)]);
     assert_eq!((state.as_str(), codes), ("unhealthy", vec!["incidents".to_string()]));
-    // A stall is an observation of the stream (a hang, a long pause and a dead sender look
-    // the same), so the stalled summary decides: unknown, never healthy.
     let mut stalled = two_ranks("stalled");
     stalled["incidents"] = json!([{"kind": "job_stalled", "step": 4}]);
     assert_eq!(
@@ -1680,7 +1528,6 @@ fn an_incident_on_a_rank_or_in_the_stream_is_unhealthy() {
     let mut silent = two_ranks("degraded");
     silent["incidents"] = json!([{"kind": "rank_silent", "step": 4}]);
     assert_eq!(state_of(&silent, &[(0, none, none), (1, none, none)]).0, "unknown");
-    // Unhealthy wins over unknown, which wins over degraded; every reason is kept.
     let checks: &[&str] = &["probe"];
     let (state, codes) = state_of(&two_ranks("server_stopped"), &[(0, spike, checks)]);
     assert_eq!(state, "unhealthy");
@@ -1718,18 +1565,15 @@ fn observations_are_listed_and_never_make_a_run_worse() {
         found["reasons"][0]["detail"],
         "3 observations listed, not counted as failures: gpu_throttled, resume_lr_change"
     );
-    // Beside an anomaly: unhealthy, and the observations are still listed after the rest.
     let both: &[&str] = &["gpu_throttled", "grad_spike"];
     assert_eq!(
         state_of(&two_ranks("active"), &[(0, both, none), (1, none, none)]),
         ("unhealthy".into(), vec!["incidents".into(), "observations".into()])
     );
-    // Nor lifted: a rank without a report is still unknown.
     assert_eq!(
         state_of(&two_ranks("active"), &[(0, observed, none)]),
         ("unknown".into(), vec!["ranks_unknown".into(), "observations".into()])
     );
-    // A kind this version does not know is not assumed harmless.
     let new: &[&str] = &["something_new"];
     assert_eq!(
         state_of(&two_ranks("active"), &[(0, new, none), (1, none, none)]),
@@ -1801,7 +1645,6 @@ fn an_activation_mismatch_in_the_cross_rank_object_is_counted_and_evidence_is_no
         json!(["replica_activation_mismatch"]),
         "{found}"
     );
-    // Beside a drift from observations, both are counted.
     status["replica"]["replica_drift"] = json!([{"step": 99, "parameters": ["w"], "source": "replica"}]);
     let found = run_state(&status, &ranks());
     assert_eq!(
@@ -1856,7 +1699,6 @@ fn the_kinds_of_protocol_7_are_classed() {
             state_of(&two_ranks("active"), &[(0, held, none), (1, none, none)]).0,
             "unhealthy"
         );
-        // The same as an unknown kind gives, and counted because the table says it is no observation.
         let unknown: &[&str] = &["something_new"];
         assert_eq!(
             state_of(&two_ranks("active"), &[(0, held, none), (1, none, none)]),
@@ -1869,12 +1711,8 @@ fn the_kinds_of_protocol_7_are_classed() {
     }
 }
 
-// --- Lane U6 (Nov 19, 2026): a run read as finished or healthy when it is not ---------------
-
 #[test]
 fn a_finished_rank_whose_job_starts_again_and_only_beats_is_not_finished() {
-    // RS01. config(60): floor 60 s, critical 180 s, start limit 600 s. Attempt 1 stores a
-    // batch and closes its stream cleanly: the run is finished.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1882,10 +1720,8 @@ fn a_finished_rank_whose_job_starts_again_and_only_beats_is_not_finished() {
     dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 5));
     dog.stream_ended(&key(0), true, at(t0, 6));
     assert_eq!(summary(&dog, at(t0, 7)), "finished");
-    // A beat of the same attempt after the close (its process's last one) changes nothing.
     assert!(dog.attempt_seen(&key(0), 1, at(t0, 8)));
     assert_eq!(summary(&dog, at(t0, 9)), "finished");
-    // The job is started again; the new process beats and never opens its stream.
     for second in (100..1200).step_by(15) {
         assert!(dog.attempt_seen(&key(0), 2, at(t0, second)));
         dog.heartbeat(&key(0), "train", 15.0, Some(0), None, at(t0, second));
@@ -1901,16 +1737,12 @@ fn a_finished_rank_whose_job_starts_again_and_only_beats_is_not_finished() {
         ),
         (&json!(2), &json!(true), &json!("reconnecting"), &json!("active"))
     );
-    // Not given up: the time it had been finished is not counted as time disconnected.
     assert_eq!(status["abandoned"], false);
-    // It has the start window from its first beat, then it is a stream that did not come
-    // back, critical the configured time after the window, as a new attempt dropped is.
     assert_eq!(states(&dog, at(t0, 699)), ["reconnecting"]);
     assert_eq!(states(&dog, at(t0, 701)), ["lost"]);
     assert_eq!(summary(&dog, at(t0, 701)), "stalled");
     assert_eq!(rank_field(&dog, at(t0, 701), "severity"), "warning");
     assert_eq!(rank_field(&dog, at(t0, 100 + 781), "severity"), "critical");
-    // A restarted server takes the run up: it is not finished.
     let before = dog.statuses(at(t0, 701), true)["run"].clone();
     let now = Instant::now();
     let fresh = Watchdog::new(config(60));
@@ -1923,7 +1755,6 @@ fn a_finished_rank_whose_job_starts_again_and_only_beats_is_not_finished() {
         ),
         (&json!("reconnecting"), &json!(true))
     );
-    // Its stream opens at last and it stores a batch: active.
     dog.stream_opened(&key(0), at(t0, 1200));
     dog.batch(&key(0), 2, Some(9), Some(1), at(t0, 1210));
     assert_eq!(states(&dog, at(t0, 1211)), ["active"]);
@@ -1931,8 +1762,6 @@ fn a_finished_rank_whose_job_starts_again_and_only_beats_is_not_finished() {
 
 #[test]
 fn a_new_attempt_that_opens_its_own_stream_and_closes_it_cleanly_is_finished() {
-    // RS01's reopening does not keep a rank from finishing: the new attempt opens its stream,
-    // stores nothing and closes it cleanly.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1948,9 +1777,6 @@ fn a_new_attempt_that_opens_its_own_stream_and_closes_it_cleanly_is_finished() {
 
 #[test]
 fn a_run_is_not_finished_while_an_expected_rank_has_not_been_seen() {
-    // RS02. A world of two: rank 0 runs and closes cleanly inside the grace; rank 1 has not
-    // connected. Inside the grace nothing is missing yet and no alarm is raised, but the run
-    // has not finished.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -1962,14 +1788,11 @@ fn a_run_is_not_finished_while_an_expected_rank_has_not_been_seen() {
         (&json!("active"), &json!([]))
     );
     assert!(status["incidents"].as_array().unwrap().is_empty());
-    // After the grace rank 1 is missing.
     let late = dog.statuses(at(t0, 61), true)["run"].clone();
     assert_eq!(
         (&late["summary"], &late["missing_ranks"]),
         (&json!("degraded"), &json!([1]))
     );
-    // A restart inside the grace takes the run up; rank 1 is missing once the grace that began
-    // when the run was first seen has passed, and the run finishes when it has finished too.
     let now = Instant::now();
     let fresh = Watchdog::new(config(60));
     assert_eq!(fresh.restore("run", &as_file(&status), now), Ok(true));
@@ -1983,7 +1806,6 @@ fn a_run_is_not_finished_while_an_expected_rank_has_not_been_seen() {
         fresh.statuses(later + Duration::from_secs(3), true)["run"]["summary"],
         "finished"
     );
-    // A restart after the grace takes it up too, with rank 1 missing at once.
     let now = Instant::now();
     let fresh = Watchdog::new(config(60));
     assert_eq!(fresh.restore("run", &as_file(&late), now), Ok(true));
@@ -1996,8 +1818,6 @@ fn a_run_is_not_finished_while_an_expected_rank_has_not_been_seen() {
 
 #[test]
 fn a_report_of_an_earlier_attempt_does_not_make_the_rank_judged() {
-    // RS04. The rank's report is of attempt 1; attempt 2 has been seen in the beats
-    // and has stored nothing. The cached report is not about what the status shows.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -2005,8 +1825,6 @@ fn a_report_of_an_earlier_attempt_does_not_make_the_rank_judged() {
     dog.batch(&key(0), 1, Some(9), Some(1), at(t0, 1));
     let status = dog.statuses(at(t0, 2), true)["run"].clone();
     let ours = BTreeMap::from([(0, RankReport::default())]);
-    // Default reports are of attempt 0, as are status entries without one; here the status
-    // names attempt 1, so the report is current only once it names attempt 1 too.
     let mut current = status.clone();
     current["ranks"][0]["attempt"] = json!(0);
     assert_eq!(run_state(&current, &ours)["state"], "healthy");
@@ -2014,13 +1832,12 @@ fn a_report_of_an_earlier_attempt_does_not_make_the_rank_judged() {
     let status = dog.statuses(at(t0, 4), true)["run"].clone();
     assert_eq!(status["ranks"][0]["attempt_without_steps"], true);
     let mut stale = status.clone();
-    stale["ranks"][0]["attempt"] = json!(0); // the report's attempt, and still without steps
+    stale["ranks"][0]["attempt"] = json!(0);
     let found = run_state(&stale, &ours);
     assert_eq!(found["state"], "unknown", "{found}");
     assert_eq!(found["reasons"][1]["ranks"], json!([0]), "{found}");
     let found = run_state(&status, &ours);
     assert_eq!(found["state"], "unknown", "{found}");
-    // The incidents it found are still listed: they were found in stored rows.
     let found_one = BTreeMap::from([(
         0,
         RankReport {
@@ -2038,7 +1855,6 @@ fn a_report_of_an_earlier_attempt_does_not_make_the_rank_judged() {
         .map(|reason| reason["code"].as_str().unwrap())
         .collect();
     assert_eq!(codes, ["incidents", "no_steps", "ranks_unknown"]);
-    // A report behind the store judges nothing either, and its incidents are listed.
     let mut behind = found_one.clone();
     behind.get_mut(&0).unwrap().behind = true;
     let mut same = status.clone();
@@ -2067,12 +1883,11 @@ fn a_new_attempt_does_not_measure_the_downtime_as_the_dead_attempts_pause() {
     assert!(dog.attempt_seen(&key(0), 1, t0));
     dog.heartbeat(&key(0), "train", 15.0, Some(0), None, t0);
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
-    dog.heartbeat(&key(0), "eval", 15.0, Some(50), None, at(t0, 2)); // an evaluation starts
-    dog.stream_ended(&key(0), false, at(t0, 60)); // and the process dies in it
+    dog.heartbeat(&key(0), "eval", 15.0, Some(50), None, at(t0, 2));
+    dog.stream_ended(&key(0), false, at(t0, 60));
     let t1 = at(t0, 3 * 3600);
     dog.stream_opened(&key(0), t1);
     assert!(dog.attempt_seen(&key(0), 2, t1));
-    // The new attempt is in training from its first beat, until it says otherwise.
     assert_eq!(rank_field(&dog, at(t1, 1), "phase"), "train");
     assert_eq!(rank_field(&dog, at(t1, 1), "phase_seconds"), 1.0);
     dog.heartbeat(&key(0), "train", 15.0, Some(0), None, t1);
@@ -2080,7 +1895,6 @@ fn a_new_attempt_does_not_measure_the_downtime_as_the_dead_attempts_pause() {
     let status = &dog.statuses(at(t1, 6), true)["run"];
     assert_eq!(status["pauses"], json!({}), "{status}");
     assert_eq!(status["recommended_silent_seconds"], Value::Null);
-    // The new attempt's own pauses are measured as before.
     dog.heartbeat(&key(0), "eval", 15.0, Some(10), None, at(t1, 10));
     dog.heartbeat(&key(0), "train", 15.0, Some(10), None, at(t1, 70));
     let status = &dog.statuses(at(t1, 71), true)["run"];
@@ -2091,7 +1905,7 @@ fn a_new_attempt_does_not_measure_the_downtime_as_the_dead_attempts_pause() {
         ),
         (&json!(1), &json!(60.0))
     );
-    assert_eq!(status["recommended_silent_seconds"], 300.0); // the floor
+    assert_eq!(status["recommended_silent_seconds"], 300.0);
 }
 
 /// A rank that trains, then enters `eval` with a beat that also carries the counter's last
@@ -2189,9 +2003,8 @@ fn a_pause_that_began_with_the_counters_last_rise_is_still_a_pause_after_a_resta
 /// start limit before it is critical.
 #[test]
 fn an_unresponsive_rank_before_its_first_batch_is_warned_of_first() {
-    let defaults = WatchdogConfig::default(); // start 1,800 s, critical 900 s
+    let defaults = WatchdogConfig::default();
     let t0 = Instant::now();
-    // A compile of 1,000 s (heartbeats every 15 s, the counter at 0), then the beats stop.
     let dog = Watchdog::new(defaults);
     dog.stream_opened(&key(0), t0);
     for second in (0..=1000).step_by(10) {
@@ -2203,7 +2016,6 @@ fn an_unresponsive_rank_before_its_first_batch_is_warned_of_first() {
     assert_eq!(rank_field(&dog, at(t0, 2699), "severity"), "warning");
     assert_eq!(rank_field(&dog, at(t0, 2701), "severity"), "critical");
 
-    // The same compile, then four training steps on the counter, then the beats stop.
     let dog = Watchdog::new(defaults);
     dog.stream_opened(&key(0), t0);
     for second in (0..=990).step_by(15) {
@@ -2223,7 +2035,7 @@ fn an_unresponsive_rank_before_its_first_batch_is_warned_of_first() {
 #[test]
 fn a_run_is_let_go_of_only_once_it_is_finished_or_abandoned() {
     let t0 = Instant::now();
-    let dog = Watchdog::new(config(60)); // abandoned after 6,000 s
+    let dog = Watchdog::new(config(60));
     for rank in 0..2 {
         dog.stream_opened(&key(rank), t0);
         dog.batch(&key(rank), 1, Some(9), Some(2), at(t0, 1));
@@ -2257,9 +2069,9 @@ fn the_merged_pauses_last_is_the_one_that_ended_last() {
             dog.heartbeat(&key(rank), "train", 15.0, None, None, t0);
         }
         dog.heartbeat(&key(earlier), "eval", 15.0, None, None, at(t0, 10));
-        dog.heartbeat(&key(earlier), "train", 15.0, None, None, at(t0, 70)); // 60 s, ended at 70 s
+        dog.heartbeat(&key(earlier), "train", 15.0, None, None, at(t0, 70));
         dog.heartbeat(&key(newer), "eval", 15.0, None, None, at(t0, 100));
-        dog.heartbeat(&key(newer), "train", 15.0, None, None, at(t0, 120)); // 20 s, ended at 120 s
+        dog.heartbeat(&key(newer), "train", 15.0, None, None, at(t0, 120));
         let eval = &dog.statuses(at(t0, 130), true)["run"]["pauses"]["eval"];
         assert_eq!(
             (&eval["count"], &eval["max_seconds"], &eval["last_seconds"]),
@@ -2284,9 +2096,9 @@ fn the_merged_pauses_last_is_the_one_that_ended_last_after_a_restart() {
             dog.heartbeat(&key(rank), "train", 15.0, None, None, t0);
         }
         dog.heartbeat(&key(earlier), "eval", 15.0, None, None, at(t0, 10));
-        dog.heartbeat(&key(earlier), "train", 15.0, None, None, at(t0, 70)); // 60 s, ended at 70 s
+        dog.heartbeat(&key(earlier), "train", 15.0, None, None, at(t0, 70));
         dog.heartbeat(&key(newer), "eval", 15.0, None, None, at(t0, 100));
-        dog.heartbeat(&key(newer), "train", 15.0, None, None, at(t0, 120)); // 20 s, ended at 120 s
+        dog.heartbeat(&key(newer), "train", 15.0, None, None, at(t0, 120));
         let before = as_file(&dog.statuses(at(t0, 130), true)["run"]);
         let now = Instant::now();
         let fresh = restarted(&before, 60, now);
@@ -2296,7 +2108,6 @@ fn the_merged_pauses_last_is_the_one_that_ended_last_after_a_restart() {
             (&json!(2), &json!(60.0), &json!(20.0)),
             "rank {newer}'s pause ended last, before the restart"
         );
-        // A pause that ends after the restart is newer than both.
         fresh.stream_opened(&key(earlier), now);
         fresh.heartbeat(&key(earlier), "eval", 15.0, None, None, at(now, 1));
         fresh.heartbeat(&key(earlier), "train", 15.0, None, None, at(now, 6));
@@ -2306,7 +2117,6 @@ fn the_merged_pauses_last_is_the_one_that_ended_last_after_a_restart() {
             json!(5.0),
             "the pause after the restart ended last"
         );
-        // A status written before the end was carried restores as before.
         let mut older = before.clone();
         for carry in older["restart"].as_array_mut().unwrap() {
             for stats in carry["pauses"].as_object_mut().unwrap().values_mut() {
@@ -2331,7 +2141,6 @@ fn the_phases_a_rank_names_are_bounded_and_the_rest_counted_under_one_name() {
         dog.heartbeat(&key(rank), "train", 15.0, None, None, t0);
         for i in 0..40u64 {
             let start = 10 + i * 3;
-            // Every pause lasts 1 s but the last, of 50 s, in a phase past the bound.
             let end = if i == 39 { start + 50 } else { start + 1 };
             dog.heartbeat(&key(rank), &format!("r{rank}p{i:02}"), 15.0, None, None, at(t0, start));
             dog.heartbeat(&key(rank), "train", 15.0, None, None, at(t0, end));
@@ -2350,7 +2159,6 @@ fn the_phases_a_rank_names_are_bounded_and_the_rest_counted_under_one_name() {
     assert_eq!(run.as_object().unwrap().len(), PHASES_KEPT + 1, "{run}");
     assert_eq!(counted(run), 80, "{run}");
     assert_eq!(run[OTHER_PHASES]["max_seconds"], json!(50.0), "{run}");
-    // Rank 0's first phases by name, in rank order, then none of rank 1's.
     assert_eq!(run["r0p00"]["count"], json!(1), "{run}");
     assert!(run.get("r1p00").is_none(), "{run}");
     assert_eq!(status["recommended_silent_seconds"], json!(100.0));
@@ -2358,7 +2166,6 @@ fn the_phases_a_rank_names_are_bounded_and_the_rest_counted_under_one_name() {
         assert_eq!(carry["pauses"].as_object().unwrap().len(), PHASES_KEPT + 1, "{carry}");
         assert_eq!(counted(&carry["pauses"]), 40, "{carry}");
     }
-    // A status written before the bound, naming 40 phases for rank 0: restored within it, every pause counted.
     let mut before = as_file(&status);
     for carry in before["restart"].as_array_mut().unwrap() {
         if carry["rank"] == 0 {
@@ -2381,11 +2188,8 @@ fn the_phases_a_rank_names_are_bounded_and_the_rest_counted_under_one_name() {
     assert_eq!(status["pauses"].as_object().unwrap().len(), PHASES_KEPT + 1);
 }
 
-// Contract 3 (C03, decided Nov 19, 2026): capture stopped, on a streaming run.
-
 #[test]
 fn w2_a_stopped_capture_is_its_own_state_in_every_stream_state_and_over_a_restart() {
-    // config(60): floor 60 s; beats every 5 s are stale after 30 s.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -2393,7 +2197,6 @@ fn w2_a_stopped_capture_is_its_own_state_in_every_stream_state_and_over_a_restar
     dog.heartbeat(&key(0), "train", 5.0, Some(0), None, t0);
     dog.batch(&key(0), 1, Some(9), Some(1), at(t0, 1));
     dog.capture_stopped(&key(0), "sink_error", at(t0, 2));
-    // The work counter stands still while training goes on; a stack sent now is not kept.
     for second in (2..=400).step_by(5) {
         dog.heartbeat(
             &key(0),
@@ -2422,11 +2225,9 @@ fn w2_a_stopped_capture_is_its_own_state_in_every_stream_state_and_over_a_restar
         .unwrap()
         .iter()
         .any(|r| r["code"] == "capture_stopped" && r["ranks"] == json!([0])));
-    // Beats stop with the stream open: a frozen process, and the stop is still on record.
     let entry = &dog.statuses(at(t0, 431), true)["run"]["ranks"][0];
     assert_eq!(entry["state"], "unresponsive");
     assert_eq!(entry["capture_stopped"]["reason"], "sink_error");
-    // A restart then keeps the reason; the rank reads capture_stopped again once it beats.
     let status = dog.statuses(at(t0, 431), true)["run"].clone();
     let now = Instant::now();
     let again = restarted(&status, 60, now);
@@ -2435,7 +2236,6 @@ fn w2_a_stopped_capture_is_its_own_state_in_every_stream_state_and_over_a_restar
     assert_ne!(again.statuses(now, true)["run"]["summary"], "finished");
     again.heartbeat(&key(0), "train", 5.0, Some(10), None, now);
     assert_eq!(states(&again, now), ["capture_stopped"]);
-    // A clean close: still not finished.
     dog.heartbeat(&key(0), "train", 5.0, Some(10), None, at(t0, 440));
     dog.stream_ended(&key(0), true, at(t0, 441));
     let status = &dog.statuses(at(t0, 5000), true)["run"];
@@ -2447,7 +2247,6 @@ fn w2_a_stopped_capture_is_its_own_state_in_every_stream_state_and_over_a_restar
         ),
         (Some("finished"), Some("capture_stopped"), Some("capture_stopped"))
     );
-    // A new attempt takes the rank and is watched again.
     assert!(dog.attempt_seen(&key(0), 2, at(t0, 5001)));
     dog.stream_opened(&key(0), at(t0, 5002));
     dog.batch(&key(0), 2, Some(0), Some(1), at(t0, 5003));
@@ -2473,8 +2272,6 @@ fn w2_a_stopped_capture_beside_an_active_rank_is_degraded_with_no_progress_incid
     assert!(status["incidents"].as_array().unwrap().is_empty(), "{status}");
 }
 
-// Contract 1 (RS05): ownership by the order, not by number.
-
 #[test]
 fn w2_the_stores_order_owns_the_rank_over_a_restored_status_and_late_rows_are_counted() {
     let t0 = Instant::now();
@@ -2483,7 +2280,6 @@ fn w2_the_stores_order_owns_the_rank_over_a_restored_status_and_late_rows_are_co
     assert!(dog.attempt_seen(&key(0), 900, t0));
     dog.batch(&key(0), 900, Some(100), Some(1), at(t0, 10));
     let before_b = dog.statuses(at(t0, 11), true)["run"].clone();
-    // A restart from a status written before B's claim, with the store's order [900, 2].
     let now = Instant::now();
     let again = restarted(&before_b, 60, now);
     let mut order = AttemptOrder::default();
@@ -2497,7 +2293,6 @@ fn w2_the_stores_order_owns_the_rank_over_a_restored_status_and_late_rows_are_co
         (&json!(2), &json!(null), &json!(true))
     );
     assert_eq!(entry["severity"], json!(null));
-    // A's late step: stored, counted, not progress; A's beat is not taken.
     assert!(!again.attempt_seen(&key(0), 900, now));
     again.superseded(&key(0), 1, now);
     again.batch(&key(0), 900, Some(101), Some(1), now);
@@ -2506,7 +2301,6 @@ fn w2_the_stores_order_owns_the_rank_over_a_restored_status_and_late_rows_are_co
         (&entry["attempt"], &entry["last_step"], &entry["superseded_rows"]),
         (&json!(2), &json!(null), &json!(1))
     );
-    // B's first row.
     again.stream_opened(&key(0), now);
     again.batch(&key(0), 2, Some(30), Some(1), now);
     let entry = &again.statuses(now, true)["run"]["ranks"][0];
@@ -2519,27 +2313,20 @@ fn w2_the_stores_order_owns_the_rank_over_a_restored_status_and_late_rows_are_co
 
 #[test]
 fn w2_a_stream_of_an_earlier_attempt_that_closes_cleanly_does_not_finish_the_rank() {
-    // RS01's open case: B's first beat while A's stream is still open, then A's clean close.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
     assert!(dog.attempt_seen(&key(0), 1, t0));
     dog.batch(&key(0), 1, Some(9), Some(1), at(t0, 1));
     assert!(dog.attempt_seen(&key(0), 2, at(t0, 10)));
-    // `Ingest` finds the open stream named attempt 1, which no longer owns the rank.
     dog.stream_superseded(&key(0), at(t0, 10));
     assert_eq!(states(&dog, at(t0, 11)), ["reconnecting"]);
-    // The start window (600 s with config(60)) from the beat at 10 s, then lost.
     assert_eq!(states(&dog, at(t0, 609)), ["reconnecting"], "under the start window");
     assert_eq!(states(&dog, at(t0, 611)), ["lost"]);
 }
 
 #[test]
 fn w2_a_new_attempt_whose_rows_come_before_its_first_beat_still_owns_the_rank() {
-    // A sender that names no `sender_attempt` (every SDK before Nov 19, 2026): attempt 1 is
-    // claimed and steps; the job starts again as attempt 2, and its rows reach the server before
-    // any beat naming it (its first beat was lost in an outage the stream outlived). On
-    // `66b52d7` attempt 2 owned the rank; it must still.
     let t0 = Instant::now();
     let dog = Watchdog::new(config(60));
     dog.stream_opened(&key(0), t0);
@@ -2553,8 +2340,6 @@ fn w2_a_new_attempt_whose_rows_come_before_its_first_beat_still_owns_the_rank() 
         (&json!(2), &json!(30), Some("active"))
     );
 }
-
-// L30 (wave AE, contract section 6): rows not stored because their step was not newer.
 
 #[test]
 fn the_counts_of_rows_not_newer_are_on_the_entry_and_in_restart_only_above_zero_and_survive_a_restart() {
@@ -2592,8 +2377,6 @@ fn the_counts_of_rows_not_newer_are_on_the_entry_and_in_restart_only_above_zero_
         "{entry}"
     );
 }
-
-// Wave AL, section 4.5 (lane AL-2′): scalar-only rows not stored because their `seq` was not newer.
 
 #[test]
 fn scalars_not_newer_is_on_the_entry_and_in_restart_only_above_zero_survives_a_restart_and_is_no_progress() {

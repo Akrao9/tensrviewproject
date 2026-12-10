@@ -102,12 +102,7 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
         .iter()
         .filter_map(|rank| rank["rank"].as_i64().and_then(|rank| i32::try_from(rank).ok()))
         .collect();
-    // The reports that judge their rank: not behind the store, of the attempt the status names for
-    // the rank (a status entry without one is attempt 0, as a sender that names none), and not of a
-    // rank whose new attempt has stored nothing yet.
     let entries = status["ranks"].as_array().map_or(&[][..], Vec::as_slice);
-    // Each rank's first entry, found once (lane AD2: a search per rank was quadratic in the world
-    // size, 77 to 143 ms at 4,096 ranks in a release build).
     let mut entry_of: HashMap<i64, &Value> = HashMap::new();
     for entry in entries {
         if let Some(rank) = entry["rank"].as_i64() {
@@ -136,10 +131,6 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
             .iter()
             .map(|incident| incident["kind"].as_str().unwrap_or_default().to_string()),
     );
-    // A `replica_drift` the server raised from the ranks' observations (contract 5) is a finding
-    // about the run, carried in the status's `replica` object, not in any rank's report. One raised
-    // from a gathered spread (`source: "replica_spread"`) is not counted here: the per-rank rule
-    // raises it in that rank's report, which is counted above.
     listed.extend(
         status["replica"]["replica_drift"]
             .as_array()
@@ -148,10 +139,6 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
             .filter(|incident| incident["source"] == "replica")
             .map(|_| "replica_drift".to_string()),
     );
-    // A `replica_activation_mismatch` the judge raised from the ranks' probe records (the cross-rank activation
-    // compare, `activation_compare.py`) is a finding about the run too, carried in `replica.probe.incidents`. What the
-    // compare kept as evidence only (a difference on a GPU, or with a probe batch that was not read) is in its step
-    // entries, and what it withheld for a row it could not read is under `not_raised`: neither is an incident.
     listed.extend(
         status["replica"]["probe"]["incidents"]
             .as_array()
@@ -194,11 +181,6 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
             .iter()
             .filter_map(|rank| rank.as_i64().and_then(|rank| i32::try_from(rank).ok())),
     );
-    // A rank below `world_size` that has not connected: the status calls it missing only after
-    // the silence floor, and until then one connected rank of four must not read healthy. And the
-    // missing ranks a status counts and does not list (`missing_ranks_omitted`): every rank not seen
-    // below the larger of the world size and the highest rank plus one, as `run_status` found them.
-    // Both within the limit, so this walks at most `MAX_RANKS` ranks.
     let listed: std::collections::HashSet<i32> = ranks.iter().copied().collect();
     let mut below = status["world_size"]
         .as_i64()
@@ -218,7 +200,6 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
     unknown.dedup();
     if !unknown.is_empty() {
         let why = if intake { JUDGE_PENDING } else { NO_JUDGE };
-        // The lowest `LISTED_RANKS` listed, the others counted, and the detail gives them all.
         let count = unknown.len();
         unknown.truncate(LISTED_RANKS);
         let mut reason = json!({
@@ -244,8 +225,6 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
             "detail": format!("the server's status says {summary:?}")}),
         );
     }
-    // Folder ranks whose liveness cannot be judged (section 5.4 of the folder route's page): the stall
-    // kinds cannot be checked on them, so the run is `degraded`, and the reason says which kinds and why.
     let mut not_live: Vec<i32> = Vec::new();
     let mut why: Vec<&str> = Vec::new();
     for entry in entries.iter().filter(|entry| entry["liveness"] == "not_checked") {
@@ -282,9 +261,6 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
             }
         }
     }
-    // The judge's activation compare, where its check could not be made (a GPU run, a probe batch that was not read,
-    // ranks whose buffers differ): its `not_checked` entry under `replica.probe`, counted as a rank's is, so the
-    // server's run state reads `degraded` where Python's does.
     if let Some(check) = status["replica"]["probe"]["not_checked"]["check"].as_str() {
         if !checks.iter().any(|held| held == check) {
             checks.push(check.to_string());
@@ -339,8 +315,6 @@ fn capture_stopped_reason(entries: &[Value]) -> Option<Value> {
                 .as_str()
                 .filter(|reason| !reason.is_empty())
                 .unwrap_or("unknown");
-            // `capture_stopped_step_words`: a step the status names, or none before any step; nothing for a status
-            // without the key.
             let at = match stop.get("step") {
                 Some(Value::Null) => Some("before committing any step".to_string()),
                 Some(step) => step.as_i64().map(|step| format!("after committing step {step}")),
@@ -450,7 +424,6 @@ fn progress_incidents(status: &Value) -> Vec<Value> {
         .filter(|rank| is_stopped(rank))
         .filter_map(stuck_at)
         .collect();
-    // The stacks stay in the status's `ranks`; an incident carries `stuck_at` instead.
     let without: Vec<Value> = full
         .iter()
         .map(|rank| {
@@ -464,9 +437,6 @@ fn progress_incidents(status: &Value) -> Vec<Value> {
     let ranks: &[Value] = &without;
     let state = |rank: &Value| rank["state"].as_str().unwrap_or_default().to_owned();
     let stopped: Vec<&Value> = ranks.iter().filter(|rank| is_stopped(rank)).collect();
-    // A lost rank (its stream dropped and did not come back: a killed or crashed process, or the
-    // network) labels the stall when it explains it: every stopped rank is lost, or the whole job
-    // stopped, whose connected ranks then wait for the one that is gone. As Python's `_progress_incidents`.
     let lost: Vec<Value> = stopped
         .iter()
         .filter(|rank| state(rank) == "lost")
@@ -476,7 +446,6 @@ fn progress_incidents(status: &Value) -> Vec<Value> {
         .as_array()
         .is_some_and(|missing| !missing.is_empty());
     if stopped.is_empty() && !missing {
-        // Degraded by a rank whose capture stopped (contract 3): not a progress incident.
         return Vec::new();
     }
     let assessment =
@@ -514,12 +483,6 @@ fn progress_incidents(status: &Value) -> Vec<Value> {
     if !places.is_empty() {
         incident["stuck_at"] = json!(places);
     }
-    // A stopped rank whose capture had stopped before it went silent (`STEP_AND_EVIDENCE_CONTRACT.md`,
-    // section 3): its entry gains `capture_last_step`, the last step the rank's current attempt
-    // stored, or null when it stored none (the entry's `last_step`, which a new attempt clears: a
-    // step an earlier attempt stored is not this one's), and the incident keeps its kind and
-    // carries the first such rank's (by rank) `capture_stopped`, the status entry's value
-    // unchanged, and `capture_last_step`. Python's `_capture_stopped_keys`.
     let capture_last_step = |rank: &Value| {
         if rank["attempt_without_steps"] == true {
             Value::Null
@@ -554,7 +517,6 @@ fn progress_incidents(status: &Value) -> Vec<Value> {
             .min()
             .unwrap_or(newest));
         incident["ranks"] = stopped.iter().copied().map(with_last_step).collect();
-        // The ranks that are not stopped, briefly, as Python's `_progress_incidents` lists them.
         incident["other_ranks"] = ranks
             .iter()
             .filter(|rank| !is_stopped(rank))

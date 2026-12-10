@@ -50,11 +50,10 @@ def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) ->
         status.get("recommended_silent_seconds"),
         tuple(
             (r.get("rank"), r.get("state"), r.get("last_step"), r.get("severity"), r.get("phase"),
-             r.get("attempt"), r.get("attempt_without_steps"))  # a job started again is news (L6)
+             r.get("attempt"), r.get("attempt_without_steps"))
             for r in ranks
         ),
         status_age is not None,
-        # Where each stopped rank is, not for how long: a stack that arrives, or moves, is news.
         tuple((r.get("rank"), stack_signature(r)) for r in ranks if r.get("stack")),
     )
 
@@ -127,8 +126,6 @@ def _other_sources_stamp(
     return (tc_key, fr_key)
 
 
-# `watch` keeps the costly detectors' states between looks (`_Incremental`, lane AD11). False judges
-# every record again at every look, as before; the tests compare the two.
 _INCREMENTAL_WATCH = True
 
 
@@ -224,9 +221,6 @@ def watch(
     `unavailable`, the run `degraded`), `on_update` and `trigger` are handed it, and the error is then raised, so the
     watcher ends as a single look does. Before, the earlier evidence file was left, reading as it did.
     """
-    # Said before the first look, not at the first rebuild hours into a run: an option `build_evidence` does not take
-    # (`server_binary`, which went with the Rust detectors, among them) as Python says it of a call, and then the
-    # thresholds the detectors refuse.
     unknown = [name for name in build_options if name not in _BUILD_OPTIONS]
     if unknown:
         raise TypeError(f"watch() got an unexpected keyword argument {unknown[0]!r}")
@@ -243,19 +237,14 @@ def watch(
     source = Path(source)
     picked_rank = rank
     tail = _Tail(source, picked_rank)
-    # The costly detectors' states, kept between looks and fed only the new records (lane AD11).
     memo = _Incremental() if _INCREMENTAL_WATCH else None
     written: Path | None = None
     done = 0
     status_file = build_options.pop("watchdog", None)
     status_file = Path(status_file) if isinstance(status_file, (str, Path)) else _watchdog_beside(source)
-    # The thresholds the caller gave. A server's report is taken with the ones it applied, and
-    # is refused only for one given here that differs (`read_server_report`).
     thresholds = _given_thresholds(build_options)
     for name in THRESHOLD_NAMES:
         build_options.pop(name, None)
-    # What the rank's server applied, of the thresholds not given here: the detectors run with
-    # these when they have to run here, so the incidents do not change with who judged them.
     adopted: dict[str, Any] = {}
     other_sources = {
         name: build_options.get(name) for name in ("traincheck", "flight_recorder", "flight_recorder_prefix")
@@ -267,12 +256,8 @@ def watch(
     emitted: Any = None
     emitted_grace: Any = None
     status_clock = _StatusAgeTracker()
-    others_seen: set[int] = set()  # the ranks seen when the watcher locked onto `default_rank`
+    others_seen: set[int] = set()
     told_absent: list[int] | None = None
-    # The looks run in a function of their own, called inside the `try`: on Python 3.12 and 3.13 an interrupt that lands
-    # on the loop's jump back to its top (a `continue`, the loop's end) is raised at an instruction the `try`'s
-    # exception table does not cover, and would end the watcher with a traceback (and `--watch` with status -2);
-    # raised inside the callee it reaches this frame at the call, which the `try` covers.
     def run_looks() -> None:
         nonlocal done, picked_rank, others_seen, emitted, emitted_grace, tail, memo, folder, waiting_since, was_current
         nonlocal last_current_report, adopted, told_absent, written
@@ -282,9 +267,6 @@ def watch(
             done += 1
             if trigger is not None:
                 trigger.tick()
-            # A hung job writes no new records, so the server's status file and any local
-            # external sources are read on every poll, even while waiting on --report-grace.
-            # Looking once (`polls=1`): a status whose time disagrees with this reader's clock is watched a moment.
             status = ((read_status_once(status_file) if polls == 1 else read_watchdog(status_file))
                       if status_file is not None else None)
             status_age = status_clock.check(status)
@@ -317,28 +299,20 @@ def watch(
 
             look: dict[str, Any] | None = None
             report_look: dict[str, Any] | None = None
-            refused: MalformedRecordError | None = None  # a record the tail could not take (below)
+            refused: MalformedRecordError | None = None
             in_grace = False
             if folder is not None:
                 look = read_server_report(folder, **thresholds)
-                if look["state"] in ("current", "behind", "other_thresholds"):  # this rank's report, readable here
+                if look["state"] in ("current", "behind", "other_thresholds"):
                     adopted = {n: v for n, v in applied_thresholds(look["report"]).items() if n not in thresholds}
                 if look["state"] == "current":
                     waiting_since, was_current = None, True
                     last_current_report = look["report"]
                     report_look = look
                 elif look["state"] in ("missing", "behind", "unreadable") and was_current and last_current_report is not None:
-                    # A part is stored first and reported on a moment later, so these are
-                    # normal for that moment. The wait is counted from the last look that
-                    # found the report current, not from the newest part: a report that
-                    # never catches up must not hide behind the parts that keep arriving.
-                    # A watcher that has not seen a current report yet does not wait at all.
                     waiting_since = time.monotonic() if waiting_since is None else waiting_since
                     if time.monotonic() - waiting_since < report_grace:
                         if _thresholds_moved(look, last_current_report):
-                            # The server judges by other thresholds since the last current report
-                            # (lane AD1): that result is not carried over, and the parts are judged
-                            # here with the thresholds in force (`adopted`), as after the wait.
                             pass
                         else:
                             in_grace = True
@@ -348,8 +322,6 @@ def watch(
             grace_key = _grace_alert_key(status, status_age, other_stamp)
             if report_look is not None:
                 report = report_look["report"]
-                # The look's state is part of it: a file written inside the wait says the report
-                # is not current, and is rewritten once the same report is current again.
                 seen = (
                     "server",
                     report_look["state"],
@@ -383,22 +355,12 @@ def watch(
                             adopted = {}
                 except MalformedRecordError as error:
                     if written is None:
-                        raise  # as a single look: nothing is judged and no evidence file is written
-                    # The evidence file this watcher wrote is replaced by one that judges the records before the
-                    # line and says nothing from it on is judged, and the watcher then ends as a single look does.
+                        raise
                     refused, grown = error, True
-                # The end marker appears after the last record: its arrival alone is news.
                 ended = read_end_marker(source) if is_records_path(source) else None
-                # The thresholds taken from the rank's report are part of it (wave AF-W, the author's
-                # follow-up): a server that now applies others (its report says so) is news with no new
-                # record, and the parts are judged again under them. Before, nothing was written until
-                # the next record, and the file showed the run under the thresholds no longer in force.
                 seen = ("python", look and look["state"], stamp, other_stamp, ended and ended["state"],
                         json.dumps(adopted, sort_keys=True, default=str))
                 if not tail.records and refused is None:
-                    # The rank this watcher locked onto has no record yet while others do: said
-                    # once for each set of ranks seen, since nothing is written for it until it
-                    # has one (DET-12, Nov 19, 2026: it wrote nothing and said nothing).
                     present = sorted(others_seen - {picked_rank})
                     if rank is None and picked_rank is not None and present and present != told_absent:
                         told_absent = present
@@ -413,7 +375,7 @@ def watch(
                     continue
                 here = {**adopted, **thresholds}
                 evidence = _build_evidence(
-                    tail.records, memo, identity_checked=True,  # the tail checked each as it read it
+                    tail.records, memo, identity_checked=True,
                     **{"run_manifest": source, "records_file": source, **build_options, **here,
                        **({"watchdog": status_file} if status_file else {})},
                     unread_from=_unread_entry(refused) if refused is not None else None,
@@ -427,12 +389,12 @@ def watch(
             if status_age is not None and "watchdog" in evidence:
                 evidence["watchdog"]["not_written_for_seconds"] = round(status_age, 1)
             if (clock := _status_clock(status)) is not None and "watchdog" in evidence:
-                evidence["watchdog"]["status_clock"] = dict(clock)  # a single look's (`read_status_once`)
+                evidence["watchdog"]["status_clock"] = dict(clock)
             judged = bool(report_look["report"].get("steps")) if report_look is not None else bool(tail.records)
             attempt = (_whole_attempt(report_look["report"].get("attempt")) if report_look is not None
                        else newest_attempt(tail.records))
             if report_look is not None and (block := _report_freshness(report_look, judged)) is not None:
-                evidence["freshness"] = block  # absent when the report covers the newest stored step
+                evidence["freshness"] = block
             evidence["run_state"] = _per_rank_run_state(evidence, status, status_age, steps_judged=judged, attempt=attempt,
                                                         report_awaited=in_grace)
             emitted = seen
@@ -513,7 +475,6 @@ def watch_all_ranks(
             " another, on every change (about 8 s a rank at 10,000 steps); recompute one rank with rank=<n>"
         )
     status_file = _all_ranks_status_file(source, build_options.pop("watchdog", None))
-    # Said before the first look, as `watch` says it: this one may be called directly.
     check_thresholds(**{name: build_options[name] for name in THRESHOLD_NAMES if name in build_options})
     check_interval(interval)
     thresholds = _given_thresholds(build_options)
@@ -525,10 +486,6 @@ def watch_all_ranks(
     emitted: Any = None
     written: Path | None = None
     done = 0
-    # The looks run in a function of their own, called inside the `try`: on Python 3.12 and 3.13 an interrupt that lands
-    # on the loop's jump back to its top (a `continue`, the loop's end) is raised at an instruction the `try`'s
-    # exception table does not cover, and would end the watcher with a traceback (and `--watch` with status -2);
-    # raised inside the callee it reaches this frame at the call, which the `try` covers.
     def run_looks() -> None:
         nonlocal done, emitted, written
         while polls is None or done < polls:
@@ -537,32 +494,22 @@ def watch_all_ranks(
             done += 1
             if trigger is not None:
                 trigger.tick()
-            # A watcher that looks once (`polls=1`, the command line without --watch) has no later poll to see the
-            # status change, so a status whose time disagrees with this reader's clock is watched a moment instead.
             status = read_status_once(status_file) if polls == 1 else read_watchdog(status_file)
             status_age = status_clock.check(status)
             stamp = (_status_stamp(status, status_age), _other_sources_stamp(**other_sources))
             if isinstance(status, Mapping) and "replica" in status:
-                # The server's replica result changing is news (contract 7: a verdict is due at the
-                # next look). Absent, the stamp is what it was before the key.
                 stamp = (*stamp, json.dumps(status["replica"], sort_keys=True, default=str))
             if dropped := _dropped_rows_said(status):
-                # So is a change in the rows the server dropped (L22), which the view's `watchdog`
-                # block carries. None dropped, the stamp is what it was before.
                 stamp = (*stamp, json.dumps(dropped, sort_keys=True))
             folders, looks, keys = _look_at_ranks(source, status, memory, thresholds, report_grace)
             if not looks and status is None:
                 continue
-            # Compared with what was written, not with the last look: a rank inside its wait is
-            # written and compared as its last current look, so one that comes back with the
-            # report it had is no news.
             seen = (keys, stamp)
             if seen == emitted:
                 continue
             evidence = _all_ranks_whole(source, folders, looks, status, status_age, other_sources)
             path = Path(output) if output else Path(f"{evidence['run_id']}.all-ranks.evidence.json")
             emitted = seen
-            # This view has no per-step samples, so `compact_window` only marks and names the file.
             written = _write_output(evidence, path, output is not None, compact_window)
             if on_update is not None:
                 on_update(evidence, written)
@@ -611,7 +558,7 @@ class _Incremental:
         self.key: Any = None
         self.records: list[Mapping[str, Any]] = []
         self.path: tuple[str, Any] = ("full", "first look")
-        self.texts: list[str] = []  # each sample's JSON text, for the watcher's writer (`samples_text`)
+        self.texts: list[str] = []
         self.current: RankJudge | None = None
 
     def judge(self, records: list[dict[str, Any]], options: Mapping[str, Any]) -> "RankJudge":

@@ -101,12 +101,10 @@ class _Patch:
         self.owner, self.name, self.original, self.wrapper = owner, name, original, wrapper
 
 
-# The sessions that mirror, in the order they began; the names wrapped while any is open; and every wrapper made,
-# weakly. What the mirror stored where is each session's own (`Session._mirror_marks`, under its scalars lock).
 _sessions: list[Any] = []
 _patches: list[_Patch] = []
 _ours: "weakref.WeakSet[Callable[..., Any]]" = weakref.WeakSet()
-_lock = threading.RLock()  # install and removal only; never taken on a tracker's call
+_lock = threading.RLock()
 _depth = threading.local()
 
 
@@ -131,7 +129,7 @@ def unwatch(session: Any) -> None:
             if _sessions:
                 return
             patches, _patches[:] = list(_patches), []
-            for patch in reversed(patches):  # newest first, so stacked wrappers of one name unwind
+            for patch in reversed(patches):
                 try:
                     if _own(patch.owner).get(patch.name) is patch.wrapper:
                         setattr(patch.owner, patch.name, patch.original)
@@ -140,8 +138,6 @@ def unwatch(session: Any) -> None:
     except Exception:  # noqa: BLE001
         pass
 
-
-# ---- installing ------------------------------------------------------------------------------
 
 
 def _own(obj: Any) -> dict[str, Any]:
@@ -162,9 +158,6 @@ def _install_found() -> None:
             run_class = _own(sys.modules.get("wandb.sdk.wandb_run")).get("Run")
         if isinstance(run_class, type):
             for cls in _with_subclasses(run_class):
-                # A subclass with a `log` of its own, such as the `NoopRun` that
-                # `wandb.init(mode="disabled")` makes (`wandb/sdk/lib/noop_run.py`), whose `log`
-                # does not call `Run.log`. One defined after `init` is not seen.
                 _wrap(cls, "log", _wandb_values, method=True)
         _wrap(wandb, "log", _wandb_values, method=False)
     for name in ("mlflow", "mlflow.tracking.fluent"):
@@ -199,7 +192,7 @@ def _wrap(owner: Any, name: str, extract: Callable[[tuple, dict], list], *, meth
         if original is None or not callable(original) or _is_ours(original):
             return
         if method and not isinstance(original, type(_wrap)):
-            return  # a staticmethod, a classmethod or a descriptor: not a method to bind
+            return
         wrapper = _make_wrapper(original, extract, method)
         setattr(owner, name, wrapper)
         _patches.append(_Patch(owner, name, original, wrapper))
@@ -210,7 +203,7 @@ def _wrap(owner: Any, name: str, extract: Callable[[tuple, dict], list], *, meth
 def _is_ours(obj: Any) -> bool:
     try:
         return obj in _ours
-    except TypeError:  # not weakly referable, so not one of ours
+    except TypeError:
         return False
 
 
@@ -222,19 +215,13 @@ def _make_wrapper(original: Any, extract: Callable[[tuple, dict], list], method:
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             return _tee(original, extract, args, args, kwargs)
     try:
-        # The tracker's name, docstring and `__wrapped__` (so `inspect.signature` reads the
-        # tracker's); not its `__dict__`, which may hold another library's markers.
         functools.update_wrapper(wrapper, original, updated=())
     except Exception:  # noqa: BLE001
         pass
-    # Run eagerly where a compiled function calls the tracker, as the optimizer and scaler hooks
-    # run (`capture.py`): the tracker's call breaks the graph there anyway.
     wrapper = torch.compiler.disable(wrapper)
     _ours.add(wrapper)
     return wrapper
 
-
-# ---- one call --------------------------------------------------------------------------------
 
 
 def _tee(original: Any, extract: Callable[[tuple, dict], list], call_args: tuple, args: tuple,
@@ -298,16 +285,16 @@ def _number(value: Any) -> Any:
         return value
     if isinstance(value, torch.Tensor):
         if kind is not torch.Tensor and kind is not torch.nn.Parameter:
-            return _MISSING  # a subclass (DTensor, a fake or functional tensor) is not read
+            return _MISSING
         if value.device.type != "cpu" or value.layout is not torch.strided or value.dim() != 0:
             return _MISSING
         if not (value.dtype.is_floating_point or value.dtype in _INT_DTYPES):
-            return _MISSING  # bool, complex, quantized
-        number = value.item()  # on the CPU: no device sync
+            return _MISSING
+        number = value.item()
     elif isinstance(value, (int, float)):
-        number = value  # a subclass: NumPy's float64, an IntEnum
+        number = value
     else:
-        np = sys.modules.get("numpy")  # never imported here
+        np = sys.modules.get("numpy")
         if np is None or not isinstance(value, (np.integer, np.floating)):
             return _MISSING
         number = value.item()
@@ -352,10 +339,8 @@ def _take(marks: dict[tuple[str, int], dict[str, Any]], where: tuple[str, int], 
     `_MirroredInt` instead, and an explicit `session.log` of that integer stores another object, kept from then on."""
     mine = marks.get(where)
     if mine is None:
-        # The newest step was the step in progress until it ended: what the mirror stored there is still its own
-        # (the row's Python numbers are the same objects, also once copied to the CPU).
         before = marks.get(("pending", where[1] - 1)) if where[0] == "newest" else None
-        while len(marks) >= 2:  # the step in progress and the newest step are all a value can go on
+        while len(marks) >= 2:
             del marks[next(iter(marks))]
         mine = marks[where] = dict(before) if before else {}
     take = {}

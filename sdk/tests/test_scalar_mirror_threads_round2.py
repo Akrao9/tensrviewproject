@@ -261,8 +261,8 @@ def test_a_late_log_while_the_training_thread_is_paused_inside_a_flush(monkeypat
     assert (holding, said) == ([1], []) or (holding == [] and len(said) == 1), (holding, said)
 
 
-@pytest.mark.parametrize("line", ["self._attach_pending()  # logged after the last step ended: on that step (`log`)",
-                                  "self._flush(hold_newest=False)  # the public `flush()` does nothing once closed"],
+@pytest.mark.parametrize("line", ["self._attach_pending()",
+                                  "self._flush(hold_newest=False)"],
                          ids=["before_attach", "after_attach"])
 def test_a_log_while_close_is_paused(line):
     """close() is held before or after it puts the values logged since the last step on that step; another thread

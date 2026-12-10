@@ -89,25 +89,10 @@ _NOTE_KEYS = ("moe_refused", "update_not_read", "grads_not_read")
 #: under `left_out.not_compared`). Where the two runs differ in one, `provenance_differs` says so.
 _PROVENANCE_KEYS = ("layers_not_read", "moe_source")
 
-# Ties at the first step go to the series nearest the start of the step's own work: a block's
-# output changes before the loss computed from it and the gradients computed from that, and the
-# size of the optimizer's update and the weight check come after the optimizer's step.
 _KIND_ORDER = {"layers": 0, "moe": 0, "scalars": 1, "grad_norms": 2, "grad_norm": 3, "update_rms": 4, "weight_norms": 5}
-# After the step, the kind and the capture order, series that left at once are ordered by how
-# far they left, in three groups (lane V4, CLI-20):
-#   0. a departure to a value that is not finite (NaN or an infinity) first;
-#   1. then a series that moves of itself, by its departure measured in its own early movement
-#      (`in_own_movement`, larger first);
-#   2. then a series that did not move at all early (a constant), by the size of its departure
-#      (larger first). It has no movement to measure the departure in, and before Nov 19, 2026
-#      its measure was taken as infinite: a constant scalar moving by 1e-9 was named before
-#      a loss leaving by fifty times its line at the same step.
-# The series' name breaks a tie that remains.
 _RANK_NON_FINITE, _RANK_MOVING, _RANK_CONSTANT = 0, 1, 2
 _NON_FINITE = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
 
-
-# ---- reading the records -----------------------------------------------------------------
 
 
 def _number(value: Any) -> float | None:
@@ -177,7 +162,7 @@ def _resolved(rows: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     attempts: dict[str, set[Any]] = {}
     for row in rows:
         attempts.setdefault(run_of(row), set()).add(row.get("attempt", 0))
-        if is_scalar_record(row):  # resolved with the training rows' cutoffs, never one (section 4.6)
+        if is_scalar_record(row):
             continue
         step = int(row["step"])
         span = ranges.setdefault(run_of(row), {}).setdefault(row.get("attempt", 0), [step, step])
@@ -191,7 +176,7 @@ def _resolved(rows: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     runs: set[str] = set()
     for run, held in attempts.items():
         if len(held) < 2:
-            continue  # one attempt: nothing was replaced
+            continue
         own = [row for row in rows if run_of(row) == run]
         left = {id(row) for row in resolve_attempts(own)}  # type: ignore[arg-type]
         if overlap(ranges.get(run, {}).values()) or all(is_scalar_record(row) for row in own if id(row) not in left):
@@ -218,16 +203,11 @@ class _Run:
         self.ranks_seen: set[Any] = set()
         self.wall_clock: set[str] = set()
         self.not_compared: set[str] = set()
-        # What the kept records said under each of `_PROVENANCE_KEYS`: each name's first entry.
         self.provenance: dict[str, dict[str, Any]] = {key: {} for key in _PROVENANCE_KEYS}
         self.records = 0
-        # Every run ID of the rank's rows, read from every row and not its first and last, before any
-        # row is resolved away (WAVE_AE_CONTRACT.md, section 5): "" for a row that names none.
         self.every_run_id: set[str] = set()
         own: list[Mapping[str, Any]] = []
         for index, record in enumerate(records):
-            # Every record, whatever its rank, before any is read (WAVE_AF_CONTRACT.md, section 1): one
-            # that cannot be placed in a rank, an attempt and a step refuses the input.
             check(record, f"{in_list(index)}, run {label}")
             record_rank = record.get("rank", 0)
             self.ranks_seen.add(record_rank)
@@ -235,18 +215,10 @@ class _Run:
                 continue
             own.append(record)
             self.every_run_id.add(run_of(record))
-        # The rank's scalar-only records are resolved with its training records' cutoffs and then
-        # set apart (WAVE_AL_CONTRACT.md section 4.6): never a record or a step of the run, they are
-        # read as series points after the training records (Q8 a), and stand over a training
-        # record's value at their step, the highest `seq` last (Q6 a). Of two attempts' points at one
-        # step the later attempt's stands, by the order the attempts first appear in the rank's rows
-        # as given, before any is resolved away (BUG-20).
         kept = own if resolved else _resolved(own)
         trained = [record for record in own if not is_scalar_record(record)]
         kept, scalar_only = set_apart_scalars(kept)
         self.replaced = len(trained) - len(kept)
-        # A router whose counts hold a negative number is refused from that record on, by the judge's rule
-        # (`evidence.routers_refused`): its series ends there, as the judge stops judging it (Dec 4, 2026).
         from .evidence import routers_refused
 
         for record in routers_refused(kept)[0]:
@@ -270,7 +242,7 @@ class _Run:
         if series_id not in self.series:
             self.series[series_id] = {}
             self.about[series_id] = {"kind": kind, "name": name, "stat": stat}
-        self.series[series_id][step] = number  # a step written twice: the later record stands
+        self.series[series_id][step] = number
 
     def _read(self, record: Mapping[str, Any], step: int) -> None:
         self.steps.add(step)
@@ -284,8 +256,6 @@ class _Run:
             elif key in WALL_CLOCK_KEYS:
                 self.wall_clock.add(key)
             elif key in ("grad_norm", "clip_grad_norm"):
-                # `clip_grad_norm` is what `clip_grad_norm_` returned, the norm before clipping (the
-                # series id `grad_norm/clipped` is kept as it was; BUG-26: the summary said "after").
                 self._put("grad_norm", None if key == "grad_norm" else "clipped", None, step, value)
             elif key == "scalars" and isinstance(value, Mapping):
                 for name, scalar in value.items():
@@ -317,7 +287,7 @@ class _Run:
             return
         total = math.fsum(numbers)  # type: ignore[arg-type]
         if total <= 0:
-            return  # no token was routed at this step: no share to compare
+            return
         self._put("moe", name, "max_share", step, max(numbers) / total)  # type: ignore[type-var]
         self._put("moe", name, "dead_frac", step, sum(1 for n in numbers if n == 0) / len(numbers))
 
@@ -327,12 +297,9 @@ class _Run:
             "records": self.records,
             "first_step": min(self.steps) if self.steps else None,
             "last_step": max(self.steps) if self.steps else None,
-            # Only when rows were left out, so a result on resolved rows is as it was.
             **({"replaced_records": self.replaced} if self.replaced else {}),
         }
 
-
-# ---- one series --------------------------------------------------------------------------
 
 
 def _same(a: float, b: float) -> bool:
@@ -381,8 +348,6 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
         }
     n_agree = n_stand_in
     if identical:
-        # The runs were the same on every series up to `early_last`. A stand-in sample after it
-        # counts as their agreement only while they are still the same there.
         n_agree = next((i for i, s in enumerate(steps[:n_stand_in]) if not _same(a[s], b[s])), n_stand_in)
     stand_in, early, later = steps[:n_stand_in], steps[:n_agree], steps[n_agree:]
     gaps = [_gap(a[s], b[s]) for s in early]
@@ -402,7 +367,6 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
         "typical_difference": _finite_or_none(typical),
         "own_movement": _finite_or_none(movement),
         "ratio": _finite_or_none(ratio),
-        # When a stand-in sample already differed: the samples the movement was measured on.
         **({"movement_samples": n_stand_in, "movement_last_step": stand_in[-1]} if n_agree < n_stand_in else {}),
     }
     out["_ratio"], out["_moves"] = ratio, movement > 0
@@ -420,15 +384,13 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
 
     line = max(OUT_FACTOR * largest, MOVE_FLOOR * movement)
     if not math.isfinite(line):
-        # About 1.5e307 or more early: the line is past the largest float, and no later difference,
-        # a NaN's among them, could be over it.
         return {**out, "status": "not_comparable",
                 "why": "its early values are so far apart, or move so far, that the line a later difference is judged"
                        " against is past the largest float"}
     out["threshold"] = line
     out["status"] = "agrees"
     is_out = [_gap(a[step], b[step]) > line for step in later]
-    out_after = [0] * (len(later) + 1)  # out_after[i]: records out from index i to the end
+    out_after = [0] * (len(later) + 1)
     for index in range(len(later) - 1, -1, -1):
         out_after[index] = out_after[index + 1] + is_out[index]
     run_start: int | None = None
@@ -449,7 +411,6 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
         if stretch >= SUSTAIN:
             came_back.append((later[index], stretch))
         elif end == len(later):
-            # Out at the end of the runs, for fewer records than a departure needs.
             out["left_at_end"] = {"step": later[index], "records": stretch}
         index = end
     if came_back:
@@ -459,8 +420,6 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
     if run_start is None:
         return out
     onset = later[run_start]
-    # None when the onset is the series' first common sample (a sparse series whose first sample,
-    # after early steps in which the runs were identical, already differs).
     before = steps[n_agree + run_start - 1] if n_agree + run_start else None
     first = [_gap(a[s], b[s]) for s in later[run_start:run_start + SUSTAIN]]
     size = statistics.median(first)
@@ -471,7 +430,6 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
         at={"step": onset, "a": _json_number(a[onset]), "b": _json_number(b[onset])},
         difference=_finite_or_none(_gap(a[onset], b[onset])),
         size=None if non_finite else size,
-        # None also where the quotient is past the largest float (a size of 1e308 over a small line): strict JSON.
         times_threshold=None if non_finite or line == 0 else _finite_or_none(size / line),
         in_own_movement=None if non_finite or movement == 0 else _finite_or_none(size / movement),
         non_finite=non_finite or not (math.isfinite(a[onset]) and math.isfinite(b[onset])),
@@ -486,8 +444,6 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
         out["_rank_group"], out["_rank_size"] = _RANK_CONSTANT, size
     return out
 
-
-# ---- the two runs ------------------------------------------------------------------------
 
 
 def _thresholds() -> dict[str, Any]:
@@ -579,8 +535,6 @@ def first_divergence(
             "wall_clock": sorted(a.wall_clock | b.wall_clock),
             "not_compared": sorted(a.not_compared | b.not_compared),
         },
-        # How the runs' observations were made, where the two differ (EV-01): only then, so a
-        # result of runs that agree in it, or that never say it, is what it was.
         **({"provenance_differs": differs} if (differs := _provenance_differs(a, b)) else {}),
     }
 
@@ -588,11 +542,6 @@ def first_divergence(
         result["reason"] = reason
         return result
 
-    # An input of more than one run ID is not one run, whatever the other input is (WAVE_AE_CONTRACT.md,
-    # section 5, the author: "If either input itself contains multiple run IDs, return no_answer and
-    # identify the side and IDs"). Each input is checked on its own, over every row of the rank, so two
-    # clean inputs of different run IDs are still compared. A row with no run ID is of no named run
-    # (null in `several_run_ids`) and joins only rows that have none, as `check_one_run` reads it.
     several = {side: [None if run == "" else run for run in sorted(run.every_run_id)]
                for side, run in (("a", a), ("b", b)) if len(run.every_run_id) > 1}
     if several:
@@ -655,8 +604,6 @@ def first_divergence(
             f"No answer: no series has enough common steps ({len(shared)} recorded in both runs; "
             f"each needs its early samples and {SUSTAIN} more)."
         )
-    # Series that do not move early (a zero fraction that stays 0) are the same in any two runs,
-    # so they cannot say the runs are a pair. They vote only when nothing moves.
     voters = [e for e in with_early if e["_moves"]] or with_early
     agreeing = sum(1 for e in voters if e["_ratio"] < AGREE_RATIO)
     middle = statistics.median(e["_ratio"] for e in voters)

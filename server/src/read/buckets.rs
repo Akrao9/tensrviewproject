@@ -171,7 +171,6 @@ impl<'a> Bucketer<'a> {
             return;
         }
         if at >= self.n {
-            // More points than counted (the store changed between the passes): read again, held.
             return;
         }
         if self.buckets.is_none() {

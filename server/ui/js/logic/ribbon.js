@@ -1,16 +1,8 @@
-// The ribbon: its ticks and layout, the step through which it draws the run as judged, its caption, and the notches of
-// the resumes on it.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js, kinds.js, incidents.js and reports.js, and must import no module listed after it in logic.js.
-
 import { formatStep, joinWords, plural, rankList, stepText } from "./words.js";
 import { CLASSES, classOf } from "./kinds.js";
 import { incidentSpan } from "./incidents.js";
 import { earlierReports, hasCurrentReport, omittedWords, unreportedRanks } from "./reports.js";
 
-// --- the ribbon -----------------------------------------------------------------------------------------------
-
-// Up to about `count` evenly spaced steps inside [first, last].
 export function niceTicks(first, last, count) {
   if (!(last > first) || count < 1) return [first];
   const raw = (last - first) / count;
@@ -21,11 +13,6 @@ export function niceTicks(first, last, count) {
   return ticks;
 }
 
-// Where everything of a ribbon is drawn. A step takes [step, step + 1) of the width between x0 and x1, so the first
-// step starts at x0 and the last ends at x1 (a chart below with the same x0 and x1 lines up with it). Each incident is
-// a span in its class's row (rows only for the classes present, at most three, in the order invariant, anomaly,
-// observation; an incident of no known class shares the last row), at least `minWidth` wide; one of a single step
-// is a tick. Steps after `judged` are an open stretch at the right end.
 export function ribbonLayout(options) {
   const { first, last, judged, incidents, x0, x1 } = options;
   const rowHeight = options.rowHeight || 12;
@@ -72,12 +59,10 @@ export function ribbonLayout(options) {
   return { rows, spans, open, height, x0, x1, scale, rowHeight, rowGap, pad };
 }
 
-// The step through which the ribbon draws the run as judged: one before the first step when no step is judged.
 export function ribbonJudged(options) {
   return options.judged === null || options.judged === undefined ? options.first - 1 : options.judged;
 }
 
-// The ribbon's caption until a span is pointed at or focused.
 export function ribbonCaptionText(options) {
   const { ranks, judged, last, incidents } = options;
   const omitted = typeof options.omitted === "number" && options.omitted > 0 ? options.omitted : 0;
@@ -97,15 +82,6 @@ export function ribbonCaptionText(options) {
   return notched ? text + " Point at or tab to a notch to read it." : text;
 }
 
-// --- resumes on the ribbon --------------------------------------------------------------------------------------
-//
-// A rank's stored attempts come from run-data.js (rankAttempts): its segments in the order the server keeps its attempts,
-// each {attempt, first, replaced}, where `first` is the step from which that attempt's steps are the ones the store
-// serves and `replaced` ({first, last} or null) the steps an earlier attempt had stored there and this one replaced.
-
-// The ribbon's notches: one for each step where a later attempt begins on some rank (a resume), the ranks with the same
-// step and the same replaced steps together. The first segment makes a notch only when it replaced an earlier
-// attempt's steps (the job started again from its first stored step). `ranks` are [{rank, segments}].
 export function resumeNotches(ranks) {
   const found = new Map();
   for (const entry of ranks || []) {
@@ -124,12 +100,10 @@ export function resumeNotches(ranks) {
     .sort((a, b) => a.step - b.step || (a.replaced ? a.replaced.last : -1) - (b.replaced ? b.replaced.last : -1));
 }
 
-// The words the ribbon's label adds for its notches.
 export function notchLabel(count) {
   return count ? "; " + plural(count, "resume is", "resumes are") + " marked with a notch" : "";
 }
 
-// What a notch says on point and on tab: where the later attempt begins, on which ranks, and the steps it replaced.
 export function notchWords(notch) {
   const who = rankList(notch.ranks);
   let text = "Step " + formatStep(notch.step) + ": a later attempt begins here on " + who + " (a resume)";
@@ -141,16 +115,11 @@ export function notchWords(notch) {
   return text + ".";
 }
 
-// Where each notch is drawn on a ribbon laid out by ribbonLayout (the same scale: a step takes [step, step + 1)), with
-// its words; a notch outside the ribbon's steps is left out.
 export function notchMarks(notches, layout, first, last) {
   return (notches || []).filter((notch) => notch.step >= first && notch.step <= last)
     .map((notch) => ({ step: notch.step, x: layout.x0 + (notch.step - first) * layout.scale, words: notchWords(notch) }));
 }
 
-// The sentence the ribbon's caption adds for resumes: the notches there are, and how far the ranks' attempts were
-// read. A rank whose attempts are not read yet, or could not be read, is said: no notch there is not "no resume".
-// `reading` is {total, read, failed (ranks), pending}.
 export function resumeCaption(notches, reading) {
   const parts = [];
   const steps = [...new Set((notches || []).map((notch) => notch.step))];

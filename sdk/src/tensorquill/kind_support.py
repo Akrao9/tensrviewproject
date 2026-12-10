@@ -25,8 +25,6 @@ from __future__ import annotations
 
 PROVEN_VALUES = ("gpu", "cpu", "untested")
 
-# kind: (value, what the check does and why the row has this value, ((file from the repository's root, a phrase quoted
-# from it), ...)). An "untested" row rests on nothing.
 _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     "moe_imbalance": (
         "gpu",
@@ -117,7 +115,6 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("sdk/README.md", "**RTX PRO 6000 result, block 8** (Colab, PyTorch `2.14.1+cu130`, commit `2b56eac`, `--layer 8`, the case Gate 2 names; the same channels 87 and 398): **`PASS`**"),
         ),
     ),
-    # dense_outlier_check.py records it beside the spike but does not check it
     "activation_drift": ("untested", "", ()),
     "dead_activations": ("untested", "", ()),
     "attention_collapse": ("untested", "", ()),
@@ -193,7 +190,6 @@ KIND_EVIDENCE: dict[str, tuple[tuple[str, str], ...]] = {kind: quoted for kind, 
 KIND_SOURCE: dict[str, str] = {kind: note + "; " + "; ".join(f"{path}: {phrase!r}" for path, phrase in _ROWS[kind][2])
                                for kind, (value, note, _) in _ROWS.items() if value != "untested"}
 
-# The words the command line prints under an incident for each value.
 PROVEN_WORDS = {
     "gpu": "Rule proven: caught a planted failure on a GPU run.",
     "cpu": "Rule proven: caught a planted failure on CPU only.",

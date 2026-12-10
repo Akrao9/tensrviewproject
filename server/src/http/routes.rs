@@ -30,11 +30,7 @@ pub(super) async fn handle(
     request: Request,
 ) -> Response {
     let in_flight = InFlight::begin(&connection);
-    // The body is read on the judge's paths alone (every other path is GET), and is not `Sync`: elsewhere only the
-    // head is kept.
     let (request, body) = request.into_parts();
-    // The intake's two paths: with the intake on, every request on them; without it, a PUT on them (`404`, I1).
-    // Everything else, other paths under `/v1/judge` among them, is answered as without the intake.
     if let Some(target) = intake_path(request.uri.path()) {
         if api.judge.is_some() || request.method == Method::PUT {
             let mut response = judge_request(&api, &request, body, target, &connection.0, in_flight).await;
@@ -48,8 +44,6 @@ pub(super) async fn handle(
     let mut response = match answer(&api, &request).await {
         Ok(answer) => answer.response(Some(in_flight)),
         Err(error) => {
-            // Section 2.5: the cause of an error is in the log, never in the body.
-            // `/healthz` says its own, once a change (`health_answer`).
             if error.status >= 500 && error.code != "busy" && request.uri.path() != "/healthz" {
                 crate::say_err!("tensorquill-server: read API {}: {error}", request.uri.path());
             }
@@ -58,13 +52,11 @@ pub(super) async fn handle(
     };
     let headers = response.headers_mut();
     for (name, value) in FRAME_HEADERS {
-        // The page's own policy holds `frame-ancestors 'none'` and is kept; every other answer has none of its own.
         if name == "content-security-policy" && headers.contains_key(name) {
             continue;
         }
         headers.insert(name, HeaderValue::from_static(value));
     }
-    // Every answer on the page's paths, its refusals and errors among them, says not to sniff and to send no referrer.
     if api.config.ui && crate::page::is_page_path(request.uri.path()) {
         headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
         headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
@@ -184,7 +176,6 @@ pub(super) async fn health_answer(api: &Api) -> Result<Answer, ReadError> {
             Err(error)
         }
     };
-    // The log says each change of what `/healthz` finds, once.
     let now = match &outcome {
         Ok(()) => "the store answers".to_string(),
         Err(error) => error.message.clone(),
@@ -250,7 +241,6 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
                 .with("store_id", api.config.store_id.clone())
                 .with("catalog", api.index.catalog())
                 .with("judge_intake", api.judge.is_some());
-            // Only a server with a folder reader has the key: every other's body is as before.
             if let Some(progress) = &api.records {
                 status = status.with("records", records_json(progress));
             }
@@ -265,9 +255,6 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
                 page_token: query.get("page_token").map(str::to_string),
             };
             runs.cursor()?;
-            // A listing reads each run's documents as streams of small digests (`read.rs`), a few at once:
-            // its working memory is their buffers, under its permit (the formula's `max_reads × D`), and
-            // it reserves nothing; a body past `SMALL_BODY` overdraws the budget once written.
             let reserve = 0;
             api.read(
                 || async move { Ok((reserve, ())) },
@@ -363,8 +350,6 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
         }
         ["status"] => {
             query.only(&[])?;
-            // The status is written as it is stored, compact, as it is read (`read::DocumentStream`): its
-            // cost is a few pieces, whatever its size.
             api.read(
                 || async move {
                     reader
@@ -390,8 +375,6 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
         ["ranks", rank, "report"] => {
             let rank = parse_rank(rank)?;
             query.only(&[])?;
-            // A report is written from the store as it is stored, compact, as it is read, on either path
-            // (the catalog's copy is the same document rewritten): its cost is a few pieces.
             api.read(
                 || async move { Ok((STREAM_COST, ())) },
                 |(), _| async move {

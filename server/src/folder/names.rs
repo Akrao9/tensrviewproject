@@ -70,7 +70,6 @@ pub fn records_name(name: &str) -> Option<RecordsName> {
     if stem.contains('\n') {
         return None;
     }
-    // The longest run ID first: each ".rank" from the right, with at least one character before it.
     let mut end = stem.len();
     while let Some(at) = stem[..end].rfind(".rank") {
         if at == 0 {

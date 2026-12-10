@@ -23,24 +23,11 @@ from .identity import SCALAR_VERSION, SCHEMA_VERSIONS, MalformedRecordError, che
 from .sink import _finite
 
 
-# The numbers of `WAVE_AL_CONTRACT.md` section 3, kept apart. `SCHEMA_VERSION` is the batch metadata's
-# (`app_metadata`): 2 for protocol 5's layout. A server that reads only 1 refuses the stream with
-# INVALID_ARGUMENT and acknowledges nothing (D6), which the sender says once (`OlderServer`).
-# `ROW_VERSION` is a row's `schema_version` column in protocol 5's layout (D7), and the record's own
-# version travels beside it in `record_version` (Q1 a). Readers tell a layout by its columns.
-# The batch metadata is version 3 since Dec 4, 2026 (the upload proof, the wave-1 contract of that day, points
-# 1 to 4): each row carries its record's hash and place
-# (`PROOF_COLUMNS`, `sent_schema`) and each batch its file's `source_id` and the units it does not send
-# (`skipped`). A server that reads only 1 and 2 refuses the stream, and this sender sends it no older version:
-# a sender that needs the proof does not send to a server that cannot give it (`OlderServer`, said once).
-# The row's own `schema_version` (`ROW_VERSION`) stays 2: the proof's columns are transport columns.
 SCHEMA_VERSION = 3
 ROW_VERSION = 2
 
 _NON_FINITE = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
 
-
-# --- Record <-> Arrow row conversion -------------------------------------------------
 
 
 def _float(value: Any) -> float | None:
@@ -50,11 +37,9 @@ def _float(value: Any) -> float | None:
         raise TypeError("bool is not a float")
     if isinstance(value, (int, float)):
         value = float(value)
-        # One NaN for every NaN, so a line holding a bare `NaN` makes the same row as the sink's "nan"
-        # (L20), now that a struct field holds the float and not JSON text.
         return _NON_FINITE["nan"] if math.isnan(value) else value
     if isinstance(value, str) and value in _NON_FINITE:
-        return _NON_FINITE[value]  # JsonlSink writes non-finite numbers as these strings
+        return _NON_FINITE[value]
     raise TypeError(f"not a number: {value!r}")
 
 
@@ -115,9 +100,6 @@ def _ordered_json(value: Any) -> str:
         return json.dumps(_finite(value), separators=(",", ":"), allow_nan=False)
 
 
-# JSONL key -> (Arrow column, converter). A value that does not fit its column's type, and
-# any key not listed here, travels in `extra_json`, so no field is ever dropped. For the maps of
-# `_SPLIT`, only the entries their column cannot hold do (wave AJ).
 _FIELDS: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "ts": ("ts", _float),
     "lr": ("lr", _list(_float)),
@@ -134,11 +116,9 @@ _FIELDS: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "moe_top_k": ("moe_top_k", _map(_int)),
     "moe": ("moe_counts", _map(_list(_int))),
     "replica_spread": ("replica_spread", _map(_list(_float))),
-    # Protocol 5's typed columns (`WAVE_AL_CONTRACT.md` sections 1 and 2): converted by `_structs` and
-    # `_split_probe`, never by the converter named here, and read back by `_structs_back` and `_probe_back`.
     "layers": ("layers", _ordered_json),
     "moe_stats": ("moe_stats", _json),
-    "probe": ("probe_json", _ordered_json),  # its light part; the maps and histograms have columns of their own
+    "probe": ("probe_json", _ordered_json),
     "data": ("data_json", _json),
     "checkpoint": ("checkpoint_json", _json),
     "data_wait": ("data_wait", _float),
@@ -146,17 +126,11 @@ _FIELDS: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "system": ("system_json", _json),
 }
 _KEY_COLUMNS = ("schema_version", "run_id", "rank", "attempt", "step")
-# Capture always writes these two, as null when there is no value, so a null column reads
-# back as a present `None`. Every other null column reads back as an absent key.
 _ALWAYS = ("ts", "grad_norm")
-# A scalar-only record's keys that its row holds in the `seq` column alone (section 4.4).
 _SCALAR_KEYS = ("record", "seq")
 _COLUMNS = (*_KEY_COLUMNS, *(column for column, _ in _FIELDS.values()), "probe_maps", "probe_histograms",
             "seq", "record_version", "extra_json")
 
-# The struct maps of section 1.2: their fields in the capture's order (`capture.py` `STATS`,
-# `_router_stats`), and the fields that are Int64. Readers look a field up by name, so a field added
-# later (a router's `token_entropy`) is absent in an older part and needs no row version (D3).
 LAYER_FIELDS = ("mean", "std", "abs_max", "zero_frac")
 MOE_FIELDS = ("routed_tokens", "entropy", "diversity", "dead_experts", "dead_frac")
 _STRUCT_MAPS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
@@ -186,7 +160,7 @@ def flight_schema() -> Any:
             pa.field("schema_version", pa.int32(), nullable=False),
             pa.field("run_id", pa.string(), nullable=False),
             pa.field("rank", pa.int32(), nullable=False),
-            pa.field("attempt", pa.int64(), nullable=False),  # 0: written before attempts
+            pa.field("attempt", pa.int64(), nullable=False),
             pa.field("step", pa.int64(), nullable=False),
             pa.field("ts", f64),
             pa.field("lr", pa.list_(f64)),
@@ -213,7 +187,7 @@ def flight_schema() -> Any:
             pa.field("data_wait", f64),
             pa.field("step_time", f64),
             pa.field("system_json", pa.string()),
-            pa.field("seq", pa.int64()),  # a scalar-only record's; a server stores such rows apart (section 4.5)
+            pa.field("seq", pa.int64()),
             pa.field("record_version", pa.int32()),
             pa.field("extra_json", pa.string()),
         ]
@@ -320,7 +294,7 @@ def _row(
             if counted and moved is not None:
                 moved.append(key)
             continue
-        counted = False  # refused by an overflow or by Arrow, not by its type: `moved` names the key
+        counted = False
         try:
             converted = spec[1](value)
         except (TypeError, ValueError):
@@ -334,15 +308,13 @@ def _row(
             counted = True
         item = _SPLIT.get(key)
         if item is not None and isinstance(value, dict):
-            # Wave AJ (A3, WAVE_AJ_CONTRACT.md section 1): an entry the column cannot hold leaves it
-            # alone; the rest of the map stays in the column, where the store's readers read it.
             held, refused, counted = _split(value, item, None if schema is None else schema.field(spec[0]).type,
                                             key in _NULL_REFUSED)
             if held:
                 row[spec[0]] = held
                 if refused:
                     extra[key] = refused
-            else:  # no entry held: the whole value, as before, and the column stays null
+            else:
                 extra[key] = value
         else:
             extra[key] = value
@@ -367,7 +339,7 @@ def _past_float(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, int):
         return False
     try:
-        return float(value) != value  # Python compares an int with a float exactly
+        return float(value) != value
     except OverflowError:
         return False
 
@@ -411,14 +383,13 @@ def _scalars(value: Mapping[str, Any], map_type: Any) -> tuple[Any, dict[str, An
         if _past_float(entry):
             aside[name] = entry
     if map_type is not None and not _fits(held, map_type):
-        # Arrow refuses the map: find the entries it refuses alone (a name with a lone surrogate).
         kept = []
         for pair in held:
             if _fits([pair], map_type):
                 kept.append(pair)
             else:
                 aside[pair[0]], refused, counted = value[pair[0]], True, True
-        if len(kept) == len(held):  # no one entry to blame: the whole map, as before
+        if len(kept) == len(held):
             return _UNHELD, dict(value), True
         held = kept
     if refused and not held:
@@ -426,8 +397,6 @@ def _scalars(value: Mapping[str, Any], map_type: Any) -> tuple[Any, dict[str, An
     return held, aside, counted
 
 
-# The maps held entry by entry (wave AJ, A3), each with its entries' converter. `scalars` is held
-# entry by entry too (AQ5-D7), by `_scalars`, which also keeps a bool and an integer past 2**53 aside.
 _SPLIT: dict[str, Callable[[Any], Any]] = {
     "grad_norms": _float,
     "weight_norms": _float,
@@ -436,10 +405,6 @@ _SPLIT: dict[str, Callable[[Any], Any]] = {
     "moe": _list(_int),
     "replica_spread": _list(_float),
 }
-# The maps whose refused entry stays in the column as null, not absent (WAVE_AJ_CONTRACT.md, section 1):
-# a gradient that is listed with no value, as Python reads the raw `true` or string. So an update
-# comparison takes the whole-total fallback in both engines (a non-finite norm ends the split), and
-# a stalled weight's streak resets on it in both, where an unlisted gradient would leave both alone.
 _NULL_REFUSED = frozenset({"grad_norms"})
 _UNHELD = object()
 
@@ -534,7 +499,7 @@ def _structs(
     for name, entry in value.items():
         if not _encodable(name):
             refused[name] = entry
-            counted = counted or isinstance(name, str)  # Arrow's refusal of the text, not a type's
+            counted = counted or isinstance(name, str)
             continue
         if not isinstance(entry, dict):
             held.append((name, None))
@@ -690,7 +655,7 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
     `extra_json` is not read (Dec 2, 2026; before, `extra_json` replaced them)."""
     record: dict[str, Any] = {}
     seq = row.get("seq")
-    if row.get("record_version") is not None:  # the record's own version, null for none
+    if row.get("record_version") is not None:
         record["schema_version"] = row["record_version"]
     if seq is not None:
         record["record"] = "scalars"
@@ -703,8 +668,6 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
     unread: dict[str, str] = {}
     extra = _text_back(row, "extra_json", unread) if row.get("extra_json") else {}
     if not isinstance(extra, dict):
-        # The record's keys with no column of their own, which only an object can hold: any other value there is
-        # read as text that does not parse is, as before Nov 30, 2026 (it cannot be merged into the record).
         if "extra_json" not in unread:
             unread["extra_json"] = f"extra_json holds {_json_kind(extra)}, not a JSON object"
         extra = {}
@@ -717,7 +680,7 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
             continue
         if key == "probe":
             if row.get(column) is not None:
-                _text_back(row, column, unread)  # said here when its text is not JSON
+                _text_back(row, column, unread)
                 if column not in unread:
                     record[key] = _probe_back(row)
             continue
@@ -730,41 +693,22 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
             if column not in unread:
                 record[key] = value
         elif column in _MAP_COLUMNS:
-            record[key] = {k: _plain(v) for k, v in value}  # an empty map stays a dict
+            record[key] = {k: _plain(v) for k, v in value}
         else:
             record[key] = _plain(value)
-    # The typed identity columns win: a key of theirs in `extra_json` (which `record_to_row` never puts
-    # there) is dropped, where it replaced the row's step, rank, attempt or run ID, and a scalar-only
-    # row's `seq` and `record` come from its `seq` column alone.
     for key in (*_KEY_COLUMNS, *(_SCALAR_KEYS if seq is not None else ())):
         extra.pop(key, None)
     if extra:
         for key in (*_SPLIT, "scalars"):
-            # The entries the column could not hold, beside those it did (wave AJ, A3; `scalars`
-            # too since AQ5-D7), and the scalars it holds only rounded, exactly (`_scalars`): an entry
-            # of the column's own name is replaced where it stands, so the record keeps its order.
             if key in record and isinstance(extra.get(key), dict):
                 record[key] = {**record[key], **extra.pop(key)}
         record.update(extra)
     if unread:
-        # Set last: a `columns_not_read` key that came in `extra_json` (a record written with that key from
-        # outside) is replaced by what this row says, and is otherwise left as the plain value it is.
         record[COLUMNS_NOT_READ] = ColumnsNotRead(unread)
     return record
 
 
-# The key a record read back from a part carries when a JSON-text column of its row (`JSON_OBJECT_COLUMNS`)
-# held text that could not be read: text that does not parse, or JSON nested deeper than `jsontext.DEPTH_LIMIT`
-# (a sender other than this SDK's can write either), and in `extra_json` any value that is not an object. A
-# column that holds another JSON value (a list, a number, a string, null), as the server's folder route and every
-# older SDK store a record's non-object `checkpoint`, `data`, `system` or `probe`, is the record's value and is
-# read back as it is, with no mark. Its value is a `ColumnsNotRead`, the column to why. The record's fields that column holds are then absent, as the server's
-# Rust detectors read such a row (no checkpoint on that record, say), and the rest of the row is read. The
-# detectors list the kinds that read that column as not checked on such records (`evidence.COLUMN_KINDS`,
-# the `columns_not_read` entry of `not_checked`). Before Nov 30, 2026 the reader raised there, and a store
-# holding such a row could not be read at all.
 COLUMNS_NOT_READ = "columns_not_read"
-# The columns that hold JSON text.
 JSON_OBJECT_COLUMNS = ("extra_json", "probe_json", "data_json", "checkpoint_json", "system_json")
 
 
@@ -829,14 +773,7 @@ _MAP_COLUMNS = frozenset(
 )
 
 
-# The identity fields the sender checks before it sends a line (`WAVE_AF_CONTRACT.md` section 10).
-# Not `schema_version`: a version the server does not read is sent, for the server to count (RS10).
 SENDER_FIELDS = ("rank", "attempt", "step")
-# A line of record version 2, which this package reads as the scalar-only record alone, is checked
-# with its `schema_version` too (wave AO, BUG-02): `identity.check` then refuses one with no
-# `"record": "scalars"`, and one whose `seq` is not an integer of 0 or more that Int64 holds. Sent, such a line was a
-# step row of `record_version` 2 with a null `seq`, which a server stored as a training step in a
-# part every Python reader then refused.
 _SCALAR_FIELDS = ("schema_version", *SENDER_FIELDS)
 
 

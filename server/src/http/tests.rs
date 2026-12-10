@@ -128,7 +128,6 @@ fn a_segment_is_percent_decoded() {
     assert_eq!(decode_segment("100%").as_deref(), Some("100%"));
     assert_eq!(decode_segment("%zz").as_deref(), Some("%zz"));
     assert_eq!(decode_segment("%ff"), None);
-    // A sign is not a hex digit: "%+f" is three characters, not the byte 0x0F (u8::from_str_radix took the sign).
     assert_eq!(decode_segment("%+f").as_deref(), Some("%+f"));
     assert_eq!(decode_segment("%-0").as_deref(), Some("%-0"));
 }

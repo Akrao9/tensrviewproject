@@ -31,18 +31,16 @@ import math
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-# A whole number is read as a count is: an integer within int64, never a bool (bounded at int64
-# since Nov 27, 2026; before that any integer was kept).
 from .evidence_system import _count as _int
 from .identity import check as _check_identity
 from .identity import in_list
 
-DATA_STALL_STEPS = 3  # recorded steps in a row with no new batch
-ORDER_MIN_BATCHES = 3  # an epoch's first batches that must match the previous epoch's
-ORDER_COMPARE = 64  # positions of each epoch kept for the comparison
-DUPLICATE_WINDOW = 4096  # each rank's most recent hashed steps compared across ranks
-EMPTY_RANK_STEPS_LIMIT = 4096  # maximum number of individual step IDs in the report
-SCHEDULER_SLACK = 1  # `last_epoch` may differ from the resume step by this much
+DATA_STALL_STEPS = 3
+ORDER_MIN_BATCHES = 3
+ORDER_COMPARE = 64
+DUPLICATE_WINDOW = 4096
+EMPTY_RANK_STEPS_LIMIT = 4096
+SCHEDULER_SLACK = 1
 CHANGES_LISTED = 5
 
 
@@ -71,7 +69,6 @@ def hash_kind(digest: str) -> str:
     return kind if colon else ""
 
 
-# A resume whose two sides hold hashes of different kinds, as `not_checked` gives it.
 KINDS_DIFFER = "the batch hashes before and after the resume are of different kinds"
 
 
@@ -124,7 +121,7 @@ class DataStalled:
                 continue
             batches, digest = _int(data.get("batches")), _hash(data)
             if digest is not None and previous is not None and hash_kind(digest) != hash_kind(previous):
-                digest = None  # two kinds: as a step without a hash (C16)
+                digest = None
             if batches == 0:
                 why = "no_batch"
             elif batches is not None and batches > 0 and digest is not None and digest == previous:
@@ -203,8 +200,6 @@ def _empty_microbatches(data: Mapping[str, Any]) -> list[dict[str, Any]]:
                 item["convention"] = entry["convention"]
             ref_raw = entry.get("ref")
             if isinstance(ref_raw, Mapping):
-                # A copy the caller's record cannot change: the judge keeps this past the feed, and a
-                # later mutation of the record's lists must not change the incident (`test_rank_judge`).
                 item["ref"] = copy.deepcopy(dict(ref_raw))
             ds_rev = entry.get("dataset_revision")
             if not (isinstance(ds_rev, str) and ds_rev) and isinstance(ref_raw, Mapping):
@@ -248,8 +243,6 @@ def _apply_offending_dataset(
             ds_copy = copy.deepcopy(dict(ds))
             if ds_copy not in datasets:
                 datasets.append(ds_copy)
-    # Older captures only had a step-level dataset (the last one observed). It
-    # identifies the offender unambiguously only on a single-microbatch step.
     single_batch = _int(data.get("batches")) == 1
     all_offenders_retained = len(offending) == incident["zero_loss_batches"]
     if len(revs) == 1 and all_offenders_retained and all("dataset_revision" in mb for mb in offending):
@@ -494,7 +487,6 @@ class EpochOrder:
                 current.append(digest)
             if previous is None or not equal or shuffle is False or position >= ORDER_COMPARE:
                 continue
-            # A position of another kind ends the comparison, as one without a hash does (C16).
             if digest is None or position >= len(previous) or previous[position] != digest:
                 equal = False
                 continue
@@ -594,8 +586,6 @@ def detect_duplicate_batches(records: list[dict[str, Any]]) -> dict[str, Any] | 
     }
 
 
-# --- resumes -------------------------------------------------------------------------------
-
 
 def _lookup(history: Mapping[int, tuple[str | None, int]], digest: str, resumed_at: int) -> int | None:
     """The step nearest `resumed_at` (the earlier one on a tie) at which the history drew `digest`."""
@@ -616,7 +606,6 @@ def _compare_data(
         return "no batch hash recorded at the first step of the resumed attempt" if known else None
     if not known:
         return "no batch hash recorded in the earlier attempts"
-    # Only hashes of the resumed batch's encoding are compared with it (`hash_kind`).
     kind = hash_kind(new)
     other = known.get(resumed_at)
     if other is not None and hash_kind(other[0]) != kind:  # type: ignore[arg-type]
@@ -716,9 +705,6 @@ def _presence(components: Mapping[str, Any], lr_varies: bool, scale_seen: bool, 
     findings: list[dict[str, Any]] = []
     for name in _expected_components(lr_varies, scale_seen, data and not _accelerate_folder(components), rng):
         if name not in components:
-            # Which entry is the model's state is found by a rule over names and keys, which can
-            # miss one that is there: not found is not absent (STEP_AND_EVIDENCE_CONTRACT.md,
-            # section 4). `missing` stays for the other components.
             findings.append({"component": name, "finding": "not_identified" if name == "model" else "missing"})
     optimizer = components.get("optimizer")
     stateless = isinstance(snapshot, Mapping) and _int(snapshot.get("entries_after")) == 0
@@ -802,7 +788,6 @@ def _optimizer_findings(manifest: Mapping[str, Any], record: Mapping[str, Any], 
         before, after = _int(snapshot.get("entries_before")), _int(snapshot.get("entries_after"))
         step_after, step = _number(snapshot.get("step_after")), _number(ours.get("step"))
         if before == 0 and after is not None and after > 0:
-            # A checkpoint whose optimizer held no state (taken before the first step) restores just that (round 5).
             if _int(ours.get("entries")) != 0:
                 findings.append({"component": "optimizer", "finding": "empty", "entries_after": after, **named})
         elif step_after is not None and step_after <= 1:
@@ -871,14 +856,11 @@ def _state_findings(
         if scale == first_scale and previous_scale != first_scale:
             findings.append({"component": "scaler", "finding": "initial_scale", "scale": scale,
                              "expected_scale": previous_scale})
-    # Then the tensors the load compared with the model: from a load only.
     if source == "load":
         findings += _tensor_findings(load)
     return findings, source, checked
 
 
-# The lists of a load's `tensors` that raise, and the finding each gives; the five the evidence
-# passes on (`missing_frozen`, `missing_buffers` and `unexpected` raise nothing).
 TENSOR_FINDINGS = (("missing", "missing_tensors"), ("shape_differs", "shape_differs"))
 TENSOR_LISTS = ("missing", "missing_frozen", "missing_buffers", "unexpected", "shape_differs")
 _TENSOR_FIELDS = ("state", "why", "entry", "by", "adapter", "model", "trainable", "checkpoint", "matched")
@@ -890,7 +872,7 @@ def load_tensors(load: Any) -> Mapping[str, Any] | None:
     return tensors if isinstance(tensors, Mapping) else None
 
 
-TENSOR_COUNT_MAX = 2**63 - 1  # the largest count the server can hold; a larger one is not read
+TENSOR_COUNT_MAX = 2**63 - 1
 
 
 def tensor_list(value: Any) -> tuple[int, list[Any]] | None:
@@ -904,8 +886,6 @@ def tensor_list(value: Any) -> tuple[int, list[Any]] | None:
     if count is None or not 0 < count <= TENSOR_COUNT_MAX:
         return None
     names = value.get("names")
-    # A tensor's name is a string: anything else in the list is dropped, as the server drops it
-    # (found at the wave's merge, where the two engines differed on `["a", 7, None, "b"]`).
     return count, [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
 
 
@@ -929,12 +909,9 @@ def tensor_entry(step: int, rank: Any, attempt: Any, tensors: Mapping[str, Any])
 
 
 _NO_ATTEMPT = object()
-# The counters of a checkpoint (`checkpoint_manifest`'s `counters`, a folder's `trainer_state.json`): `global_step` is
-# Lightning's and the Hugging Face Trainer's count of optimizer steps done, the step a load resumes at. `epoch` is never
-# one; the others are a caller's own, whose sense (done or next) is not known, so they place nothing alone.
 EXACT_COUNTERS = ("global_step",)
 NEAR_COUNTERS = ("step", "iteration", "steps", "global_steps")
-SAVES_KEPT = 4096  # the newest saves a rank's state keeps, each by its facts and component names
+SAVES_KEPT = 4096
 UNPLACED = ('no recorded save or global_step places this load; record saves with session.checkpoint(event="save")')
 
 
@@ -1015,14 +992,13 @@ class ResumeState:
         self.attempt: Any = _NO_ATTEMPT
         self.run_start = 0
         self.first_attempt = True
-        # Whether the rows read so far (every row of the earlier attempts) had the field.
         self.seen_data = self.seen_checkpoint = False
         self.first_scale: float | None = None
-        self.hashes: dict[int, tuple[str | None, Any]] = {}  # step -> (batch hash, attempt)
+        self.hashes: dict[int, tuple[str | None, Any]] = {}
         self.scales: dict[int, float] = {}
-        self.lrs: dict[int, tuple[float, ...]] = {}  # step -> learning rate, rolled back as the rest (DET-09)
-        self.saves: list[tuple[int, Mapping[str, Any]]] = []  # (after_step, slim manifest), in the order written
-        self.loads: list[tuple[int, Mapping[str, Any]]] = []  # (step, slim manifest): the attempt's own loads
+        self.lrs: dict[int, tuple[float, ...]] = {}
+        self.saves: list[tuple[int, Mapping[str, Any]]] = []
+        self.loads: list[tuple[int, Mapping[str, Any]]] = []
         self.data_changes: list[dict[str, Any]] = []
         self.state_changes: list[dict[str, Any]] = []
         self.data_skipped: list[dict[str, Any]] = []
@@ -1038,13 +1014,10 @@ class ResumeState:
             if load is not None:
                 self._loaded_fresh(attempt, step, record, load)
         elif attempt != self.attempt:
-            # A later attempt: this row is its first step.
             self.attempt, self.first_attempt = attempt, False
             self.loads = []
             self._resumed(attempt, step, record)
         elif load is not None:
-            # A checkpoint loaded inside the attempt (a rollback in the same process), judged before this row's own
-            # scale and learning rate join the history, as a resume is.
             self._loaded_inside(attempt, step, record, load)
         if load is not None:
             self.loads = [*self.loads, (step, _slim(load))][-SAVES_KEPT:]
@@ -1141,7 +1114,7 @@ class ResumeState:
             if kind == "save":
                 was = earlier.get("shares_live")
                 if not (isinstance(was, Mapping) and (_int(was.get("optimizer")) or 0) > 0):
-                    continue  # a copy saved, live only from a later load of it: that load is the one compared
+                    continue
             then = _optimizer_step(_components(earlier))
             if now is not None and then is not None and now <= then:
                 continue
@@ -1173,8 +1146,6 @@ class ResumeState:
         self._entry(attempt, step, load)
         tensors = load_tensors(load)
         if tensors is not None and tensors.get("state") == "unavailable":
-            # The tensors could not be compared (no entry identified as the model's, names that differ, several
-            # candidates, a model not readable): listed, as no component is expected inside an attempt to name it by.
             self.state_skipped.append({
                 "check": "resume_state", "step": step, "rank": rank,
                 "reason": (f"the model's tensors of the checkpoint loaded inside attempt {attempt}, at step {step}, not"
@@ -1217,8 +1188,6 @@ class ResumeState:
                 })
         scale = _number(record.get("grad_scale"))
         first = self.first_scale
-        # The loss scale can read as reset only where it is back at the run's first after it had moved (a GradScaler
-        # grows only after 2,000 clean steps); elsewhere it reads the same at any place, and nothing needs comparing.
         if ("scaler" in components and scale is not None and first is not None and scale == first
                 and any(value != first for s, value in self.scales.items() if s < step)):
             if at is None:
@@ -1278,7 +1247,6 @@ class ResumeState:
     def _resumed(self, attempt: Any, resumed_at: int, first: Mapping[str, Any]) -> None:
         rank = self.rank
         if resumed_at <= self.run_start and (load := _load(first)) is not None:
-            # An attempt that restarts the numbering and loads a checkpoint: its tensors are judged (round 2).
             self._loaded_fresh(attempt, resumed_at, first, load, "restart")
         elif resumed_at > self.run_start:
             hashes, scales, saves = self.hashes, self.scales, self.saves
@@ -1295,7 +1263,6 @@ class ResumeState:
             previous_scale = scales[max(earlier)] if earlier else None
             saved = max((s for s in saves if s[0] < resumed_at), key=lambda s: s[0], default=None)
             if saved is not None:
-                # The last one written among those after the same step.
                 saved = [s for s in saves if s[0] == saved[0]][-1]
             findings, source, checked = _state_findings(
                 first, resumed_at, self.run_start, saved, len(set(self.lrs.values())) > 1, self.first_scale,
@@ -1315,7 +1282,6 @@ class ResumeState:
                     "check": "resume_state", "step": resumed_at, "rank": rank,
                     "reason": "no checkpoint manifest, optimizer snapshot or loss scale recorded for this resume",
                 })
-        # This attempt rolls back whatever earlier attempts recorded from its first step on.
         self.hashes = {k: v for k, v in self.hashes.items() if k < resumed_at}
         self.scales = {k: v for k, v in self.scales.items() if k < resumed_at}
         self.lrs = {k: v for k, v in self.lrs.items() if k < resumed_at}

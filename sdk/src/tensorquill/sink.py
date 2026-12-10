@@ -22,7 +22,7 @@ from .identity import is_scalar_record
 from .jsontext import loads as _json_loads
 from .manifest import _say, keep_private, process_scratch_path, thread_scratch_path
 
-try:  # POSIX only; where there is none, a records file is written unlocked
+try:
     import fcntl as _fcntl
 except ImportError:  # pragma: no cover  Windows
     _fcntl = None  # type: ignore[assignment]
@@ -56,7 +56,6 @@ def _finite(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _finite(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        # A tuple is written as a list, as `json.dumps` writes it; a NaN in it raised before.
         return [_finite(item) for item in value]
     return value
 
@@ -82,24 +81,9 @@ def _ends_torn(path: Path) -> bool:
         return False
 
 
-# --- The records file's name ---------------------------------------------------------------
-#
-# `init` writes `<run_id>.rank<N>.jsonl`. A process that finds that file locked by another writer
-# of the same run ID and rank writes `<run_id>.rank<N>.<pid>.jsonl` (`JsonlSink`). A run
-# ID may hold dots (`run-slurm1234.0`), so the name is read from the right, and the rank and the
-# pid are ASCII digits only: `x.rank0.bak.jsonl`, a copy, is no records file of `init`'s.
-#
-# The gzip form (`init(compress="gzip")`, lane GZ) is the same name with `.gz` after it:
-# `<run_id>.rank<N>.jsonl.gz`. Both forms share one stem, the name without `.jsonl` or `.jsonl.gz`
-# (`records_stem`), so the files beside a records file keep their names whatever its form:
-# `<stem>.end.json`, `<stem>.stop.json`, `<stem>.beat.json`, `<stem>.offset`, `<stem>.settings.json`
-# and `<stem>.evidence.json`. A folder that holds both forms of one rank's file (`x.rank0.jsonl` and
-# `x.rank0.jsonl.gz`: a copy made by hand, as `gzip -k` makes one) is read from the plain one, and every
-# reader that lists the folder says so; the two are never merged.
-
 RECORDS_SUFFIX = ".jsonl"
 GZIP_SUFFIX = ".jsonl.gz"
-RECORDS_SUFFIXES = (GZIP_SUFFIX, RECORDS_SUFFIX)  # the longer first, so a gzip name is read as one
+RECORDS_SUFFIXES = (GZIP_SUFFIX, RECORDS_SUFFIX)
 _RECORDS_NAME = re.compile(r"^(?P<run_id>.+)\.rank(?P<rank>[0-9]+)(?:\.(?P<pid>[0-9]+))?\.jsonl(?P<gz>\.gz)?$")
 
 
@@ -226,61 +210,14 @@ def writers_block(path: str | Path) -> dict[str, Any] | None:
     }
 
 
-# --- The gzip form: members (lane GZ; the owner's decision of Nov 28, 2026) -----------------------
-#
-# A gzip records file is gzip members joined end to end, one member for each `write` (each batch the
-# writer thread flushes), each holding the same JSON lines as the plain form, unchanged. A file of
-# joined members is an ordinary `.gz`: `zcat`, `gzip.open` and pandas read it whole. Each member the
-# sink writes has a fixed header of 20 bytes with one extra field (RFC 1952 section 2.3.1.1), subfield
-# `TQ` of 4 bytes: the member's whole length in bytes, little-endian, header and trailer included. A
-# reader that knows nothing of it passes over it, as the RFC says. It is what lets a reader tell a
-# member still being written from one a killed job left cut short (below) without waiting for more.
-#
-# One reading rule, in every reader here and in the server's folder reader (`server/src/folder/gz.rs`):
-#
-# - A member starts at the file's start or where the one before it ended. It is complete when its
-#   deflate data ends exactly where its header's length says (or, for a member with no `TQ` field, a
-#   `gzip` tool's, where its deflate data ends), and its trailer's CRC-32 and length match the text (and its
-#   header's CRC-16, when it has one: zlib checks it, and so does the server's folder reader).
-#   Its text is at most `MEMBER_MOST_BYTES` (256 MiB, the converter's largest batch); one longer is not
-#   complete, and is read no further than that, so a hostile or broken file cannot make a reader inflate
-#   more of one member (the reader's peak is about twice a member's text). A complete member whose text does not end in a newline (no writer of ours makes one) is read
-#   with one added, so its last line never runs into the next member's first.
-# - A member that is not complete is cut when a complete member that the sink wrote (its fixed header,
-#   found by its first 4 bytes and its `TQ` field) starts after it: a writer writes each member whole and
-#   in order, so the one before can no longer be finished. That is what a new session leaves when it
-#   appends after a killed job's cut member. The bytes from the cut member to the next complete member
-#   are passed over and stand as ONE line that is not a JSON object (`CUT_LINE`), in its place among the
-#   lines: every reader counts it as it counts a line torn by a killed process in the plain form (the
-#   same counters: `read_jsonl`'s lines left out, the sender's `skipped_lines`, the server's
-#   `lines_skipped`), and no reader parses it as a record.
-# - A member that is not complete with no complete member after it is still being written, or is the
-#   last thing a killed job wrote: a live reader (the sender, the watcher, the server's folder reader)
-#   waits there, its offset at that member's start, as it waits on a last line with no newline; a
-#   reader of the whole file counts it as one cut line, as it counts a torn last line.
-#
-# So a live reader's offset counts the file's (compressed) bytes and is always at a member's start;
-# the bytes before it never change in an append-only file, and the identity windows (`flight.py`'s
-# offset file, the server's offsets object) are taken over those bytes unchanged.
-
 COMPRESS_FORMS = ("gzip",)
 COMPRESS_ENV = "TENSORQUILL_COMPRESS"
-# The level the sink compresses at (zlib's 1 to 9). Measured on Nov 29, 2026 (M1 Pro, macOS, load 7 to 10), on
-# protocol 5 records of a CPU run of 400 steps at every=50, the writer's median time for a block of 49 lines and
-# the file's size against the plain form: a wide model (21.7 KB a line) plain 17 ms; level 1 22 ms and 32.2%;
-# 3 27 ms and 30.3%; 6 40 ms and 27.8%; 9 74 ms and 26.9%. A small model (730 bytes a line): plain 0.9 ms; 1 1.0 ms
-# and 32.3%; 6 1.5 ms and 28.9%; 9 1.8 ms and 28.6%. Level 6, gzip's own default, takes most of what 9 saves for
-# about half its time; the writer runs off the training thread.
 GZIP_LEVEL = 6
-# A write's text goes into members of at most this many bytes, cut at line ends (one line longer than
-# this is a member of its own): far below `MEMBER_MOST_BYTES`, so a reader's bound is never reached by
-# a file the sink wrote.
 MEMBER_WRITE_BYTES = 16 << 20
 MEMBER_MOST_BYTES = 256 << 20
-# What stands for the bytes of a cut member among the lines (see above): not JSON, not blank.
 CUT_LINE = b"tensorquill: a gzip member cut short (a killed write) was passed over here\n"
-_TQ_MAGIC = b"\x1f\x8b\x08\x04"  # ID1 ID2, CM deflate, FLG with FEXTRA alone
-_TQ_EXTRA = b"\x08\x00TQ\x04\x00"  # XLEN 8, subfield TQ of 4 bytes
+_TQ_MAGIC = b"\x1f\x8b\x08\x04"
+_TQ_EXTRA = b"\x08\x00TQ\x04\x00"
 _TQ_HEADER = 20
 _READ_BLOCK = 1 << 20
 
@@ -351,7 +288,7 @@ def _inflate(file: Any, at: int, stop: int, most: int, wbits: int = -zlib.MAX_WB
         total += len(piece)
         pieces.append(piece)
         if total > most or inflater.unconsumed_tail:
-            return "bad", b"", 0  # past the bound: read no further
+            return "bad", b"", 0
         if inflater.eof:
             return "done", b"".join(pieces), pos + len(chunk) - len(inflater.unused_data)
         pos += len(chunk)
@@ -395,7 +332,7 @@ def _next_member(file: Any, after: int, size: int, most: int) -> tuple[int, byte
             found = window.find(_TQ_MAGIC, found + 1)
         if pos + len(window) >= size:
             return None
-        pos += len(window) - (len(_TQ_MAGIC) - 1)  # a magic across two blocks is found in the second
+        pos += len(window) - (len(_TQ_MAGIC) - 1)
     return None
 
 
@@ -404,10 +341,11 @@ def read_members(
     final: bool = False, most: int = MEMBER_MOST_BYTES, units: list[tuple[int, int, bytes, bool]] | None = None,
 ) -> MembersRead:
     """The members of a gzip records file `file` (opened for reading in binary) from `offset`, a member's
-    start, to `size`, by the reading rule above: complete members until their text reaches `most_bytes` or
-    `most_lines` lines (at least one member is read), a `CUT_LINE` for each cut member passed over. With
-    `final` (a reader of the whole file), a member that is not complete at the end counts as one cut
-    line and the end is `size`; without it the read stops there, `waiting`. Raises what reading raises.
+    start, to `size`, by the reading rule of docs/adr/sdk-sink/gzip-records-members.md: complete members
+    until their text reaches `most_bytes` or `most_lines` lines (at least one member is read), a `CUT_LINE`
+    for each cut member passed over. With `final` (a reader of the whole file), a member that is not
+    complete at the end counts as one cut line and the end is `size`; without it the read stops there,
+    `waiting`. Raises what reading raises.
 
     `units`, when given, gets each unit read, in order, as `(start, end, text, cut)`: a complete member's
     range in the file and its text (a newline added when it had none), or a cut member's range, from its start
@@ -456,8 +394,8 @@ def read_members(
 def read_records(path: str | Path) -> tuple[bytes, int]:
     """A records file's text, either form, and how many gzip members were cut (0 for a plain file):
     the plain form's bytes as they are; the gzip form's complete members, each cut one standing as one
-    `CUT_LINE` (see the reading rule above), read to the file's end. The one reader of a whole records
-    file. Raises what reading raises."""
+    `CUT_LINE` (see the reading rule in docs/adr/sdk-sink/gzip-records-members.md), read to the file's
+    end. The one reader of a whole records file. Raises what reading raises."""
     path = Path(path)
     if not is_gzip_records(path):
         return path.read_bytes(), 0
@@ -517,23 +455,8 @@ def resolve_records_path(path: str | Path, compress: str | None) -> tuple[Path, 
 
 
 
-# --- Where init's default records file goes ------------------------------------------------
-#
-# `init` writes `tensorquill-out/<run_id>.rank<N>.jsonl` under the working folder. In containers
-# and on managed services that folder is often read-only, and a records file there cannot be made.
-# Then, at the start of a run only, `init` writes the same file name under a folder of the
-# temporary folder (`fallback_folder`) and says so once; a failure once the file is open is not
-# answered here (capture stops, as before). `TENSORQUILL_DIR` sets the default folder,
-# `sink=tensorquill.JsonlSink(path)` chooses any file, and TMPDIR moves the fall back.
-
 OUTPUT_FOLDER = "tensorquill-out"
 
-# What making or opening the working folder's records file can raise that the fall back answers: no
-# permission (EACCES, EPERM; Python's PermissionError), a read-only file system (EROFS, a plain OSError,
-# not a PermissionError, as transformers' utils/hub.py notes beside its own handling of it, read Dec 4,
-# 2026), and a place that is not there or not a folder (ENOENT: a working folder deleted under the job,
-# where os.getcwd() fails too; ENOTDIR; EEXIST: a file named tensorquill-out). Any other error (a full
-# disk, ENOSPC) is raised out of init as before.
 NOT_WRITABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 FALLBACK_ERRNOS = NOT_WRITABLE_ERRNOS | {errno.ENOENT, errno.ENOTDIR, errno.EEXIST}
 
@@ -589,10 +512,8 @@ def fallback_folder() -> tuple[Path, tuple[int, int]]:
         except FileExistsError:
             info = os.lstat(folder)
             if _stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o077:
-                return folder, _identity(info)  # its mode is left as found: one its owner cannot write stops
+                return folder, _identity(info)
         else:
-            # The umask applies to mkdir's mode (0277 gives 0500, which its owner cannot write), so the mode is
-            # set once made. The folder was made here, in a folder others cannot rename in (checked above).
             os.chmod(folder, 0o700)
             return folder, _identity(os.lstat(folder))
     raise PermissionError(errno.EACCES, f"neither {shared} nor {own} is a folder of this user's own that no one "
@@ -694,24 +615,20 @@ class JsonlSink:
     in memory on the calling thread (the writer thread, for `init`'s sink) and appended by unbuffered
     writes, so a member is complete in the file when `write` returns. Nothing is repaired at opening:
     a member a killed job left cut short is passed over by every reader once a member follows it (the
-    reading rule above `read_members`), so the file is only ever appended to here too."""
+    reading rule of `read_members`, docs/adr/sdk-sink/gzip-records-members.md), so the file is only
+    ever appended to here too."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.locked = False
-        self.other_writer: Path | None = None  # set when another writer holds `path` (`_take_lock`)
-        # Set when another writer holds `path` and no file of this sink's own could be opened beside it,
-        # so this sink writes `path` unlocked beside that writer (`_take_lock`); `flight.attach` then
-        # streams nothing, as for `other_writer`.
+        self.other_writer: Path | None = None
         self.shared_with_another: bool = False
         self.compress = "gzip" if is_gzip_records(self.path) else None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.created = not self.path.exists()
-        # Locked, the file is opened for reading too, so the torn-line checks read it through this
-        # descriptor and no other is opened (`_descriptor_ends_torn`).
         self._mode = "a+" if hasattr(os, "pread") else "a"
         self._file = self._open(self.path)
-        self._failed = False  # the last write raised: the file may end in part of a line
+        self._failed = False
         if self._take_lock() and self.compress is None and self._ends_torn():
             self._file.write("\n")
             self._file.flush()
@@ -760,7 +677,6 @@ class JsonlSink:
             file = self._open(second)
         except Exception as failure:  # noqa: BLE001  nothing here may stop a run
             if busy:
-                # The first writer's file, written unlocked beside it: it must not be streamed a second time.
                 self.shared_with_another = True
                 _say(f"TensorQuill found {self.path} held by another writer of the same run ID and rank and "
                      f"could not open a file of its own beside it ({_brief(failure)}), so this session writes "
@@ -775,7 +691,7 @@ class JsonlSink:
         self.other_writer = first
         state, error = _try_lock(file)
         self.locked = state == "held"
-        if state == "busy":  # a third writer of this run ID and rank in this one process
+        if state == "busy":
             _say(f"TensorQuill found {first.name} and {second.name} both held by other writers of the same "
                  f"run ID and rank (the second by another session in this process), so this session writes "
                  f"{second.name} unlocked beside the session there. Give each session its own run_id=.",
@@ -827,17 +743,6 @@ class JsonlSink:
     def close(self) -> None:
         self._file.close()
 
-
-# --- The end marker ----------------------------------------------------------------------
-#
-# A `.jsonl` file looks the same whether its job is still writing, was killed, or finished.
-# `Session.close` leaves `<file>.end.json` beside it once the file is closed and complete, so a
-# reader can tell a run that closed from one that stopped. It is a file of its own, not a line
-# in the records: the stream sender and every reader of the records read each line as a step.
-# A session that opens the file removes it first (a run started again under its run ID appends
-# to the same file), and the marker holds the file's size at close, so a marker that a later
-# process left behind is not taken for this file's end either. As in MLflow and W&B, a session
-# closed by an exception (`with session:`) says so: `outcome` is "raised", with the type.
 
 END_SUFFIX = ".end.json"
 END_MARKER = "tensorquill_run_end"
@@ -908,7 +813,7 @@ def clear_end_marker(records_file: str | Path) -> None:
         try:
             path_of(records_file).unlink(missing_ok=True)
         except Exception:  # noqa: BLE001
-            pass  # one that cannot be removed is caught by its size: the file grows past it
+            pass
 
 
 def write_end_marker(
@@ -919,7 +824,7 @@ def write_end_marker(
     The failure is said by `manifest._say` (lane Z6, L23), so under `python -W error` it is
     logged on the `tensorquill` logger rather than raised and lost; a scratch file the failed
     write or rename left is removed, and a removal that fails is let be."""
-    path: Any = records_file  # what the warning names if the path itself cannot be made
+    path: Any = records_file
     scratch: Path | None = None
     try:
         records = Path(records_file)
@@ -942,23 +847,10 @@ def write_end_marker(
         return True
     except Exception as error:  # noqa: BLE001  nothing here may fail a finished run
         _remove_scratch(scratch)
-        # Three frames up, as before: this function, `Session.close`, the caller of `close`.
         _say(f"tensorquill could not write the end marker {path} ({error}); the run reads as not closed.",
              stacklevel=3)
         return False
 
-
-# --- Whose turn a records file is (in this process) ---------------------------------------------
-#
-# The stop notice and the beat file are written from threads that a bounded join can leave behind
-# (`Session.close`, `BeatFile.close`). Such a late write must not land after a newer session of
-# this process has taken the file again: an old stop notice would come back beside the new
-# session's records, an old attempt's beat would overwrite the new one's. A session takes its
-# records file's turn as it opens it (`take_turn`, with its attempt), and each of those writes
-# checks, just before its rename, that the turn is still its attempt's (`_write_beside`); one that
-# is not is dropped, its scratch file removed. What remains: the moment between that check and the
-# rename (no lock is held across the rename, which may hang on the disk that stopped capture, and a
-# new session would then wait on it), and any other process's session, which this one cannot see.
 
 _turns: dict[str, Any] = {}
 _turns_lock = threading.Lock()
@@ -1011,16 +903,6 @@ def _write_beside(path: Path, document: dict[str, Any], *, turn: tuple[Any, Any]
         raise
 
 
-# --- The stop notice (WAVE_AS_CONTRACT.md section 5.1, the owner's Q7 a) -------------------
-#
-# A session whose capture stopped (`capture.Session._stop`: the sink failed, the writer fell a
-# full queue behind, a flush raised, or the writer had not finished at close) leaves no end
-# marker, so a reader cannot tell its file from a killed job's. At `close()` it leaves
-# `<stem>.stop.json` beside the records file instead, with the stop's reason and step, written
-# as the end marker is. It is written by `Session.close`, never at the stop itself, which runs on
-# the training thread. A session that opens the file removes it (`clear_end_marker`), and it
-# holds the file's size, so a notice that the file has grown past is no notice.
-
 STOP_SUFFIX = ".stop.json"
 STOP_MARKER = "tensorquill_capture_stopped"
 
@@ -1041,9 +923,10 @@ def write_stop_notice(
     """Leave the stop notice beside `records_file`: `{"marker", "version", "run_id", "rank",
     "attempt", "reason", "step", "records_bytes"}`, with `reason` the stop's short word and `step`
     the last step committed before it, or None when none was (step 0 is a step). Whether it was
-    written. Never raises: a failure is said on stderr (never as a warning: see below), and the file
-    then reads as cut off, which is less than it is, never more. A notice whose session no longer has
-    the file's turn in this process (`take_turn`) is not written, and False is returned."""
+    written. Never raises: a failure is said on stderr (never as a warning, which would land in
+    whatever `catch_warnings` the training thread has open), and the file then reads as cut off,
+    which is less than it is, never more. A notice whose session no longer has the file's turn in
+    this process (`take_turn`) is not written, and False is returned."""
     path: Any = records_file
     try:
         records = Path(records_file)
@@ -1062,11 +945,8 @@ def write_stop_notice(
         _write_beside(path, document, turn=(records, attempt))
         return True
     except LateWrite:
-        return False  # a newer session of this process has the file: this notice is not its to write
+        return False
     except Exception as error:  # noqa: BLE001  nothing here may fail a run
-        # On stderr, never a warning: this runs on the writer's thread or one of close()'s own, where a
-        # warning would land in whatever `catch_warnings` the training thread has open. Once: a session
-        # writes its notice once.
         try:
             print(f"tensorquill: could not write the stop notice {path} ({type(error).__name__}: {error}); the run "
                   "reads as cut off.", file=sys.stderr)
@@ -1075,8 +955,6 @@ def write_stop_notice(
         return False
 
 
-# The most characters of a stop's reason that are written, read and printed: the writer's cap, and the server's
-# (`CAPTURE_REASON_CHARS` in server/src/watchdog.rs).
 STOP_REASON_CHARS = 40
 
 
@@ -1096,7 +974,7 @@ def _last_stored_step(records: Path) -> int | None:
             except ValueError:
                 continue
             if not isinstance(record, dict) or is_scalar_record(record):
-                continue  # a scalar-only record (the readers' test) is never a training step
+                continue
             step = record.get("step")
             if isinstance(step, int) and not isinstance(step, bool) and step >= 0:
                 return step
@@ -1121,14 +999,10 @@ def _read_stop_notice(records: Path) -> dict[str, Any] | None:
     reason = reason[:STOP_REASON_CHARS] if isinstance(reason, str) and reason else "unknown"
     step = document.get("step")
     found: dict[str, Any] = {"state": "capture_stopped", "reason": reason}
-    # A notice with no `step` key says nothing of the step: the writer always writes the key, null when no step was
-    # committed (Dec 4, 2026: a notice without it read "before any step" over a file holding steps).
     if "step" in document and (step is None or (isinstance(step, int) and not isinstance(step, bool) and step >= 0)):
         found["step"] = step
         at = f"after step {step}" if step is not None else "before any step was committed"
     else:
-        # A step the notice holds that is not one, or none at all (Dec 4, 2026: it read as "before any step"): not read,
-        # and the file's last stored step is said instead, where it can be read.
         found["step_not_read"] = True
         last = _last_stored_step(records)
         if last is not None:

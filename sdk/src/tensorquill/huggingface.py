@@ -117,13 +117,9 @@ class TensorQuillCallback(TrainerCallback):
         self.session: Session | None = None
         self._watch: Watch | None = None
         self._batch_watch: _TrainerBatchWatch | None = None
-        # While a session is open and its train() has not reached on_train_end: the frame that
-        # called on_train_begin, as (id, code), to tell an exception that came out of it.
         self._training: tuple[int, Any] | None = None
-        # The `self` of that frame (the Trainer), held while `_training` is: a frame found running
-        # later is that train() only if it has this same object (a freed frame's id can be reused).
         self._trainer: Any = None
-        self._pid: int | None = None  # the process that registered the atexit hook
+        self._pid: int | None = None
 
     def on_train_begin(
         self,
@@ -135,12 +131,8 @@ class TensorQuillCallback(TrainerCallback):
         train_dataloader: Any = None,
         **_: Any,
     ) -> None:
-        self._close()  # a previous train() that raised leaves its session open: closed as raised
-        # The run ID, a `run_id=` given here included, is init's to resolve: rank 0's goes to
-        # every rank through the process group's store, so every rank takes the same path
-        # whatever it was given.
+        self._close()
         kwargs = dict(self.init_kwargs)
-        # AcceleratedOptimizer keeps the scaler it steps and updates.
         scaler = getattr(optimizer, "scaler", None)
         if scaler is not None:
             kwargs.setdefault("scaler", scaler)
@@ -150,7 +142,7 @@ class TensorQuillCallback(TrainerCallback):
             kwargs["routers"] = "auto"
         self.session = init(model, **kwargs)
         if isinstance(self.session, DisabledSession):
-            return  # capture is off: nothing to watch, no exit hook, and the events below read nothing of it
+            return
         self._watch = watch_accelerator(self.session, loss_name=self.loss_name, checkpoints=False, data_wait=False)
         self._training, self._trainer, given, resume_state = _training_frame(self)
         if (self.batch_stats or self.batch_refs) and self._trainer is not None:
@@ -174,26 +166,14 @@ class TensorQuillCallback(TrainerCallback):
         self._pid = os.getpid()
         atexit.register(self._at_exit)
         if state.global_step > 0:
-            # Resumed: the Trainer loaded the folder given to `train(resume_from_checkpoint=...)`,
-            # which only the training loop holds (`given`, read from the frame that called this
-            # event); else the one in `TrainingArguments`, else `checkpoint-<global_step>`.
             if given is None:
                 given = getattr(args, "resume_from_checkpoint", None)
             folder = _checkpoint_folder(args, state, given)
             if folder is not None:
                 self.session.checkpoint_files(folder, event="load")
         if getattr(args, "eval_on_start", False) is True:
-            # The Trainer evaluates right after this event, with none before it: a pause, so its
-            # loader time is not step 0's `data_wait`; its `on_evaluate` ends it. Not "eval": with no
-            # step in memory a value logged under "eval" is left out, and the tracker mirror's copy
-            # of this baseline lands on step 0's own record, outside "eval", as section Q5 of the
-            # wave AL contract states. The phase is any word but "train" (`Session.set_phase`).
             self.session.set_phase(_BASELINE)
 
-    # `Trainer` has no event before an evaluation or a save, only after. But its flow callback
-    # sets `control.should_evaluate` / `should_save` at the end of the step or epoch, just
-    # before it does them, so that is when the stretch with no training steps begins. This
-    # relies on the flow callback running before this one, as it does by default.
     def _expect_pause(self, control: Any) -> None:
         if self.session is None:
             return
@@ -214,11 +194,9 @@ class TensorQuillCallback(TrainerCallback):
 
     def on_prediction_step(self, args: Any, state: Any, control: Any, **_: Any) -> None:
         if self.session is not None:
-            self.session.tick()  # one evaluation batch: the pause is working, not stuck
+            self.session.tick()
 
     def on_step_begin(self, args: Any, state: Any, control: Any, **_: Any) -> None:
-        # An "eval" phase still set when a training step begins (announced and not followed by an
-        # evaluation) would send this step's loss to the step before (`Session.log`).
         if (self.session is not None and not isinstance(self.session, DisabledSession)
                 and self.session._phase in ("eval", _BASELINE)):
             self.session.set_phase("train")
@@ -226,19 +204,7 @@ class TensorQuillCallback(TrainerCallback):
     def on_evaluate(self, args: Any, state: Any, control: Any, metrics: Any = None, **_: Any) -> None:
         if self.session is None or isinstance(self.session, DisabledSession):
             return
-        paused = self.session._phase  # the pause this evaluation runs in: "eval", or `_BASELINE`
-        # The `Trainer` logs these through `on_log` just before, which a W&B logger the mirror
-        # watches also sees; recorded here, explicitly, they win over the mirrored copy. Under the
-        # "eval" phase, so on the step the evaluation followed; set here too, since with several
-        # evaluation datasets each one ends with its own `on_evaluate`.
-        #
-        # With no step in memory (`eval_on_start`'s baseline, or an evaluation after a `flush()` with
-        # no step since) the value would be left out (`Session._no_step_for`): logged with an explicit
-        # step instead, a scalar-only record (`WAVE_AL_CONTRACT.md` section Q5). The step is the
-        # session's own number, `_suggested_step`: the step training starts at, which is
-        # `state.global_step` for a baseline (`start_step` is `global_step` at `on_train_begin`, also
-        # on a resume), else the last step that ended, `state.global_step - 1`, since both count
-        # optimizer steps. `state` itself is not read.
+        paused = self.session._phase
         try:
             values = _evaluation_scalars(metrics)
             if values:
@@ -251,9 +217,6 @@ class TensorQuillCallback(TrainerCallback):
         except Exception:  # noqa: BLE001  nothing here may stop the Trainer
             pass
         if _more_datasets_follow(self._trainer, metrics):
-            # `eval_dataset` is a dictionary: `Trainer.evaluate` evaluates its datasets one after
-            # the other, each ending with an `on_evaluate`, and the evaluation is over at the last.
-            # The next one runs in the pause this one ran in.
             self.session.set_phase(paused if paused != "train" else "eval")
             return
         self.session.set_phase("checkpoint" if getattr(control, "should_save", False) else "train")
@@ -261,18 +224,15 @@ class TensorQuillCallback(TrainerCallback):
     def on_save(self, args: Any, state: Any, control: Any, **_: Any) -> None:
         if self.session is not None:
             self.session.set_phase("train")
-            # The Trainer has just written `checkpoint-<global_step>` under the output folder.
             folder = _checkpoint_folder(args, state)
             if folder is not None:
                 self.session.checkpoint_files(folder, event="save")
 
     def on_train_end(self, args: Any, state: Any, control: Any, **_: Any) -> None:
-        self._training = None  # the loop finished: a clean close
+        self._training = None
         best = getattr(state, "best_model_checkpoint", None)
         if (self.session is not None and not isinstance(self.session, DisabledSession)
                 and getattr(args, "load_best_model_at_end", False) is True and isinstance(best, str)):
-            # The Trainer has loaded the best checkpoint's weights (`_load_best_model`, after the last step and
-            # before this event): a load inside the attempt, recorded on the last step (`after_step`) at close.
             self.session.checkpoint_files(best, event="load")
         self._close()
 
@@ -313,7 +273,7 @@ class TensorQuillCallback(TrainerCallback):
     def _at_exit(self) -> None:
         """The process ends with a session open: its `train()` raised and nothing closed it."""
         if self._pid != os.getpid():
-            return  # a forked child (a DataLoader worker) that runs atexit hooks: not its session
+            return
         try:
             self._close()
         except BaseException:  # noqa: BLE001  a second Ctrl-C during the close: the exit goes on
@@ -372,10 +332,8 @@ class TrainEndNotReached(Exception):
     It is never raised: it says the run ended by a raise of an unknown type, not a clean end."""
 
 
-# The phase of `eval_on_start`'s evaluation, before the first step: a pause that is not "eval".
 _BASELINE = "baseline"
 
-# A train() whose frame could not be read: open all the same, and no exception is named for it.
 _UNKNOWN_FRAME: tuple[int, Any] = (0, None)
 
 
@@ -453,8 +411,6 @@ def _passed_through(exception: BaseException, training: tuple[int, Any] | None) 
     return False
 
 
-# What `Trainer.evaluate` adds beside the metrics (`speed_metrics` and the model's preparation time,
-# under the metric prefix), and `epoch`, which `Trainer.log` writes into the same dictionary.
 _BOOKKEEPING = ("_runtime", "_samples_per_second", "_steps_per_second", "_tokens_per_second",
                 "_model_preparation_time")
 
@@ -636,7 +592,6 @@ class _TrainerBatchWatch:
         self._pending: dict[int, dict[str, Any]] = {}
         self._pending_order: collections.deque[int] = collections.deque()
 
-        # Tap the train dataloader's batch sampler so each pass records yielded index lists.
         self._sampler_target: Any = None
         self._sampler_orig_cls: type | None = None
         if ids is None and train_dataloader is not None:
@@ -644,7 +599,6 @@ class _TrainerBatchWatch:
             if target is not None:
                 self._install_sampler_tap(target)
 
-        # Wrap trainer.get_batch_samples and trainer.training_step on this instance.
         self._had_gbs = "get_batch_samples" in trainer.__dict__
         self._orig_gbs = trainer.__dict__.get("get_batch_samples")
         self._bound_gbs = getattr(trainer, "get_batch_samples", None)
@@ -729,11 +683,6 @@ class _TrainerBatchWatch:
         sampler_skip = _pos_int(getattr(self._sampler_target, "skip_batches", 0))
         effective_skip = resume_skip if resume_skip > 0 else max(loader_skip, sampler_skip)
         self._batch_index = effective_skip
-        # When `Trainer._run_epoch` wraps our tapped sampler in `SkipBatchSampler` on mid-epoch
-        # resume (or `DataLoaderShard` skips inside `__iter__`), the underlying sampler yields the
-        # skipped index lists before the first live batch; drop them from the tap FIFO. If the
-        # tapped object is already a `SkipBatchSampler` (`sampler_skip > 0`), its own `__iter__`
-        # skips before yielding, so only `batch_index` advances.
         self._skip_pending = resume_skip if resume_skip > 0 else (loader_skip if sampler_skip == 0 else 0)
 
     def _pop_indices(self, batch: Any) -> Any:
@@ -750,7 +699,6 @@ class _TrainerBatchWatch:
     def _on_batch_samples(self, batch_samples: list[Any]) -> None:
         if self._epoch < 0:
             self.on_epoch_begin()
-        # Keep pending bounded even if training_step was skipped or raised earlier.
         while len(self._pending_order) > 512:
             old = self._pending_order.popleft()
             self._pending.pop(old, None)
@@ -780,8 +728,6 @@ class _TrainerBatchWatch:
     def _on_training_step(self, inputs: Any) -> None:
         meta = self._pending.pop(id(inputs), None)
         if meta is None and self._pending_order:
-            # Fallback if a subclass copied the batch dict before training_step: pop FIFO only
-            # when we have an exact pending entry.
             while self._pending_order:
                 cand = self._pending_order.popleft()
                 meta = self._pending.pop(cand, None)

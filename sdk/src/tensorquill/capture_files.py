@@ -54,7 +54,7 @@ def _open_default_sink(path: Path, undo: list[Callable[[], Any]]) -> JsonlSink:
     try:
         sink = JsonlSink(path)
     except BaseException:
-        for folder in made:  # a folder made before the file failed to open is not left behind
+        for folder in made:
             try:
                 folder.rmdir()
             except OSError:
@@ -65,7 +65,7 @@ def _open_default_sink(path: Path, undo: list[Callable[[], Any]]) -> JsonlSink:
         sink.close()
         if sink.created and sink.path.exists() and sink.path.stat().st_size == 0:
             sink.path.unlink()
-        for folder in made:  # innermost first
+        for folder in made:
             try:
                 folder.rmdir()
             except OSError:
@@ -97,7 +97,7 @@ def _open_records_file(run: RunInfo, compress: str | None,
             raise
         first = error
     else:
-        if said:  # said once the file is open, so it is said of the file written
+        if said:
             _manifest._say(said, stacklevel=3)
         earlier = fallen_back_files(name)
         if earlier:
@@ -113,22 +113,19 @@ def _open_records_file(run: RunInfo, compress: str | None,
     except Exception:  # noqa: BLE001  no temporary folder: said below as the fall back's error
         base = None
     try:
-        # The fall back folder is never removed, not even when `init` is undone (`sink.fallback_folder`).
         folder, identity = fallback_folder()
         path, said = resolve_records_path(folder / name, compress)
         sink = _open_default_sink(path, undo)
         if not fallback_folder_unchanged(folder, identity):
-            # Removed and made again between the check and the open (the open's mkdir uses the umask's mode),
-            # or replaced: not written into. The sink's undo closes it and removes what the open made.
             _undo([undo.pop()])
             raise PermissionError(errno.EACCES, f"{folder} changed between its check and the open of {name} (it "
                                                 "was removed and made again, or replaced), so it is not written into")
-        if sink.created:  # this user's alone whatever the umask, as its folder is (0700)
+        if sink.created:
             try:
                 os.chmod(sink.path, 0o600)
             except OSError:
                 pass
-        _manifest.mark_private(folder)  # the files written beside the records there are 0600 too
+        _manifest.mark_private(folder)
     except Exception as error:  # noqa: BLE001  capture stops; nothing is raised into training
         temporary = f"under the temporary folder {base}" if base else "under a temporary folder (none was found)"
         return None, (

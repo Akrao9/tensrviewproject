@@ -1,7 +1,3 @@
-// The step ribbon: a run from its first step to its last, each incident a span at its steps in its class's row, the
-// steps not judged yet an open stretch at the right end. Its left edge is the gutter's width in from the content's
-// edge and its right edge RIGHT in from the other, as the chart's plot is, so a span and its curve line up.
-
 import { on, s, shape, SHAPE_WORDS } from "./dom.js";
 import { formatStep, incidentSentence, niceTicks, notchLabel, notchMarks, plural, ribbonLayout, routeHash, stepText } from "./logic.js";
 
@@ -13,10 +9,6 @@ export function gutter() {
   return Number.isFinite(value) ? value : 64;
 }
 
-// Draws the ribbon into `holder` at its width, and again when that width changes. `options`: run (its ID), first,
-// last, judged (the last step judged, or null), incidents, keys (each incident's key, logic.incidentKeys), emphasis (an index or
-// null), caption (the element that says the span under the pointer or the focus), zoom ({from, to} or null), notches (the
-// resumes, logic.resumeNotches, or none), say (what a notch's words go through, or none).
 export function drawRibbon(holder, options) {
   const draw = () => {
     const width = Math.max(240, holder.clientWidth);
@@ -39,7 +31,6 @@ function ribbonSvg(width, options) {
   const x0 = gutter();
   const x1 = width - RIGHT;
   const layout = ribbonLayout({ first, last, judged, incidents, x0, x1, rowHeight: 18, rowGap: 6, pad: 8, minWidth: 3 });
-  // A notch's words go through `say` (the view's logic.lastKnown fact: "(last known, read N s ago)" while it is).
   const say = typeof options.say === "function" ? options.say : (words) => words;
   const notches = notchMarks(options.notches || [], layout, first, last).map((notch) => Object.assign(notch, { words: say(notch.words) }));
   const height = layout.height + AXIS;
@@ -61,8 +52,6 @@ function ribbonSvg(width, options) {
       svg.append(mark);
     }
   });
-  // The steps judged, under the rows: a thin rule in the colour of checked and clear, never drawn under steps not
-  // judged (those are the open stretch).
   if (typeof judged === "number" && judged >= first) {
     const end = layout.open ? layout.open.x : x1;
     svg.append(s("rect", { class: "judged", x: x0 + 1, y: layout.height - 3, width: Math.max(0, end - x0 - 2), height: 2 }));
@@ -85,8 +74,6 @@ function ribbonSvg(width, options) {
     on(element, "mouseleave", unsay);
     on(element, "blur", unsay);
   };
-  // A resume: a place to point at and to tab to under the spans (a span over it keeps the pointer), and its mark,
-  // drawn over them, that takes no pointer.
   for (const notch of notches) {
     const place = s("g", { class: "notch", tabindex: "0", role: "img", "aria-label": notch.words }, s("title", null, notch.words),
       s("rect", { class: "notch-hit", x: notch.x - 5, y: 0, width: 10, height: layout.height }));
@@ -108,7 +95,6 @@ function ribbonSvg(width, options) {
     }
     if (caption) {
       const say = () => { caption.textContent = words; };
-      // What the caption said before the pointer came is read again when it leaves (the view may have changed it).
       const unsay = () => { caption.textContent = caption.getAttribute("data-rest") || ""; };
       on(link, "mouseenter", say);
       on(link, "focus", say);
@@ -135,8 +121,6 @@ function ribbonSvg(width, options) {
   return svg;
 }
 
-// The small ribbon of a row of the runs list: the same spans in three thin rows, no axis and no links (the row is
-// the link). Drawn at a fixed width.
 export function miniRibbon(options) {
   const width = 160;
   const { first, last, judged, incidents } = options;

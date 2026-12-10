@@ -26,9 +26,6 @@ import operator
 from typing import Any
 
 DEPTH_LIMIT = 100
-# Of a JSON text's bytes (UTF-8 never puts an ASCII byte inside a longer character), only its quotes and brackets
-# are kept once its escapes are gone; each bracket then counts as 2 when it opens and 0 when it closes, so that the
-# running sum less the count read is the depth after it.
 _KEEP = b'"[]{}'
 _DROP = bytes(sorted(set(range(256)) - set(_KEEP)))
 _STEP = bytes.maketrans(b"[{]}", b"\x02\x02\x00\x00")
@@ -54,7 +51,7 @@ def depth_over(text: str | bytes | bytearray, limit: int = DEPTH_LIMIT, sizes: l
     alone made a list as long as itself, which took 8 to 10 times as long for four times the text on Linux."""
     if isinstance(text, (bytes, bytearray)):
         data = bytes(text)
-        found = json.detect_encoding(data)  # as json.loads reads bytes: UTF-8, or UTF-16 or 32 by their zero bytes
+        found = json.detect_encoding(data)
         if not found.startswith("utf-8"):
             data = data.decode(found, "replace").encode("utf-8", "surrogatepass")
     else:

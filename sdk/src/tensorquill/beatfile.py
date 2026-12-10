@@ -47,14 +47,7 @@ from .sink import LateWrite, _stem, _write_beside
 
 BEAT_SUFFIX = ".beat.json"
 BEAT_MARKER = "tensorquill_beat"
-# How long `close()` waits for the thread at most, as `flight.Heartbeat.close` does (`Session.close`
-# gives it less when its own budget has less left): the thread is a daemon and holds nothing, so a
-# write stuck on a hung disk does not hold the process either.
 CLOSE_JOIN_SECONDS = 2.0
-# The least time between two writes made for a phase change: at most four a second, whatever the
-# training loop does, and the state of the moment written last. A stop and the first write are not
-# held back. Measured on Nov 28, 2026 (arm64 Mac, CPU, a 4x4 linear model, the phase set twice a
-# step): see the lane's report.
 MIN_WRITE_GAP_SECONDS = 0.25
 
 
@@ -83,20 +76,19 @@ class BeatFile:
         self.interval = float(interval)
         self.phase = str(phase)[:40] or "train"
         self.capture_stopped: str | None = None
-        # Set before `capture_stopped`, so a write that reads the reason reads the step that goes with it.
         self.capture_stopped_step: int | None = None
-        self.beats = 0  # writes made; the next write's `beat` is one more
-        self.failed: BaseException | None = None  # the last write's failure, None after a write that worked
+        self.beats = 0
+        self.failed: BaseException | None = None
         self._said = False
         self._fixed = {"run_id": run_id, "rank": rank, "attempt": attempt}
         self._counter = counter
         self._pid = os.getpid()
-        self._last_work: int | None = None  # the counter's last reading, kept once the counter is dropped
+        self._last_work: int | None = None
         self._records_file = Path(records_file)
         self._changed = threading.Event()
-        self._urgent = threading.Event()  # a stop or the close: written without waiting out the gap
+        self._urgent = threading.Event()
         self._stopping = threading.Event()
-        self._owed = True  # a change not yet written: the first write is owed from the start
+        self._owed = True
         self._thread = threading.Thread(target=self._run, name=f"tensorquill-beatfile-rank{rank}", daemon=True)
 
     def start(self) -> None:
@@ -110,7 +102,7 @@ class BeatFile:
             return
         phase = str(phase)[:40] or "train"
         if phase == self.phase:
-            return  # nothing to say: no write, no wake
+            return
         self.phase = phase
         self._owed = True
         self._changed.set()
@@ -141,7 +133,7 @@ class BeatFile:
                 self._thread.join(max(0.0, min(float(timeout), CLOSE_JOIN_SECONDS)))
         except Exception:  # noqa: BLE001  a thread that cannot be joined is a daemon: it does not hold the process
             pass
-        self._counter = None  # the session's, through a weak reference; nothing of it is needed after this
+        self._counter = None
 
     def document(self) -> dict[str, Any]:
         """The next beat as it would be written (the counter read now), `beat` one more than the last."""
@@ -159,24 +151,19 @@ class BeatFile:
             found["capture_stopped_step"] = stopped_step
         return found
 
-    # Everything below runs on the beat file's thread.
-
     def _run(self) -> None:
         try:
             last = -math.inf
             while not self._stopping.is_set():
-                # Cleared first, so a change made during this write wakes the next wait.
                 self._changed.clear()
                 self._urgent.clear()
                 self._owed = False
                 self._write()
                 last = time.monotonic()
                 if self._changed.wait(self.interval) and not self._urgent.is_set():
-                    # A phase change: held until the gap has passed, unless a stop or the close comes first;
-                    # whatever the phase is then is what is written.
                     self._urgent.wait(max(0.0, MIN_WRITE_GAP_SECONDS - (time.monotonic() - last)))
             if self._owed:
-                self._write()  # a phase change or a stop made just before close()
+                self._write()
         except BaseException:  # noqa: BLE001  never into training, and a daemon thread has no one to tell
             pass
 
@@ -186,7 +173,7 @@ class BeatFile:
             self.beats += 1
             self.failed = None
         except LateWrite:
-            self._stopping.set()  # a newer session of this process has the file: this one has nothing more to say
+            self._stopping.set()
         except Exception as error:  # noqa: BLE001  a missed beat is the reader's to notice
             self.failed = error
             if not self._said:

@@ -16,8 +16,8 @@ from typing import Any, Mapping
 from . import compact as _compact
 from .evidence import (
     ATTN_KINDS,
-    _router_total,  # the detectors' rule for a router's counts on a record (wave AP, AO-05)
-    capture_stopped_words,  # the one sentence for ranks whose capture stopped
+    _router_total,
+    capture_stopped_words,
 )
 from .mcp_source import ToolError, _ranges, Source, _integer
 from .mcp_render import (
@@ -63,8 +63,6 @@ CLASS_MEANINGS = {
 }
 
 
-# --- Incidents ----------------------------------------------------------------------------
-
 
 def list_incidents(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]:
     rank = _integer(arguments, "rank", minimum=0)
@@ -74,7 +72,7 @@ def list_incidents(source: Source, arguments: Mapping[str, Any]) -> dict[str, An
     entries = _entries(opened)
     answer: dict[str, Any] = {"source": opened["source"]}
     if opened["shape"] == "all_ranks":
-        rank = rank if rank is not None else opened["default_rank"]  # the server was started on a rank=<n> folder
+        rank = rank if rank is not None else opened["default_rank"]
         answer["ranks"] = _rank_counts(evidence)
         if rank is not None:
             entry = _rank_entry(evidence, rank)
@@ -85,7 +83,7 @@ def list_incidents(source: Source, arguments: Mapping[str, Any]) -> dict[str, An
                 "reason": detection.get("reason"),
                 "note": "only this rank's incidents are listed; incidents of the run as a whole are left out",
             }
-            if isinstance(detection.get("capture_stopped"), Mapping):  # `evidence.capture_stopped_in`
+            if isinstance(detection.get("capture_stopped"), Mapping):
                 answer["rank"]["note"] = (capture_stopped_words({rank: detection["capture_stopped"]})
                                           + "; only this rank's incidents are listed")
             elif not detection.get("judged"):
@@ -94,13 +92,13 @@ def list_incidents(source: Source, arguments: Mapping[str, Any]) -> dict[str, An
                     " here does not mean it has none (get_all_ranks_status with rank= gives its last report)"
                 )
             mine = _rank_dropped(_dropped(opened), rank)
-            if mine is not None:  # L22: no key when the rank dropped none
+            if mine is not None:
                 answer["rank"]["dropped_rows"] = mine
             refused = _rank_dropped(_refused(opened), rank)
-            if refused is not None:  # RS10: no key when the rank refused none
+            if refused is not None:
                 answer["rank"]["refused_batches"] = refused
             not_newer = _rank_not_newer(_not_newer(opened), rank)
-            if not_newer is not None:  # L30: no key when the rank has none
+            if not_newer is not None:
                 answer["rank"]["rows_not_newer"] = not_newer
     state = evidence.get("run_state")
     answer["run_state"] = state if isinstance(state, dict) else None
@@ -121,16 +119,11 @@ def list_incidents(source: Source, arguments: Mapping[str, Any]) -> dict[str, An
     if isinstance(evidence.get("detection"), dict):
         answer["detection"] = evidence["detection"]
     if isinstance(evidence.get("run_end"), dict):
-        answer["run_end"] = evidence["run_end"]  # a local file: whether its session closed it
+        answer["run_end"] = evidence["run_end"]
     if isinstance(evidence.get("writers"), dict):
-        answer["writers"] = evidence["writers"]  # a local file of a rank another process wrote too
+        answer["writers"] = evidence["writers"]
     if isinstance(evidence.get("head_trends"), dict):
-        # The probe's head numbers over the run (`evidence.head_logit_trends`, with the positions
-        # whose sums overflow), wherever the evidence has them (L15, lane Y3): one rank's evidence
-        # built from its records. No key where it has none, so other answers stay as they were.
         answer["head_trends"] = evidence["head_trends"]
-    # L29 (lane AD5): skipped updates, the checkpoint's tensors, and what `kinds` leaves out of a
-    # kind's entry. With `rank` on a run folder, that rank's entries of the all-ranks lists.
     _carry_blocks(evidence, answer, ranks=[rank] if opened["shape"] == "all_ranks" and rank is not None else None)
     answer.update(_routing(evidence.get("moe_source")))
     kind_keys = _kind_check_keys(evidence)
@@ -214,7 +207,7 @@ def _look_next(incident: Mapping[str, Any], rank: int | None = None) -> list[dic
             add(name=name, kind="parameter")
     for item in (incident.get("modules") or [])[:2] if isinstance(incident.get("modules"), list) else ():
         if isinstance(item, Mapping) and isinstance(item.get("module"), str):
-            if incident.get("kind") in ATTN_KINDS:  # the probe's attention module, not a layer (CLI-14)
+            if incident.get("kind") in ATTN_KINDS:
                 stat = "max_logit" if incident["kind"] == "attention_logit_growth" else "entropy_share"
                 add(name=item["module"], kind="attention", stat=stat)
                 continue
@@ -240,12 +233,9 @@ def get_incident(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]
     rank = _integer(arguments, "rank", minimum=0)
     lookup = _parse_lookup(wanted)
     if lookup is not None:
-        # The trigger's lookup id: it names the run and the ranks itself (wave AH, P5-1).
         try:
             opened, entry, rank = _looked_up(source, wanted, lookup, rank)
         except _NotIdentifiable as unknown:
-            # A stall's id whose episode cannot be shown to be the listed stall's: said outright,
-            # and never answered with another stall's numbers.
             current = unknown.current
             return {
                 "source": source.open(rank)["source"], "id": wanted, "identified": False,
@@ -268,12 +258,11 @@ def get_incident(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]
                 " Call list_incidents for the current list." + _delivery_id_hint(wanted)
             )
     if opened["shape"] == "all_ranks" and rank is None:
-        rank = opened["default_rank"]  # the server was started on a rank=<n> folder, as list_incidents reads it
+        rank = opened["default_rank"]
     incident = entry["incident"]
     found = _class_of(incident)
     answer: dict[str, Any] = {
         "source": opened["source"], "id": entry["id"],
-        # A stall looked up by what it was when the trigger fired (see `_looked_up`).
         **({"looked_up_as": entry["looked_up_as"],
             "note": "the stall this id named has changed its kind or step since the trigger fired; this is the run's"
                     " stall as it reads now"} if "looked_up_as" in entry else {}),
@@ -284,9 +273,6 @@ def get_incident(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]
         "where": _where(incident),
     }
     group = entry.get("group")
-    # The rank whose series show the data: the one asked for where it shows the incident, else
-    # the one the numbers are from; one rank's evidence is of its own rank. None for an incident
-    # of the run as a whole, or a file that does not say its rank.
     series_rank: int | None = opened["source"].get("rank") if opened["shape"] == "rank" else None
     if group is not None:
         ranks = group.get("ranks") or []
@@ -307,16 +293,11 @@ def get_incident(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]
     elif entry.get("run_level"):
         answer["ranks"] = {"on_ranks": "the run as a whole"}
     answer["incident"] = incident
-    # L29 (lane AD5): what the evidence says beside this incident that bears on it, by its kind: the
-    # skipped updates, the checkpoint's tensors, and its own kind's entry's keys `kinds` leaves out.
-    # An all-ranks list keeps the ranks that show the incident.
     _carry_blocks(opened["evidence"], answer, INCIDENT_BLOCKS.get(str(incident.get("kind")), ()),
                   ranks=(group.get("ranks") or []) if group is not None else None)
     kind_keys = _kind_check_keys(opened["evidence"], [incident.get("kind")])
     if kind_keys is not None:
         answer["kind_checks"] = kind_keys
-    # The score beside each ratio, in the words a reader shows (DETECTOR_RULES_CONTRACT.md, part 1),
-    # and how the router's assignments were taken (part 7).
     scores = _scores(incident)
     if scores:
         answer["scores"] = scores

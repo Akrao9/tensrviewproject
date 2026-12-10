@@ -601,7 +601,6 @@ mod tests {
         for (magic, _) in linux {
             assert_eq!(classify(&FsType::Magic(magic)), FsKind::Network, "0x{magic:X}");
         }
-        // ext4, xfs, btrfs, tmpfs, overlayfs, zfs: local.
         for magic in [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994, 0x794C_7630, 0x2FC1_2FC1] {
             assert_eq!(classify(&FsType::Magic(magic)), FsKind::Local, "0x{magic:X}");
         }

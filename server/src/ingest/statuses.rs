@@ -63,7 +63,6 @@ impl Ingest {
         let mut settled = Vec::new();
         for (run_id, status) in documents {
             if let Ok(Some(_)) = &status {
-                // Its status is on the store: a folder's rows or look recall it once forgotten.
                 locked(&self.statused).insert(run_id.clone());
             }
             match status {
@@ -73,8 +72,6 @@ impl Ingest {
                         taken_up.extend(self.watchdog.rank_keys(&run_id));
                     }
                     Ok(false) => {
-                        // A settled run is let go of from the start: a folder's rows read again before any
-                        // look at it (an offset object behind what is stored) change nothing.
                         if let Some(remembered) = Remembered::of(&status) {
                             settled.push((
                                 status["written_at_ms"].as_i64().unwrap_or(0),
@@ -93,7 +90,6 @@ impl Ingest {
                 }
             }
         }
-        // The newest last, so that past `let_go_runs` the oldest are the ones forgotten.
         settled.sort_by_key(|(written_at, _, _)| *written_at);
         {
             let mut let_go = locked(&self.let_go);
@@ -101,10 +97,6 @@ impl Ingest {
                 let_go.insert(run_id, Some(remembered));
             }
         }
-        // Each rank taken up gets its order of attempts from the store's `attempts.json`, one small
-        // read per rank (contract 1): a claim the store kept after the status was last written owns
-        // the rank from now. A rank with no such file (a store written before it), or whose file
-        // cannot be read now, reads its order at its first heartbeat or batch.
         let read: Vec<_> = futures::stream::iter(taken_up)
             .map(|key| async move { (self.storage.read_attempts(&key.0, key.1).await, key) })
             .buffer_unordered(RESTORE_CONCURRENCY)
@@ -137,11 +129,6 @@ impl Ingest {
                 self.intake_loaded(&run_id).await;
             }
         }
-        // A run is let go of only as its status was written (round 6 of lane FR-4): of a run settled now whose
-        // buffers are all idle once its status is made, what of it was written is handed to the letting go,
-        // which lets go of it only if it is still so (`Watchdog::evict_many`). Its buffers are looked at after
-        // the status is made and before its data is added (`with_data`): a part stored before that look is in
-        // what is written, and one stored after it needs rows told after the status was made, which change it.
         let statuses = self.watchdog.statuses(Instant::now(), true);
         let idle = self.idle_runs(&statuses);
         let written = self.write_statuses(self.with_data(statuses), &idle).await;
@@ -153,10 +140,6 @@ impl Ingest {
     pub async fn write_watchdog_stopped(&self) {
         self.write_watchdog().await;
         let now = Instant::now();
-        // Both views from one look at the ranks (round 7 of lane FR-4): until then two looks were taken, the live
-        // statuses indexed by the stopped ones' keys, and a run whose first rank came between them (a heartbeat,
-        // a stream's opening, a folder's look) panicked the last write ("no entry found for key"), the server
-        // exiting 101 at its stop with no status written stopped. A rank taken after the look is in neither.
         let (live, stopped) = self.watchdog.statuses_live_and_stopped(now);
         #[cfg(test)]
         if let Some(run) = injected::run_between_views(self as *const Self as usize) {
@@ -177,26 +160,17 @@ impl Ingest {
     ) -> HashMap<String, String> {
         let mut as_written = HashMap::new();
         let now = Instant::now();
-        // The reports first and the parts stored after: a part stored in between can only make a
-        // report read behind, never current.
         let all_reports = locked(&self.reports).clone();
         let stored = locked(&self.stored).clone();
         for (run_id, mut status) in statuses {
-            // With the judge's intake, a run whose cross-rank object written before has not been taken up (its status
-            // could not be read) is not written: the file would lose that object (lane Z3's rule, kept for the judge's).
             if self.config.judge_intake && !locked(&self.intake).contains_key(&run_id) {
                 continue;
             }
-            // The comparison's version is for the signature below, not for readers.
             let replica_version = status
                 .as_object_mut()
                 .and_then(|status| status.remove("replica_version"))
                 .unwrap_or_default();
             status["refresh_seconds"] = serde_json::json!(self.config.status_refresh.as_secs_f64());
-            // A report that stops before the newest part stored for its rank, and has for longer
-            // than `report_grace`, is behind: its rank is not judged until it catches up, and its
-            // incidents are still listed. Rows still in the buffer are not stored, and do not make a
-            // report behind.
             let reports: std::collections::BTreeMap<i32, RankReport> = all_reports
                 .iter()
                 .filter(|((run, _), _)| *run == run_id)

@@ -35,15 +35,7 @@ from typing import Any, Mapping
 from .evidence import write_evidence
 
 COMPACT_VERSION = 1
-# Recorded steps kept on each side of a MoE incident's step. 0 keeps the incident's own step
-# alone, the least that leaves `incident_summary` unchanged (it quotes that step's counts).
 DEFAULT_WINDOW = 5
-# The kinds read from `samples`. The window is taken around each one's `step`: for
-# `starved_experts` that is the first step any expert was starved. Each later step an expert's
-# starvation began on gets a window too, up to ONSET_WINDOWS of them, the earliest first (lane X5,
-# DET-13: on the recorded Granite runs 14 experts start at step 49 and six more at 53 to 131,
-# and only 44-54 was kept, so an agent could see none of those six begin). The marker counts the
-# onsets past the bound.
 MOE_KINDS = ("moe_imbalance", "starved_experts")
 ONSET_WINDOWS = 16
 _REBUILD = (
@@ -60,15 +52,6 @@ class ReplicaStepsOmitted(SamplesOmitted):
     a reader that already says a compact file lacks what it needs says it for these too)."""
 
 
-# --- The replica step list (REPLICA_OBSERVATION_CONTRACT.md, section 4) -----------------------
-#
-# The ranks' replica observations give `replica.steps` one entry per observed step, launch and
-# group, for the whole run (about 208 bytes each; 200 entries at 10,000 steps observed every 50).
-# An entry is routine when it says nothing a reader needs beyond the counts: every rank of its
-# group sent an observation, and either fingerprints and signatures were compared and agree, or
-# the group is one rank, so nothing could differ (the kind's entry in `kind_checks` says that,
-# `not_configured`, with its coverage). It has no other key: no drift, no differing signature,
-# no parameter left out of the comparison, no gathered spread, no projection difference.
 _ROUTINE_KEYS = frozenset(("launch", "group", "step", "coverage", "fingerprints", "fingerprints_why",
                            "signatures", "signatures_why"))
 _ROUTINE_FACTS = (
@@ -113,8 +96,6 @@ def _replica_anchors(evidence: Mapping[str, Any], replica: Mapping[str, Any]) ->
                 found.add((_step_of(entry), "signatures_differ"))
         coverage = check.get("coverage")
         for entry in (coverage.get("not_compared") or ()) if isinstance(coverage, Mapping) else ():
-            # A group of one rank is listed there with everything its entry says (`_replica_gap`):
-            # nothing could be compared, which is no step to look around.
             if _step_of(entry) is not None and entry.get("fingerprints_why") != "one_rank":
                 found.add((_step_of(entry), "not_compared"))
     order = ("incident", "replica_drift", "attribution", "signatures_differ", "not_compared")
@@ -290,7 +271,6 @@ def compact_evidence(evidence: Mapping[str, Any], window: int = DEFAULT_WINDOW) 
     around += [{"kind": "starved_expert_onset", "step": step} for step in onsets[:ONSET_WINDOWS]]
     flagged = [s for s in samples if _flagged(s)]
     if flagged:
-        # `incident_summary` quotes the earliest flagged sample (`first_incident`), incident or not.
         first = min(flagged, key=lambda s: (s["step"], s["layer"]))
         if not any(a["kind"] == "moe_imbalance" and a["step"] == first["step"] for a in around):
             around.append({"kind": "first_flagged_sample", "step": int(first["step"])})
@@ -352,7 +332,7 @@ def _unrouted_before(samples: list[Mapping[str, Any]], firsts: list[int]) -> tup
     compares the range's steps with it, as on the full evidence, with no delta to show, and no
     other reader of the samples takes a step with no token routed for one (lane X5, DET-13: the
     table at such a step was refused although nothing was missing for it)."""
-    if not firsts:  # no window, or only one at the run's first step: nothing before it
+    if not firsts:
         return [], set()
     by_layer: dict[int, list[Mapping[str, Any]]] = {}
     for sample in sorted(samples, key=lambda s: int(s["step"])):
@@ -463,9 +443,9 @@ def require_table(evidence: Mapping[str, Any], step: int, layer: int) -> bool:
         )
     sampled = marker.get("sampled_steps") or [None]
     if found[0] == sampled[0]:
-        return True  # the run's first steps: nothing was left out before them
+        return True
     if [found[0], layer] in (marker.get("unrouted_before") or ()):
-        return True  # nothing routed before the window: the step compared with is kept, with no token
+        return True
     return any(
         int(sample["layer"]) == layer and found[0] <= int(sample["step"]) < step
         and not sample.get("missing") and sample.get("routed_tokens", 0) > 0
@@ -491,7 +471,7 @@ def full_path_of(path: str | Path) -> Path | None:
     start = name.find(mark)
     while start != -1:
         rest = name[:start] + name[start + len(mark):]
-        if rest and compact_path(full := path.with_name(rest)) == path:  # `.compact` alone: no name gives it
+        if rest and compact_path(full := path.with_name(rest)) == path:
             return full
         start = name.find(mark, start + 1)
     return None
@@ -503,8 +483,6 @@ def write_compact(evidence: Mapping[str, Any], path: str | Path, *, window: int 
     compact one goes to `compact_path(path)`, or to `path` itself when the caller named it (`named`)."""
     return write_evidence(compact_evidence(evidence, window), path if named else compact_path(path))
 
-
-# --- The command line (`python -m tensorquill`) ----------------------------------------------
 
 
 def _window_argument(value: str) -> int:

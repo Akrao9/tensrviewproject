@@ -54,7 +54,7 @@ def _is_loopback(host: str) -> bool:
     import ipaddress
 
     try:
-        packed = ipaddress.IPv6Address(text).packed  # parsing only; the decision is made here, from the bytes
+        packed = ipaddress.IPv6Address(text).packed
     except ValueError:
         return False
     if packed == bytes(15) + b"\x01":

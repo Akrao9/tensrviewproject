@@ -65,14 +65,14 @@ from .evidence import (
     SERVER_KINDS,
     _attention_values,
     _discover_rank_folders,
-    _load_counted,  # a capture's records and its lines that are not a JSON object
+    _load_counted,
     _parquet_parts,
-    _router_total,  # the detectors' rule for a router's counts on a record (wave AP, AO-05)
-    routers_refused,  # the judge's rule for a router whose counts hold a negative number
-    capture_stopped_words,  # the one sentence for ranks whose capture stopped
-    _stop_reason,  # a stop's reason, capped
-    judged_to_stop_words,  # what was judged of their stored steps
-    rank_number,  # the one reader of `rank=<n>`: ASCII digits (lane X5, DET-17: `isdecimal()` took `rank=٣`)
+    _router_total,
+    routers_refused,
+    capture_stopped_words,
+    _stop_reason,
+    judged_to_stop_words,
+    rank_number,
     all_ranks_evidence,
     all_ranks_kinds,
     attempts_first_seen,
@@ -89,12 +89,6 @@ from .evidence import (
     set_apart_scalars,
 )
 
-# The server's code is divided into the modules below (Dec 6, 2026), each of which imports only modules listed
-# before it, and never this one: `mcp_source` (the run at PATH and `ToolError`), `mcp_render` (the evidence as the
-# tools show it), `mcp_lookup` (lookup ids), the tools in `mcp_incidents`, `mcp_series`, `mcp_status` and
-# `mcp_other_runs`, the tool list in `mcp_tools`, and the answer to a call in `mcp_protocol`. This module keeps the
-# server on the MCP SDK and `main`, and gives every name of those modules as it gave them when it held them. A test
-# that replaces a name replaces it in the module whose code reads it.
 from .mcp_source import (  # noqa: F401
     SERIES_KINDS,
     RUN_LEVEL,
@@ -268,14 +262,8 @@ INSTRUCTIONS = (
 )
 
 
-# --- The server, on the MCP Python SDK --------------------------------------------------------
-
 NEEDS_PACKAGE = "tensorquill: the MCP server needs the mcp package: pip install 'tensorquill[mcp]'"
-# The versions of `mcp` the server runs on, as the extra declares them (`mcp>=2.3.0,<2.4`): (major, minor), the
-# first included and the second not.
 MCP_VERSIONS = ((2, 3), (2, 4))
-# How long, once the client has closed its input, the server still waits to send the answers to the requests it
-# was given before it ends the process (see `serve`).
 ANSWER_WAIT_SECONDS = 60.0
 
 
@@ -315,7 +303,7 @@ def _refusal(error: BaseException) -> tuple[int, Any, str] | None:
     if errors[0].get("type") == "json_invalid":
         text = errors[0].get("input")
         if isinstance(text, str) and not text.strip():
-            return None  # an empty line, skipped as it always was
+            return None
         return PARSE_ERROR, None, f"Parse error: the line is not JSON ({errors[0].get('msg')})."
     tops = [e.get("input") for e in errors if len(e.get("loc", ())) == 1]
     tops += [e.get("input") for e in errors if len(e.get("loc", ())) == 2 and e.get("type") == "missing"]
@@ -330,13 +318,13 @@ def _refusal(error: BaseException) -> tuple[int, Any, str] | None:
     has_id, method = "id" in top, top.get("method")
     request_id = top.get("id")
     if not ((isinstance(request_id, str) or isinstance(request_id, int)) and not isinstance(request_id, bool)):
-        request_id = None  # the id of an error is a string, an integer or null
+        request_id = None
     if not isinstance(method, str):
         if has_id and ("result" in top or "error" in top):
-            return None  # a reply to a request; this server sends none
+            return None
         return INVALID_REQUEST, request_id, "A request needs a `method`."
     if not has_id:
-        return None  # a notification: never answered
+        return None
     if request_id is None:
         return INVALID_REQUEST, None, "A request's `id` must be a string or an integer."
     if top.get("jsonrpc") != "2.0":
@@ -381,14 +369,14 @@ def _sdk_server(source: Source) -> Any:
 
             try:
                 outcome: tuple[bool, Any] = (True, call_tool(*args))
-            except KeyboardInterrupt:  # inside a tool: the process ends, as at Ctrl-C
+            except KeyboardInterrupt:
                 _stop_now()
             except BaseException as error:
                 outcome = (False, error)
             try:
                 loop.call_soon_threadsafe(settle, outcome)
             except RuntimeError:
-                pass  # the event loop has ended: nothing waits for this call any more
+                pass
 
     threading.Thread(target=_worker, name="tensorquill-mcp tool call", daemon=True).start()
 
@@ -405,7 +393,7 @@ def _sdk_server(source: Source) -> Any:
         asked = {"name": params.name, "arguments": params.arguments}
         margin = envelope[0] if ctx.protocol_version in MODERN_PROTOCOL_VERSIONS else 0
         reply = await on_a_daemon_thread(source, ctx.request_id, asked, margin)
-        if "error" in reply:  # an unknown tool: cut as a tool's error is, since the message repeats the name asked for
+        if "error" in reply:
             raise MCPError(code=reply["error"]["code"], message=reply["error"]["message"][:4000])
         result = reply["result"]
         return types.CallToolResult(content=[types.TextContent(text=block["text"]) for block in result["content"]],
@@ -413,7 +401,6 @@ def _sdk_server(source: Source) -> Any:
 
     server = Server(SERVER_NAME, version=__version__, title="TensorQuill evidence (read-only)", instructions=INSTRUCTIONS,
                     on_list_tools=list_tools, on_call_tool=answer)
-    # The keys the SDK adds inside a 2026-07-28 result, with the comma before them.
     added = {"resultType": "complete", "_meta": {SERVER_INFO_META_KEY: server.server_info_stamp}}
     envelope.append(len(json.dumps(added, separators=(",", ":"), ensure_ascii=False).encode()) - 1)
     return server
@@ -445,7 +432,7 @@ def serve(source: Source) -> list[Any]:
     server = _sdk_server(source)
     unanswered: set = set()
     left: list[Any] = []
-    input_ended: list = []  # the event the relay waits on once the input has ended
+    input_ended: list = []
 
     def key(request_id: Any) -> Any:
         return coerce_request_id(request_id) if isinstance(request_id, (str, int)) else None
@@ -506,13 +493,12 @@ def serve(source: Source) -> list[Any]:
                     group.start_soon(relay)
                     await server.run(requests, Replies(write), server.create_initialization_options())
             finally:
-                sys.stdout.flush()  # descriptor 1 is still standard error here
-        sys.stdout = sys.stderr  # the protocol's stream is closed: whatever prints later must not reach the client
+                sys.stdout.flush()
+        sys.stdout = sys.stderr
 
     import signal
     import threading
 
-    # Ctrl-C ends the process at once (`_stop_now`); only the main thread can set a handler.
     interrupt = threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGINT, lambda number, frame: _stop_now()) if interrupt else None
     try:
@@ -547,7 +533,6 @@ def _only(error: BaseException, kinds: tuple[type[BaseException], ...]) -> bool:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        # The installed command (`tensorquill-mcp`) names itself; the module run with -m is named here.
         prog=None if Path(sys.argv[0]).name.startswith("tensorquill-mcp") else "python -m tensorquill.mcp_server",
         description="A read-only MCP server (stdio) over one run's TensorQuill evidence, and the runs kept beside it: "
         "six tools, no write action. Needs the mcp package (pip install 'tensorquill[mcp]').",
@@ -580,8 +565,6 @@ def main(argv: list[str] | None = None) -> None:
     try:
         left = serve(Source(args.path, args.records, args.runs))
     except BaseException as error:
-        # The client went away (its end of our output closed) or the user pressed Ctrl-C, inside anyio's groups or
-        # not: end quietly with code 0, as the hand-written server did. Anything else is raised as it is.
         if isinstance(error, SystemExit) or not _only(error, (BrokenPipeError, KeyboardInterrupt)):
             raise
         raise SystemExit(0) from None

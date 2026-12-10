@@ -23,9 +23,9 @@ from .evidence import (
     with_writers,
     ALL_RANKS_VIEW,
     _discover_rank_folders,
-    _load_counted,  # a capture's records and its lines that are not a JSON object
+    _load_counted,
     _parquet_parts,
-    rank_number,  # the one reader of `rank=<n>`: ASCII digits (lane X5, DET-17: `isdecimal()` took `rank=٣`)
+    rank_number,
     all_ranks_evidence,
     attempts_first_seen,
     build_evidence,
@@ -41,9 +41,7 @@ from .evidence import (
 SERIES_KINDS = ("layer", "parameter", "router", "scalar", "data", "head", "attention")
 
 
-# Values a step record carries once for the whole model, readable as scalars.
 RUN_LEVEL = ("grad_norm", "clip_grad_norm", "grad_scale", "lr", "data_wait", "step_time")
-# Per-step token and loss-mask metrics under `record["data"]`, readable under `kind="data"`.
 DATA_SCALARS = (
     "input_tokens", "pad_tokens", "non_pad_tokens", "loss_tokens", "loss_frac", "counted_loss_frac",
     "min_loss_tokens", "max_loss_tokens", "min_loss_frac", "max_loss_frac", "zero_loss_batches",
@@ -53,8 +51,6 @@ DATA_SCALARS = (
 class ToolError(Exception):
     """A tool call that cannot be answered. Its text goes to the agent, and the server carries on."""
 
-
-# --- Reading the path ---------------------------------------------------------------------
 
 
 def _stamp(path: Path) -> tuple[int, int]:
@@ -74,7 +70,7 @@ def _parts_stamp(folder: Path, rank: int) -> tuple[tuple[str, int | None, int | 
     for part in _parquet_parts(folder, rank, scalars=True):
         try:
             stat = part.stat()
-        except OSError:  # removed since it was listed: the listing itself has changed
+        except OSError:
             found.append((str(part), None, None))
         else:
             found.append((str(part), stat.st_mtime_ns, stat.st_size))
@@ -111,7 +107,7 @@ def _complete_lines(path: Path) -> tuple[list[dict[str, Any]], int]:
     """The records in a capture that a job may still be writing, and how many lines were left
     out: the last one while it has no newline yet, and any that is not a JSON object."""
     try:
-        data, _ = read_records(path)  # a `.jsonl.gz` capture's complete members, a cut one as a torn line
+        data, _ = read_records(path)
     except OSError as error:
         raise ToolError(f"{path} cannot be read ({error}).") from None
     records: list[dict[str, Any]] = []
@@ -124,8 +120,6 @@ def _complete_lines(path: Path) -> tuple[list[dict[str, Any]], int]:
         except ValueError:
             record = None
         if isinstance(record, dict):
-            # A whole record whose identity is not valid, a step missing among them, refuses the
-            # capture (WAVE_AF_CONTRACT.md, section 1); it is not a torn line.
             check_identity(record, in_file(path, number))
             records.append(record)
         else:
@@ -155,7 +149,7 @@ class Source:
         if held is not None and stamp is not None and held[0] == stamp:
             return held[1]
         value = make()
-        if isinstance(key, tuple) and key[0] == "records":  # one rank's step records at a time
+        if isinstance(key, tuple) and key[0] == "records":
             for other in [k for k in self._kept if isinstance(k, tuple) and k[0] == "records"]:
                 del self._kept[other]
         self._kept[key] = (stamp, value)
@@ -193,8 +187,6 @@ class Source:
                             "to name the folder of local files or the store the runs are kept in.")
         return folder
 
-    # Evidence files -----------------------------------------------------------------------
-
     def document(self, path: Path) -> dict[str, Any]:
         def read() -> dict[str, Any]:
             try:
@@ -217,8 +209,6 @@ class Source:
 
         return self._keep(("document", path), _stamp(path), read)
 
-    # Captures -----------------------------------------------------------------------------
-
     def capture(self, path: Path) -> tuple[list[dict[str, Any]], int]:
         """Every record of a `.jsonl` capture, all ranks and attempts, and the lines left out. The
         scalar-only records are among them, in their place (WAVE_AL_CONTRACT.md section 4.6):
@@ -229,11 +219,9 @@ class Source:
                 records, left_out = _load_counted(path, None, scalars=True)
                 if not left_out:
                     return records, 0
-                # A job that is still running may be in the middle of a line.
                 records, skipped = _complete_lines(path)
                 return load_records(records, all_attempts=True, scalars=True), skipped
             except MalformedRecordError as error:
-                # The error's own text: the field, the value and the line (section 1).
                 raise ToolError(str(error)) from None
             except OSError as error:
                 raise ToolError(f"{path} cannot be read ({error}).") from None
@@ -260,30 +248,15 @@ class Source:
         def build() -> dict[str, Any]:
             try:
                 return build_evidence([r for r in records if _rank_of(r) == rank], run_manifest=path)
-            # OverflowError: an integer too large for a float, which a detector converts (BUG-25).
             except (KeyError, TypeError, ValueError, OverflowError) as error:
                 raise ToolError(f"the detectors could not read the records in {path} ({error!r}).") from None
 
         evidence = self._keep(("evidence", path, rank), self._capture_stamp(path), build)
-        # The run block is read at every call, not kept: the run manifest beside the capture may be
-        # written or replaced after the first query while the records stay the same (XC7, lane Y3,
-        # Nov 20, 2026: the project stayed `uncategorized` until the server was started again). It
-        # is the block `build_evidence` makes (`run_block` of the manifest `find_manifest` finds),
-        # the one thing in the evidence the manifest decides, so the detectors do not run again.
         run_id = evidence.get("run_id")
         evidence = {**evidence, "run": _manifest.run_block(run_id, _manifest.find_manifest(path, run_id))}
-        # Read at every call, not kept: the marker is written after the last record, so the file's
-        # stamp does not move when it appears.
         if not is_records_path(path):
             return evidence
-        # Another process's file of the same run ID and rank beside it (`sink.writers_block`), read at
-        # every call as the marker is: this file is then one of the rank's writers, not its whole.
-        # The stop notice is read the same way (`read_end_marker`), and gives the run state the reason
-        # `build_evidence` of the file gives (`with_run_end`, WAVE_AS_CONTRACT.md 5.1), also when it was
-        # written after this evidence was kept.
         return with_writers(with_run_end(evidence, read_end_marker(path)), writers_block(path))
-
-    # One rank's step records, for series ------------------------------------------------
 
     def rank_records(self, rank: int | None) -> tuple[
             list[dict[str, Any]], dict[str, dict[str, None]], dict[str, Any], list[dict[str, Any]]] | None:
@@ -323,22 +296,16 @@ class Source:
                 try:
                     return load_records(where, rank=picked, all_attempts=True, scalars=True)
                 except MalformedRecordError as error:
-                    raise ToolError(str(error)) from None  # the field, the value, the part and row
+                    raise ToolError(str(error)) from None
                 except ImportError:
                     raise ToolError(
                         "reading a store's step records needs pyarrow (the SDK's `flight` extra), which is not"
                         " installed here. The incidents and the all-ranks status do not need it."
                     ) from None
-                except Exception as error:  # pyarrow's own errors are not built-in ones
+                except Exception as error:
                     raise ToolError(f"rank {picked}'s stored parts under {where} could not be read ({error}).") from None
 
         def index() -> tuple[list[dict[str, Any]], dict[str, dict[str, None]], list[dict[str, Any]]]:
-            # Every attempt is read, so the attempts' order is the whole stream's, taken before any
-            # record is resolved away (BUG-20: a rollback can leave out every training record of the
-            # older attempt); then the attempts are resolved as `load_records` resolves them. The
-            # scalar-only records are set apart and put in the order their points stand
-            # (`scalar_points_in_order`), which `merged_scalar_points` keeps; the step records are put
-            # in step order.
             every = read()
             order = attempts_first_seen(every)
             records, scalar_only = set_apart_scalars(resolve_attempts(every))
@@ -347,11 +314,6 @@ class Source:
                 records = sorted(records, key=lambda r: int(r["step"]))
             except (KeyError, TypeError, ValueError) as error:
                 raise ToolError(f"the records under {where} are not TensorQuill step records ({error!r}).") from None
-            # A series is of one run: records of several run IDs are refused, as list_incidents and
-            # get_incident refuse them through the detectors (lane AD5, Nov 21, 2026: the series held
-            # both runs' rows, a step twice where both had it). The refusal is the readers' common
-            # answer today, not a ruling on whether one run should be picked instead. The scalar-only
-            # records are of the run too.
             try:
                 check_one_run([*records, *scalar_only])
             except ValueError as error:
@@ -380,7 +342,6 @@ class Source:
             return self.records_path
         for ending in (".evidence.compact.json", ".evidence.json"):
             if path.name.endswith(ending):
-                # The plain form first, as every reader of a folder takes it first (`sink.records_stem`).
                 for suffix in (RECORDS_SUFFIX, GZIP_SUFFIX):
                     capture = path.with_name(path.name[: -len(ending)] + suffix)
                     if capture.is_file():
@@ -390,8 +351,6 @@ class Source:
         if document.get("view") == ALL_RANKS_VIEW and isinstance(folder, str) and Path(folder).is_dir():
             return Path(folder)
         return None
-
-    # What every tool starts from ----------------------------------------------------------
 
     def open(self, rank: int | None) -> dict[str, Any]:
         """The evidence to answer from: `{"shape", "evidence", "source"}`. `shape` is `rank` for
@@ -404,10 +363,6 @@ class Source:
             picked = _pick_rank(rank, None, ranks, f"the capture {where}")
             evidence = self._capture_evidence(where, picked, records)
             source["rank"] = picked
-            # The run as it stands: what a resume rolled back is left out, as the detectors
-            # leave it out (`resolve_attempts`; E2, lane V5, Nov 19, 2026: the last step was the
-            # highest of every attempt). Every record written is counted apart, when that differs.
-            # The training records: a scalar-only record is no step (WAVE_AL_CONTRACT.md section 4.6).
             written = [r for r in records if _rank_of(r) == picked and _step_of(r) is not None and not is_scalar_record(r)]
             current = resolve_attempts(written)
             if current:

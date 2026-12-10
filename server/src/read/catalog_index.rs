@@ -15,8 +15,6 @@ use super::json::Json;
 use super::seams::{Index, Page, RunsQuery};
 use super::{blocking, StoreReader};
 
-// --- the catalog's side of the seam --------------------------------------------------------------
-
 /// The catalog (lane AN-1) behind [`Index`]. Every catalog read blocks, so each runs on the blocking pool
 /// of the read API's runtime. `GET /v1/runs` is the catalog's only while it is level (`ready`); a run
 /// is the catalog's unless it is being built or resynced (`CatalogReader::is_building`), or the catalog
@@ -76,7 +74,6 @@ impl Index for CatalogIndex {
                 limit: query.limit,
                 after: query.cursor()?,
             };
-            // The page's runs are rendered in the catalog read's own blocking task, not on a worker.
             let (items, next) = self
                 .read(move |reader| {
                     let page = reader.runs_page(&asked)?;
@@ -91,7 +88,6 @@ impl Index for CatalogIndex {
         .boxed()
     }
 
-    // Each body is written in the catalog read's own blocking task, never on a worker.
     fn run<'a>(&'a self, run_id: &'a str) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async move {
             self.of_run(run_id, |reader, run_id| {

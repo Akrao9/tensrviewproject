@@ -253,8 +253,6 @@ impl StoreReader {
                     let depth = object.location.prefix_match(&dir).map_or(0, |below| below.count());
                     depth == 1 && object.location.filename() == Some("incidents.json")
                 });
-                // A report counts the rank only when it reads, as the catalog keeps only a report it
-                // could read.
                 let kept = files || (report && self.rank_report(run_id, rank).await?.is_some());
                 Ok::<_, ReadError>((rank, kept))
             })
@@ -294,9 +292,6 @@ impl StoreReader {
     pub async fn runs_page(&self, query: &RunsQuery) -> Result<Page, ReadError> {
         let after = query.cursor()?;
         let ids = self.run_ids().await?;
-        // A run whose documents the store refuses to give is left out (its cause in the log), as the
-        // catalog leaves out a run its build could not read; a store that refuses every run is the
-        // store's failure.
         let read: Vec<Result<ListedRun, ReadError>> = futures::stream::iter(ids)
             .map(|run_id| async move {
                 let status = self.status(&run_id).await?;
@@ -311,8 +306,6 @@ impl StoreReader {
             .collect()
             .await;
         let mut runs = left_out_if_refused(read)?;
-        // Every run folder is a run, with or without its run.json and watchdog.json, as the catalog lists
-        // it (a build or an event of the run makes its row).
         runs.retain(|(_, status, manifest)| {
             query
                 .state

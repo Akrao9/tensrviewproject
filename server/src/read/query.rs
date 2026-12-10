@@ -12,8 +12,6 @@ use super::error::ReadError;
 use super::json::Json;
 use super::MAX_RUN_ID_BYTES;
 
-// --- the query string ---------------------------------------------------------------------------
-
 /// A query string's parameters, decoded with `url::form_urlencoded` (the `query` feature of axum is
 /// not built; D9).
 #[derive(Clone, Debug, Default)]
@@ -137,8 +135,6 @@ pub fn possible_run_id(run_id: &str) -> bool {
         && run_id != ".."
         && run_id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
-
-// --- page tokens --------------------------------------------------------------------------------
 
 /// A page token: JSON text as lowercase hex, so it travels in a query string as it is. Opaque to a
 /// client, which sends back the one it was given (section 2.4).

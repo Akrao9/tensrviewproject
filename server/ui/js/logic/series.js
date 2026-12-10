@@ -1,13 +1,6 @@
-// The series that carries an incident's evidence: which series to read, the records' own fields among them, its query,
-// the chart's tick labels and whether the band is drawn.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js, kinds.js and incidents.js, and must import no module listed after it in logic.js.
-
 import { finite, formatNumber, formatStep } from "./words.js";
 import { kindWords } from "./kinds.js";
 import { locate } from "./incidents.js";
-
-// --- the series that carries an incident's evidence -----------------------------------------------------------
 
 const NOT_A_SERIES = {
   attention: "The report names no attention module, so no module's series can be read.",
@@ -30,10 +23,6 @@ function moduleStat(incident, fallbackStat) {
   return { module: first.module, stat, baseline: first.baseline };
 }
 
-// The whole-model gradient spike is judged on the pre-clipping total (`clip_grad_norm`) once the run
-// records one, and on `grad_norm` otherwise. `grad_norm` is read after clipping, so it can stay flat
-// while the pre-clipping norm is the spike the report names. `stepRow` is that step's record; without
-// one, the post-clipping series is named and the view reads the row before it draws.
 function totalGradientSeries(incident, stepRow) {
   const rule = finite(incident.baseline) ? { value: incident.baseline, label: "baseline" } : null;
   const before = { kind: "clip_grad_norm", label: "Total gradient norm before clipping", rule };
@@ -47,8 +36,6 @@ function totalGradientSeries(incident, stepRow) {
   return before;
 }
 
-// The one series that shows an incident, as the read API's `series` takes it ({kind, name}), with a label and a
-// rule to draw (a baseline or threshold the report gives); or {none} with why no series can be shown.
 export function seriesFor(incident, stepRow) {
   const kind = incident.kind;
   if (kind === "grad_spike") {
@@ -116,7 +103,6 @@ export function seriesFor(incident, stepRow) {
   return { none: "No series is stored for this kind." };
 }
 
-// Labels for a chart's value ticks: as many decimals as the ticks' spacing needs to tell them apart, the same for all.
 export function tickLabels(splits) {
   const finiteSplits = splits.filter((value) => finite(value));
   if (finiteSplits.length < 2) return splits.map((value) => formatNumber(value));
@@ -127,7 +113,6 @@ export function tickLabels(splits) {
   return splits.map((value) => (finite(value) ? (decimals === 0 && Math.abs(value) >= 1000 ? formatStep(value) : value.toFixed(decimals)) : ""));
 }
 
-// The query string of a series read: its kind and name, the step range (to_step is exclusive) and the points.
 export function seriesQuery(spec, range) {
   const pairs = [["kind", spec.kind]];
   if (spec.name) pairs.push(["name", spec.name]);
@@ -137,16 +122,12 @@ export function seriesQuery(spec, range) {
   return pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(value)).join("&");
 }
 
-// Whether the incident's band is drawn: not when it would cover more than 90% of the run.
 export function bandDrawn(span, extent) {
   const run = extent.last - extent.first + 1;
   if (!(run > 0)) return false;
   return (span.last - span.first + 1) / run <= 0.9;
 }
 
-// --- the series read from the records' own fields: attention, memory, GPU counters, token entropy -------------------
-
-// The memory and GPU kinds' series: the read API's kind, the reading's field and its label.
 const SYSTEM_SERIES = {
   memory_growth: { kind: "memory", name: "allocated", label: "Allocated CUDA memory (bytes)" },
   memory_imbalance: { kind: "memory", name: "allocated", label: "Allocated CUDA memory (bytes)" },
@@ -156,9 +137,6 @@ const SYSTEM_SERIES = {
   hardware_errors: { kind: "gpu", name: "ecc_uncorrected", label: "Uncorrected ECC errors" },
 };
 
-// The series of an attention, memory, GPU or token entropy kind, or null when the report names nothing to read. A
-// rule is drawn only in the series' own unit: routing_entropy_collapse's baseline is a share of the largest entropy
-// (the mean over ln of the number of experts), drawn as that mean when the report gives the number of experts.
 function readingSeries(incident) {
   const kind = incident.kind;
   if (kind === "routing_entropy_collapse") {

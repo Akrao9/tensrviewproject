@@ -480,7 +480,6 @@ fn read_from(
         }
         search = window_end;
     }
-    // No newline in the window: a line longer than a batch, or a last line not ended yet.
     match find_newline(file, search, size)? {
         None => Ok(Read::NoNewline(size.max(search))),
         Some(at) if at + 1 - offset <= max_line => Ok(Read::Lines(read_range(file, offset, at + 1)?)),
@@ -527,7 +526,6 @@ fn first_line_attempt(path: &std::path::Path, stamp: StampFn, cached: Option<Fir
         complete,
     };
     if gzip {
-        // The first line of the first complete member (or the cut line before it, which names no attempt).
         let read = gz::read_members(&mut file, 0, sig.len, None, Some(1), false, gz::MEMBER_MOST_BYTES).ok()?;
         if read.members == 0 {
             return Some((found(None, false), true));
@@ -541,7 +539,6 @@ fn first_line_attempt(path: &std::path::Path, stamp: StampFn, cached: Option<Fir
     }
     let end = match find_newline(&mut file, 0, sig.len.min(LOOK)).ok()? {
         Some(end) => end,
-        // A first line with no newline within the look: no attempt read from it.
         None if sig.len > LOOK => return Some((found(None, true), true)),
         None => return Some((found(None, false), true)),
     };
@@ -690,7 +687,6 @@ fn with_proof(
         }
         at = next;
     }
-    // Units of no line (a gzip member of no text): skipped whole.
     skipped.extend(empty.iter().map(|(start, end)| json!([start, end])));
     let hashes = FixedSizeBinaryArray::try_from_iter(rows.iter().map(|place| place.hash)).ok();
     let columns: Vec<ArrayRef> = vec![
@@ -911,7 +907,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             rank.lines_skipped = resume.lines_skipped;
             rank.lines_left_out = resume.lines_left_out;
         });
-        // The counts kept across a restart (Q13 a) are said at once, not only at the next line counted.
         if resume.lines_skipped > 0 || resume.lines_left_out > 0 {
             self.say_lines(resume.lines_skipped, resume.lines_left_out).await;
         }
@@ -1054,7 +1049,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     /// Puts one batch, a panic in the sink caught; on an error the rows are given up.
     async fn put(&mut self, batch: RecordBatch, mut metadata: Value) -> Result<(), SinkError> {
         if let Err(error) = self.ensure_rows().await {
-            // Rows that cannot be opened are refused for the run or the rank, never for a line: the rank waits.
             let why = format!("its rows cannot be opened ({error})");
             self.rows_failed(&why);
             return Err(SinkError::Busy(why));
@@ -1082,14 +1076,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             }
         };
         match &result {
-            // A typed refusal is of this batch's rows alone: ingest keeps what these rows took before it, and
-            // acknowledges it on the next rows' first part (an acknowledgement covers every row held for the rank),
-            // so only the rows are made again; nothing is read again.
             Err(SinkError::Refused(_)) => self.rows = None,
-            // Any other: ingest does not take rows now. What was sent and not stored is sent again from the offset
-            // stored, once the wait is over.
             Err(error) => self.rows_failed(&error.to_string()),
-            // A row taken: ingest takes rows again.
             Ok(()) if with_rows => self.wait = None,
             Ok(()) => {}
         }
@@ -1135,7 +1123,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             return;
         }
         if let Err(error) = self.offsets.write(&saved).await {
-            // The offset stays where it was stored last: more is read again after a restart, nothing lost.
             self.say(
                 "offset-write",
                 format!("its offset cannot be saved ({error}); a restart reads more again"),
@@ -1236,9 +1223,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if self.said_beat.as_ref() == Some(bytes) {
             return;
         }
-        // A beat names its session's attempt, which ingest places in the rank's order first, so it waits for the
-        // backlog to be read once; but a rank that waits on ingest before that hands it on when the file's first line
-        // names that attempt too, so that it is ahead of no older attempt's rows.
         if !self.caught_up_once {
             if self.wait.is_none() {
                 return;
@@ -1302,7 +1286,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if self.said_end.as_ref() == Some(&now) {
             return;
         }
-        // Nothing said yet and nothing to say: the sink starts from no end.
         if self.said_end.is_none() && now.is_none() {
             self.said_end = Some(None);
             return;
@@ -1328,8 +1311,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if *self.stop.borrow() {
             return Err(STOPPED.to_string());
         }
-        // Ingest does not take rows now: nothing is tried before the wait is over (the end, the beat and the
-        // liveness are still handed on from the looks beside the file).
         if self.wait.is_some_and(|wait| Instant::now() < wait.due) {
             self.while_waiting().await;
             return Ok(Step::IngestWaits);
@@ -1343,7 +1324,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             return Ok(Step::IngestWaits);
         }
         self.harvest_look();
-        // The records file, opened once for this pass: every read below is through this handle.
         let (path, stamp) = (self.path.clone(), self.config.stamp);
         let opened = self.blocking(move || open_records(&path, stamp)).await?;
         let (file, sig) = match opened {
@@ -1368,7 +1348,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         });
         let changed = self.sig != Some(sig) || came_back;
         let verify_due = self.verified_at.elapsed() >= self.config.verify_interval;
-        // A stamp too young to be trusted (git's racy rule): the file may have changed within its time's step.
         let now = std::time::SystemTime::now();
         let racy = is_racy(sig.modified, now) || is_racy(sig.changed, now);
         let mut file = Some(file);
@@ -1405,7 +1384,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 .as_ref()
                 .is_some_and(|found| found.size == Some(at) && found.end.is_none());
             if sig.len != at || gone {
-                // Grown past its end, or its end is gone: a new session writes it, and it is followed again.
                 self.ended = None;
                 self.progress.rank(&self.key, &self.name.file, |rank| rank.ended = None);
                 self.say_end(None).await;
@@ -1414,7 +1392,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             }
         }
         if !self.caught_up_once {
-            // Whether liveness is judged is said while the backlog is read too.
             self.hand_on_beat().await;
         }
         if sig.len > self.read_to.max(self.no_newline_until) {
@@ -1427,7 +1404,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             self.looked_at = None;
             self.harvest_look();
         }
-        // Every complete line is sent: the end, when the folder says one at this size.
         let end = self
             .last_look
             .as_ref()
@@ -1476,7 +1452,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     async fn send_lines(&mut self, chunk: Chunk, data: Vec<u8>) -> Result<Result<u64, SinkError>, String> {
         let start = self.read_to;
         let end = start + chunk.consumed as u64;
-        // The record proof (lane S2): each row with its line's place and hash, every other line skipped.
         let source_id = self.source_id().await?;
         let places = plain_places(&data, start);
         let given: Vec<usize> = (0..places.len()).collect();
@@ -1575,9 +1550,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.note(Some(format!(
             "the line at byte {start} is left out: ingest refuses its rows ({why})"
         )));
-        // A batch of no row that claims the line, skipped whole, as the gzip form claims a member whose line was
-        // refused (until Dec 6, 2026 it claimed no byte, and the line was in no batch). Ingest's ledger holds the line's
-        // finding `refused` from its put alone.
         let metadata = self.metadata(start, end, &[], None, json!([[start, end]]));
         let empty = RecordBatch::new_empty(crate::convert::schema());
         match self.put(empty, metadata).await {
@@ -1614,14 +1586,12 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if let Some((start, end)) = self.suspect.filter(|(start, _)| *start == self.read_to) {
             return self.halve(file, start, end).await;
         }
-        // Never past a stretch known to hold a refused line: it is halved when the offset reaches it.
         let limit = match self.suspect {
             Some((start, _)) if self.read_to < start => start,
             _ => sig.len,
         };
         let (offset, nl, fingerprint) = (self.read_to, self.no_newline_until, self.fingerprint.clone());
         let (batch_bytes, max_line) = (self.config.batch_bytes as u64, self.config.max_line_bytes);
-        // While ingest is waited on, a try is one line.
         let lines = if self.wait.is_some() {
             1
         } else {
@@ -1704,13 +1674,10 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             .await?
             .map_err(|error| format!("{}: {error}", self.name.file))?;
         if read.end <= offset {
-            // A member not complete yet: no new line, until the file changes.
             self.no_newline_until = size;
             return Ok(Step::CaughtUp);
         }
         let end = read.end;
-        // The record proof (lane S2): every line's place and hash, the lines past `max_line` left out of what is
-        // converted (as `gz::without_long_lines` leaves them out) and skipped.
         let places = member_places(&read);
         let mut data = Vec::with_capacity(read.data.len());
         let mut given = Vec::with_capacity(places.len());
@@ -1838,7 +1805,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
              are put one at a time"
         )));
         let (mut skipped, mut left_out) = (0u64, long);
-        // Each place's line, none for a line past the cap; and the units in the file's order, each with its places.
         let mut text: Vec<Option<&[u8]>> = vec![None; places.len()];
         for (line, index) in data.split_inclusive(|byte| *byte == b'\n').zip(given) {
             text[*index] = Some(line);
@@ -1896,13 +1862,9 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                             ),
                         );
                     }
-                    // The rows are given up (`put` went through `rows_failed`).
                     Err(_) => return Ok(Step::IngestWaits),
                 }
             }
-            // A member whose last put was refused, or that had none, is claimed whole on a batch of no row, so that
-            // these rows (new after a refusal) hold a claim of its end: the members' last end is what the offset
-            // moves to, once an acknowledgement on these rows covers it.
             if !claimed {
                 let metadata = self.metadata(from, to, &[], None, json!([[from, to]]));
                 match self
@@ -1918,8 +1880,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 }
             }
         }
-        // The last put claimed the members' end on these rows, at the highest position yet: only an acknowledgement
-        // after it is stored takes this entry, and the flush now is that.
         self.fingerprint = fingerprint;
         self.read_to = end;
         self.no_newline_until = end;
@@ -2017,7 +1977,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if let Some(rows) = self.rows.take() {
             match rows.close().await {
                 Ok(Some(position)) => {
-                    // Close stores what is held: every batch sent is acknowledged once it returns.
                     self.take_ack(position).await;
                 }
                 Ok(None) => {}
@@ -2046,8 +2005,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     /// Whether the follower has something of its own to come back for at the next poll.
     fn busy(&self) -> bool {
-        // A look owed and not started (no I/O permit free: many ranks woken by one change of the folder) is come back
-        // for on the clock: parked, nothing else would bring it, and an end marker would go unread.
         let look_owed = self.looked_at.is_none() && self.looking.is_none();
         !self.pending.is_empty() || self.looking.is_some() || self.suspect.is_some() || self.wait.is_some() || look_owed
     }
@@ -2078,10 +2035,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                     (backoff, true)
                 }
             };
-            // Ingest does not take rows now: the next try comes when its wait is over, on the clock, whatever the
-            // listing says meanwhile.
-            // A poll at most, so the beat and the end are handed on meanwhile; once it is over and the pass found
-            // nothing to put (a file gone, no line yet), the follower parks as below, never in a loop.
             if let Some(due) = self.wait.map(|wait| wait.due) {
                 let now = Instant::now();
                 if due > now {
@@ -2093,7 +2046,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                     continue;
                 }
             }
-            // Without a listing's changes (a follower made alone), every poll is a look, as before.
             let timed = failed || self.busy() || self.changes.is_none();
             let mut job = self.looking.take();
             let mut changes = self.changes.take();
@@ -2126,10 +2078,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 self.changes = changes;
             }
             if by_change {
-                // The listing saw the records file or a file beside it change: the next pass looks beside the file
-                // whatever its poll says. Without it, a change that came within the poll of the last look (an end
-                // marker written soon after the last rows were read) found no look due, and the follower parked
-                // again on its old look; a closed session's records file never changes again, so it stayed so.
                 self.looked_at = None;
             }
             match woke {
@@ -2182,11 +2130,8 @@ mod gzip_first_line_tests {
     fn the_first_line_s_attempt_is_read_from_the_first_complete_member() {
         let first = member(b"{\"run_id\":\"r\",\"rank\":0,\"attempt\":7,\"step\":0}\n{\"attempt\":8}\n");
         let second = member(b"{\"run_id\":\"r\",\"rank\":0,\"attempt\":9,\"step\":1}\n");
-        // Complete: its first line's attempt.
         assert_eq!(attempt_of(&[first.clone(), second.clone()].concat()), (Some(7), true));
-        // Not complete yet: no attempt, and read again later.
         assert_eq!(attempt_of(&first[..first.len() - 3]), (None, false));
-        // A cut first member with a member after it: the first line is the cut line, which names no attempt.
         assert_eq!(attempt_of(&[&first[..10], &second[..]].concat()), (None, true));
     }
 }

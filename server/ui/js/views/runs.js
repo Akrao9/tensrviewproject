@@ -1,6 +1,3 @@
-// The runs: one sentence on how many need a look, then one row a run, those that need a look first, then live ones,
-// then the newest. Each row reads its run's incidents, status and first step, three at a time.
-
 import { apiPath, limited, read } from "../api.js";
 import { command, h, on, SHAPE_WORDS } from "../dom.js";
 import { ago, CLASSES, countsByClass, firstStepRank, formatStep, isLive, lastKnown, mergeIncidents, routeHash, rowView, runsCounts, runsReadNote, runsSentence, sortRuns } from "../logic.js";
@@ -28,7 +25,6 @@ export async function render(target, route, ctx, again) {
   if (!ctx.current()) return;
   const runs = Array.isArray(listing.runs) ? listing.runs : [];
   const known = new Set(runs.map((run) => run.run_id));
-  // A poll reads the first page again and keeps the pages "Show more" added after it.
   const kept = again && pages.more;
   pages = {
     runs: runs.concat(kept ? pages.runs.filter((run) => !known.has(run.run_id)) : []),
@@ -50,13 +46,10 @@ async function fill(target, ctx, again) {
   ctx.read(runs.some((run) => isLive(run.state)));
 }
 
-// Each run's own reads (the run with its ranks' reports, its status, its incidents, its first stored step). A run
-// whose reads fail keeps what was read before, marked with the failure and when that was; a run never read has none.
 function readDetails(runs) {
   const tasks = runs
     .filter((run) => {
       const kept = details.get(run.run_id);
-      // Read again when the listing moved, after a failure, and at least once a minute (so a row is never older).
       return !kept || kept.failed || kept.written !== run.status_written_ms || kept.last !== run.last_step || Date.now() - (kept.at || 0) > 60000;
     })
     .map((run) => () => readRun(run).catch((error) => {
@@ -95,7 +88,6 @@ async function readRun(run) {
 
 function rowOf(run, stale, reads) {
   const kept = reads.get(run.run_id);
-  // Everything the row shows of a judgement comes from logic.rowView (the run view's own rule, runStanding).
   const view = rowView({ run, kept, now: Date.now(), stale, live: isLive(run.state) });
   let moved = run.status_written_ms;
   if (kept && kept.status && Array.isArray(kept.status.ranks) && typeof kept.status.written_at_ms === "number") {
@@ -114,11 +106,8 @@ function rowOf(run, stale, reads) {
   };
 }
 
-// What was drawn last, so that a failed read can draw it again as last known.
 let lastDrawn = null;
 
-// Draws the list from the listing and each run's kept reads; `stale` ({lastGood}) when the latest read failed, and
-// then every row and the headline say what was last known as last known (logic.lastKnown): no live dot, no check.
 export function draw(target, ctx, runs, stale, reads, token) {
   const moreToken = token === undefined ? pages.token : token;
   lastDrawn = { ctx, runs };

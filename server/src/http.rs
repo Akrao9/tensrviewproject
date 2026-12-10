@@ -390,7 +390,6 @@ impl Api {
     pub fn new(config: HttpConfig, store: Arc<dyn ObjectStore>, root: Path) -> Self {
         let mut names: Vec<String> = ALLOWED_HOSTS.iter().map(|name| name.to_string()).collect();
         names.extend(config.allow_hosts.iter().map(|name| name.to_ascii_lowercase()));
-        // The address listened on, which `check_loopback` takes anywhere in 127.0.0.0/8 (AUDIT.md B-5, Dec 6, 2026).
         names.push(match config.listen {
             SocketAddr::V4(address) => address.ip().to_string(),
             SocketAddr::V6(address) => format!("[{}]", address.ip()),
@@ -485,7 +484,6 @@ impl Api {
         let mut permit = self.permit(until).await?;
         holding.took(false, true);
         let (need, mut prepared) = estimate().await?;
-        // An estimate past half the budget takes the rest from the overdraft lane (`Budget::split`).
         let mut grant = match self.budget.try_take(need) {
             Some(grant) => grant,
             None => {
@@ -495,9 +493,6 @@ impl Api {
                 holding.before_waiting_for_budget();
                 let mut grant = self.budget.take(need, until, self.config.busy_after).await?;
                 holding.took(true, false);
-                // Waiting for a permit while holding a share is allowed: a permit's holder never waits
-                // for the budget. The wait for the share may have run past the first deadline while
-                // shares came back (`Budget::take`): the permit has its own.
                 permit = self.permit(until.max(Instant::now() + self.config.busy_after)).await?;
                 holding.took(false, true);
                 let (again, ready) = estimate().await?;
@@ -511,7 +506,6 @@ impl Api {
         let mut answer = build(prepared, &mut grant).await?;
         let size = answer.body.len();
         if answer.stream.is_some() {
-            // A body written as it is read holds its share until it ends.
             answer.budget = Some(grant);
         } else if size > SMALL_BODY {
             if size > grant.bytes() {
@@ -556,9 +550,6 @@ pub fn start(listener: std::net::TcpListener, api: Arc<Api>) -> std::io::Result<
     listener.set_nonblocking(true)?;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let grace = api.config.shutdown_grace;
-    // Whether the store's `store.json` is there as the server starts, for what `/healthz` says later:
-    // looked at once before the first request is taken, waiting at most a second.
-    // On a thread of its own: `start` may be called from within another runtime.
     let found = std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -602,7 +593,6 @@ impl HttpServer {
     /// (`HttpConfig::shutdown_grace`), then drops every connection that is left and the runtime. True when
     /// every connection ended within the grace.
     pub async fn stop(mut self) -> bool {
-        // A judge's body still being read is given up now, not at the grace's end.
         self.api.closing.send_replace(true);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());

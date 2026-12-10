@@ -36,9 +36,6 @@ impl Ingest {
     /// would not reach its status on the store, and one not kept could be under). So a sender that refuses batches of
     /// more sources than are remembered brings its run back at each resend while the run is let go of.
     pub(super) async fn batch_refused(&self, key: &Key, column: &'static str, (source, at): (String, [i64; 2])) {
-        // Refused before, of a run let go of: the same bytes sent again (a reader that started again from an offset
-        // before them), which is nothing new, and brings nothing back (round 7 of lane FR-4). What the batch made
-        // (the rank's buffer) is let go of at the next pass.
         if self.refusal_remembered(key, column, &source, at) {
             locked(&self.residue).insert(key.0.clone());
             return;
@@ -102,14 +99,9 @@ impl Ingest {
         }
         let told = ack.tally.told.load(Ordering::SeqCst);
         let claimed = ack.tally.claimed.load(Ordering::SeqCst);
-        // What the server vouches for is what it told this stream; where the refused bytes begin is that, else the
-        // stream's own claim. Only a stream that claims no start, told nothing, is named from what the rank was told.
         let (held, start) = if told >= 0 {
             (told, told)
         } else if (0..end_byte_offset).contains(&claimed) {
-            // Held back, never moved on: the server holds this file (its source) past the batch's end, told to another
-            // stream of it (a sender with no offset file sending from byte 0), so nothing of the batch is newly refused
-            // here: an empty range at its end, which confirms nothing (`flight.refusal_outcome`).
             let held_past = source
                 .and_then(|source| buffer.told_by_source.get(source))
                 .is_some_and(|told| *told >= end_byte_offset);
@@ -374,8 +366,6 @@ pub(super) fn decoded_rows(batch: RecordBatch) -> Result<DecodedRows, Refused> {
         }
         None => Vec::new(),
     };
-    // A batch that held scalar rows only has no step rows left to look at. A batch without them is
-    // split as before, whatever it holds.
     let pieces = if !scalar_pieces.is_empty() && batch.num_rows() == 0 {
         Vec::new()
     } else {

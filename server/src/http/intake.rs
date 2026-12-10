@@ -121,7 +121,6 @@ pub(super) async fn judge_request(
             .unwrap_or_else(|_| Response::new(Body::empty())),
         Err(error) => {
             if error.code == "stopping" {
-                // One line a stop, however many calls it refuses.
                 if let Some(judge) = &api.judge {
                     if !judge.said_stopping.swap(true, std::sync::atomic::Ordering::SeqCst) {
                         crate::say_err!(
@@ -250,7 +249,6 @@ async fn judge_answer(
     target: JudgeTarget,
     shared: &Arc<Shared>,
 ) -> Result<(), ReadError> {
-    // Without a token the two paths are not there (I1): a PUT is `404` whatever else it carries.
     let Some(judge) = &api.judge else {
         return Err(ReadError::not_found("the read API has no such path"));
     };

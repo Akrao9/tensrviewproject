@@ -352,7 +352,6 @@ pub(crate) fn read_facts(connection: &Connection, file: bool, store_id: &str) ->
             .optional()
         {
             Ok(value) => Ok(value),
-            // No `catalog` table: not our schema, which a build remakes.
             Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error {
                     code: rusqlite::ErrorCode::Unknown,

@@ -72,8 +72,6 @@ fn check_token(request: Request<()>, token: Option<&str>) -> Result<Request<()>,
         .get("authorization")
         .map(|value| value.as_bytes())
         .unwrap_or_default();
-    // Compared in constant time for equal lengths (aws-lc's CRYPTO_memcmp), so the time taken does not reveal how much
-    // of a guess was right; a guess of another length is refused at once.
     if aws_lc_rs::constant_time::verify_slices_are_equal(given, expected.as_bytes()).is_ok() {
         Ok(request)
     } else {
@@ -188,9 +186,6 @@ pub async fn serve_limited(
         let identity = Identity::from_pem(tls.certificate_pem, tls.key_pem);
         builder = builder.tls_config(ServerTlsConfig::new().identity(identity).timeout(limits.handshake))?;
     }
-    // The builder's TCP options are not applied to connections from an incoming stream given to it (tonic 0.14's
-    // `serve_with_incoming_shutdown`): the keepalive is set on the incoming stream itself. Its TCP_NODELAY is left
-    // unset, as it was.
     let (idle, between, probes) = keepalive.tcp();
     let incoming = TcpIncoming::from(listener)
         .with_keepalive(idle)
@@ -237,9 +232,7 @@ mod tests {
         assert!(!refused.contains(&short), "{refused}");
         assert!(check_bind(&public, Some("x"), false).is_err());
         assert!(check_bind(&loopback, Some("x"), false).is_ok());
-        // --allow-unauthenticated does not let a short token through: a token given is checked.
         assert!(check_bind(&public, Some(&short), true).is_err());
-        // Whitespace or control characters are refused beyond loopback even at TOKEN_MIN length.
         let spaces = " ".repeat(crate::judge::TOKEN_MIN);
         assert!(check_bind(&public, Some(&spaces), false).is_err());
         let with_tab = format!("{}\t", "t".repeat(crate::judge::TOKEN_MIN - 1));

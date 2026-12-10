@@ -63,7 +63,6 @@ async fn what_is_held_is_read_while_the_rank_buffer_lock_is_held() {
         first_step: 0,
         last_step: 2,
     });
-    // The rank buffer locked, as a flush holds it.
     let buffer = ingest.buffer(&(run.to_string(), 0));
     let guard = buffer.lock().await;
     let read = {
@@ -102,9 +101,7 @@ async fn a_panic_s_reset_of_the_buffer_leaves_nothing_held() {
         })
     };
     assert!(put.await.unwrap_err().is_panic());
-    // What the server held of the rank was dropped, as a restart drops it: nothing is held.
     assert_eq!(ingest.held(run, 0), None);
-    // And the buffer's copy is the one the server reads: rows taken after the reset are seen.
     let mut again = ingest.folder_rows(run, 0).unwrap();
     again
         .put(proved(&batch(run, 0..4), 0, 40), &metadata(run, &(0..4), 0, 40))
@@ -119,8 +116,6 @@ async fn a_panic_s_reset_of_the_buffer_leaves_nothing_held() {
         })
     );
 }
-
-// --- round 7 of the lane's review ------------------------------------------------------------------------
 
 /// Round 7, item 4: a rank taken while the last write before a stop is made (a heartbeat, a stream's opening, a
 /// folder's look of a new run) never panics it, and every run of its look is written stopped. Until round 7 the

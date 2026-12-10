@@ -1,15 +1,8 @@
-// The heatmap's colour scale: the clip of a cell's share, and a value's colour between the scale's ends in OKLab.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js only, and must import neither heatmap.js nor heatmap-layout.js.
-
 import { finite } from "./words.js";
 
-// A cell's colour runs from an even share (the neutral middle) to 8 times less or more on a log scale; past that it
-// keeps the end colour.
 export const HEATMAP_CLIP = 3;
 const HEATMAP_STEPS = 6;
 
-// sRGB hex and OKLab, for colours mixed as the eye sees them.
 function toLinear(c) {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
@@ -36,15 +29,11 @@ function oklabToHex([L, a, b]) {
   return "#" + rgb.map((c) => Math.round(Math.max(0, Math.min(1, fromLinear(c))) * 255).toString(16).padStart(2, "0")).join("");
 }
 
-// The diverging scale: blue for fewer tokens than an even share, orange for more, a neutral grey between; blue and
-// orange stay apart for readers with red-green colour blindness. Each theme has its own ends, darker on the light
-// ground and lighter on the dark one.
 export const HEATMAP_SCALE = {
   light: { fewer: "#0f4a96", even: "#e9ecf1", more: "#a8400c" },
   dark: { fewer: "#8cc4ff", even: "#333333", more: "#ffad66" },
 };
 
-// A cell's colour for `value` (-1 to 1) in a theme, in HEATMAP_STEPS steps each way from the middle.
 export function heatmapColour(value, dark) {
   const scale = dark ? HEATMAP_SCALE.dark : HEATMAP_SCALE.light;
   const v = finite(value) ? Math.max(-1, Math.min(1, value)) : 0;

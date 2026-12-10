@@ -24,8 +24,8 @@ from .evidence import (
     ALL_RANKS_VIEW,
     HEAD_NUMBERS,
     _attention_values,
-    _router_total,  # the detectors' rule for a router's counts on a record (wave AP, AO-05)
-    routers_refused,  # the judge's rule for a router whose counts hold a negative number
+    _router_total,
+    routers_refused,
     merged_scalar_points,
 )
 from .mcp_source import DATA_SCALARS, SERIES_KINDS, RUN_LEVEL, ToolError, Source, _judged_rank, _integer
@@ -36,19 +36,11 @@ DEFAULT_POINTS = 200
 MAX_POINTS = 1000
 
 
-# The probe's series (`probe=`, lane X5, CLI-14): its language-model head numbers (`probe.head`)
-# and each attention module's statistics (`probe.attention`). Named in an error's list of kinds
-# only where the records hold some, and never chosen over another kind for a name both hold
-# unless `kind` says so: a call that read a layer before these were served reads it still.
 PROBE_KINDS = ("head", "attention")
-# Kinds listed in error messages only when the records hold them or the caller asked for them.
 OPTIONAL_KINDS = ("data", *PROBE_KINDS)
 KIND_WORDS = {"attention": "attention module", "data": "data metric"}
-# The head's numbers a series shows: the five `head_logit_trends` reads and the positions counted.
 HEAD_COLUMNS = (*HEAD_NUMBERS, "positions", "nonfinite_positions", "overflow_positions")
 
-
-# --- Series -------------------------------------------------------------------------------
 
 
 def _same_rank_and_run(document: Mapping[str, Any], rank: int, records: list[dict[str, Any]]) -> bool:
@@ -72,25 +64,16 @@ def _router_steps_changed(name: str, document: Mapping[str, Any], records: list[
     (BUG-25, wave AO). Steps on which neither has a point (no counts, no routed token) are left out
     on both sides, as a series leaves them out."""
     if _compact._omits(document) is not None:
-        # A compact file keeps samples only around its incidents, and the series copies those
-        # samples' overloaded and dead experts onto the records' shares. The counts it kept have
-        # to be the counts the records hold now: a later attempt under the same run id that draws
-        # other shares does not keep the old alerts. A local evidence file does not name the
-        # attempt it judged; a judge's report does, and that number is kept here, so the report
-        # is not used for a later attempt even when the kept steps still have its counts.
         kept = {s["step"]: s for s in document.get("samples") or ()
                 if isinstance(s, dict) and s.get("router") == name and isinstance(s.get("step"), int)
                 and not s.get("missing") and _router_total(s.get("counts")) is not None}
         if not kept:
-            return None  # no flags to attach to this series
-        # A local evidence file does not name the attempt it judged. A judge's report does, and
-        # that number is kept in the compact file: it is not the records' attempt when a later
-        # attempt is what the records hold now.
+            return None
         named_attempt = document.get("attempt")
         file_attempt = named_attempt if isinstance(named_attempt, int) and not isinstance(named_attempt, bool) else None
         at_kept: dict[int, Any] = {}
         attempts: set[Any] = set()
-        for record in records:  # rank_records returns the resolved rows in step order
+        for record in records:
             step = int(record["step"])
             if step not in kept:
                 continue
@@ -167,7 +150,6 @@ def _resolve(name: str, kind: str | None, names: Mapping[str, Mapping[str, None]
         raise ToolError(f"{name!r} is the name of {' and of '.join(map(_a, holders))} here: pass kind= to choose.")
     if holders:
         raise ToolError(f"{name!r} is {_a(holders[0])} here, not {_a(kind)}: pass kind={holders[0]!r}, or leave kind out.")
-    # Optional kinds (`data`, probe kinds) are listed where the records hold them, or where they were asked for.
     shown = [k for k in SERIES_KINDS if k not in OPTIONAL_KINDS or names[k] or k == kind]
     pool = {n: k for k in ([kind] if kind else shown) for n in names[k]}
     close = difflib.get_close_matches(name, list(pool), n=5, cutoff=0.5)
@@ -271,7 +253,7 @@ def _rows(kind: str, name: str, records: Iterable[Mapping[str, Any]], expert: in
         step = int(record["step"])
         if kind == "layer":
             layers = record.get("layers")
-            stats = layers.get(name) if isinstance(layers, Mapping) else None  # section 1.5: no object, no point
+            stats = layers.get(name) if isinstance(layers, Mapping) else None
             point = _columns(stats) if isinstance(stats, Mapping) else None
         elif kind == "parameter":
             point = {
@@ -422,14 +404,10 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
     held = source.rank_records(rank)
     refusals: dict[str, dict[str, Any]] = {}
     if held is not None:
-        # A router whose counts held a negative number is refused from that record on, by the judge's own rule
-        # (`routers_refused`), so the series and the check against an evidence file read it where the judge did.
         refusing, refusals = routers_refused(held[0])
         held = (refusing, *held[1:])
     origin: dict[str, Any]
     evidence: Mapping[str, Any] | None = None
-    # Compact evidence that left samples out (`compact._omits`): with the records held, a router's
-    # series is read from them and only its flags from this file's samples (CLI-06, Nov 18, 2026).
     window: Mapping[str, Any] | None = None
     compact_note: str | None = None
     other_note: str | None = None
@@ -472,11 +450,6 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
                     if omits:
                         window, evidence = evidence, None
                 else:
-                    # Another rank's or run's evidence, or one that does not say whose (lane U7,
-                    # Nov 19, 2026: rank 0's samples were answered as rank 1's); or this rank's, of
-                    # records that changed after it was written (BUG-25, wave AO: the capture grew
-                    # and the file's older samples answered). This rank is read from its own
-                    # records, and judged on them where they are a capture.
                     held_in = Path(origin["records"])
                     if held_in.is_file() and is_records_path(held_in):
                         evidence = source.capture_evidence(held_in, origin["rank"])
@@ -499,7 +472,6 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
     if evidence is not None and any(isinstance(s, dict) and s.get("router") == name for s in evidence.get("samples") or ()):
         rows = _sample_rows(name, evidence, expert)
         if held is not None:
-            # The router's token entropy is in the records, not in the samples: added at the steps both have.
             entropy = {}
             for record in records:
                 moe = record.get("moe")
@@ -514,8 +486,6 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
         if kind == "scalar" and held is not None and scalar_only:
             rows = _merged_scalar_rows(name, rows, records, scalar_only)
         if window is not None and kind == "router":
-            # The flags are the detectors' as this file has them: a rebuild from the records could
-            # use other thresholds or detectors than the ones that wrote it.
             kept = dict(_sample_rows(name, window, None))
             for step, point in rows:
                 if step in kept:
@@ -538,7 +508,7 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
         if stat not in columns:
             raise ToolError(f"the {_word(kind)} {name!r} has no `{stat}`. It has: {', '.join(columns)}.")
         columns = [stat]
-    else:  # asked for by name only: the token count is the same at every step of most runs
+    else:
         columns = [column for column in columns if column != "routed_tokens"]
     first, last = rows[0][0], rows[-1][0]
     inside = [row for row in rows if (start is None or row[0] >= start) and (end is None or row[0] <= end)]
@@ -562,8 +532,7 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
         if kind == "router":
             answer["experts_are_numbered_from"] = 1
             if (refused := _router_refused(name, refusals, evidence)) is not None:
-                answer["refused"] = refused  # why the series ends where it does
-            # How the routing reached the capture (part 7): said once, on the first record that knows.
+                answer["refused"] = refused
             said = next((r["moe_source"] for r in (records if held is not None else ())
                          if isinstance(r.get("moe_source"), Mapping) and name in r["moe_source"]),
                         (evidence or {}).get("moe_source"))

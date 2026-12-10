@@ -61,8 +61,6 @@ impl Decoder {
         }
         match self.decoder.next().now_or_never() {
             Some(Some(decoded)) => decoded.map_err(stream_error),
-            // Waiting for the next message (a dictionary batch was read), or, which cannot be while this
-            // holds the channel, the decoder's end.
             Some(None) | None => Err(Status::invalid_argument(
                 "a dictionary batch, which this server does not take; send columns without dictionary encoding",
             )),

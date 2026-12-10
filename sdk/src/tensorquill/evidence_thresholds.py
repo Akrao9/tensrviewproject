@@ -20,10 +20,6 @@ from .evidence_common import (
 from .evidence_weights import BELOW_PRECISION_INCIDENT, BELOW_PRECISION_SHOWN, BELOW_PRECISION_VALUES
 
 
-# The detector options: `build_evidence`'s, and the keys of the judge's `--thresholds`. The five numbers, and
-# `below_precision` (whether a stall of a weight held as a 16-bit float is an incident, "incident", or shown
-# beside the kind's check, "shown"), which is read and compared with them so a report made with one value is not
-# read as the other.
 THRESHOLD_NAMES = ("overload_threshold", "drift_tolerance", "starve_window", "starve_ratio", "update_window",
                    "below_precision")
 THRESHOLD_DEFAULTS: dict[str, Any] = {
@@ -31,7 +27,6 @@ THRESHOLD_DEFAULTS: dict[str, Any] = {
     "starve_window": STARVE_WINDOW, "starve_ratio": STARVE_RATIO,
     "update_window": UPDATE_WINDOW, "below_precision": BELOW_PRECISION_SHOWN,
 }
-# What a report that does not list `below_precision` was made with: before the option every stall was an incident.
 BELOW_PRECISION_UNLISTED = BELOW_PRECISION_INCIDENT
 
 
@@ -96,8 +91,6 @@ def _read_thresholds(report: Mapping[str, Any] | None) -> tuple[dict[str, Any], 
         out["below_precision"] = listed["below_precision"]
         read.add("below_precision")
     else:
-        # A report from before the option (or with a value this version does not read) judged every stall as an
-        # incident: it is read as made with "incident", never as the default "shown" it was not made with.
         out["below_precision"] = BELOW_PRECISION_UNLISTED
     return out, [name for name in THRESHOLD_NAMES if name not in read]
 
@@ -205,7 +198,7 @@ def thresholds_line(evidence: Mapping[str, Any]) -> str | None:
         if isinstance(detection, Mapping):
             who = "the server applied" if detection.get("source") == "server" else "the detectors ran here with"
             off = _off_default(detection.get("thresholds"))
-        else:  # a local file, or a store's parts read without --watch: judged here
+        else:
             who = "the detectors ran here with"
             off = _off_default(evidence.get("thresholds"))
     if not off:

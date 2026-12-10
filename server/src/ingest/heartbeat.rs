@@ -98,9 +98,6 @@ impl Ingest {
     pub(super) async fn beat(&self, beat: Heartbeat, stack: Option<serde_json::Value>) -> Result<(), Status> {
         let key = (beat.run_id.clone(), beat.rank);
         let how = beat.attempt.map_or(Comeback::Unknown, Comeback::Attempt);
-        // A rank of a run this server let go of: the run comes back first, every rank it named with it; and
-        // again, from what is remembered of it (pinned meanwhile), if a pass let it go while its attempt was
-        // placed (`told`; round 6 of lane FR-4).
         let _pinned = self.pinned(&key.0);
         self.told(&key, how, || ());
         if let Some(attempt) = beat.attempt {

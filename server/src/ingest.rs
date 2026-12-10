@@ -329,8 +329,6 @@ struct BatchMetadata {
     /// rows, or a value that is not an integer, is no keep-alive.
     #[serde(default)]
     keepalive: Option<metadata::KeepaliveValue>,
-    // The end message's keys (`end_version`, `rank_end`) are not read here: this pass reads the metadata
-    // as a server older than them does, so nothing in them can refuse a batch. [`end_keys`] reads them.
 }
 
 /// One `DoPut` stream of a rank: the attempt its first batch named, and whether it counts for the
@@ -432,7 +430,6 @@ impl AckSender {
 
     /// Acknowledges `offset`, counted as acknowledged only if the response is still open; whether it was.
     fn acknowledge(&self, offset: i64, result: PutResult) -> bool {
-        // The sender may be gone; it resends from its offset.
         let sent = self.responses.send(Ok(result)).is_ok();
         if sent {
             self.tally.acknowledged.fetch_max(offset, Ordering::SeqCst);
@@ -481,9 +478,6 @@ impl Drop for HeldBuffer<'_> {
             return;
         }
         let buffer = &mut *self.guard;
-        // Saturating: the counts may be what the panic left. A panic between taking a batch's bytes
-        // out of the quota and counting them in the buffer leaves them out of the quota until a
-        // restart, at most one batch.
         let held =
             buffer.bytes + buffer.scalars.bytes + proving::held_charge(buffer) + buffer.proofs.unacknowledged_charged();
         let _ = self.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
@@ -494,7 +488,6 @@ impl Drop for HeldBuffer<'_> {
             held: buffer.held.clone(),
             ..RankBuffer::default()
         };
-        // What it held is dropped: nothing is held now.
         buffer.note_held();
     }
 }
@@ -977,7 +970,6 @@ fn parse_descriptor(descriptor: &FlightDescriptor) -> Result<Key, Status> {
     let [runs, run_id, rank] = descriptor.path.as_slice() else {
         return Err(bad());
     };
-    // Read as an `i64`, so a rank over the limit that no `i32` holds is refused by the limit's words.
     let rank: i64 = rank
         .strip_prefix("rank=")
         .and_then(|rank| rank.parse().ok())
@@ -987,9 +979,6 @@ fn parse_descriptor(descriptor: &FlightDescriptor) -> Result<Key, Status> {
         return Err(bad());
     }
     if !plain {
-        // The run ID becomes a directory name in the store. Refused here with the reason; on a local-disk store
-        // one longer than a folder's name would otherwise fail at the write, as UNAVAILABLE, which reads as an
-        // outage.
         return Err(Status::invalid_argument(format!(
             "run_id may hold only letters, digits, '-', '_' and '.', and at most {} bytes",
             crate::read::MAX_RUN_ID_BYTES
@@ -1123,11 +1112,6 @@ pub(super) fn check_unique_fields(batch: &RecordBatch) -> Result<(), Status> {
 
 fn drop_unstorable_rows(batch: RecordBatch) -> Result<(RecordBatch, Dropped, DroppedRows), Refused> {
     check_unique_fields(&batch).map_err(|status| Refused { column: None, status })?;
-    // Parquet cannot write a union (`parquet` 60.2.0 panics, `arrow/schema/mod.rs:967`): refused before any row is
-    // kept, or the first flush of it panics the timed flusher's task for good (AUDIT.md A-8, Dec 6, 2026). A union as a
-    // dictionary's values never comes here: a dictionary batch ends its stream (`Decoder::decode`). A union inside a
-    // struct, list or map is refused under its top-level column's name: a schema of that column alone gives the column
-    // and every field nested in it (`Schema::flattened_fields`).
     let schema = batch.schema();
     if let Some(column) = schema.fields().iter().find(|column| {
         arrow::datatypes::Schema::new(vec![Arc::clone(column)])
@@ -1143,9 +1127,6 @@ fn drop_unstorable_rows(batch: RecordBatch) -> Result<(RecordBatch, Dropped, Dro
             )),
         });
     }
-    // Protocol 4's JSON-text columns: no reader reads them since Dec 6, 2026 (the judge and the read API read protocol
-    // 5's typed `layers` and `moe_stats`), so a part of them would be judged without its layers and MoE statistics,
-    // and nothing would say so. Refused as a union is, before any row is kept.
     if let Some(column) = schema
         .fields()
         .iter()
@@ -1261,15 +1242,11 @@ fn batch_metadata(key: &Key, app_metadata: &[u8]) -> Result<BatchMetadata, Statu
             "app_metadata names another run or rank than the descriptor",
         ));
     }
-    // A negative claim is refused as a negative `attempt` in a row is (`split_by_attempt`), before it is placed
-    // (AUDIT.md B-6, Dec 6, 2026).
     if metadata.sender_attempt.is_some_and(|attempt| attempt < 0) {
         return Err(Status::invalid_argument(
             "sender_attempt holds a negative value; the batch is refused",
         ));
     }
-    // A world size over the limit would name ranks the watchdog cannot walk (lane AR-4): the batch is
-    // refused before anything of it is placed, counted or kept.
     if let Some(world_size) = metadata
         .world_size
         .filter(|size| !crate::watchdog::world_size_taken(i64::from(*size)))

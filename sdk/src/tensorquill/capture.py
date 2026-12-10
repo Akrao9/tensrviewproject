@@ -110,7 +110,7 @@ from .tracker import LaunchRead, RunInfo, _placement, _world_size, resolve_run, 
 from .tracker import pass_exchange as _tracker_pass_exchange
 from . import environment as _environment
 from .disabled import DisabledSession
-from .capture_stats import (  # moved to capture_stats.py; kept importable from here
+from .capture_stats import (
     STATS, _SEEN, _LOW_PRECISION, LayerFilter, _first_tensor, _PLAIN_TYPES, _compiled_subclass, _output_unread,
     _Traced, _stats_hook, _short, _DTensor, _real, _version_setter_takes_sequences, _VERSION_SETTER_TAKES_SEQUENCES,
     _restore_versions, _NotRecomputed, _add_compiled, _entropy_update_compiled, _row_max_compiled, _set_row_compiled, _mark_static,
@@ -118,73 +118,42 @@ from .capture_stats import (  # moved to capture_stats.py; kept importable from 
     _skip_forward, _add_square, _SQUARE_SPLIT, _SQUARE_SHIFT, _SQUARE_SHRINK, _SQUARE_TINY, _SQUARE_GROW_SHIFT,
     _SQUARE_GROW, _norm_of_squares, _foreach_norm,
 )
-from .capture_routers import (  # moved to capture_routers.py; kept importable from here
+from .capture_routers import (
     Router, _detached, _routing_map, _tokens, _index_range_problem, _refusal, _AutoIndices, _AutoLogits, _auto_refusal,
     _not_indices, _UNCOMPARABLE, _unusable, _ids_per_token, _ids_per_token_why, _PROBABILITIES_TOKENS, _ENTROPY_WIDTH,
     _probabilities_tolerance, _token_entropy, _count_width, _router_hook, _check_router, _entropy_fix,
     _entropy_refusal, _router_stats,
 )
-from .capture_transfer import (  # moved to capture_transfer.py; kept importable from here
+from .capture_transfer import (
     _cpu_copy, _checkpoints_to_cpu, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES, _record_stream, _CudaCopies,
     _pinned_backend, _PinnedPool, _Moves, _Transfer, _Pending, _scalars_gather, _scalars_settle, _checkpoints_gather,
     _checkpoints_settle, _scalars_to_cpu, _data_to_cpu, _data_gather, _data_settle,
 )
-from .capture_files import (  # moved to capture_files.py; kept importable from here
+from .capture_files import (
     _undo, _open_default_sink, _open_records_file, _shown, _brief_error, _restore_file,
 )
-from .capture_options import (  # moved to capture_options.py; kept importable from here
+from .capture_options import (
     WEIGHT_EVERY, CAPTURE_MODES, _sharded, _explicit_step, _counted_step, _Plan, _plan_session,
     _check_given_optimizers, _select_replica_params, _beat_interval, _compress_form, _min_free_bytes,
 )
 
-# Version of the step-record format; readers treat records without it as version 0.
 SCHEMA_VERSION = 1
-# Version of the scalar-only record `Session.log(..., step=N)` writes (`WAVE_AL_CONTRACT.md` section
-# 4.2, Q1 a): only what changed is version 2, so a step record stays version 1.
 SCALARS_SCHEMA_VERSION = 2
-# Probe passes are rare, like wandb.watch's histograms (every 1,000 batches by default).
 PROBE_EVERY = 1000
-# How far the writer thread may fall behind before capture stops for the session (`Session._put`),
-# the author's decision: about QUEUE_STEPS steps at any `every`, and never fewer than
-# QUEUE_MIN_RINGS rings (`_queue_rings`). Training never waits for the sink.
 QUEUE_STEPS = 400
 QUEUE_MIN_RINGS = 2
-# How long `close()` waits for the writer to take and write what is left, at most, in seconds; then
-# capture is taken as stopped (no end marker) and `close()` returns. After a stop it waits
-# `STOPPED_CLOSE_SECONDS` at most for a writer that may be stuck in the sink.
 CLOSE_SECONDS = 60.0
 STOPPED_CLOSE_SECONDS = 1.0
-# The `atexit` close's budget for all the sessions still open at the interpreter's exit together
-# (`_close_open_sessions`), in place of `CLOSE_SECONDS` each: what a session's writer, beat file and
-# stop notice may take there. A stream's own limits (the sender's `flight.CLOSE_TIMEOUT`, the
-# heartbeat's last beat) come on top, as they do in `close()`. Before the `atexit` close a script
-# that ended without `close()` exited at once whatever its disk did; this is the most that exit can
-# now wait on a hung disk. A decision put to the owner (lane FR-3's report has the figures).
 EXIT_CLOSE_SECONDS = 10.0
-# The end of the stop's warning (`_stop`): what the file says once capture has stopped.
 STOP_SAID = ("no later step is written, nor a scalar still pending, and the records file gets no end marker: once "
              "the writer has ended, <name>.stop.json beside it says capture stopped, with the reason and the step, so "
              "the file reads as stopped, not as closed. The cause is session.writer_error.")
-FOREIGN_STEPS_WARNING = 10  # optimizer steps on other parameters before warning that none was counted
-# Index tensors kept on the session's device for sets of parameters read together (`Session._index`),
-# the one used least recently dropped first. Routed experts with no gradient when unused
-# make a new set at almost every step, so the cache is bounded rather than one tensor per set seen.
+FOREIGN_STEPS_WARNING = 10
 INDEX_CACHE_SIZE = 32
-# Why the update size was not read (`updates=True`), by what it is said about: an optimizer's
-# class name, or one of these two.
 UPDATES_HOOKS_OFF = "auto_step=False"
 UPDATES_NO_OPTIMIZER = "no optimizer"
-# The key under which `step(skipped=...)` keeps the caller's verdict from `_commit` to `_decode`;
-# never written to a record, which says `step_skipped`, `step_skipped_by` and `scaler_applied` instead.
 _CALLER_SKIPPED = "caller_skipped"
-# Kept beside a scaler verdict that `scaler.update()` gave after the `session.step()` of its update
-# had already ended that step (`step`, `_record_scaler`): it is not this record's update, so it never
-# says the scaler applied a caller's skip (`scaler_applied`). Never written to a record either.
 _SCALER_LATE = "scaler_verdict_late"
-# Kept in the same per-step dict from `_commit` to `_decode` (wave AE): the eager clipping calls of a
-# step that had more than one (written as `clip_calls`); and, with two or more optimizers through the
-# scaler, how many it skipped (a device scalar, read at the flush with `step_skipped`) and of how many
-# (a host count), written as `step_skipped_part` on a mixed outcome only.
 _CLIP_CALLS = "clip_calls"
 _SKIPPED_OPTIMIZERS = "scaler_skipped_optimizers"
 _SCALED_OPTIMIZERS = "scaler_optimizers"
@@ -192,13 +161,6 @@ _SCALED_OPTIMIZERS = "scaler_optimizers"
 
 _log = logging.getLogger("tensorquill")
 
-# The free-space reserve (lane GZ; taken into 0.1.0 by the owner on Nov 29, 2026, its details the
-# coordinator's): capture stops itself, as when its sink fails, once the filesystem that
-# holds the records file has less than `init(min_free_bytes=...)` free, so the file it writes does not
-# take the room the job's own checkpoints need. It is looked at on the writer thread only: once as the
-# writer starts, and before a write at most once every `RESERVE_CHECK_SECONDS`. Nothing is ever deleted.
-# 1 GiB is small enough not to stop capture on a healthy disk; it is not a promise that a checkpoint
-# fits, which only the job's own numbers can say.
 DEFAULT_MIN_FREE_BYTES = 1 << 30
 RESERVE_CHECK_SECONDS = 10.0
 
@@ -236,7 +198,6 @@ def _warn(message: str, stacklevel: int = 2) -> None:
     on the `tensorquill` logger, which prints it to stderr when no handler is set, and the
     caller goes on. A filter that ignores the warning still silences it."""
     try:
-        # While `init` runs, at its caller's line (`manifest.at_the_caller`, lane AR-7).
         warnings.warn(message, RuntimeWarning, stacklevel=_manifest._pointing(stacklevel + 1))
     except Exception:  # noqa: BLE001
         try:
@@ -265,7 +226,7 @@ def _tell(line: str) -> None:
             except Exception:  # noqa: BLE001  a stream with no file descriptor: written to as it is, below
                 fd = None
             if fd is not None:
-                stream.flush()  # what the job wrote first; a stream that cannot be flushed is not written to
+                stream.flush()
                 data = (line + "\n").encode(getattr(stream, "encoding", None) or "utf-8", "backslashreplace")
                 while data:
                     data = data[os.write(fd, data):]
@@ -328,8 +289,6 @@ _clip_sessions: list["Session"] = []
 _clip_original: Callable[..., Any] | None = None
 
 
-# Where `torch.compiler.disable`'s wrapper runs (`torch/_dynamo/eval_frame.py`): its frames sit
-# between a hook that runs eagerly under it and the code that called the hook (`_caller_frame`).
 _DYNAMO_DIR = str(Path(torch._dynamo.__file__).parent)
 
 
@@ -378,7 +337,7 @@ class _WriterQueue(queue.Queue):
         lock taken and outside the block, leaving it taken: the bound then stops capture, and nothing hangs."""
         if not self.mutex.locked():
             return False
-        for _ in range(100):  # the writer's hold: a few microseconds, so yield the interpreter first
+        for _ in range(100):
             time.sleep(0)
             if not self.mutex.locked():
                 return False
@@ -416,28 +375,16 @@ class _WriterQueue(queue.Queue):
             return "put"
 
 
-# How long the training thread waits for the writer queue's lock before it takes the lock as lost (`_WriterQueue`).
 QUEUE_LOCK_SECONDS = 1.0
 
-# How long any thread waits for a session's scalars lock (`Session._take`). Every holder keeps it for a few dictionary
-# operations; one that does not give it back within this (a process stopped and resumed, a long pause of its thread)
-# is not waited for further: that one write is made without the lock, said once per session.
 SCALARS_LOCK_SECONDS = 1.0
 
-# How long a write to the newest step's row from another thread waits for a hand-over of the ring to the writer to end
-# (`Session._wait_thawed`). A hand-over takes a device copy of the ring (milliseconds); one that has not ended by then
-# (a thread that died in it, a device that hangs) is forgotten.
 SCALARS_FLUSH_SECONDS = 10.0
 
 
-# `torch.compiler.is_dynamo_compiling`, bound once (`log` reads it at every call). It returns False when run and is read
-# as True only by Dynamo's tracing, on PyTorch 2.6 and 2.15 alike (torch/compiler/__init__.py); `is_compiling` is not
-# the same: 2.15 holds its flag True on every thread for a whole compilation (torch/_dynamo/convert_frame.py), so a
-# `session.log` on another thread then took the traced branch.
 _is_dynamo_compiling = torch.compiler.is_dynamo_compiling
 
 
-# Every open session, for the scalars locks' renewal in a forked child (`_renew_scalars_locks`).
 _scalar_sessions: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
 
@@ -466,27 +413,15 @@ class _MirrorCall(dict):
 
     __slots__ = ("take",)
 
-# The longest the writer sleeps on an empty queue before it looks again. `offer` puts, then notifies; an exception
-# raised into the training thread between the two (a handler's, in a close() cut short and made again) leaves an item
-# queued and the writer asleep, and with no timeout it slept for good: the steps were never written and the file read
-# as not closed. Now it finds the item at its next look, within this bound; a process that exits sooner still loses
-# what was queued, and the file reads as not closed. Nothing on the training thread waits for it. The cost while
-# idle: one wake-up a second, a timed wait that returns and re-checks the queue's length, measured at about 80 to 90
-# microseconds of the writer thread's CPU time a wake-up (an Apple-silicon Mac, Nov 30, 2026).
 WRITER_WAKE_SECONDS = 1.0
 
 
-# The ring's lists, one entry per step in the ring, each as long as `_steps` once a step's commit has
-# returned (`_commit`); with the step kept back and the scalar-only records not yet queued, all a hand-over
-# to the writer changes on the training thread (`_hand_over`).
 _RING_LISTS = (
     "_steps", "_ring_lr", "_ring_ts", "_ring_scalars", "_ring_amp", "_ring_probe", "_ring_grad_seen",
     "_ring_weight_seen", "_ring_clip_seen", "_ring_update_seen", "_ring_no_optimizer", "_ring_spread_seen",
     "_ring_scope", "_ring_obs_seen", "_ring_data", "_ring_checkpoint", "_ring_wait",
 )
 _RING_STATE = _RING_LISTS + ("_held", "_scalar_records")
-# The notes said once per session (why an update size or a gradient was not read, a refused router, ...),
-# each the set of what a block already queued says; a hand-over that is set back sets them back too.
 _NOTES_SAID = ("_update_why_written", "_grad_why_written", "_router_refusals_written", "_moe_source_written",
                "_layers_not_read_written")
 
@@ -531,10 +466,6 @@ def _coming_attempt() -> int:
     return _last_attempt + 1
 
 
-# The attempt of the session handing its work counter to a heartbeat on this thread, while it does
-# (`Session._install`), read by the heartbeat as the counter is set (`flight.Heartbeat._take_attempt`).
-# Per thread, so a session started on another thread in between cannot give its attempt to this one's
-# heartbeat, as `_last_attempt` alone could.
 _handing_over = threading.local()
 
 
@@ -543,8 +474,6 @@ def _attempt_handed_over() -> int | None:
 
 
 def _clip_grad_norm_wrapper(parameters: Any, *args: Any, **kwargs: Any) -> Any:
-    # `clip_grad_norm_` turns a generator into a list itself; do it first so the
-    # parameters can also be matched against each session's model.
     if not isinstance(parameters, torch.Tensor):
         parameters = list(parameters)
     total_norm = _clip_original(parameters, *args, **kwargs)  # type: ignore[misc]
@@ -637,10 +566,6 @@ def _unwatch_clipping(session: "Session") -> None:
     if session in _clip_sessions:
         _clip_sessions.remove(session)
         if not _clip_sessions and _clip_original is not None:
-            # `_clip_original` stays set: code that kept a reference to the wrapper (for
-            # example `from torch.nn.utils import clip_grad_norm_` while a session was
-            # open) still calls it after the last session closes.
-            # Each name only while it holds the wrapper: a patch another library made since stays (AUDIT B-18).
             if nn_utils.clip_grad_norm_ is _clip_grad_norm_wrapper:
                 nn_utils.clip_grad_norm_ = _clip_original  # type: ignore[assignment]
             if clip_module.clip_grad_norm_ is _clip_grad_norm_wrapper:
@@ -672,13 +597,6 @@ def _install_scaler_watch(scaler: Any) -> _ScalerWatch:
     watch = _ScalerWatch(scaler.update, had_attribute)
 
     def update(*args: Any, **kwargs: Any) -> Any:
-        # Nothing is taken back here: until `_scaler_after_update` begins, the step has not ended. An exception out
-        # of the scaler's own update (the job's call, or a signal handler's while it runs) leaves the step's values
-        # pending, and the job's next `scaler.update()` ends the step with them, as before (`_take_back_step`);
-        # what `_scaler_before_update` read is read again then. A cut once the scaler's update has returned, in
-        # `_scaler_after_update` or between two sessions', takes the step back. Not told apart: a signal whose
-        # handler raises as the scaler's update returns, before the result is kept; the job sees the scaler's update
-        # raise after it had run, and the step's values stay pending as for the job's own exception.
         sessions = list(watch.sessions)
         ends = [session._scaler_before_update(scaler) for session in sessions]
         out = watch.original(*args, **kwargs)
@@ -687,21 +605,20 @@ def _install_scaler_watch(scaler: Any) -> _ScalerWatch:
                 session._scaler_after_update(end)
         except BaseException:
             for session in sessions:
-                session._take_back_step()  # a cut between the sessions' ends of the step
+                session._take_back_step()
             raise
         return out
 
-    update = torch.compiler.disable(update)  # eagerly, as the optimizer hooks run (`Session._install`)
+    update = torch.compiler.disable(update)
     update._tensorquill_watch = watch  # type: ignore[attr-defined]
     watch.wrapper = update
-    scaler.update = update  # an instance attribute; the last session to close takes it out
+    scaler.update = update
     return watch
 
 
 class Session:
     """One model's capture. Create it with `tensorquill.init`."""
 
-    # The line said at close, on rank 0 (`_records_lines`), set by `init`; None once said, or when nothing is.
     _closing_line: str | None = None
 
     def __init__(
@@ -739,7 +656,6 @@ class Session:
         _plan: _Plan | None = None,
         _beat_seconds: float | None = None,
     ) -> None:
-        # Every check first, with nothing changed (`_plan_session`); `init` has made them already.
         plan = _plan if _plan is not None else _plan_session(
             model, every=every, layers=layers, routers=routers, grads=grads, weights=weights,
             replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
@@ -747,21 +663,12 @@ class Session:
             mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
             replica_probe=replica_probe, optimizers=optimizers,
         )
-        # `init(optimizers=...)` (auto_step=False only): steppers known to hold what they hold, beside those the
-        # optimizer hooks see stepping (`_holding`). Weakly held where they can be.
         self._given: list[Callable[[], Any]] = [_weak_or_strong(opt) for opt in (optimizers or ())]
-        # Checked by `_plan_session` (BUG-05); an integer that is not an `int` (NumPy's) is written as one.
         every, start_step = int(every), int(start_step)
-        # The optimizer whose step ends each step (`init(ends_step=...)`, wave AE section 3), weakly
-        # held, or None for the default lead; and the steps of this model's other optimizers before it
-        # first stepped, for the one warning that it has not (`_before_optimizer_step`).
         self._ends_step: weakref.ref[Any] | None = weakref.ref(ends_step) if ends_step is not None else None
         self._ends_step_waiting = 0
         grad_every, weight_every = plan.grad_every, plan.weight_every
         self.run = run
-        # When this session started, in Unix milliseconds. A job that resumes from an
-        # earlier checkpoint under the same run ID writes the same step numbers again;
-        # the attempt tells those records from the ones they replace.
         self.attempt = _next_attempt()
         self.every = every
         self.grad_every = grad_every
@@ -771,8 +678,6 @@ class Session:
         self._replica_projection = replica_projection
         self.probe_every = probe_every
         self._probe_fn = plan.probe_fn
-        # `probe=` was given and is not run: written once, in place of a probe's results, on the
-        # first step's record (`_commit`), and said once below.
         self._probe_off = plan.probe_off
         if self._probe_off is not None:
             said = (
@@ -781,7 +686,7 @@ class Session:
                 " usual; the record of the first step says so under `probe`, and the checks that read the probe"
                 " are reported as unavailable."
             )
-            _warn(said, stacklevel=4)  # never raises, whatever the warning filters (`_warn`)
+            _warn(said, stacklevel=4)
         self._model = model
         self.auto_step = auto_step
         self._sink = sink
@@ -792,145 +697,91 @@ class Session:
         self._param_ids = {id(p) for p in self._params}
         self._param_index = {id(p): index for index, p in enumerate(self._params)}
         self.param_names = [name for name, _ in params]
-        # Every parameter of the model at `init`, frozen ones included: an optimizer that holds any
-        # of them is this model's (`_owns`), so one that holds only frozen parameters still ends
-        # steps (TrainCheck B1, and a model whose every parameter is frozen at `init`).
         everything = list(model.named_parameters())
         self._model_param_ids = {id(p) for _, p in everything}
-        # The parameters frozen at `init`, recorded from the step on which they are trainable
-        # (C12, `_take_unfrozen`). Weakly held: one the model drops is not kept alive.
         recorded = {id(p) for p in self._params}
         self._frozen: list[tuple[str, weakref.ref[torch.Tensor]]] = [
             (name, weakref.ref(p)) for name, p in everything if id(p) not in recorded
         ]
-        self._frozen_ids = {id(p) for _, p in everything if id(p) not in recorded}  # kept whole: `_say_new_trainable`
-        # The parameters the cross-GPU drift check compares (`_plan_session`).
+        self._frozen_ids = {id(p) for _, p in everything if id(p) not in recorded}
         replicas = plan.replicas
         self._replica_params = [p for _, p in replicas]
         self.replica_names = [name for name, _ in replicas]
-        # With no trainable parameter at `init`, the model's own: one unfrozen later then has its
-        # norms read where it is, not moved to the CPU at every step.
         self.device = _buffers_device(self._params or [p for _, p in everything])
 
         selected = plan.selected
         self.layer_names = [name for name, _ in selected]
         modules = dict(model.named_modules())
-        # Modules with a `ddp_config` (Megatron-LM's DistributedDataParallel), for `_distributed_optimizer`. Weakly held.
         self._ddp_configs = [weakref.ref(m) for m in modules.values() if getattr(m, "ddp_config", None) is not None]
         self._routers = dict(plan.routers)
-        # What a router's hook found wrong with its output, said once at the next step (`_commit`).
-        # A router with a problem is refused for the rest of the session: its counts leave no
-        # entry in any record written after that (`_decode`), and the first such record says
-        # why under `moe_refused`. Not per step: the guard reads shapes, so a short batch
-        # can let through a step it would refuse at full size, and that step's counts would
-        # be the same misread.
-        # Each problem is (why, which fix `_refusal` names, None for the usual two).
         self._router_problems: dict[str, list[tuple[str, str | None]]] = {name: [] for name in self._routers}
-        # The same, found by a compiled hook (`_router_hook`), taken into `_router_problems` on the host.
         self._router_traced: dict[str, _Traced] = {name: _Traced() for name in self._routers}
         self._router_problems_said: set[str] = set()
-        self._said_lock = threading.Lock()  # the said set is read and added to by the writer too (pinned path)
-        # On the pinned path only: each router's first reason, kept by the writer, which judges the index
-        # ranges there (`_settle`); the hook's own list stays the training thread's.
+        self._said_lock = threading.Lock()
         self._router_first: dict[str, tuple[str, str | None]] = {}
         self._router_refusals_written: set[str] = set()
-        # `routers="auto"` (lane SR2): the class and entry that chose each router, for its refusal's words
-        # (`_refusal`), and the routers the registry refused before any hook, written under `moe_refused`
-        # with the first block (`_router_refusals`, `_settle_refusals`) and said once, here. Both empty
-        # without the option.
         self._auto_chosen: dict[str, str] = {}
         self._auto_refused: dict[str, str] = {}
         if plan.auto is not None:
             self._say_auto(plan.auto)
-        # Each router's `moe_source` once it is known and written (`_moe_forms`, contract part 7).
         self._moe_source_written: set[str] = set()
 
         n_layers, n_params = len(self.layer_names), len(self._params)
-        # What each watched block's hook found it could not read (`_stats_hook`), the blocks read on any
-        # step so far, and those already named under `layers_not_read` (`_layers_not_read`).
         self._layer_problems: list[list[str]] = [[] for _ in range(n_layers)]
-        self._layer_traced: list[_Traced] = [_Traced() for _ in range(n_layers)]  # the same, found under compile
+        self._layer_traced: list[_Traced] = [_Traced() for _ in range(n_layers)]
         self._layers_ever_read: set[int] = set()
         self._layers_not_read_written: set[str] = set()
         f32 = {"dtype": torch.float32, "device": self.device}
         self._act = torch.zeros(n_layers, _SEEN + 1, **f32)
         self._stat_idx = torch.arange(_SEEN + 1, dtype=torch.int64, device=self.device)
-        # gradient norm, seen, and with the weight check on, weight norm, weight unchanged since the
-        # previous record (1 = exactly unchanged, 0 = changed, -1 = not known). Only the columns of the
-        # signals that are on (lane AD3): without the weight check its two columns are not made, so
-        # `_decode` reads the width from the block, never from this session.
         self._grad = torch.zeros(n_params, 4 if weight_every > 0 else 2, **f32)
-        # Float64 weight norms of the previous record, to tell exactly whether a step changed
-        # each weight. A float32 norm misses the few-element changes typical of bf16 weights
-        # under small updates. Apple MPS has no float64, so there only float32 norms are kept.
         self._exact_weights = self.device.type != "mps"
         self._prev_weight: torch.Tensor | None = None
         self._weight_dtypes: dict[str, int] = {}
-        self._weight_16bit: frozenset[int] = frozenset()  # the parameters held as BF16 or float16, by index
+        self._weight_16bit: frozenset[int] = frozenset()
         self._spread: torch.Tensor | None = None
-        # Replicated parameters the cross-GPU check could not read on this rank, with why
-        # (`record_replica_spread`), and those already named in a warning (`_say_replica_unread`).
-        self._replica_unread_here: dict[tuple[str, int], str] = {}  # by name and code
-        self._replica_unread_said: set[tuple[str, int]] = set()  # by name and code
-        self._spread_shape_said = False  # a precomputed table of the wrong shape was warned of
-        self._lr_on_device_said = False  # a step(lr=...) on a device was warned of (`_given_rates`)
+        self._replica_unread_here: dict[tuple[str, int], str] = {}
+        self._replica_unread_said: set[tuple[str, int]] = set()
+        self._spread_shape_said = False
+        self._lr_on_device_said = False
         self._counts = {
             name: torch.zeros(_count_width(spec), dtype=torch.int64, device=self.device)
             for name, spec in self._routers.items()
         }
         self._ring_act = torch.zeros(every, n_layers, _SEEN + 1, **f32)
-        # The ring's gradient rows. In the router-only mode, which reads no gradient on its own, none
-        # are made until a step whose gradients were read by hand (`record_grads`) is committed
-        # (`_grad_ring`); before lane AD3 they were `every` rows of four floats a parameter whatever was on.
         self._ring_grad: torch.Tensor | None = (
             torch.zeros(every, *self._grad.shape, **f32) if grad_every > 0 or weight_every > 0 else None
         )
         self._ring_grad_seen: list[bool] = []
-        self._ring_weight_seen: list[Any] = []  # False, or the weight check's optimizer ownership and dtypes
-        # Squared total gradient norm reported by gradient clipping this step (summed over
-        # calls, for models clipped in several groups), and its ring: `[s, e]` for `s * 4**e`
-        # (`_add_square`), so a finite norm of any float64 size stays finite (BUG-04).
+        self._ring_weight_seen: list[Any] = []
         self._clip = torch.zeros(2, **f32)
         self._ring_clip = torch.zeros(every, 2, **f32)
         self._clip_recorded = False
-        # Why a norm given this step was not read (`record_grad_norm`), and whether that was said: the step then has no
-        # `clip_grad_norm`, since its total would leave that norm out.
         self._clip_unread: str | None = None
         self._clip_unread_said = False
         self._foreign_steps = 0
-        # Lets an outer wrapper see that an inner one already recorded: a count, or a `_ClipCall` written
-        # under `torch.compile`; compared for equality only.
         self._clip_calls: int | _ClipCall = 0
-        # The eager calls of `record_grad_norm` since the last step ended (`clip_calls`, `_commit`).
         self._clip_step_calls = 0
         self._ring_clip_seen: list[bool] = []
-        # The size of the optimizer's update to each parameter (`updates=True`): its RMS and
-        # whether it was read this step, and the ring. Empty when the option is off.
         self.updates = bool(updates)
         self._update = torch.zeros(n_params if self.updates else 0, 2, **f32)
         self._ring_update = torch.zeros(every, *self._update.shape, **f32)
         self._update_recorded = False
         self._ring_update_seen: list[bool] = []
-        # Why an optimizer's update is not read, said once on a record (`update_not_read`), and
-        # what each optimizer seen is: None for one that is read.
         self._update_why: dict[str, str] = {}
         self._update_why_written: set[str] = set()
         self._update_readable: weakref.WeakKeyDictionary[Any, str | None] = weakref.WeakKeyDictionary()
         self._ring_spread: torch.Tensor | None = None
-        self._ring_spread_seen: list[int] = []  # columns recorded at each step; 0 if none
-        # The replica observation (contract, section 1): written on each scheduled step by a session
-        # given a replica group, from this rank's own parameters, with no collective and no store.
-        # The group's global ranks are read here, on the host; a group whose ranks cannot be read
-        # (a stand-in object, a rank outside it) gets no observation, said once.
+        self._ring_spread_seen: list[int] = []
         self._obs_group: list[int] | None = None
         self._obs_seeds = [name_v1_seed(name) for name in self.replica_names]
         self._ring_obs: torch.Tensor | None = None
         self._ring_obs_sig: torch.Tensor | None = None
-        self._ring_obs_seen: list[Any] = []  # None, or what the row's observation needs on the host
+        self._ring_obs_seen: list[Any] = []
         self._obs_unread_said: set[str] = set()
-        self._probe_unread_said: set[str] = set()  # the probe's blocks with no histogram, said once each (`_probe`)
+        self._probe_unread_said: set[str] = set()
         self._obs_failed_said = False
-        self._obs_device_name: dict[str, Any] | None = None  # `_observed_device_name`, read once
+        self._obs_device_name: dict[str, Any] | None = None
         if replica_group is not None and not isinstance(replica_group, torch.Tensor) and self._replica_params:
             self._obs_group, why = group_ranks(replica_group)
             if self._obs_group is None:
@@ -939,20 +790,12 @@ class Session:
                     "could not say which ranks it is to be compared with. The explicit calls are unchanged.",
                     stacklevel=4,
                 )
-        # What an explicit gather covers (contract 1, `replica_spread_scope`): the group's global
-        # ranks for this step, kept per step; the launch is added when the record is written.
         self._spread_scope: list[int] | None = None
         self._ring_scope: list[list[int] | None] = []
-        # The launch the records carry (contract 2). Rank 0's own, at once. On a rank other than 0,
-        # what `init` read is provisional: the second read (`LaunchRead`) starts at the end of the
-        # first step, on a thread of its own, and until it returns the records carry null, never
-        # what `init` read (`_launch_for_records`).
         self.launch: str | None = run.launch if run.rank == 0 or run.launch_source is None else None
         self._launch_read: LaunchRead | None = None
         self._launch_parked = False
         if run.rank != 0 and run.launch_source is not None:
-            # The reader's thread starts here, parked, so the end of the first step only lets it go.
-            # It reads the session's run when it goes, through a weak reference: it keeps no session alive.
             this = weakref.ref(self)
             try:
                 self._launch_read = LaunchRead(read_run=lambda: getattr(this(), "run", None))
@@ -967,10 +810,6 @@ class Session:
         }
         self._counts_list = list(self._counts.values())
         self._ring_counts_list = list(self._ring_counts.values())
-        # `token_entropy=True`: each router read from its logits gets `[sum of H, tokens, tokens whose row read
-        # as probabilities]` (`_token_entropy`) and a ring of them, beside its counts, which are int64 and cannot
-        # hold a float. Marked, zeroed, copied and kept wherever the counts are. Float64, or float32 on MPS.
-        # None of it is made without the option, so the hooks and the flush are as they were.
         self._entropy_names = list(plan.entropy_routers)
         entropy_dtype = torch.float32 if self.device.type == "mps" else torch.float64
         self._entropy = {name: torch.zeros(_ENTROPY_WIDTH, dtype=entropy_dtype, device=self.device) for name in self._entropy_names}
@@ -978,36 +817,24 @@ class Session:
                               for name in self._entropy_names}
         self._entropy_list = list(self._entropy.values())
         self._ring_entropy_list = list(self._ring_entropy.values())
-        # Each router whose token entropy is not read, with why: the ones refused before any hook, then those
-        # the writer finds (`_decode`), which owns this map after `init`; and those already written under
-        # `token_entropy_refused`, once each, on the first record of a block.
         self._entropy_refused: dict[str, str] = dict(plan.entropy_refused or {})
         self._entropy_refused_written: set[str] = set()
         for name, why in self._entropy_refused.items():
             _warn(f"TensorQuill is not reading the token entropy of the router {name!r}: {why}.")
         self._grad_idx_cache: dict[tuple[int, ...], torch.Tensor] = {}
-        # Parameters whose gradient could not be read (`record_grads`), with why, and those already
-        # said under `grads_not_read` on a record.
         self._grad_why: dict[str, str] = {}
         self._grad_why_written: set[str] = set()
         for buf in (self._act, self._stat_idx, *self._counts_list, *self._entropy_list):
             _mark_static(buf)
 
-        # Forwards that are not training (evaluation, the probe) are left out by the hooks
-        # (`_evaluating`); this says whether the session's phase is "eval" (`set_phase`).
         self._evaluating = _Evaluating()
-        # Each watched block's and router's held forwards (`_skip_forward`), set back at each step.
         self._held_forwards = [_Held() for _ in range(len(plan.selected) + len(self._routers))]
-        self._handles: list[Any] = []  # the forward hooks, registered by `_install`
+        self._handles: list[Any] = []
         self._probe_state = ProbeState()
         if self._probe_fn is not None:
             state = self._probe_state
             state.head_name, state.head_found_by, state.head_note = plan.head
             state.head_off = probe_head is False
-        # The cross-rank activation compare (`replica_probe=True`): run on each probe step (`_probe`), with that
-        # step's replica observation made whether or not it is due (`_commit`). On a sharded model the probe is off
-        # and so is the compare: the first record says why (`_compare_off`). Without a probe or a replica group whose
-        # ranks were read it is said once here and nothing is written.
         self._compare = False
         self._compare_off: str | None = None
         self._probe_input = probe
@@ -1026,9 +853,6 @@ class Session:
                 else:
                     self._compare = True
                     self._probe_state.compare = True
-        # How much of the probed module the replica observation covers: the compare is made only when it covers
-        # every parameter (a frozen one, or one `replica_params=` does not select, may differ between ranks unseen).
-        # Read once here, from the parameters' identities; the record carries it (`parameters`).
         self._compare_coverage: dict[str, Any] = {}
         if self._compare:
             selected = {id(p) for p in self._replica_params}
@@ -1044,62 +868,36 @@ class Session:
         self._ring_scalars: list[dict[str, Any]] = []
         self._ring_amp: list[dict[str, Any]] = []
         self._pending_amp: dict[str, Any] = {}
-        # Under `auto_step=False`: `session.step()` ended a step while the scaler still held an
-        # optimizer's state that its `update()` had not read, so the verdict `update()` gives next
-        # is of an update already ended (`_record_scaler`, `_SCALER_LATE`).
         self._scaler_verdict_late = False
         self._pending_scalars: dict[str, Any] = {}
-        self._late_said = False  # a scalar left out for want of a step in memory was said (`_no_step_for`)
-        # While `close()` runs: what `_no_step_for` would say, held until the writer has ended and said
-        # only if capture did not stop (lane AR-5). None at any other time.
+        self._late_said = False
         self._close_said: list[str] | None = None
-        # The scalars `log` writes, the step in progress's (`_pending_scalars`) and the newest step's (the last row of
-        # `_ring_scalars`), are read and written under this lock, one per session, by every thread that logs, and
-        # with them the scalar mirror's choice of what it may write (`_write_scalars`, `mirror._take`), so that an
-        # explicit value is never replaced by a mirrored one whatever the threads' order. A step's end swaps the
-        # pending row and counts the step under it (`_commit`). Re-entrant: a signal handler that logs or closes
-        # runs on the thread that may hold it. The lock, the hand-over's lock and marks and the take counts
-        # (`_new_scalars_locks`).
         self._new_scalars_locks()
         _scalar_sessions.add(self)
-        self._lock_slow_said = False  # a take that did not get the lock in time was said (`_take`)
-        # What the scalar mirror stored where (`mirror._take`): changed and read only under `_scalars_lock`.
+        self._lock_slow_said = False
         self._mirror_marks: dict[tuple[str, int], dict[str, Any]] = {}
-        self._late_traced: dict[str, Any] = {}  # logged late inside a compiled function (`_log_late`)
-        # Scalar-only records (`log(..., step=N)`) not yet handed to the writer, their values as
-        # logged (a tensor still on its device), and the next one's `seq`, counted from 0 per session.
+        self._late_traced: dict[str, Any] = {}
         self._scalar_records: list[dict[str, Any]] = []
-        self._scalars_unread_said = False  # a scalar-only record's value left out (`_scalar_rows_one_by_one`)
+        self._scalars_unread_said = False
         self._scalar_seq = 0
         self._ring_probe: list[dict[str, Any] | None] = []
         self._probe_off_written = False
-        # Data progress (`data`): None until the first batch is noted, then every step has one.
         self._data_step: DataStep | None = None
         self._ring_data: list[Any] = []
-        # Checkpoint manifests and the resumed optimizer's state (`checkpoint`), for the next step.
         self._pending_checkpoint: dict[str, Any] = {}
         self._ring_checkpoint: list[dict[str, Any] | None] = []
-        # A session that starts after step 0 resumed: its first optimizer step says whether the
-        # optimizer came back with its state (`checkpoint.optimizer`). Once, so free.
         self._snapshot_due = start_step > 0
         self._snapshot_before: int | None = None
-        self._each_snapshot: dict[int, int | None] | None = None  # every optimizer's, after a load (lane H1, round 3)
+        self._each_snapshot: dict[int, int | None] | None = None
         self._each_lead_steps = 0
-        # Each tensor a checkpoint dict's optimizer state holds, numbered on first sight in this session (lane H1): an
-        # entry is dropped when its tensor is freed, so no address freed and used again is taken for the same tensor.
         self._tensor_serials: Any = ({}, itertools.count(1))
         self._next_step = start_step
         self._steps_committed = 0
         self._grads_recorded = False
-        # Each optimizer's gradients are read at its own step (Dec 5, 2026, `_read_own_grads`): the positions read into
-        # the step still pending, by any optimizer's step or the step's end, and whether such a read was made by an
-        # optimizer that is not the one ending the step (so the step has gradients even if its end reads none).
-        # Where each optimizer's parameters sit in `_params`, with the sizes that was judged at, and the newest
-        # read set of the lead. A scratch for a read merged into a step already ended.
         self._read_now: set[int] = set()
         self._read_all = False
         self._grads_partial = False
-        self._by_hand = self._newest_by_hand = False  # `record_grads` called for the pending step, for the newest
+        self._by_hand = self._newest_by_hand = False
         self._others_at_lead: tuple[Any, ...] = ()
         self._dist_opt_seen = False
         self._shards_judged: weakref.WeakKeyDictionary[Any, tuple[int, ...]] = weakref.WeakKeyDictionary()
@@ -1109,68 +907,40 @@ class Session:
         self._lead_reads_cache: tuple[Any, tuple[int, ...] | None] | None = None
         self._grad_scratch: torch.Tensor | None = None
         self._spread_recorded = 0
-        # Each optimizer seen stepping: whether it holds any of this model's parameters, and the size
-        # of each of its parameter groups when that was judged (`_owns`).
         self._owned: weakref.WeakKeyDictionary[Any, tuple[bool, tuple[int, ...]]] = weakref.WeakKeyDictionary()
-        # Parameters found trainable after `init` and already named in a warning (`_say_new_trainable`).
         self._new_trainable_said: set[str] = set()
-        self._trainable_scan_at = 0  # the committed step count from which the next scan is due
+        self._trainable_scan_at = 0
         self._lead: weakref.ref[Any] | None = None
         self._leading = True
-        # Telling a replaced lead (L9, `_takes_lead`): the optimizers that are not the lead and have
-        # stepped since it last did; one parameter of the lead, its gradient and that gradient's
-        # version at the lead's last step, and which lead chose it; whether an optimizer holds any
-        # parameter the lead holds, with the sizes that was judged at.
         self._since_lead: weakref.WeakSet[Any] = weakref.WeakSet()
         self._lead_mark: tuple[Any, Any, int | None] | None = None
         self._lead_mark_of: Callable[[], Any] = lambda: None
         self._shares_lead: weakref.WeakKeyDictionary[Any, tuple[Any, bool]] = weakref.WeakKeyDictionary()
         self._grads_after_step = False
-        # Step accounting under a loss scaler (`_commit`, `_watch_scaler`): whether an optimizer
-        # that holds this model's parameters, or one that holds none of them, stepped since the
-        # last step ended (on a step the scaler skipped, neither did); a weight check that fell
-        # on a skipped step, owed to the next step that was not; and for each row of the ring,
-        # whether its step ended with no optimizer of this model seen stepping yet, which
-        # `flush` says as `update_not_read` only for a row the scaler did not skip.
         self._stepped = False
         self._foreign_stepped = False
         self._weight_check_owed = False
         self._ring_no_optimizer: list[bool] = []
-        # Several optimizers on one model, stepped one after the other (`_after_optimizer_step`):
-        # whether one has ever stepped after the lead ended the step (a follower); whether the
-        # newest step had a weight check, and the weights that check compared with, so that a
-        # follower reads it again after its own step; and the newest step's probe, owed until
-        # every optimizer of its iteration has stepped.
         self._followers = False
         self._recheck = False
         self._weights_before: torch.Tensor | None = None
         self._not_exact_before: Any = None
         self._probe_owed = False
-        # The newest step of a full ring, kept back when the others were written (`_commit`,
-        # `_hold_newest`) until the next step ends or the ring is flushed (`_release_held`): its
-        # rows already on the CPU, and which of its device rows changed since (a follower's
-        # update, its weight check read again, a follower's loss).
         self._held: dict[str, Any] | None = None
         self._step_depth = 0
         self._outer_frame: Any = None
         self._closed = False
-        # The process that made the session (SDK-07): a child forked from it inherits the session
-        # but not its writer, and the records file and its end marker are the parent's (`close`).
         self._pid = os.getpid()
         self._phase = "train"
         self._ticks = 0
         self._error: BaseException | None = None
-        # What the stop says when `_error` came from the pinned path's settle, not the sink: (what, reason).
         self._error_said: tuple[str, str] | None = None
-        # The pinned-memory flush (`init(pinned_flush=True)`, lane AQ-1; see `_CudaCopies`). The mode is the
-        # session's, fixed here: with it, every block is settled on the writer, in queue order, even after
-        # the copy itself has fallen back to a blocking read (`pinned_flush` turns False then, said once).
         self._pinned_mode = False
         self.pinned_flush = False
         self._copier: Any = None
         self._pool: _PinnedPool | None = None
-        self._update_why_late: dict[str, str] = {}  # the writer's `UPDATES_NO_OPTIMIZER` note (pinned path)
-        self._said_later: collections.deque[str] = collections.deque()  # warnings the writer found
+        self._update_why_late: dict[str, str] = {}
+        self._said_later: collections.deque[str] = collections.deque()
         self._pinned_off_said = False
         if pinned_flush:
             try:
@@ -1179,81 +949,49 @@ class Session:
                 self._say_pinned_off(error, now=True)
             else:
                 self._pinned_mode = self.pinned_flush = True
-        # GPU memory and NVML readings once per flush (system.py), and the host time spent
-        # waiting for batches (datawait.py). Both off unless asked for.
         self._system = SystemReadings(self.device) if system else None
         self._data_timing = False
         self._data_thread = threading.get_ident()
         self._fetching = False
         self._pending_data_wait = 0.0
         self._last_step_clock: float | None = None
-        # Time spent in a phase other than "train" since the last step ended (`set_phase`), left out
-        # of `step_time`, and when the pause now under way began (None outside one).
         self._paused_seconds = 0.0
         self._pause_began: float | None = None
         self._ring_wait: list[tuple[float, float | None] | None] = []
-        # Bounded, as TensorBoard's SummaryWriter is (`max_queue=10`): if the sink falls a full
-        # queue behind, for example on a stalled network filesystem, capture stops for the
-        # session (`_stop`) instead of holding every unwritten step in memory or making training
-        # wait (the author's decision on C03).
         self._queue: _WriterQueue = _WriterQueue(maxsize=_queue_blocks(every))
-        self._handing: Any = None  # the item `_enqueue` was last given, for `_hand_over`
-        self._lock_gone = False  # the queue's lock stayed taken (`_queue_lost`): nothing puts again
-        # The step `_commit` is writing into the ring, until it is committed (`_take_back_step`).
+        self._handing: Any = None
+        self._lock_gone = False
         self._commit_cut: tuple[int, int, int, bool, int] | None = None
-        # A flush() or close() made on this thread (a signal handler's) while a step's end was being written took
-        # that step back: (its number, the count of steps committed before it), until the ring is mended
-        # (`_mend_abandoned`). The hand-over now running on this thread, with what it would set back (`_hand_over`).
         self._commit_abandoned: tuple[int, int] | None = None
         self._hand_over_saved: tuple[int, list[Any], list[Any]] | None = None
-        self._queue_ended = False  # close() has put the writer's end: nothing is put or flushed after it
-        self._close_owed = False  # a close() cut short before the writer was told to end: closed, its end owed
-        self._launched: Any = None  # the pinned transfer the hand-over now running started (`_hand_over`)
-        self._update_moved = False  # the hand-over now running moved the newest update row to row 0 (`_hand_over`)
-        self._update_spare: torch.Tensor | None = None  # row 0 of `_ring_update` as it was before that move
-        # Capture stopped for the rest of the session (`_stop`), and why: the sink's exception, or
-        # the writer falling a full queue behind. Training goes on either way.
+        self._queue_ended = False
+        self._close_owed = False
+        self._launched: Any = None
+        self._update_moved = False
+        self._update_spare: torch.Tensor | None = None
         self._stopped = False
         self.writer_error: BaseException | None = None
-        # The stop's short word and the last step committed before it (None: none was), kept by `_stop`
-        # for what says the stop later: the stop notice at `close()`, the beat file, and the end the
-        # stream sends (`WAVE_AS_CONTRACT.md` sections 5.1 and 9).
         self._stop_reason: str | None = None
         self._stop_step: int | None = None
-        # The free-space reserve (`_reserve_short`): the bytes to keep free (None or 0: not looked at),
-        # the folder looked at (the records file's; None for a sink with no records file), and when it
-        # was last looked at, on the writer thread only.
         self._min_free_bytes = _min_free_bytes(min_free_bytes)
         reserve_file = records_file_of(sink) if self._min_free_bytes else None
         self._reserve_folder: Path | None = reserve_file.parent if reserve_file is not None else None
         self._reserve_looked: float | None = None
         self._reserve_unread_said = False
-        # The beat file's thread (`beatfile.py`, section 5.2): every `_beat_seconds` (`init`'s
-        # `heartbeat_seconds`) for a session whose sink has a records file; None with no file, with
-        # `heartbeat_seconds=None`, and for a `Session` made without `init`, which passes none.
         self._beat_seconds = _beat_seconds
         self._beat_file: BeatFile | None = None
-        # Who writes the stop notice (section 5.1): `close()` once the writer has ended, else the writer
-        # itself as its last act, after its last write (`_notice_turn`). Flags only, under the lock.
         self._notice_lock = threading.Lock()
         self._notice_owed = False
         self._writer_done = False
         self._notice_claimed = False
-        # While `close()` flushes, the time by which `_put` may wait for room (`close`); None while
-        # training, when `_put` never waits.
         self._close_by: float | None = None
         self._worker = threading.Thread(target=self._drain, name="tensorquill-writer", daemon=True)
         self._clip_watched = clip_norm
         self._scaler = plan.scaler
-        # With a GradScaler, `scaler.update()` runs once per iteration whether or not the
-        # optimizer stepped, so it ends the TensorQuill step; optimizer hooks still read
-        # gradients. Without it, a step the scaler skipped would never be counted.
         self._commit_on_update = self._scaler is not None and auto_step
         self._scaler_watch_of: _ScalerWatch | None = None
         self._optimizer_handles: list[Any] = []
 
-        # Everything above changed nothing outside this object. What follows does, and is undone
-        # if a later part of it fails, so a session that is not made leaves nothing behind.
         undo: list[Callable[[], Any]] = []
         try:
             self._install(undo, plan=plan, modules=modules, clip_norm=clip_norm, auto_step=auto_step,
@@ -1261,7 +999,7 @@ class Session:
         except BaseException:
             _undo(undo)
             raise
-        _close_at_exit(self)  # the `atexit` close of a session still open (section 9, Q3 b)
+        _close_at_exit(self)
 
     def _install(
         self, undo: list[Callable[[], Any]], *, plan: _Plan, modules: Mapping[str, nn.Module], clip_norm: bool,
@@ -1299,8 +1037,6 @@ class Session:
 
         sender = getattr(self._sink, "sender", None)
         if sender is not None and hasattr(type(sender), "attempt"):
-            # Contract 1: every batch the sender sends names this session's attempt (`sender_attempt`).
-            # Named before the heartbeat's hand-over, which releases the stream's first connection.
             sender_attempt_before = sender.attempt
             sender.attempt = self.attempt
             undo.append(lambda: setattr(sender, "attempt", sender_attempt_before))
@@ -1317,7 +1053,6 @@ class Session:
                 if had_attempt:
                     beat.attempt = attempt_before
 
-            # The counter and this session's own attempt go over together (`_attempt_handed_over`).
             _handing_over.attempt = self.attempt
             try:
                 beat.counter = lambda: self._steps_committed + self._ticks
@@ -1338,69 +1073,53 @@ class Session:
             self._watch_scaler(self._scaler)
             undo.append(self._unwatch_scaler)
         if plan.mirror_scalars:
-            from . import mirror  # the trackers' `log` wrappers, shared by every session that mirrors
+            from . import mirror
 
             mirror.watch(self)
             undo.append(lambda: mirror.unwatch(self))
         if auto_step:
-            # Run eagerly where `optimizer.step()` is called inside a function `torch.compile` traces
-            # (`init` there too, say): traced, these hooks would make Dynamo warn on what it cannot
-            # trace, which `python -W error` raises into the step. Outside tracing the wrapper only
-            # adds a call.
             for register, hook in (
                 (register_optimizer_step_pre_hook, torch.compiler.disable(self._before_optimizer_step)),
                 (register_optimizer_step_post_hook, torch.compiler.disable(self._after_optimizer_step)),
             ):
                 handle = register(hook)
                 if register is register_optimizer_step_pre_hook:
-                    _PRE_HOOK_IDS.add(handle.id)  # every session's, for `_may_give_back`
+                    _PRE_HOOK_IDS.add(handle.id)
                 self._optimizer_handles.append(handle)
                 undo.append(handle.remove)
         else:
-            # auto_step=False (Dec 5, 2026): a pre-hook that only learns which optimizers step and what they hold
-            # (`_learn_owner`), for `optimizer_ownership`. It ends no step and reads nothing. The global hooks fire
-            # whoever calls `optimizer.step()`; a stepper that is no `torch.optim.Optimizer` fires none, and can be
-            # given as `init(optimizers=...)`.
             handle = register_optimizer_step_pre_hook(_eager_only(torch.compiler.disable(self._learn_owner)))
-            _PRE_HOOK_IDS.add(handle.id)  # not a hook that could give a gradient back (`_may_give_back`)
+            _PRE_HOOK_IDS.add(handle.id)
             self._optimizer_handles.append(handle)
             undo.append(handle.remove)
         if data_wait:
             self.watch_loaders()
             undo.append(lambda: datawait.unwatch(self))
-        path = records_file_of(self._sink)  # None: a sink with no records file (`sink.records_file_of`)
+        path = records_file_of(self._sink)
         if path is not None:
-            # This session's turn first, so a late write of an earlier session here lands nowhere (`sink.take_turn`).
             take_turn(path, self.attempt)
         interval = _beat_interval(self._beat_seconds)
         if path is not None and interval is not None:
-            this = weakref.ref(self)  # the beat file's thread keeps no session alive (as `LaunchRead`)
+            this = weakref.ref(self)
 
             def work() -> int | None:
                 session = this()
                 return None if session is None else session._steps_committed + session._ticks
 
-            # Not `beat`: the undo above for the stream's heartbeat closes over that name (AUDIT B-21).
             beat_file = BeatFile(path, run_id=self.run.run_id, rank=self.run.rank, attempt=self.attempt,
                                  counter=work, interval=interval, phase=self._phase)
             undo.append(beat_file.close)
             beat_file.start()
             self._beat_file = beat_file
-        if path is not None:  # once nothing is left that can fail, so a failed init leaves it (AUDIT B-21)
-            clear_end_marker(path)  # the file is being written again (see `sink.write_end_marker`)
-
-    # ---- training-loop side -------------------------------------------------------
+        if path is not None:
+            clear_end_marker(path)
 
     def _owns(self, optimizer: Any) -> bool:
-        # The global hooks fire for every optimizer in the process. What each holds is kept with the
-        # size of each of its parameter groups, and judged again when those change: an optimizer
-        # given this model's parameters by `add_param_group` after its first step ends steps then.
-        # Any of the model's parameters at `init` counts, frozen ones included (TrainCheck B1).
         groups = optimizer.param_groups
         sizes = _group_sizes(optimizer)
         try:
             found = self._owned.get(optimizer)
-        except TypeError:  # unhashable (an `__eq__` without `__hash__`, AUDIT A-14): judged at each step, not kept
+        except TypeError:
             return any(id(p) in self._model_param_ids for group in groups for p in group["params"])
         if found is not None and found[1] == sizes:
             return found[0]
@@ -1420,17 +1139,11 @@ class Session:
         holding = self._holding()
         if not holding:
             if not self.auto_step:
-                # Dec 5, 2026: with auto_step=False the global optimizer hooks still see an optimizer step
-                # (`_learn_owner`), and `init(optimizers=...)` names a stepper they cannot see.
                 return {"state": "unknown", "reason": "auto_step=False, and no optimizer that holds this model's "
                                                       "parameters was seen stepping or given as optimizers="}
             return {"state": "unknown", "reason": "no optimizer that has stepped holds this model's parameters"}
         held = {id(p) for optimizer in holding for group in optimizer.param_groups for p in group["params"]}
         if not raw and held - self._model_param_ids:
-            # Dec 5, 2026: an optimizer that also holds tensors outside the model (float32 master copies of 16-bit
-            # weights, another module's weights) may step a weight it does not hold through one of them, so "held by
-            # none" would be false for such a weight. Before, this read known and listed those weights as unheld.
-            # (`raw`: what is held all the same, for `_moved_without_grad`, which says that case itself.)
             return {"state": "unknown", "reason": "an optimizer that stepped holds tensors that are not this model's "
                                                   "parameters, master copies or another module's weights, through "
                                                   "which a weight it does not hold may be stepped"}
@@ -1451,14 +1164,11 @@ class Session:
         lead = None
         read_at_step: frozenset[str] = frozenset()
         try:
-            holding = self._holding()  # seen stepping, or given as `init(optimizers=...)`
+            holding = self._holding()
         except Exception:  # noqa: BLE001
             holding = []
         holders = len(holding)
         try:
-            # Whether a stepping optimizer that holds this model's parameters holds any other tensor too (master
-            # copies kept outside the model, another module's weights): then a weight none holds may still be
-            # stepped through such a tensor, and who holds it is not known.
             foreign = any(
                 id(p) not in self._model_param_ids
                 for optimizer in holding
@@ -1506,10 +1216,6 @@ class Session:
             return True
 
     def _should_record_grads(self) -> bool:
-        # Weight checks need the step's gradient norms, so they also turn gradients on. So does
-        # the update size: its rule reads the rise of the total gradient norm before clipping,
-        # which the record has already when clipping was seen this step (`clip_grad_norm`), unless a norm given
-        # this step could not be read: the step then has none (`record_grad_norm`).
         return (
             self._cadence(self.grad_every) or self._should_check_weights()
             or (self.updates and (not self._clip_recorded or self._clip_unread is not None))
@@ -1519,23 +1225,15 @@ class Session:
         return self._cadence(self.weight_every)
 
     def _grads_wanted(self) -> bool:
-        # A weight check owed by a step the scaler skipped needs this step's gradient norms too.
         return self._should_record_grads() or self._weight_check_owed
 
     def _cadence(self, every: int) -> bool:
-        # The every-th, 2*every-th, ... step, counting from 1 (as Lightning and wandb do).
         return every > 0 and (self._steps_committed + 1) % every == 0
 
     def _note_foreign_step(self, optimizer: Any = None) -> None:
-        # DeepSpeed's ZeRO optimizers and Megatron's mixed-precision optimizer step copies
-        # of the weights, so the optimizer that steps holds none of the model's
-        # parameters and no step would ever be counted. Say so instead of writing nothing.
         if self._lead is not None or self._foreign_steps < 0:
             return
         if self._foreign_steps == 0 and optimizer is not None and self._replaced_parameters(optimizer):
-            # Lane AD3: a session made before `to_empty` (a model built on meta) holds the meta
-            # parameters, which `to_empty` replaces with new ones; the optimizer, made after, steps the
-            # new ones. Said at the first step, with the cause, instead of after ten with another.
             self._foreign_steps = -1
             _warn(
                 "TensorQuill is not counting this optimizer's steps: it holds parameters the model has now "
@@ -1548,7 +1246,7 @@ class Session:
             return
         self._foreign_steps += 1
         if self._foreign_steps == FOREIGN_STEPS_WARNING:
-            self._foreign_steps = -1  # warn once
+            self._foreign_steps = -1
             _warn(
                 f"TensorQuill has recorded no steps: {FOREIGN_STEPS_WARNING} optimizer steps ran, none on this "
                 "model's parameters. If your framework steps copies of the weights (DeepSpeed ZeRO, "
@@ -1576,34 +1274,16 @@ class Session:
                 if not self._stopped:
                     self._note_foreign_step(optimizer)
                 return
-            # PyTorch wraps each optimizer class's own `step` with the global hooks, so an
-            # optimizer that subclasses another and calls `super().step()` fires them again,
-            # nested inside the outer call. A call is nested only while the outer call's
-            # wrapper frame is still running; after an outer step raised, it is not, and the
-            # next call starts afresh instead of being ignored forever.
             wrapper = _caller_frame(1)
             if self._step_depth and _on_stack(self._outer_frame, wrapper.f_back):
                 self._step_depth += 1
                 return
-            if self._step_depth and not self._by_hand:  # the outer call raised: its read belongs to no step (B-21)
+            if self._step_depth and not self._by_hand:
                 self._grads_recorded = self._grads_partial = self._read_all = False
                 self._read_now.clear()
             self._step_depth, self._outer_frame = 1, wrapper
-            # One TensorQuill step per training iteration. With several optimizers on one
-            # model, the first one that ever stepped leads: its steps end TensorQuill steps,
-            # and the others' steps add none and record nothing twice; what they change is
-            # written on the step the lead ended (`_after_optimizer_step`), which assumes they
-            # step after it in each iteration. Gradients are read before the lead steps, after
-            # backward, so they include every optimizer's parameters.
-            # The lead is replaced (L9) by an optimizer that holds some of the parameters it holds and
-            # steps in a later iteration than the lead last did: an LR finder's optimizer followed by
-            # the real one, or an optimizer rebuilt while the old one is still referenced. Before, the
-            # first lead kept leading while it lived, and the new one's steps were never counted.
             lead = self._lead() if self._lead is not None else None
             if self._ends_step is not None:
-                # `init(ends_step=...)`: that optimizer leads, from its first step, and no other ever does;
-                # nothing follows it (`_after_optimizer_step`). Another optimizer's step belongs to the step
-                # the named one ends next, so its update waits in the pending buffer until then.
                 ender = self._ends_step()
                 if ender is not None and optimizer is ender:
                     if lead is not ender:
@@ -1611,7 +1291,7 @@ class Session:
                 elif lead is None and self._ends_step_waiting >= 0 and not self._stopped:
                     self._ends_step_waiting += 1
                     if self._ends_step_waiting == FOREIGN_STEPS_WARNING:
-                        self._ends_step_waiting = -1  # warn once
+                        self._ends_step_waiting = -1
                         _warn(
                             f"TensorQuill has recorded no steps: {FOREIGN_STEPS_WARNING} steps of optimizers that hold "
                             "this model's parameters ran, and the optimizer passed as ends_step= has not stepped. A "
@@ -1623,12 +1303,10 @@ class Session:
                 self._lead, lead = weakref.ref(optimizer), optimizer
             elif optimizer is not lead and self._takes_lead(optimizer, lead):
                 self._lead, lead = weakref.ref(optimizer), optimizer
-                self._followers = False  # the old lead's followers; a follower of the new one is found again
+                self._followers = False
             if self._ends_step is None:
                 self._leading = optimizer is lead
             if self._leading:
-                # The optimizers that stepped since the lead's last step, before they are forgotten: the lead's read
-                # leaves out what only they hold, which each reads at its own step (`_lead_reads`).
                 try:
                     self._others_at_lead = tuple(self._since_lead)
                 except Exception:  # noqa: BLE001
@@ -1637,14 +1315,13 @@ class Session:
             else:
                 try:
                     self._since_lead.add(optimizer)
-                except TypeError:  # not weakly referenceable: only the backward signal can tell
+                except TypeError:
                     pass
             if self._stopped:
-                return  # only the step count goes on, for the drift check's schedule (`_count_stopped`)
+                return
             if self._leading and self._frozen and (self.updates or self._grads_wanted()):
-                self._take_unfrozen()  # before this step's gradients are read; on steps that read none, nothing to record
+                self._take_unfrozen()
             if self._leading and self._probe_owed:
-                # Every optimizer of the previous iteration has stepped: its probe runs now.
                 self._run_owed_probe()
             if self._leading and self._snapshot_due:
                 self._snapshot_before = optimizer_entries(optimizer)
@@ -1655,17 +1332,15 @@ class Session:
                         self._each_snapshot = None
                 if self._each_snapshot is not None and id(optimizer) not in self._each_snapshot:
                     self._each_snapshot[id(optimizer)] = optimizer_entries(optimizer)
-            # With `step(closure)`, the closure runs forward and backward inside the step, so
-            # gradients are read after it instead (Lightning steps this way).
             closure = kwargs.get("closure", args[1] if len(args) > 1 else None)
             self._grads_after_step = callable(closure)
             if self._leading and not self._grads_after_step and not self._grads_recorded and self._grads_wanted():
                 self._read_lead_grads(optimizer)
             elif not self._leading and not self._grads_after_step:
-                self._read_own_grads(optimizer)  # what this optimizer holds, at its own step (Dec 5, 2026)
+                self._read_own_grads(optimizer)
         except Exception as error:  # noqa: BLE001  never into the user's optimizer.step() (AUDIT A-14)
             if _from_signal_handler(error):
-                raise  # the job's own, not capture's (`_flush`)
+                raise
             self._stop(error, f"its hook before an optimizer's step raised {_short(error)}")
 
     def _after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
@@ -1681,8 +1356,6 @@ class Session:
                 not self._leading and self._ends_step is None
                 and callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
             ):
-                # Under `step(closure)` the backward runs inside the step, after `_before_optimizer_step`
-                # judged whether this optimizer replaces the lead (L9): judged again now that it has run.
                 lead = self._lead() if self._lead is not None else None
                 if lead is not None and self._backward_since_lead() and self._shares_with_lead(optimizer, lead):
                     self._lead, self._leading, self._followers = weakref.ref(optimizer), True, False
@@ -1694,17 +1367,9 @@ class Session:
                     self._count_stopped(None)
                 return
             if not self._leading and callable(kwargs.get("closure", args[1] if len(args) > 1 else None)):
-                self._read_own_grads(optimizer)  # under `step(closure)` the backward ran inside the step
-            # An optimizer that steps after the lead ended the step (two optimizers on one model,
-            # `opt1.step(); opt2.step()`: Muon and AdamW, a GAN's two halves in one module) belongs to
-            # that step, which is still the newest in the ring (when it filled the ring, `_commit` kept
-            # it back): what it changes is written on that step's record, not the next one's. Under a
-            # loss scaler, `scaler.update()` ends the step after every optimizer has stepped, so
-            # nothing follows there; nor under `ends_step`, where another optimizer's step belongs to the
-            # step that ends next, so what it brings stays pending until then.
+                self._read_own_grads(optimizer)
             follows = not self._leading and not self._commit_on_update and bool(self._steps) and self._ends_step is None
             if self.updates:
-                # Every optimizer that holds some of this model's parameters, not only the lead.
                 if follows and not self._update_recorded:
                     self._read_late_updates(optimizer)
                 else:
@@ -1717,7 +1382,7 @@ class Session:
                 self._each_snapshot[id(optimizer)] = None
                 if "load" in self._pending_checkpoint or not self._steps or not self._ring_checkpoint:
                     self._pending_checkpoint.setdefault("optimizers", []).append(taken)
-                else:  # the load's step is committed: this optimizer stepped after the lead, on that step
+                else:
                     row = self._ring_checkpoint[-1] or {}
                     self._ring_checkpoint[-1] = {**row, "optimizers": [*row.get("optimizers", ()), taken]}
             if not self._leading:
@@ -1735,12 +1400,10 @@ class Session:
             if not self._commit_on_update:
                 self._commit(None)
         except BaseException as error:
-            # A cut here takes the step in progress back (`_take_back_step`). One in a follower's read of an update
-            # for the step already committed (`follows`) leaves that record as far as it had got (a limit).
             self._take_back_step()
             if not isinstance(error, Exception) or _from_signal_handler(error):
                 raise
-            self._stop(error, f"its hook after an optimizer's step raised {_short(error)}")  # AUDIT A-14
+            self._stop(error, f"its hook after an optimizer's step raised {_short(error)}")
 
     def _takes_lead(self, optimizer: Any, lead: Any) -> bool:
         """Whether `optimizer`, which is not the lead, replaces it from this step on (L9): it holds a
@@ -1835,7 +1498,7 @@ class Session:
             return
         target = self._ring_update[len(self._steps) - 1]
         if not self._ring_update_seen[-1]:
-            target.zero_()  # nothing was read into this row yet: it still holds an older step's values
+            target.zero_()
         target.copy_(torch.where(self._update[:, 1:] > 0, self._update, target))
         self._update.zero_()
         self._update_recorded = False
@@ -1848,23 +1511,15 @@ class Session:
         first = not self._followers
         self._followers = True
         if self._recheck:
-            # The newest step's weight check is read again now that this optimizer has moved its
-            # parameters, against the same earlier check; and which parameters an optimizer that
-            # has stepped holds is judged again, now that this one has (at the first step it had not).
-            # One more read of the weights per follower, on weight-check steps only.
             self._prev_weight = None if self._weights_before is None else self._weights_before.clone()
             if self._not_exact_before is not None:
                 self._weights_not_exact = self._not_exact_before
             self._record_weights()
-            # Through `_grad_ring`: in the router-only mode the ring is made only once it is needed
-            # (SDK-01's second half; indexed directly, a ring not made yet would raise here).
             self._grad_ring()[len(self._steps) - 1, :, 2:].copy_(self._grad[:, 2:])
             self._grad[:, 2:].zero_()
             self._mark_held("grad")
             self._ring_weight_seen[-1] = self._weight_seen_now()
         if first and self._probe_fn is not None and self._ring_probe[-1] is not None:
-            # The probe ran when the lead ended the step, before any follower was known: it runs
-            # again once every optimizer of this iteration has stepped. Later probes wait (`_commit`).
             self._probe_owed = True
 
     def _run_owed_probe(self) -> None:
@@ -1873,8 +1528,6 @@ class Session:
         self._probe_owed = False
         if not self._steps:
             return
-        # The next iteration's forward may have begun filling the buffers that the probe clears
-        # after it runs: they are put back as they were, versions included (see `_commit`).
         buffers = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
         versions = [b._version for b in buffers]
         kept = [b.clone() for b in buffers]
@@ -1898,14 +1551,11 @@ class Session:
     def _add_to_newest(self, name: str, value: Any) -> None:
         """Add `value` to the scalar `name` of the newest step in the ring (or set it there): the
         loss back-propagated for an optimizer that steps after the lead ended the step."""
-        new = self._scalar_values({name: value})[name]  # the same checks and the same copy on the device as `log`
-        # The sum is a device operation, made outside the scalars lock; the row is replaced under it only if the
-        # value added to is still there (a `log` under "eval" on another thread may have replaced it meanwhile:
-        # then the sum is made again, at most 100 times, the last stored whatever came between).
+        new = self._scalar_values({name: value})[name]
         for attempt in range(100):
             before = self._ring_scalars[-1].get(name)
             total = new if before is None else before + new
-            locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+            locked = None
             try:
                 locked = self._take_for_newest()
                 row = self._ring_scalars[-1]
@@ -1952,20 +1602,11 @@ class Session:
         if self._closed:
             return False
         if self._stopped:
-            # Ends the step as a live session's does (an optimizer went through the scaler, a step it
-            # skipped included, or one of this model's stepped), so a stopped rank's drift-check
-            # gather stays on the other ranks' steps (`_count_stopped`); read without device work.
             return self._stepped or any(
                 state.get("found_inf_per_device") for state in getattr(scaler, "_per_optimizer_states", {}).values()
             )
-        # It ends a step only after an optimizer went through the scaler (or one of this
-        # model's stepped): `update(new_scale)` called on its own only sets the scale.
         ends = self._record_scaler(scaler) or self._stepped
         if ends and self._commit_on_update and (self._grads_wanted() or self._grads_partial):
-            # A step the scaler skipped never reaches the optimizer hooks. Its gradients are
-            # still there, unscaled by `scaler.step`, Inf or NaN where they overflowed:
-            # read them here, so the record names the parameters that did. With several
-            # optimizers, those of one the scaler skipped while another stepped (`_read_rest`).
             self._read_rest()
         return ends
 
@@ -1979,15 +1620,10 @@ class Session:
                     self._pending_lr = _learning_rates(self._lead())
                 self._commit(None)
         except BaseException:
-            self._take_back_step()  # an exception raised into this thread cut the step's end short
+            self._take_back_step()
             raise
 
     def _record_scaler(self, scaler: Any) -> bool:
-        # Read before `update()` resets them: whether any optimizer's gradients had an Inf
-        # or NaN this iteration (the scaler then skipped its step), and the scale used.
-        # Both stay tensors on the device until the next flush, so no sync is added.
-        # Returns whether any optimizer went through the scaler since its last update; with
-        # none, there is nothing to say of a step and nothing is recorded.
         scale = getattr(scaler, "_scale", None)
         if scale is None:
             return False
@@ -2004,9 +1640,6 @@ class Session:
             if state["found_inf_per_device"]
         ]
         if len(verdicts) > 1:
-            # Several optimizers through this scaler (wave AE, section 4): how many of them it skipped,
-            # each judged over all its devices, as `scaler.step` judges it. On the device until the flush,
-            # with `step_skipped`: no sync. One optimizer adds nothing, so its records are as before.
             per_optimizer = torch.stack([
                 torch.stack([f.to(scale.device).reshape(()) for f in fs]).sum() > 0 for fs in verdicts
             ])
@@ -2054,7 +1687,7 @@ class Session:
         if self._closed_call("record_grads()"):
             return
         if self._frozen:
-            self._take_unfrozen()  # called by hand (`auto_step=False`), or by a scaler's update
+            self._take_unfrozen()
         if self._grads_recorded:
             self._grad.zero_()
         try:
@@ -2065,8 +1698,6 @@ class Session:
             self._stop(error, f"reading the gradients raised {_short(error)}")
             return
         self._grads_recorded = self._read_all = True
-        # A read made here, before clipping say, is the step's: a later optimizer's own read only fills what it
-        # did not find (`_read_own_grads`).
         self._by_hand = True
 
     @torch.no_grad()
@@ -2096,8 +1727,8 @@ class Session:
         groups: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = {}
         from_main = 0
         main_read: list[int] = []
-        distributed: bool | None = None  # whether Megatron-LM's distributed optimizer is in use: looked up once a read
-        verdict: Any = _UNSET  # what a visible ddp_config says (`_ddp_verdict`): looked up once a read
+        distributed: bool | None = None
+        verdict: Any = _UNSET
         for index in range(n_params) if indices is None else indices:
             param = self._params[index]
             grad = param.grad
@@ -2129,7 +1760,7 @@ class Session:
                 if grad.layout == torch.sparse_coo:
                     grad = grad.coalesce().values()
                 elif grad.layout != torch.strided:
-                    grad = grad.values()  # CSR, CSC, BSR, BSC: the stored values are all of them
+                    grad = grad.values()
             except Exception as error:  # noqa: BLE001
                 self._grad_not_read(index, f"reading it raised {_short(error)}")
                 continue
@@ -2152,7 +1783,6 @@ class Session:
             try:
                 stacked = torch.stack(_foreach_norm([grad for _, grad in items], out)).to(self._grad)
             except Exception:  # noqa: BLE001
-                # One at a time, so only a gradient whose norm raises is left out.
                 read: list[tuple[int, torch.Tensor]] = []
                 for index, grad in items:
                     try:
@@ -2172,7 +1802,6 @@ class Session:
                     0, idx, torch.stack((stacked, torch.ones_like(stacked)), dim=1)
                 )
         if main_read:
-            # Which parameters were ever read from main_grad, for `_moved_without_grad` (through `_weight_seen_now`).
             self.__dict__.setdefault("_main_read", set()).update(main_read)
         if from_main and not self.__dict__.get("_main_grad_said"):
             self._main_grad_said = True
@@ -2259,8 +1888,6 @@ class Session:
             if ring.dtype != torch.float32 or ring.shape[1] != len(self._params):
                 return False
             views = self._one_views = (ring, {}, {})
-        # A parameter's gradient keeps its dtype and device: judged at its first read here, then by dtype. Its layout
-        # is looked at every time: an embedding switched to sparse gradients mid-run goes to the general read.
         if views[2].get(position) is not grad.dtype or grad.layout is not torch.strided:
             if grad.dtype not in _ONE_DTYPES or grad.layout != torch.strided or grad.device != ring.device:
                 return False
@@ -2281,7 +1908,7 @@ class Session:
         optimizer per parameter adds work of its own size. `scratch`: a read made already (a parked one), merged
         as it is. On the device, no sync."""
         if row.shape[0] != len(self._params):
-            return  # a parameter unfrozen since: the rows do not match yet
+            return
         if scratch is None:
             scratch = self._grad_scratch
             if scratch is None or scratch.shape[0] != row.shape[0] or scratch.device != row.device:
@@ -2332,10 +1959,6 @@ class Session:
         None when it cannot be told."""
         try:
             if self._commit_on_update:
-                # Under a loss scaler each optimizer's gradients are unscaled by `scaler.step` just before its own step,
-                # so the lead reads only what it holds; `scaler.update()` reads the rest (`_read_rest`), those of an
-                # optimizer the scaler skipped as `scaler.step` left them, unscaled. Before (review of 175e54e2), an
-                # optimizer skipped two steps in a row was read at the lead's step, still scaled.
                 mine = self._held_indices(lead)
                 return None if len(mine) == len(self._params) else mine
             others = [o for o in self._others_at_lead if o is not lead]
@@ -2377,7 +2000,7 @@ class Session:
         try:
             self._held_at[optimizer] = entry
         except TypeError:
-            pass  # not weakly referenceable: judged at each step
+            pass
         return entry
 
     def _held_index(self, optimizer: Any) -> torch.Tensor | None:
@@ -2522,8 +2145,6 @@ class Session:
             if not isinstance(seen, dict) or self._ring_obs is None or self._ring_obs_sig is None:
                 return
             device = self._ring_obs.device
-            # Which compared parameters this optimizer holds, and their index on the observation's device, kept for its
-            # group sizes (round 2 of the review of 175e54e2: made at each observed step before, a blocking copy on CUDA).
             sizes = tuple(len(group["params"]) for group in optimizer.param_groups)
             kept = self._obs_at.get(optimizer)
             if kept is None or kept[0] != sizes or kept[2].device != device:
@@ -2641,8 +2262,6 @@ class Session:
         try:
             state = self.__dict__.get("_unread_moves")
             if state is None:
-                # Names with a gradient since the last check; whether every step since read gradients;
-                # the last check's step; the names said.
                 state = self._unread_moves = {"had": set(), "every": True, "since": None, "said": set()}
             found: dict[int, dict[str, str]] = {}
             for i, step in enumerate(steps):
@@ -2658,21 +2277,15 @@ class Session:
                 if state["every"] and since is not None:
                     seen = weight_seen[i] if isinstance(weight_seen[i], dict) else {}
                     ownership = seen.get("held") or seen.get("ownership") or {}
-                    # Short: the evidence's reason joins one for each parameter named.
-                    # True whether the loop cleared or moved the gradient first or another optimizer stepped
-                    # on a gradient made after the read: gradients are read once a step, at the step of the
-                    # optimizer that ends it.
                     base = f"weight changed, but no gradient was there when gradients were read at steps {since + 1} to {step}"
                     why = unknown = base
                     exempt: set[str] = set()
                     if ownership.get("state") == "known":
                         unheld = set(ownership.get("unheld") or ())
-                        # Read at that step at both checks, so through the interval (`_weight_seen_now`).
                         exempt = (seen.get("read_at_step") or frozenset()) & (state.get("read_at_step") or frozenset())
                         if seen.get("holders", 0) > 1:
                             why += " (with several optimizers, each at its own step)"
                         if seen.get("foreign", True):
-                            # A weight no optimizer holds may be stepped through a tensor outside the model.
                             unknown = base + (
                                 "; whether an optimizer holds it is not known (an optimizer that stepped holds "
                                 "tensors that are not this model's parameters), so it may have been changed "
@@ -2692,8 +2305,6 @@ class Session:
                         if row[3] == 0 and name not in state["had"] and name not in said
                         and name not in self._grad_why_written and name not in exempt
                     }
-                    # A main_grad read as all zero at every read of the interval, on a weight that changed: read
-                    # after the buffer was zeroed. Named whatever the ownership.
                     zero_why = (
                         f"weight changed, but its main_grad was all zero at every read at steps {since + 1} to {step}, "
                         "as when it is read after the buffer is zeroed (call session.step() after optimizer.step() "
@@ -2722,32 +2333,21 @@ class Session:
         idx = cache.pop(key, None)
         if idx is None:
             idx = torch.tensor(key, dtype=torch.int64, device=self._grad.device)
-            # At least twice the optimizers seen stepping, so a cycle through one per parameter does not miss
-            # every time (review of 175e54e2); 32 with few.
             if len(cache) >= max(INDEX_CACHE_SIZE, 2 * len(self._held_at)):
-                del cache[next(iter(cache))]  # the one used least recently
+                del cache[next(iter(cache))]
         cache[key] = idx
         return idx
 
     @torch.no_grad()
     def _record_weights(self) -> None:
-        # The norm of each parameter after the optimizer step, on the steps that record
-        # gradient norms, and whether it is exactly what it was at the previous record.
-        # One read of the weights, no copy of them. A complex parameter is read as its real
-        # pairs (`torch.view_as_real`, a view), whose norm is |z|'s, as `_read_updates` reads
-        # Adam's moments and `distributed.py` its fingerprints. Nothing here raises into training,
-        # and no norm is made up: a parameter with no values (on `meta`), or whose norm raised, gets
-        # NaN and "not known" for unchanged; one read only in float32 where float64 was wanted
-        # (on MPS beside buffers elsewhere) gets its norm and "not known", and so does one with no
-        # elements (an empty local shard), whose norm is 0.
         n_params = len(self._params)
         dtype = torch.float64 if self._exact_weights else torch.float32
         current = torch.zeros(n_params, dtype=dtype, device=self._grad.device)
         groups: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = {}
         dtypes: dict[str, int] = {}
-        sixteen: list[int] = []  # held as BF16 or float16 (`weights_unchanged_16bit`), read from the dtype on the host
-        unread: list[int] = []  # no norm: NaN
-        inexact: list[int] = []  # a norm, but not one to compare exactly
+        sixteen: list[int] = []
+        unread: list[int] = []
+        inexact: list[int] = []
         for index, param in enumerate(self._params):
             data = param.detach()
             if type(data) is not torch.Tensor:
@@ -2762,28 +2362,22 @@ class Session:
             if data.layout == torch.sparse_coo:
                 data = data.coalesce().values()
             elif data.layout != torch.strided and not data.is_nested:
-                data = data.values()  # CSR, CSC, BSR, BSC: the stored values are all of them
+                data = data.values()
             if data.numel() == 0:
-                # No values here (an empty local shard under FSDP): its norm is 0, and whether it
-                # changed is not known, so it is never named unchanged.
                 inexact.append(index)
                 continue
             if data.is_complex():
                 data = torch.view_as_real(data.resolve_conj())
             groups.setdefault((data.device, data.dtype), []).append((index, data))
-        # How many trainable parameters have each dtype: a weight that never changes means
-        # something else in bf16 or fp16, where a small update rounds away, than in float32.
-        # A complex parameter is counted under its own dtype.
         self._weight_dtypes = dtypes
         self._weight_16bit = frozenset(sixteen)
         for (device, param_dtype), items in groups.items():
-            exact = self._exact_weights and device.type != "mps"  # MPS has no float64
+            exact = self._exact_weights and device.type != "mps"
             out = dtype if exact else (torch.float32 if param_dtype in _LOW_PRECISION else None)
             indices = tuple(i for i, _ in items)
             try:
                 norms = torch.stack(_foreach_norm([data for _, data in items], out))
                 if norms.device != current.device:
-                    # Move, then widen: MPS cannot hold the float64 `current` may be.
                     norms = norms.to(current.device)
                 norms = norms.to(current)
             except Exception:  # noqa: BLE001
@@ -2798,10 +2392,6 @@ class Session:
         if unread:
             current.index_fill_(0, self._index(tuple(sorted(unread))), math.nan)
         self._grad[:, 2].copy_(current)
-        # Not known where this check or the one before did not read a parameter exactly, nor where
-        # either norm is not finite: an infinite norm equal to an infinite one compares nothing, and
-        # a parameter is flagged 1 only where its norms were compared (contract 2; `weights` in
-        # `init` says what the flag asserts). On the device, over one number per parameter.
         blind = set(unread) | set(inexact)
         before, self._weights_not_exact = getattr(self, "_weights_not_exact", frozenset()), frozenset(blind)
         if not self._exact_weights or self._prev_weight is None:
@@ -2834,25 +2424,9 @@ class Session:
 
     @torch.no_grad()
     def _read_updates(self, optimizer: Any) -> None:
-        # Adam's update to a parameter, without weight decay, is lr * m_hat / (sqrt(v_hat) + eps)
-        # (torch/optim/adam.py: the single-tensor, foreach and fused paths all apply
-        # `step_size * exp_avg / (sqrt(exp_avg_sq) / sqrt(1 - beta2**t) + eps)` with
-        # `step_size = lr / (1 - beta1**t)`, and amsgrad reads `max_exp_avg_sq` for the second
-        # moment). Both moments are the optimizer's own state after the step, so nothing is kept
-        # of the weights. One parameter at a time: the only temporary is one tensor of that
-        # parameter's size. Every value stays on its device, so no sync is added.
-        #
-        # Under FSDP2 the moments are DTensors and each rank reads its own shard (`unwrap_local`),
-        # as `record_grads` and `_record_weights` do: a rank's `update_rms` for a parameter is the
-        # RMS of the update over the rows that rank holds, not over the whole parameter (weighting
-        # each rank's square by its element count gives the whole one's). The update-size rule
-        # compares a rank's records only with that rank's own, against its total gradient norm,
-        # which `grad_norm` also takes over its shards (what `clip_grad_norm` holds under FSDP2 was
-        # not checked); a rank whose shard of a parameter is empty reads nothing for it.
-        # A complex moment is read as its real pairs, as Adam steps it.
         try:
             known = optimizer in self._update_readable
-        except TypeError:  # not hashable or not weakly referenceable: judged each time
+        except TypeError:
             known = False
         why = self._update_readable[optimizer] if known else _not_adam(optimizer)
         name = type(optimizer).__name__
@@ -2873,8 +2447,6 @@ class Session:
                 for param in group["params"]:
                     index = self._param_index.get(id(param))
                     state = optimizer.state.get(param) if index is not None else None
-                    # Adam leaves a parameter without a gradient alone, so its state is the last
-                    # step's that had one: not this step's update.
                     if not state or param.grad is None:
                         continue
                     first, moment = state["exp_avg"], state[second]
@@ -2892,28 +2464,22 @@ class Session:
                     steps = state["step"]
                     if isinstance(steps, torch.Tensor) and type(steps) is not torch.Tensor:
                         steps = unwrap_local(steps)
-                    update = torch.sqrt(moment)  # the one temporary
+                    update = torch.sqrt(moment)
                     on_device = any(isinstance(v, torch.Tensor) and v.device.type != "cpu" for v in (steps, beta1, beta2))
                     if not on_device:
-                        # The usual case off the fused and capturable paths: the step count is on the
-                        # CPU, so the bias corrections are plain numbers, worked out once for each count.
                         count = max(float(steps), 1.0)
                         key = (count, float(beta1), float(beta2))
                         if key not in corrections:
                             corrections[key] = (math.sqrt(1 - key[2] ** count), 1 / (1 - key[1] ** count))
                         root, first_correction = corrections[key]
-                        # m / (sqrt(v) / root + eps) is root * m / (sqrt(v) + eps * root): one pass fewer.
                         update.add_(eps * root)
                         torch.div(first, update, out=update)
                         rms = torch.linalg.vector_norm(update) * (lr * (root * first_correction / math.sqrt(update.numel())))
                     else:
-                        # On the device (fused, capturable): tensor arithmetic, so nothing is synced.
                         if not isinstance(steps, torch.Tensor):
                             steps = torch.tensor(float(steps))
-                        # At least 1: under a loss scaler the fused step takes its count back when it
-                        # skips, and 1 - beta**0 would divide by zero.
                         steps = steps.clamp(min=1)
-                        if steps.device.type != "mps":  # float64, as PyTorch works these out; MPS has none
+                        if steps.device.type != "mps":
                             steps = steps.double()
                         update.div_(((1 - beta2**steps) ** 0.5).to(update.dtype)).add_(eps)
                         torch.div(first, update, out=update)
@@ -2934,8 +2500,6 @@ class Session:
                 )
             self._update_recorded = True
         except Exception as error:  # noqa: BLE001
-            # Nothing here may end a training step: a state this cannot read (or no memory for
-            # the temporary) is said once, and that optimizer is not read again.
             self._update_why.setdefault(name, f"reading its state failed ({_short(error)})")
             try:
                 self._update_readable[optimizer] = self._update_why[name]
@@ -2961,9 +2525,6 @@ class Session:
                 value = unwrap_local(value)
             unread = _value_unread(value)
             if unread is not None:
-                # Judged from its device and layout alone, as `log` judges a value, so no sync and the same under
-                # `torch.compile`, where it is written and never read; said once at the step's end. Reading it raised
-                # into training before (a norm on `meta` has no data to copy).
                 self._clip_unread = unread
                 return
             if value.numel() != 1:
@@ -2973,17 +2534,10 @@ class Session:
             _add_square(self._clip, float(norm))
         self._clip_recorded = True
         if torch.compiler.is_compiling():
-            # Written, never read, while traced (lane AD3): `+= 1` read the count, and Dynamo guarded
-            # on its value, so a compiled step that clips recompiled at every step until its
-            # recompile limit and then ran eagerly. A new marker still tells a wrapper that compares
-            # the count before and after a call (`accelerator._clip_grad_norm`) that this call recorded.
             self._clip_calls = _ClipCall()
         else:
             calls = self._clip_calls
             self._clip_calls = calls + 1 if type(calls) is int else 1
-            # This step's own count, for `clip_calls` on its record (wave AE, section 1). Eager calls
-            # only: under `torch.compile` nothing new is written, so a compiled step counts none and
-            # its record has no key, as the count is not known there.
             self._clip_step_calls += 1
 
     def log(self, values: Mapping[str, Any] | None = None, *, step: Any = None, **named: Any) -> None:
@@ -3029,16 +2583,11 @@ class Session:
         """
         if self._closed_call("log()"):
             return
-        if step is not None:  # `None` is no step (the owner, Nov 24); traced as a constant under compile
+        if step is not None:
             self._log_at(step, dict(values or {}, **named))
             return
         converted = self._scalar_values(dict(values or {}, **named))
         if _is_dynamo_compiling():
-            # Traced, as at 2fb75ebc: Dynamo traces no lock and makes the change when the compiled function runs, on
-            # its thread, into the step's own row, which no thread empties (a buffer emptied by other threads' writes
-            # let Dynamo's code for the changed dictionary raise KeyError into training). Never a mirror's call: its
-            # wrapper is `torch.compiler.disable`d, so it always comes here eagerly. The phase as the hooks read it
-            # (`_Evaluating`): a compiled step that logs guards on that one flag, which its hooks already read.
             if self._evaluating.on:
                 self._log_late(converted)
             else:
@@ -3059,8 +2608,8 @@ class Session:
         converted = self._scalar_values(values)
         if not converted:
             return
-        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
-        try:  # a flush on another thread swaps the list out under the lock (AUDIT A-6)
+        locked = None
+        try:
             locked = self._take()
             seq, self._scalar_seq = self._scalar_seq, self._scalar_seq + 1
             self._scalar_records.append({
@@ -3095,18 +2644,12 @@ class Session:
                     raise ValueError(f"{name}: {unread}")
                 if tensor.numel() != 1:
                     raise ValueError(f"{name}: expected one value, got shape {tuple(tensor.shape)}")
-                # A copy, so the value neither keeps a larger tensor alive nor changes later.
                 dtype = torch.float32 if tensor.device.type == "mps" else torch.float64
                 out[name] = tensor.reshape(()).to(dtype, copy=True)
             elif isinstance(value, numbers.Integral):
-                number = int(value)  # kept exactly up to 4300 digits: a reader counts one past a float
+                number = int(value)
                 if (not _is_dynamo_compiling() and number.bit_length() > _MOST_INT_BITS
                         and abs(number) >= _TOO_MANY_DIGITS):
-                    # It stopped capture: the writer's `json.dumps` raised ValueError past Python's limit of 4300
-                    # digits (`sys.get_int_max_str_digits`), and every reader's `json.loads` has the same limit. The
-                    # value itself is never shown: its text is what raises. Not judged while traced: reading the integer
-                    # there specialized it, and a count that changes at every call compiled the function again each
-                    # time; an integer this long can only be a constant there, which is not judged (a stated limit).
                     raise ValueError(
                         f"{name}: an integer of more than 4300 digits, which a record cannot hold (Python reads no "
                         "longer integer from JSON); a float that large is not finite either"
@@ -3116,7 +2659,6 @@ class Session:
                 try:
                     out[name] = float(value)
                 except OverflowError:
-                    # A Fraction past float64's range: it raised OverflowError out of `float()` into the caller.
                     raise ValueError(
                         f"{name}: a {type(value).__name__} too large for a float (past about 1.8e308), which a "
                         "record cannot hold; an integer that large is kept exactly when logged as an int"
@@ -3140,8 +2682,6 @@ class Session:
         that only `_freeze_scalars`, `_thaw_scalars`, `_handed_over_elsewhere` and `_wait_thawed` take, with its
         condition (`_thawed`)."""
         self._scalars_lock = threading.RLock()
-        # Re-entrant: a signal handler that closes, flushes or logs under "eval" runs on a thread that may hold it
-        # (inside `_freeze_scalars` or `_thaw_scalars`) and takes it again.
         self._freeze_lock = threading.RLock()
         self._thawed = threading.Condition(self._freeze_lock)
         self._freezers: dict[int, int] = {}
@@ -3193,14 +2733,14 @@ class Session:
         frame = sys._getframe(2)
         taker = True
         while frame is not None:
-            if frame.f_globals is globals():  # this module's functions only: no other frame's locals are read
+            if frame.f_globals is globals():
                 names = frame.f_locals
                 if names.get("self") is self and "locked" in names:
                     held = names["locked"]
                     if held is None and taker:
-                        taker = False  # the section making this take
+                        taker = False
                     elif held is True or held is None:
-                        return True  # holding, or interrupted in its own take (it may have the lock already)
+                        return True
             frame = frame.f_back
         return False
 
@@ -3218,7 +2758,7 @@ class Session:
         note of it may have healed the lock already (`_take`): there is then nothing to give back."""
         try:
             self._scalars_lock.release()
-        except RuntimeError:  # "cannot release un-acquired lock": healed meanwhile
+        except RuntimeError:
             pass
 
     def _take_for_newest(self) -> bool:
@@ -3231,7 +2771,7 @@ class Session:
         while locked and self._handed_over_elsewhere():
             self._give()
             locked = False
-            self._wait_thawed()  # a hand-over still running past its bound is forgotten there, so this ends
+            self._wait_thawed()
             locked = self._take()
         return locked
 
@@ -3255,9 +2795,9 @@ class Session:
         takes it: the rows it writes are copies made on the training thread (`_scalars_to_cpu`, `_scalars_gather`).
         A write to the newest step's row waits while another thread hands the ring over (`_take_for_newest`)."""
         if not values:
-            return  # nothing to write, nothing to say: as `log({})` always was
+            return
         said = None
-        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+        locked = None
         try:
             if self._evaluating.on:
                 locked = self._take_for_newest()
@@ -3274,11 +2814,9 @@ class Session:
                     values = take(self._mirror_marks, where, row, values)
                 if values:
                     if where[0] == "newest":
-                        # A held step's row is replaced, not changed in place, and marked (`_mark_held`), so its
-                        # scalars are read again, in one transfer, only when it is written; no tensor is read here.
                         try:
                             self._ring_scalars[-1] = {**row, **values}
-                        except IndexError:  # a signal handler's close() or flush() took the ring since (AUDIT B-19)
+                        except IndexError:
                             said = said or self._no_step_for(values, "log", mirrored=take is not None)
                         else:
                             self._mark_held("scalars")
@@ -3304,7 +2842,7 @@ class Session:
             return self._no_step_for(values, "log")
         try:
             self._ring_scalars[-1] = {**row, **values}
-        except IndexError:  # a signal handler's close() or flush() took the ring since
+        except IndexError:
             return self._no_step_for(values, "log")
         self._mark_held("scalars")
         return None
@@ -3315,9 +2853,6 @@ class Session:
         if not values:
             return
         if _is_dynamo_compiling():
-            # Traced: the ring is not read (its length, its steps and the held step would each be a
-            # guard that changes at every step, and the function would compile again). Kept here and
-            # put on the newest step by the next eager call (`_take_traced_late`).
             self._late_traced.update(values)
             return
         self._write_scalars(values)
@@ -3329,7 +2864,7 @@ class Session:
         if not self._late_traced:
             return
         said = None
-        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+        locked = None
         try:
             locked = self._take_for_newest()
             said = self._drain_traced_held()
@@ -3345,7 +2880,7 @@ class Session:
         ends before the mark is made. `frozen[0]` is set before the mark is counted, so the caller's `finally` gives
         back any mark made, even when an exception raised into this thread cuts this short; giving back one never
         made changes nothing (`_thaw_scalars`). Never waits for another thread's hand-over."""
-        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+        locked = None
         try:
             locked = self._take()
             with self._freeze_lock:
@@ -3414,7 +2949,7 @@ class Session:
         load["after_step"] = self._next_step - 1
         try:
             self._ring_checkpoint[-1] = {**row, "load": load}
-        except IndexError:  # a signal handler's close() or flush() took the ring since
+        except IndexError:
             del self._pending_checkpoint["load"]
             _warn("TensorQuill: a checkpoint load recorded after the last step was left out of the records: "
                   "no step in memory to carry it (none since the last flush)", stacklevel=3)
@@ -3428,13 +2963,11 @@ class Session:
         has every loss one step late, and the last one pending: it does not replace the step's own).
         Under the scalars lock, as `log` writes."""
         said = None
-        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+        locked = None
         try:
             locked = self._take_for_newest()
             pending = self._pending_scalars
             if pending:
-                # Cleared only once attached (or said left out), so a close() cut short here keeps it pending for
-                # the close that finishes; attaching again adds nothing, since a name the step holds is not replaced.
                 row = self._newest_scalars()
                 if row is None:
                     said = self._no_step_for(pending, "close")
@@ -3443,7 +2976,7 @@ class Session:
                     if added:
                         try:
                             self._ring_scalars[-1] = {**row, **added}
-                        except IndexError:  # a signal handler's close() or flush() took the ring since
+                        except IndexError:
                             said = self._no_step_for(pending, "close")
                         else:
                             self._mark_held("scalars")
@@ -3491,8 +3024,6 @@ class Session:
         names = sorted(values)
         shown = ", ".join(repr(n) for n in names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
         if self._steps_committed == 0:
-            # No step committed: a baseline evaluation, or a value pending at close() in a session that
-            # never trained, which section Q5 counts as the same case.
             case = "it was logged before the first training step (a baseline evaluation)"
             which = "the step training starts at"
         elif at == "close":
@@ -3512,12 +3043,11 @@ class Session:
             f"session.log({{{names[0]!r}: value}}, step={self._suggested_step()}), {which}.{mirror} Said once per "
             "session."
         )
-        # Marked said only once held or given: a close() cut short before that point says it when made again.
         if self._close_said is not None:
-            self._close_said.append(message)  # said by `close()` once the writer has ended, if nothing stopped
+            self._close_said.append(message)
             self._late_said = True
             return None
-        self._late_said = True  # marked under the lock, so no other thread says it too; unmarked if cut before given
+        self._late_said = True
         return message
 
     def data(
@@ -3584,8 +3114,6 @@ class Session:
         if isinstance(batch_ref, Mapping):
             ref = dict(batch_ref)
         elif batch_ref:
-            # Materialize one-shot iterables once so both `batch_reference` and `_data_step.add`
-            # read the exact same sample IDs instead of exhausting an iterator before hashing.
             if (
                 indices is not None
                 and isinstance(indices, Iterable)
@@ -3676,7 +3204,7 @@ class Session:
         except Exception:  # noqa: BLE001  nothing in the manifest may stop the training (lane H1, round 5)
             return
         try:
-            from .data import optimizer_state_id, shares_live  # here, not in the import block other lanes edit
+            from .data import optimizer_state_id, shares_live
 
             live = shares_live(state, self._model, self._live_optimizers())
             identity = optimizer_state_id(state, self._tensor_serials)
@@ -3722,7 +3250,7 @@ class Session:
             return
         manifest = files_manifest(names)
         if event == "load":
-            from .data import folder_tensor_coverage, trainer_global_step  # here, not in the import block other lanes edit
+            from .data import folder_tensor_coverage, trainer_global_step
 
             step = trainer_global_step(folder, names)
             if step is not None:
@@ -3739,34 +3267,21 @@ class Session:
         last = self._next_step - 1 if self._steps_committed else None
         if event == "save":
             manifest["after_step"] = last
-            # The step it follows is still in the ring, also when it filled the ring (`_commit`
-            # keeps the newest step back until the next one ends): record it there. The ring is
-            # empty only before the first step, or after an explicit `flush()` with no step since;
-            # the save then waits for the next step's record (its `after_step` still names the
-            # step it followed), and is not written if the session closes first: no record is
-            # invented.
             if self._steps:
                 row = self._ring_checkpoint[-1] or {}
                 row["save"] = manifest
                 self._ring_checkpoint[-1] = row
                 return
         else:
-            # The optimizer's entries and step counter around the step that follows, at every load (until Dec 5,
-            # 2026 at the first one of a process only, so a second load in one attempt was judged without them).
             self._snapshot_due = True
-            # And every optimizer's, where the checkpoint holds more than one (a GAN's; lane H1, round 3): each that
-            # steps before the lead's second step after the load, keyed by the optimizer, its entries before the step.
             self._each_snapshot = {} if isinstance(manifest.get("optimizers"), list) else None
             self._each_lead_steps = 0
         self._pending_checkpoint[event] = manifest
 
     def _ensure_spread_buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._spread is None or self._ring_spread is None:
-            # Apple MPS rejects float64 allocations; keep float64 replica buffers on CPU there.
             spread_device = torch.device("cpu") if self.device.type == "mps" else self.device
             n_params = len(self._replica_params)
-            # Each parameter's spread, then 0.0 where every replica read it, or the code of why
-            # one did not (`distributed._UNREAD`), which leaves it out of the record (`_decode`).
             self._spread = torch.zeros(n_params, FINGERPRINT_WIDTH + 1, dtype=torch.float64, device=spread_device)
             self._ring_spread = torch.zeros(
                 self.every, n_params, FINGERPRINT_WIDTH + 1, dtype=torch.float64, device=spread_device
@@ -3808,15 +3323,13 @@ class Session:
         target = self._replica_group if group_or_spread is None else group_or_spread
         if not self._replica_params:
             if target is not None and not isinstance(target, torch.Tensor):
-                # Nothing to compare, but a peer that compares parameters is entering the exchange:
-                # this rank says it compares none there, and every rank skips the gather.
                 self._gather_and_drop(target)
             return
         if target is None:
             raise ValueError("pass a replication process group or precomputed spread tensor")
         if self._stopped:
             if not isinstance(target, torch.Tensor):
-                self._gather_and_drop(target)  # the other ranks are entering it too
+                self._gather_and_drop(target)
                 self._spread_recorded = 1
             return
         if isinstance(target, torch.Tensor) and not self._spread_table_fits(target):
@@ -3920,9 +3433,6 @@ class Session:
                     "It is listed under the observation's unread, and a reader leaves it out of the comparison.",
                     stacklevel=5,
                 )
-        # The rank's numerical settings at this step, read here on the training thread at the step's end so a
-        # setting changed mid-run is seen at its own step; the flush, steps later, would read the setting of then.
-        # Host reads only (`manifest.observation_settings`), no device work. Never raises.
         settings = _manifest.observation_settings(self._observed_device_name(device))
         return {"width": width, "device": device.type, "metas": metas, "unread": unread, "settings": settings}
 
@@ -4013,7 +3523,6 @@ class Session:
             "signature": SIGNATURE_NAME,
             "params": params,
             "unread": dict(seen["unread"]),
-            # This rank's numerical settings at the observation's step (`manifest.observation_settings`).
             **({"settings": seen["settings"]} if isinstance(seen.get("settings"), dict) else {}),
         }
 
@@ -4062,23 +3571,13 @@ class Session:
         """
         if self._closed_call("step()"):
             if self._stopped and not self._closed and not self.auto_step:
-                # The drift check's schedule goes on (`_count_stopped`). A step that is no valid step
-                # counts as one given none: it raised TypeError here ("3" + 1), or left a float counter.
                 self._count_stopped(_counted_step(step))
             return
         if self.auto_step:
             raise RuntimeError("step() is called automatically; pass auto_step=False to call it yourself")
         if skipped is not None and not isinstance(skipped, bool):
-            # Refused on the sessions a wrong `lr` is refused on: a closed one, or one whose capture
-            # stopped, has returned above with no raise, as for `lr`. Here it comes before anything of
-            # the step is recorded. A bool only: not 1 or 0, and not a tensor, whose truth would be a
-            # device sync (and so is its repr: the message names the type alone).
             raise TypeError(f"skipped must be True, False or None, not {type(skipped).__name__}")
         if step is not None:
-            # By `log`'s rule for `step=` (`_explicit_step`), here, before anything of the step is recorded:
-            # a NumPy integer is taken as an `int` (it stopped capture at the write, as JSON cannot hold
-            # it), and a bool, a float, a negative number or one past Int64 raises (each was written,
-            # and every reader then refused the whole file).
             step = _explicit_step(step, "session.step(step=...): step")
         rates = _given_rates(lr)
         if rates is _ON_A_DEVICE:
@@ -4090,9 +3589,6 @@ class Session:
             if rates is not None:
                 self._pending_lr = rates
             if self._scaler is not None:
-                # An optimizer went through `scaler.step` (or `unscale_`) and `scaler.update()` has not
-                # run yet: its verdict, when it comes, is of the update this call ends. Read on the
-                # host, from the scaler's own dict, as a stopped session reads it (`_scaler_before_update`).
                 self._scaler_verdict_late = any(
                     state.get("found_inf_per_device")
                     for state in getattr(self._scaler, "_per_optimizer_states", {}).values()
@@ -4266,7 +3762,7 @@ class Session:
                 size = n * len(self.layer_names) * (_SEEN + 1)
                 seen = floats[:size].reshape(n, len(self.layer_names), _SEEN + 1)[:, :, _SEEN]
                 self._layers_ever_read.update(int(row) for row in seen.amax(0).nonzero().reshape(-1).tolist())
-            if firsts is None:  # the hooks' first problems as they are now; the pinned path passes its snapshot
+            if firsts is None:
                 firsts = self._layer_firsts()
             found = {
                 name: first
@@ -4281,7 +3777,7 @@ class Session:
     def _say_router_problems(self, stacklevel: int, refusals: Mapping[str, str] | None = None,
                              say: Callable[[str], None] | None = None) -> None:
         for name, reason in (self._router_refusals() if refusals is None else refusals).items():
-            with self._said_lock:  # the writer says them too on the pinned path (`_settle`)
+            with self._said_lock:
                 if name in self._router_problems_said:
                     continue
                 self._router_problems_said.add(name)
@@ -4297,7 +3793,7 @@ class Session:
         Ids below 0 are no assignment and are only counted (`moe_unassigned`). Read from the counts'
         slot for them (`_count_width`), already on the CPU: the check adds no transfer and no sync.
         Ids from `topk`/`argmax` of logits are always in range."""
-        self._take_router_traced()  # a compiled hook's refusal came first, as an eager one's would
+        self._take_router_traced()
         offset = 0
         for name, spec in self._routers.items():
             width = _count_width(spec)
@@ -4311,49 +3807,40 @@ class Session:
     @torch.no_grad()
     def _commit(self, step: int | None, caller_skipped: bool | None = None) -> None:
         if self._said_later:
-            self._say_later()  # the pinned path's warnings, found on the writer
+            self._say_later()
         if self._error is not None and not self._stopped:
-            self._stop(self._error)  # the sink failed on the writer thread: said here, on this one
-        for held in self._held_forwards:  # a forward held in this step and not claimed is not the next step's
+            self._stop(self._error)
+        for held in self._held_forwards:
             held.n = 0
         if self._stopped:
             self._count_stopped(step)
             return
         if self._commit_abandoned is not None:
-            self._mend_abandoned()  # a flush() or close() inside the last step's end took it back (a handler that raised)
-        self._take_traced_late()  # on the step it followed, before that step can be written below
+            self._mend_abandoned()
+        self._take_traced_late()
         if self._launch_read is None or self._launch_parked:
-            self._start_launch_read()  # the end of the first step: the launch's second read (contract 2)
+            self._start_launch_read()
         current = self._next_step if step is None else step
         if self._probe_owed:
-            self._run_owed_probe()  # the previous step's, before this one becomes the newest
+            self._run_owed_probe()
         if self._held is not None:
             try:
-                self._hand_over(self._release_held)  # the step kept back when the ring last filled: this one ends it
+                self._hand_over(self._release_held)
             except Exception as error:  # noqa: BLE001
                 if _from_signal_handler(error):
-                    raise  # the job's own, not the hand-over's (`_flush`)
+                    raise
                 if self._queue_ended:
-                    return  # a hand-over a handler's close() interrupted (`_flush`)
+                    return
                 self._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
-            if self._stopped:  # the writer was a full queue behind (`_put`)
+            if self._stopped:
                 self._count_stopped(step)
                 return
         if len(self._steps) >= self.every:
-            # A full ring left unwritten by an exception raised into this thread after its last step was
-            # recorded and before its flush, or one that cut the flush short (`_hand_over`): written now,
-            # before a row past the ring's end is used.
             self._flush(hold_newest=False)
             if self._stopped:
                 self._count_stopped(step)
                 return
         self._say_router_problems(stacklevel=4)
-        # From here to the store of `_commit_cut = None` below the step is not committed: an exception raised
-        # into this thread in between (a signal handler's: `sys.exit` in a SIGTERM handler, Ctrl-C) takes it back
-        # whole (`_take_back_step`, called by the hooks and `step()` that end a step). The mark is stored before
-        # the row is read and before anything is written to a ring row, and the row is read again after it: a
-        # handler's `flush()` that ran before the store found no step to take back and emptied the ring, so the
-        # row the mark holds may be stale; one that ran after it took the step back (`_entered_inside_step_end`).
         me = threading.get_ident()
         self._commit_cut = (len(self._steps), current, self._steps_committed, self._probe_off_written, me)
         row = len(self._steps)
@@ -4361,38 +3848,22 @@ class Session:
         if cut is not None and cut[0] != row:
             self._commit_cut = (row, *cut[1:])
         observed = None
-        # A step the cross-rank activation compare probes is observed too, whether or not it is due: its comparison
-        # needs the weights shown equal at that step. Every rank counts the same committed steps, so every rank does.
         compare_due = self._compare and self._cadence_probe()
         due = (current + 1) % self.replica_every == 0 or compare_due
         if self._replica_group is not None and self._replica_params and due:
-            # Like Megatron's check_weight_hash_across_dp_replicas_interval: a float64 pass over
-            # every weight is too costly for every step. Scheduled from the step number, which
-            # the ranks share, so every rank observes the same steps and a reader can pair them.
             if isinstance(self._replica_group, torch.Tensor):
                 if not self._spread_recorded:
-                    self.record_replica_spread(self._replica_group)  # a precomputed table: no collective
+                    self.record_replica_spread(self._replica_group)
             elif self._obs_group is not None:
-                # This rank's own observation (contract 1), whether or not an explicit gather ran
-                # on this step: no collective, no store, nothing moved to the host here.
                 observed = self._observe_replicas(row)
-        # A step `scaler.update()` ended with no optimizer stepping is one the scaler skipped: its
-        # weights are the previous step's. Told on the host, with no sync. (The record's own
-        # `step_skipped` is the scaler's verdict, read at the flush, or the caller's, `step()`.)
         skipped = self._commit_on_update and not self._stepped and not self._foreign_stepped
         self._stepped = self._foreign_stepped = False
-        # A weight check is not made on a skipped step, so that an unchanged weight always means
-        # an optimizer step that left it alone: one due there is made on the next step instead.
         check_due = self._should_check_weights() or self._weight_check_owed
         if self._grads_partial:
-            self._grads_recorded = True  # an optimizer's own read (`_read_own_grads`) is the step's too
+            self._grads_recorded = True
         weights_checked = check_due and self._grads_recorded and bool(self._params) and not skipped
         if weights_checked:
             self._weight_check_owed = False
-            # What this check compares with, kept for an optimizer that steps after the lead to
-            # read the check again (`_follow`). A copy of one number per parameter. Lane R1's
-            # `_record_weights` also keeps which parameters the previous check did not read
-            # exactly (`_weights_not_exact`); that is kept the same way where it exists.
             self._weights_before = None if self._prev_weight is None else self._prev_weight.clone()
             self._not_exact_before = getattr(self, "_weights_not_exact", None)
             self._record_weights()
@@ -4400,7 +3871,6 @@ class Session:
             self._weight_check_owed = True
         self._recheck = weights_checked
         has_act = self._act.numel() > 0
-        # The buffers the forward hooks write; their versions are kept over the zeroing below.
         hooked = ([self._act] if has_act else []) + self._counts_list + self._entropy_list
         hooked_versions = [buf._version for buf in hooked]
         if has_act and self._grads_recorded:
@@ -4415,8 +3885,6 @@ class Session:
         self._ring_grad_seen.append(self._grads_recorded)
         self._ring_weight_seen.append(self._weight_seen_now() if weights_checked else False)
         if self._clip_unread is not None:
-            # A norm given this step held no values (`record_grad_norm`): a total without it would be wrong, so the
-            # step has no `clip_grad_norm`.
             unread, self._clip_unread = self._clip_unread, None
             self._clip_recorded = False
             self._clip.zero_()
@@ -4430,9 +3898,6 @@ class Session:
             self._clip.zero_()
         self._ring_clip_seen.append(self._clip_recorded)
         if self._clip_step_calls > 1 and self._clip_recorded:
-            # Several clipping calls covered this model in the step (wave AE, section 1): the total
-            # in `clip_grad_norm` is right, but it was not made by one clip factor, so a reader must
-            # not split it by parameter. With one call, or none, or under compile, no key.
             self._pending_amp = {**self._pending_amp, _CLIP_CALLS: self._clip_step_calls}
         self._clip_step_calls = 0
         self._clip_recorded = False
@@ -4447,9 +3912,6 @@ class Session:
                     "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
                 )
             elif self._lead is None:
-                # A step ended by `scaler.update()` with no optimizer of this model seen stepping:
-                # one that steps copies of the weights, or a step the scaler skipped, where no
-                # optimizer stepped at all. Which, `flush` tells from the record's `step_skipped`.
                 no_optimizer = True
             self._ring_no_optimizer.append(no_optimizer)
             self._ring_update_seen.append(self._update_recorded)
@@ -4484,19 +3946,14 @@ class Session:
                                     **({"replica_probe": {"group": list(self._obs_group or []), "not_run": self._compare_off}}
                                        if self._compare_off is not None else {})}
         self._ring_lr.append(self._pending_lr)
-        self._ring_ts.append(time.time())  # when the step ended, Unix seconds
+        self._ring_ts.append(time.time())
         self._pending_lr = None
         if caller_skipped is not None:
-            # What `step(skipped=...)` said, a Python bool beside the scaler's verdict (still on the
-            # device): the two are combined when the record is written (`_decode`).
             self._pending_amp = {**self._pending_amp, _CALLER_SKIPPED: caller_skipped}
         self._ring_amp.append(self._pending_amp)
         if self._data_timing:
             clock = time.perf_counter()
             last, self._last_step_clock = self._last_step_clock, clock
-            # A pause that ended before this step did is left out (`set_phase`). One still under way
-            # (a phase a callback left behind) ran this step's training, so it counts, and the
-            # `set_phase("train")` below does not end it as a pause.
             paused, self._paused_seconds, self._pause_began = self._paused_seconds, 0.0, None
             self._ring_wait.append((self._pending_data_wait, None if last is None else max(clock - last - paused, 0.0)))
             self._pending_data_wait = 0.0
@@ -4511,10 +3968,7 @@ class Session:
         self._ring_checkpoint.append(self._pending_checkpoint or None)
         self._pending_checkpoint = {}
         self._next_step = current + 1
-        # The step's logged values move to the ring and the step is counted in one operation under the scalars lock
-        # (`_write_scalars`): a `log` on another thread writes wholly before it, on this step, or wholly after, on
-        # the next, and the mirror's marks, named by the count, change with the row.
-        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+        locked = None
         try:
             locked = self._take()
             self._ring_scalars.append(self._pending_scalars)
@@ -4523,29 +3977,18 @@ class Session:
         finally:
             if locked:
                 self._give()
-        self._commit_cut = None  # the step is committed: this store is the point (`_take_back_step`)
+        self._commit_cut = None
         if self._commit_abandoned is not None:
-            self._mend_abandoned()  # a flush() or close() inside this step's end took it back (a handler that returned)
+            self._mend_abandoned()
             return
         if self._phase != "train":
-            # A committed training step is training stepping: whatever pause was announced is over.
-            # This also clears a phase left behind by a callback that missed its end.
             self.set_phase("train")
         if probe_due:
-            # The step is complete before the probe runs, so a failing probe loses only
-            # its own result, recorded against the step, and never the step.
             if self._followers:
-                # Other optimizers step after the lead in this run: the probe waits until they
-                # have (`_run_owed_probe`), so it reads the model as the whole step left it.
                 self._probe_owed = True
             else:
                 self._ring_probe[-1] = self._probe()
         if len(self._steps) == self.every:
-            # A full ring is written at once but for its newest step, kept back until the next
-            # step ends (or a flush, or close): what arrives for that step after it ended, a save
-            # right after it (`_record_manifest`) or the update of an optimizer that steps after
-            # the lead (`_after_optimizer_step`), is written on its own record. A run that hangs
-            # or is killed in the next step has one step fewer on disk, never a block.
             self._flush(hold_newest=True)
 
     def _take_back_step(self) -> None:
@@ -4573,9 +4016,7 @@ class Session:
         value pending at close. A second signal whose exception comes out of that `close()` before the writer was
         told to end undoes the close (`close()`), so a later one writes what is left. Never raises: the host
         stores cannot fail, and a device buffer that cannot be zeroed is said in a warning (`_warn` never raises)."""
-        # Under the scalars lock, as `_commit` moves the logged values and counts the step: the ring's scalars, the
-        # count and the pending values are set back together for a `log` on another thread.
-        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
+        locked = None
         try:
             locked = self._take()
             cut, self._commit_cut = self._commit_cut, None
@@ -4585,7 +4026,6 @@ class Session:
                     del getattr(self, name)[row:]
                 self._next_step, self._steps_committed, self._probe_off_written = (current, steps_committed,
                                                                                    probe_off_written)
-            # The host's pending values first: plain stores, which cannot fail.
             self._grads_recorded = self._clip_recorded = self._update_recorded = False
             self._grads_partial = self._read_all = self._by_hand = False
             self._read_now.clear()
@@ -4602,8 +4042,6 @@ class Session:
         if self._data_step is not None:
             self._data_step = DataStep()
         self._pending_data_wait, self._paused_seconds, self._last_step_clock = 0.0, 0.0, None
-        # Then the device's, each buffer on its own, so one that fails leaves the others zeroed. A buffer left
-        # unzeroed is said once, and its flag is already cleared, so it is not read for the next step.
         failed = []
         try:
             hooked = [buf for buf in [self._act, *self._counts_list, *self._entropy_list]
@@ -4635,13 +4073,11 @@ class Session:
         return self._probe_fn is not None and self._cadence(self.probe_every)
 
     def _probe(self) -> dict[str, Any]:
-        # Runs after this step's statistics are in the ring; the capture hooks fire during
-        # the probe's forward pass too, so their buffers are cleared again afterwards.
         devices = sorted({p.device for p in self._params}, key=str) or [self.device]
         hooked = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
-        versions = [b._version for b in hooked]  # put back after the zeroing below, as `_commit` does (AUDIT A-15)
+        versions = [b._version for b in hooked]
         try:
-            given = input_signature(self._probe_input) if self._compare else None  # read on the host before the probe
+            given = input_signature(self._probe_input) if self._compare else None
             result = run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices)
             if given is not None and isinstance(result.get("replica_probe"), dict):
                 made = result["replica_probe"]
@@ -4655,13 +4091,9 @@ class Session:
                           "blocks are read; the record has no histogram for this one.", stacklevel=3)
             return result
         except Exception as error:  # noqa: BLE001
-            # The failure is in the step's record (`probe.error`); the warning only points at it, and
-            # cannot raise out of `optimizer.step()` under `python -W error` (`_warn`).
             _warn(f"TensorQuill probe failed and was skipped: {error!r}", stacklevel=3)
             failed: dict[str, Any] = {"error": f"{type(error).__name__}: {error}"}
             if self._compare:
-                # The compare says so too, with no block: what the forward reached before it raised is never written,
-                # so this rank reads as missing at the step, with why, and never as equal.
                 failed["replica_probe"] = {"group": list(self._obs_group or []), "error": failed["error"]}
             return failed
         finally:
@@ -4698,7 +4130,7 @@ class Session:
                 self._hand_over(self._put, ([],))
             except Exception as error:  # noqa: BLE001
                 if _from_signal_handler(error):
-                    raise  # the job's own, not the queuing's (`_flush`)
+                    raise
                 self._stop(error, f"queuing the scalar-only records raised {_short(error)}", reason="flush_error")
 
     def _hand_over(self, hand: Callable[..., None], *args: Any, **kwargs: Any) -> None:
@@ -4723,8 +4155,6 @@ class Session:
         outer, self._hand_over_saved = self._hand_over_saved, (threading.get_ident(), saved, said)
         frozen = [False]
         try:
-            # A write to the newest step's row from another thread waits until the ring is handed over
-            # (`_wait_thawed`): the hand-over copies that row and then drops or replaces it.
             self._freeze_scalars(frozen)
             hand(*args, **kwargs)
         except BaseException:
@@ -4838,9 +4268,9 @@ class Session:
             self._hand_over(self._flush_ring, hold_newest=hold_newest)
         except Exception as error:  # noqa: BLE001
             if _from_signal_handler(error):
-                raise  # the job's own (an alarm's timeout), not the flush's: set back and raised on (`_hand_over`)
+                raise
             if self._queue_ended:
-                return  # a hand-over a handler's close() interrupted, going on over a closed session: passed over
+                return
             self._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
 
     def _take_unfrozen(self) -> None:
@@ -4866,14 +4296,14 @@ class Session:
             return
         try:
             if not any((param := ref()) is None or param.requires_grad for _, ref in self._frozen):
-                return  # the usual step: nothing unfrozen
+                return
             recorded = set(self.param_names)
             new: list[tuple[str, torch.Tensor]] = []
             still: list[tuple[str, weakref.ref[torch.Tensor]]] = []
             for name, ref in self._frozen:
                 param = ref()
                 if param is None:
-                    continue  # dropped by the model
+                    continue
                 if param.requires_grad and name not in recorded:
                     new.append((name, param))
                 else:
@@ -4923,12 +4353,11 @@ class Session:
                 [self._ring_update, self._ring_update.new_zeros(self._ring_update.shape[0], k, self._ring_update.shape[2])],
                 dim=1,
             )
-        # No earlier norm to compare with: the first check of a new parameter is "not known".
         if self._prev_weight is not None:
             self._prev_weight = torch.cat([self._prev_weight, self._prev_weight.new_full((k,), math.nan)])
         if self._weights_before is not None:
             self._weights_before = torch.cat([self._weights_before, self._weights_before.new_full((k,), math.nan)])
-        self._owned = weakref.WeakKeyDictionary()  # what each optimizer holds of the recorded ones, judged again
+        self._owned = weakref.WeakKeyDictionary()
 
     def _say_new_trainable(self) -> None:
         """Name once, in a warning, each parameter of the model that is trainable now and was not part
@@ -4969,15 +4398,13 @@ class Session:
             self._flush_ring_pinned(hold_newest=hold_newest)
             return
         if self._probe_owed and not hold_newest:
-            self._run_owed_probe()  # the newest step's, before it leaves the ring (a held one stays)
+            self._run_owed_probe()
         if self._held is not None:
-            # The ring holds only the step kept back when it last filled.
             self._release_held()
             return
         n = len(self._steps)
         if n == 0:
             return
-        # One transfer for the float statistics, one for the integer expert counts.
         has_act = self._act.numel() > 0
         has_grads = any(self._ring_grad_seen) and self._grad.numel() > 0 and self._ring_grad is not None
         if has_act and has_grads:
@@ -5019,8 +4446,6 @@ class Session:
         self._ring_amp = []
         no_optimizer, self._ring_no_optimizer = self._ring_no_optimizer, []
         if any(flag and not (amp and amp.get("step_skipped")) for flag, amp in zip(no_optimizer, amps)):
-            # A step that was not skipped, yet no optimizer of this model stepped: the one that
-            # did holds none of its parameters. A skipped step says nothing of that.
             self._update_why.setdefault(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY)
         update_why = {name: why for name, why in self._update_why.items() if name not in self._update_why_written}
         self._update_why_written.update(update_why)
@@ -5035,9 +4460,7 @@ class Session:
         self._ring_checkpoint = []
         steps, lrs, stamps = self._steps, self._ring_lr, self._ring_ts
         waits, self._ring_wait = self._ring_wait, []
-        # Host-side allocator counters: no GPU work, no sync (system.py).
         system = self._system.flush() if self._system is not None else None
-        # Read here, on the training thread, so the block is decided as it is queued.
         refused = self._router_refusals()
         announce = {name: why for name, why in refused.items() if name not in self._router_refusals_written}
         self._router_refusals_written.update(announce)
@@ -5065,8 +4488,6 @@ class Session:
                 return
             block = tuple(first[key] for key in _BLOCK_FIELDS)
         self._put(block)
-
-    # ---- the pinned path (`pinned_flush=True`): gather here, settle on the writer -------------------------
 
     def _say_pinned_off(self, why: str, *, now: bool) -> None:
         """Turn the pinned copy off for the rest of the session (every later flush reads with a blocking
@@ -5119,7 +4540,7 @@ class Session:
                 packed.append((size, part))
                 size += -(-nbytes // _PINNED_ALIGN) * _PINNED_ALIGN
             else:
-                layout.append(_cpu_copy(part))  # on another device: read now (a stated limit)
+                layout.append(_cpu_copy(part))
         if not packed:
             return _Transfer(layout)
         try:
@@ -5145,8 +4566,8 @@ class Session:
         """`_put`'s scalar-only records, their tensors added to `moves` (None when none is pending)."""
         if not self._scalar_records:
             return None
-        locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
-        try:  # `_log_at` appends under the lock (AUDIT A-6)
+        locked = None
+        try:
             locked = self._take()
             pending, self._scalar_records = self._scalar_records, []
         finally:
@@ -5161,9 +4582,6 @@ class Session:
             return pending, (self._scalar_rows_one_by_one(pending), [])
 
     def _enqueue_pending(self, item: _Pending) -> None:
-        # Marked before the put, so that an exception raised into this thread just after it (`_hand_over`) cannot
-        # leave a queued item marked as not queued, whose transfer `_stop` would then give back under the writer;
-        # `_enqueue` marks it back when the queue was full.
         item.queued = True
         self._enqueue(item)
 
@@ -5173,7 +4591,7 @@ class Session:
         block needs handed to `_launch`, then the item queued. What needs the values on the host (`_settle`)
         is left to the writer. The held step (`_hold_newest`) stays in the ring as there."""
         if self._probe_owed and not hold_newest:
-            self._run_owed_probe()  # the newest step's, before it leaves the ring (a held one stays)
+            self._run_owed_probe()
         if self._held is not None:
             self._release_held_pinned()
             return
@@ -5211,10 +4629,8 @@ class Session:
         scalars = _scalars_gather(scalar_rows, moves)
         checkpoints = _checkpoints_gather(checkpoint_rows, moves)
         data_rows = _data_gather(raw_data_rows, moves)
-        # A one-step ring that is held (`every=1`) puts no block now: the scalar-only records wait for the
-        # release, as they do on the blocking path.
         records = None if hold_newest and n == 1 else self._gather_scalar_records(moves)
-        transfer = self._launched = self._launch(moves)  # before the ring changes below (`_ring_update[0]`)
+        transfer = self._launched = self._launch(moves)
         no_optimizer, grad_seen, weight_seen = self._ring_no_optimizer, self._ring_grad_seen, self._ring_weight_seen
         steps, lrs, stamps, waits, probes = (self._steps, self._ring_lr, self._ring_ts,
                                              self._ring_wait, self._ring_probe)
@@ -5228,7 +4644,6 @@ class Session:
             "waits": waits, "updates": updates, "update_seen": update_seen, "obs": obs, "obs_sig": obs_sig,
             "obs_seen": obs_seen, "scopes": scopes, "param_names": self.param_names, "no_optimizer": no_optimizer,
             "records": records,
-            # What the training thread and the hooks have produced so far, as it is now (`_settle`).
             "update_why": dict(self._update_why),
             "grad_why": self._new_grad_why(),
             "system": self._system.flush() if self._system is not None else None,
@@ -5242,8 +4657,6 @@ class Session:
         self._ring_obs_seen, self._ring_scope = [], []
         self._ring_wait = []
         if hold_newest:
-            # As `_hold_newest`: the newest step stays in the ring as its only row, its Python entries as
-            # they were (here also its logged tensors, which are read again only if they change).
             self._held = {"block": None, "act_size": act_size, "dirty": set(), "source": item, "row": n - 1}
             self._steps, self._ring_lr, self._ring_ts = steps[-1:], lrs[-1:], stamps[-1:]
             self._ring_data, self._ring_wait, self._ring_no_optimizer = raw_data_rows[-1:], waits[-1:], no_optimizer[-1:]
@@ -5256,7 +4669,7 @@ class Session:
             if self.updates and n > 1:
                 self._move_newest_update(n)
             if n == 1:
-                return  # queued with its release (`_settle_release`), so the queue counts one block a step
+                return
         self._enqueue_pending(item)
 
     def _release_held_pinned(self) -> None:
@@ -5276,10 +4689,7 @@ class Session:
             "update_seen": self._ring_update_seen,
             "scalars": _scalars_gather(self._ring_scalars, moves) if "scalars" in dirty else None,
             "updates": moves.add(self._ring_update[:1]) if "update" in dirty else None,
-            # Marked only by a weight check read again (`_follow`), so the rows are four wide.
             "grad": moves.add(self._ring_grad[0, :, 2:]) if "grad" in dirty and self._ring_grad is not None else None,
-            # A later optimizer's own gradient read (`_read_own_grads`) and its parameters observed again
-            # (`_observe_again`), both in the row the held step was written in (`_newest_row`).
             "gradread": (moves.add(self._ring_grad[held["row"], :, :2])
                          if "gradread" in dirty and self._ring_grad is not None else None),
             "obs": (moves.add(self._ring_obs[held["row"] : held["row"] + 1])
@@ -5396,7 +4806,7 @@ class Session:
         """The held step's block: the half its flush kept (`item.source.held`), with what arrived since."""
         source = item.source
         if source is not None and not source.settled:
-            self._settle(source)  # a one-step ring's flush, queued with its release (`_flush_ring_pinned`)
+            self._settle(source)
         values = item.transfer.take(self._pinned_wait_failed)
         held = None if source is None else source.held
         if held is None:
@@ -5433,12 +4843,10 @@ class Session:
         last = n == 1
         first, held = self._split_newest(block, act_size)
         self._held = {"block": held, "act_size": act_size, "dirty": set(), "row": n - 1}
-        # The ring keeps the newest step as its only row, at row 0: its Python entries as they were
-        # (logged tensors still on the device), and its update row on the device for a follower's.
         steps, lrs, stamps, data_rows, waits, no_optimizer = originals
         self._steps, self._ring_lr, self._ring_ts = steps[-1:], lrs[-1:], stamps[-1:]
         self._ring_data, self._ring_wait, self._ring_no_optimizer = data_rows[-1:], waits[-1:], no_optimizer[-1:]
-        self._ring_scalars, self._ring_amp = block["scalars"][-1:], block["amps"][-1:]  # on the CPU now
+        self._ring_scalars, self._ring_amp = block["scalars"][-1:], block["amps"][-1:]
         self._ring_probe, self._ring_checkpoint = block["probes"][-1:], block["checkpoints"][-1:]
         self._ring_grad_seen, self._ring_weight_seen = block["grad_seen"][-1:], block["weight_seen"][-1:]
         self._ring_clip_seen, self._ring_spread_seen = block["clip_seen"][-1:], block["spread_seen"][-1:]
@@ -5495,10 +4903,8 @@ class Session:
         if entropy is None:
             first["entropy"] = held["entropy"] = None
         else:
-            rows = entropy.view(len(self._entropy_names), n, _ENTROPY_WIDTH)  # router by step (`_flush_ring`)
+            rows = entropy.view(len(self._entropy_names), n, _ENTROPY_WIDTH)
             first["entropy"], held["entropy"] = rows[:, :-1].reshape(-1), rows[:, -1:].reshape(-1).clone()
-        # What is said once for the block goes on its first record, written now (with one step, on
-        # that step); the system readings on its last, as for any block.
         last = n == 1
         for key in ("announce", "update_why", "grad_why", "moe_source", "layers_not_read"):
             first[key], held[key] = (None, block[key]) if last else (block[key], {})
@@ -5527,15 +4933,12 @@ class Session:
         if "update" in dirty:
             block["updates"] = _cpu_copy(self._ring_update[:1])
         if "grad" in dirty and block["floats"] is not None and self._ring_grad is not None:
-            # Marked only by a weight check read again (`_follow`), so the rows are four wide here.
             weights = block["floats"][held["act_size"] :].view(-1, 4)
             weights[:, 2:] = self._ring_grad[0, :, 2:].cpu()
         if "gradread" in dirty and block["floats"] is not None and self._ring_grad is not None:
-            # A later optimizer's own gradient read (`_read_own_grads`), in the row the held step was written in.
             rows = self._ring_grad[held["row"], :, :2].cpu()
             block["floats"][held["act_size"] :].view(rows.shape[0], -1)[:, :2] = rows
         if "obs" in dirty and self._ring_obs is not None and self._ring_obs_sig is not None:
-            # Its parameters observed again after a later optimizer's step (`_observe_again`).
             row = held["row"]
             block["obs"] = _cpu_copy(self._ring_obs[row : row + 1])
             block["obs_sig"] = _cpu_copy(self._ring_obs_sig[row : row + 1])
@@ -5564,8 +4967,8 @@ class Session:
         if self._stopped:
             return
         if self._scalar_records:
-            locked = None  # taking: a section that holds (`_section_holds`) until its take is stored
-            try:  # `_log_at` appends under the lock (AUDIT A-6)
+            locked = None
+            try:
                 locked = self._take()
                 pending, self._scalar_records = self._scalar_records, []
             finally:
@@ -5577,8 +4980,6 @@ class Session:
                     rows = _scalars_to_cpu(rows)
                 except Exception:  # noqa: BLE001  never into training, `flush()` or `close()` (BUG-03)
                     rows = self._scalar_rows_one_by_one(pending)
-            # A record left with no value is not written (as `log` writes none for no values); its
-            # `seq` is not reused, and a reader needs none to follow another.
             ready = [{**record, "scalars": row} for record, row in zip(pending, rows) if row]
             block = tuple(block) + (None,) * (len(_BLOCK_FIELDS) - len(block)) + (ready,)
         self._enqueue(block)
@@ -5586,10 +4987,8 @@ class Session:
     def _enqueue(self, item: Any) -> None:
         """`_put`'s hand-over, for a block or a pinned path's item (`_Pending`): never waits while training."""
         if self._queue_ended:
-            return  # after close() put the writer's end (a hand-over a signal handler's close() interrupted, going on)
+            return
         self._handing = item
-        # In `close()` no training step waits, and a writer that is slow but working gets until the close's
-        # deadline to make room for the last block.
         done = self._queue.offer(item, 0.0 if self._close_by is None else max(self._close_by - time.monotonic(), 0.0))
         if done == "put":
             return
@@ -5597,7 +4996,7 @@ class Session:
             item.queued = False
             item.transfer.drop()
             if item.source is not None and not item.source.queued:
-                item.source.transfer.drop()  # a one-step ring's flush, which went with its release
+                item.source.transfer.drop()
         if done == "locked":
             self._queue_lost()
             return
@@ -5606,7 +5005,6 @@ class Session:
             self._stop(RuntimeError(f"the writer had not made room for the last block within {CLOSE_SECONDS:g} s "
                                     "at close"), reason="close_timeout")
             return
-        # The writer never waits for NVML (system.py, the author's decision on L2): only the sink.
         cause = ("for example on a stalled network filesystem (pass sink=tensorquill.JsonlSink(path) on "
                  "local disk)")
         self._stop(RuntimeError(
@@ -5683,14 +5081,9 @@ class Session:
         if self._stopped:
             return
         if cause is self._error and self._error_said is not None and what is None:
-            what, reason = self._error_said[0], reason or self._error_said[1]  # the pinned path's settle raised
+            what, reason = self._error_said[0], reason or self._error_said[1]
         self._stopped = True
-        self.writer_error = _without_traceback(cause)  # no frames kept, so no cycle through the session (`_drain`)
-        # Contract 3: a streamed session's heartbeat says so from now on, with a short reason word
-        # (`sink_error` for the sink's own error, unless the call site names another), and so do the
-        # beat file, the stop notice at `close()` and the stream's end (WAVE_AS_CONTRACT.md 5.1, 5.2, 9).
-        # The step it stopped at (detector rules contract, part 7): the last step committed, or None
-        # when none was. Step 0 is a step. Only values are set here: nothing is written on this thread.
+        self.writer_error = _without_traceback(cause)
         self._stop_reason = reason or ("sink_error" if cause is self._error else "stopped")
         self._stop_step = self._next_step - 1 if self._steps_committed else None
         for beat in (getattr(self._sink, "heartbeat", None), self._beat_file):
@@ -5704,11 +5097,11 @@ class Session:
         held, self._held = self._held, None
         source = held.get("source") if held else None
         if source is not None and not source.queued:
-            source.transfer.drop()  # a one-step ring's flush that waited for its release (pinned path)
+            source.transfer.drop()
         self._probe_owed = False
-        self._scalar_records = []  # lost with the steps not yet handed to the writer (contract section 4.2)
+        self._scalar_records = []
         if not self._lock_gone:
-            self._queue.offer(None)  # an idle writer ends now; a busy one ends once the queue is empty (`_drain`)
+            self._queue.offer(None)
         for undo in (lambda: _unwatch_clipping(self), lambda: datawait.unwatch(self), self._unwatch_mirror):
             try:
                 undo()
@@ -5718,7 +5111,7 @@ class Session:
             try:
                 hooks = handle.hooks_dict_ref()
                 if hooks is not None and handle.id in hooks:
-                    hooks[handle.id] = _noop_hook  # same key: safe while PyTorch iterates them
+                    hooks[handle.id] = _noop_hook
             except Exception:  # noqa: BLE001
                 pass
         try:
@@ -5728,10 +5121,6 @@ class Session:
         on_writer = cause is self._error
         if what is None:
             what = f"its sink raised {_short(cause)}" if on_writer else str(cause)
-        # What the file holds depends on the cause (`_drain`): after the writer's own failure (a sink
-        # write, or the pinned path's settle) or the sink's close, every block queued after it is passed
-        # over; after a writer behind or a flush that raised here, what was queued is still written; a
-        # writer not finished at `close()` writes what it was handed only as far as it gets.
         if on_writer or reason == "sink_error":
             kept = "the records written before that are kept, the steps still queued for the writer are passed over"
         elif reason == "close_timeout":
@@ -5765,7 +5154,7 @@ class Session:
             _spread_and_unread(self._replica_params, group, projection=self._replica_projection,
                                device=spread_buf.device)
         except Exception:  # noqa: BLE001
-            pass  # nothing is recorded any more; a failed gather is as it would be without TensorQuill
+            pass
 
     def set_phase(self, phase: str = "train") -> None:
         """Say what the process is doing: `"train"` (the default), `"eval"`, `"checkpoint"`, or
@@ -5777,10 +5166,9 @@ class Session:
         a phase still not `"train"` when a step ends is taken as training, and that time counts.
         The phase goes to the heartbeat (with `endpoint=`) and to the beat file (`beatfile.py`, a
         session with a records file), each written from its own thread."""
-        if self._closed:  # live after a stop: the heartbeat still says what the process is doing
+        if self._closed:
             return
         if self._data_timing and (phase == "train") != (self._phase == "train"):
-            # A pause begins or ends: its time is left out of the next step's `step_time` (`_commit`).
             now = time.perf_counter()
             if phase != "train":
                 self._pause_began = now
@@ -5793,14 +5181,14 @@ class Session:
         if heartbeat is not None:
             heartbeat.set_phase(phase)
         if self._beat_file is not None:
-            self._beat_file.set_phase(phase)  # written on the beat file's thread, not this one
+            self._beat_file.set_phase(phase)
 
     def tick(self) -> None:
         """Show the server that work is going on during a pause, for example once per
         evaluation batch. A pause whose work stops moving is reported as a suspected hang;
         one that keeps ticking is not limited. The Lightning and Hugging Face callbacks tick
         for you. Cheap: it only adds one to a counter."""
-        if self._closed:  # live after a stop, as `set_phase`
+        if self._closed:
             return
         self._ticks += 1
 
@@ -5836,7 +5224,7 @@ class Session:
         """`with session.phase("eval"): ...` marks a stretch with no training steps, and goes
         back to the phase it interrupted afterwards, even if the block raises. On a closed
         session, or one closed inside the block, it marks nothing."""
-        if self._closed:  # live after a stop, as `set_phase`
+        if self._closed:
             yield
             return
         previous = self._phase
@@ -5900,25 +5288,9 @@ class Session:
         `close()` or during it."""
         if self._closed and not self._close_owed:
             return
-        # From here to the writer being told to end, an exception raised into this thread (a second Ctrl-C, a signal
-        # whose handler raises while a handler's close() runs) undoes this close: it stays closed to every other
-        # call (no step, `log`, `data` or `flush()` is taken), and owes its end (`_close_owed`), so a later
-        # close(), the job's or the atexit one, runs it again: it flushes what is left (a cut hand-over is set back,
-        # `_hand_over`; a value pending stays pending, `_attach_pending`; a warning held for a value left out is given
-        # by it, `_close_said`, or held by it when the cut came before it was held, `_no_step_for`) and closes. The
-        # session is marked closed inside the undo, so no line between that mark and the undo can be cut without it.
-        # Limits, each needing a further signal at an exact point: one at the `_open_sessions.add` of the undo below
-        # (`WeakSet.add` is Python code) leaves the session owed but unknown to the exit close, so nothing more is
-        # written unless the job calls close() again; one on entering the undo's except clause (Python 3.10 runs a
-        # pending handler at a handler block's first instruction, by its ceval) leaves it closed and owing nothing,
-        # and the steps not yet flushed are lost. Not undone: a cut in the call that tells the writer to end (`offer`)
-        # or after it, while close() waits for the writer up to its bound, where a second Ctrl-C most likely lands:
-        # the steps already handed over are written as far as the writer gets before the process exits (a writer left
-        # asleep by a cut between a put and its notify looks again within `WRITER_WAKE_SECONDS`, so a process that
-        # exits sooner loses them), and the file reads as not closed.
         try:
             self._closed, self._close_owed = True, False
-            _open_sessions.discard(self)  # closed now: the `atexit` close passes it by
+            _open_sessions.discard(self)
             for undo in (
                 lambda: datawait.unwatch(self),
                 lambda: [handle.remove() for handle in self._optimizer_handles],
@@ -5935,32 +5307,22 @@ class Session:
             except Exception:  # noqa: BLE001
                 forked = False
             if forked:
-                # The file, its marker, the sink and the stream are the parent's; this process's
-                # copies of the queue and the ring are dropped with the session.
                 self._replica_group = None
                 return
-            # Called from a signal handler in the middle of a step's end: that step is taken back, or the hand-over
-            # under way set back, before the ring is flushed (`_entered_inside_step_end`).
             _, abandon = self._entered_inside_step_end("close()")
-            # Everything close() waits for shares this one budget: the writer, the beat file's last beat and the
-            # stop notice (`_seconds`: less, from the `atexit` close's own budget).
             budget = CLOSE_SECONDS if _seconds is None else max(0.0, min(CLOSE_SECONDS, _seconds))
             deadline = time.monotonic() + budget
             if not self._stopped:
-                self._close_by = deadline  # the last block may wait for room, up to the deadline (`_put`)
-                # A value left out for want of a step is said below, unless capture stops; what an undone close had
-                # to say is kept for this one.
+                self._close_by = deadline
                 self._close_said = [] if self._close_said is None else self._close_said
                 self._take_traced_late()
-                self._attach_pending()  # logged after the last step ended: on that step (`log`)
-                self._attach_pending_load()  # a load after the last step (`load_best_model_at_end`): on that step
-                self._flush(hold_newest=False)  # the public `flush()` does nothing once closed
-                # No block of step records was left to carry them (no step since the last flush, or
-                # none at all): a block with no steps does (`_decode`).
+                self._attach_pending()
+                self._attach_pending_load()
+                self._flush(hold_newest=False)
                 self._put_scalar_records()
             if abandon is not None:
                 self._commit_abandoned = abandon
-            room = max(deadline - time.monotonic(), 0.0)  # inside the undo: its calls are points where a cut can come
+            room = max(deadline - time.monotonic(), 0.0)
         except BaseException:
             self._closed, self._close_owed, self._close_by = True, True, None
             _open_sessions.add(self)
@@ -5976,39 +5338,32 @@ class Session:
         left = max(deadline - time.monotonic(), 0.0)
         wait = min(STOPPED_CLOSE_SECONDS, left) if self._stopped else left
         self._worker.join(wait)
-        self._say_later()  # what the writer found on the pinned path, said here on the caller's thread
+        self._say_later()
         if self._worker.is_alive():
             self._stop(RuntimeError(f"the writer had not finished within {round(wait, 2):g} s at close"),
                        reason="close_timeout")
             try:
-                # The stream's threads, not the sink the writer is still in; the stream's end says the stop.
                 _close_stream(self._sink, end=self._end_state(_exception))
             except Exception:  # noqa: BLE001
                 pass
         else:
             if self._error is not None:
-                self._stop(self._error)  # the last write failed
-            _tell_end(self._sink, self._end_state(_exception))  # what the stream sends at its close (section 9)
+                self._stop(self._error)
+            _tell_end(self._sink, self._end_state(_exception))
             try:
                 self._sink.close()
             except Exception as error:  # noqa: BLE001
                 self._stop(error, reason="sink_error")
-        # Every stop `close()` can make has had its chance: a value left out for want of a step is said
-        # now, and only if capture has not stopped, whose one warning then stands alone (`_no_step_for`).
         held, self._close_said = self._close_said, None
         if held and not self._stopped:
             _warn(held[0], stacklevel=2)
-        # A closed session issues no collective again (its optimizer hooks are off), so it lets go of
-        # the process group: one that the job destroys is then not kept alive by a session object
-        # the caller still holds. So of the store, once the writer can no longer read the launch.
         self._replica_group = None
         if self._launch_parked and self._launch_read is not None:
             self._launch_parked = False
-            self._launch_read.cancel()  # no step ended: the parked reader ends without reading
+            self._launch_read.cancel()
         if not self._worker.is_alive():
             self._drop_launch_source()
         if self._beat_file is not None:
-            # Inside the budget's rest: on a hung disk the writer has spent it, and the last beat is not waited for.
             self._beat_file.close(timeout=max(deadline - time.monotonic(), 0.0))
         records_file = records_file_of(self._sink)
         if records_file is None:
@@ -6016,17 +5371,8 @@ class Session:
         if self._closing_line is not None:
             line, self._closing_line = self._closing_line, None
             if _exception is None:
-                # Where the records are, once, on rank 0 (`init`). Not after an exception: a process that ends with
-                # one prints its traceback first, whose last line stays the last line on standard error.
                 _tell(line)
         if self._stopped:
-            # The stop notice (section 5.1): the stop's reason and step beside the file, where a stopped
-            # session writes no end marker. Written only once the writer has ended, so the size it holds is
-            # the file's last: here when the writer has ended already, from a thread of its own waited for
-            # inside the budget's rest (the disk whose failure stopped capture may be the one that hangs
-            # now); otherwise by the writer itself as its last act (`_drain`), after close() has returned.
-            # Until then a reader finds no notice, and the file reads `not_closed`; a writer that never
-            # ends leaves none.
             if self._notice_turn(by_writer=False):
                 run_id, rank, attempt = self.run.run_id, self.run.rank, self.attempt
                 reason, step = self._stop_reason, self._stop_step
@@ -6038,7 +5384,7 @@ class Session:
             write_end_marker(records_file, run_id=self.run.run_id, rank=self.run.rank, attempt=self.attempt,
                              exception=_exception)
         except Exception:  # noqa: BLE001
-            pass  # no marker: the file reads as cut off, which is less than it is, never more
+            pass
 
     def _end_state(self, exception: BaseException | None = None) -> dict[str, Any]:
         """The rank's end as the stream sends it at close (`WAVE_AS_CONTRACT.md` section 9, the sidecar
@@ -6056,8 +5402,6 @@ class Session:
 
     def __exit__(self, *exc: Any) -> None:
         self.close(_exception=exc[1])
-
-    # ---- writer thread ------------------------------------------------------------
 
     def _reserve_short(self) -> bool:
         """On the writer thread: whether the records folder's filesystem has less free space than the
@@ -6111,7 +5455,7 @@ class Session:
             while True:
                 try:
                     item = self._queue.get(timeout=WRITER_WAKE_SECONDS)
-                except queue.Empty:  # idle: woken to look again (`WRITER_WAKE_SECONDS`)
+                except queue.Empty:
                     if self._stopped and self._queue.empty():
                         return
                     continue
@@ -6119,7 +5463,6 @@ class Session:
                     return
                 blocks = [item]
                 if isinstance(item, _Pending):
-                    # The pinned path (`pinned_flush=True`): wait for the copy, then make the block(s).
                     blocks = []
                     if self._error is None:
                         try:
@@ -6128,17 +5471,13 @@ class Session:
                             self._error = _without_traceback(error)
                             self._error_said = (f"moving a block of steps off the device raised {_short(error)}",
                                                 "flush_error")
-                    item.transfer.drop()  # passed over, or already taken: its buffer goes back either way
+                    item.transfer.drop()
                     if item.source is not None:
                         item.source.transfer.drop()
                 for block in blocks:
                     if self._error is not None or self._reserve_short():
                         break
                     if self._system is not None:
-                        # NVML is asked for here, on the writer thread, and read on a thread of its own;
-                        # the newest finished reading is attached and nothing waits for one (system.py).
-                        # A failure is written as a note in the record and never stops the writer.
-                        # Found by its type, not its place, so other parts of the block can come after it.
                         try:
                             block = tuple(self._system.write(x) if isinstance(x, SystemPart) else x for x in block)
                         except Exception:  # noqa: BLE001
@@ -6146,17 +5485,12 @@ class Session:
                     try:
                         self._sink.write(self._decode(*block))
                     except BaseException as error:  # noqa: BLE001
-                        # Kept without its traceback: that holds this frame, and through it the
-                        # session, which then outlives its last reference until a garbage collection
-                        # and keeps its `replica_group` alive after `destroy_process_group`.
                         self._error = _without_traceback(error)
                 if self._stopped and self._queue.empty():
                     return
         finally:
             if self._system is not None:
                 self._system.close()
-            # The writer's last act: the stop notice, when `close()` has found capture stopped and left it
-            # owed (section 5.1). Written after the last write, so its size is the file's final size.
             if self._notice_turn(by_writer=True):
                 self._write_stop_notice()
 
@@ -6215,7 +5549,6 @@ class Session:
             spec = self._routers[name]
             for i in range(n):
                 if not counted[name][i]:
-                    # Its forwards on the step were held as possible evaluations and none was counted (`counted`).
                     out[i][name] = {"mean": None, "tokens": 0, "called": True, "held": True}
                     continue
                 ids, maps, scored = not_logits[name][i]
@@ -6286,7 +5619,6 @@ class Session:
         on the CPU (`log(..., step=N)`), as they are. A block with no steps carries only those."""
         if not steps:
             return list(scalar_records or ())
-        # The parameters the block was made with: `_take_unfrozen` may add some after it was queued.
         names = self.param_names if param_names is None else param_names
         n, n_layers, n_params = len(steps), len(self.layer_names), len(names)
         split = n * n_layers * (_SEEN + 1) if n_layers > 0 and floats is not None else 0
@@ -6295,8 +5627,6 @@ class Session:
             if n_layers > 0 and floats is not None
             else None
         )
-        # Two columns a parameter, or four with the weight check (`Session.__init__`): read from the
-        # block's own size, so a block is decoded as it was made.
         grad = (
             floats[split:].reshape(n, n_params, -1).tolist()
             if any(grad_seen) and n_params > 0 and floats is not None and floats.numel() > split
@@ -6308,22 +5638,14 @@ class Session:
         update_rows = updates.reshape(n, n_params, 2).tolist() if updates is not None and n_params > 0 else None
         obs_rows = obs.reshape(n, len(self.replica_names), FINGERPRINT_WIDTH + 1).tolist() if obs is not None else None
         sig_rows = obs_sig.reshape(n, len(self.replica_names)).tolist() if obs_sig is not None else None
-        # The launch, as the second read gave it once it has returned, else null (contract 2): the
-        # writer never waits for the store.
         needs_launch = (obs_rows is not None and any(obs_seen or ())) or any(
             scope is not None for scope in (scopes or ())
         )
         launch = self._launch_for_records() if needs_launch else None
         moe: dict[str, list[list[int]]] = {}
-        # Whether the router's forward on each step was read: every counted forward sets one of the
-        # slots that say how it was read (`_count_width`), also with no token. On a step where a
-        # forward was held as a possible evaluation and none was counted, nothing of its forward
-        # was read: the router is left out of that record's `moe`, as a refused router is, so zeros
-        # are not written as if read (AUD-1, wave AG). A router not called on a step at all keeps its
-        # zeros, as before: it routed no token.
         counted: dict[str, list[bool]] = {}
-        unassigned: dict[str, list[int | None]] = {}  # None: the ids were not checked on that step
-        left_out: dict[str, list[list[int] | None]] = {}  # None: no routing map was checked on that step
+        unassigned: dict[str, list[int | None]] = {}
+        left_out: dict[str, list[list[int] | None]] = {}
         not_logits: dict[str, list[tuple[int, int, int]]] = {}
         offset = 0
         for name, spec in self._routers.items():
@@ -6337,7 +5659,6 @@ class Session:
                 unassigned[name] = [row[e] if row[2 * e + 2] else None for row in rows]
                 left_out[name] = [row[e + 2 : 2 * e + 2] if row[2 * e + 3] else None for row in rows]
                 if name in self._entropy:
-                    # Whether each step's forward was read from expert ids or a routing map, not logits.
                     not_logits[name] = [(row[2 * e + 2], row[2 * e + 4], row[2 * e + 5]) for row in rows]
             offset += size
         token_entropy = self._entropy_entries(entropy, n, steps, refused, counted, not_logits)
@@ -6375,17 +5696,10 @@ class Session:
                 if isinstance(weight_seen[i], dict):
                     record["optimizer_ownership"] = weight_seen[i]["ownership"]
                     record["weight_dtypes"] = weight_seen[i]["dtypes"]
-                # Written when the check compared any parameter (1 or 0, not -1); one it did not compare
-                # (`_record_weights`), the first check included, is left out of the list, never the
-                # list: no key means no comparison, and an empty list that some were compared and none
-                # had an equal norm. What a name in the list asserts: `weights` in `init`.
                 if any(row[3] >= 0 for row in grad[i]):
                     record["weights_unchanged"] = [
                         name for name, row in zip(names, grad[i]) if row[3] > 0
                     ]
-                    # Which of those are held as BF16 or float16 (each parameter's own dtype at the weight check,
-                    # read on the host), written only when the dtypes are mixed: with one dtype `weight_dtypes` says
-                    # it. A stall of such a weight is shown apart, not raised (`detect_stalled_weights`).
                     seen = weight_seen[i]
                     if isinstance(seen, dict) and len(seen["dtypes"]) > 1 and "sixteen" in seen:
                         record["weights_unchanged_16bit"] = [
@@ -6397,15 +5711,10 @@ class Session:
                 if amps is not None and amps[i] and _CLIP_CALLS in amps[i]:
                     record["clip_calls"] = amps[i][_CLIP_CALLS]
             if update_rows is not None and update_seen and update_seen[i]:
-                # The RMS of the optimizer's update to each parameter it stepped (weight decay
-                # left out): the L2 norm of the update over the square root of its size.
                 record["update_rms"] = {name: rms for name, (rms, seen) in zip(names, update_rows[i]) if seen}
             if lrs[i] is not None:
                 record["lr"] = lrs[i]
             if amps is not None and amps[i]:
-                # The scaler's verdict and the loss scale, when an optimizer went through the
-                # scaler; the caller's, when `step(skipped=...)` was given one. Skipped when either
-                # says so, and `step_skipped_by` (on a skipped step only) says which did.
                 amp = amps[i]
                 by_scaler = "step_skipped" in amp and bool(amp["step_skipped"])
                 by_caller = bool(amp.get(_CALLER_SKIPPED))
@@ -6416,16 +5725,10 @@ class Session:
                 if by_scaler or by_caller:
                     record["step_skipped_by"] = "both" if by_scaler and by_caller else "scaler" if by_scaler else "caller"
                 if by_scaler and _SCALED_OPTIMIZERS in amp:
-                    # Wave AE, section 4: the scaler skipped some of its optimizers and applied the
-                    # others in this update. Every one skipped, or none, has no key.
                     of, part = amp[_SCALED_OPTIMIZERS], round(float(amp[_SKIPPED_OPTIMIZERS]))
                     if 0 < part < of:
                         record["step_skipped_part"] = {"skipped": part, "of": of}
                 if by_caller and not by_scaler and "step_skipped" in amp and not amp.get(_SCALER_LATE):
-                    # A caller's skip on an update the scaler was seen to apply: an optimizer went
-                    # through the scaler and `update()` found no Inf or NaN (`_record_scaler`), before
-                    # this step ended. With no verdict of the scaler's for this update (none, or one
-                    # of an earlier update that came late) its outcome is unknown: no key.
                     record["scaler_applied"] = True
             if scalars is not None and scalars[i]:
                 record["scalars"] = scalars[i]
@@ -6442,10 +5745,6 @@ class Session:
                 record["checkpoint"] = checkpoints[i]
             if spread_rows is not None and spread_seen[i]:
                 width = spread_seen[i]
-                # A parameter some replica could not read (a code in the last column) is left out,
-                # whatever its spread holds; with none left the record has no `replica_spread`, so
-                # the readers count no comparison in it (`replica_drift` is then `not_configured`
-                # where no other record compared any, never `checked`).
                 compared = {
                     name: [float(v) for v in row[:width]]
                     for name, row in zip(self.replica_names, spread_rows[i])
@@ -6453,7 +5752,6 @@ class Session:
                 }
                 if compared:
                     record["replica_spread"] = compared
-                    # What it covers (contract 1): only when both the group and the launch are known.
                     scope = scopes[i] if scopes is not None and i < len(scopes) else None
                     if scope is not None and launch is not None:
                         record["replica_spread_scope"] = {"launch": launch, "group": list(scope)}
@@ -6468,7 +5766,6 @@ class Session:
                 record["moe_stats"] = {
                     name: _router_stats(row_counts) for name, row_counts in step_moe.items()
                 }
-                # Explicit zeros where a check ran, no key where it did not (`_count_width`).
                 step_unassigned = {name: rows[i] for name, rows in unassigned.items()
                                    if rows[i] is not None and name in step_moe}
                 if step_unassigned:
@@ -6481,41 +5778,29 @@ class Session:
                 record["token_entropy"] = token_entropy[i]
             records.append(record)
         if announce and records:
-            # Once per router and session: the reason it is not counted, so a reader of the
-            # records (the evidence, the server) can say MoE was not checked for it.
             records[0]["moe_refused"] = dict(announce)
         entropy_said = {name: why for name, why in self._entropy_refused.items()
                         if name not in self._entropy_refused_written}
         if entropy_said and records:
-            # Once per router (`token_entropy=True`): why its token entropy is not read, so a reader can say
-            # `routing_entropy_collapse` was not checked for it.
             self._entropy_refused_written.update(entropy_said)
             records[0]["token_entropy_refused"] = entropy_said
         if moe_source and records:
-            # Once per router (contract part 7): how its counts reached the capture and from where.
             records[0]["moe_source"] = {name: dict(source) for name, source in moe_source.items()}
         if layers_not_read and records:
-            # Once per block (contract part 7): a watched block whose output this capture cannot read.
             records[0]["layers_not_read"] = dict(layers_not_read)
         if update_why and records:
-            # Once for each: why an optimizer's update size is not in these records, so a reader
-            # can say the update size was not checked, and not that nothing was found.
             records[0]["update_not_read"] = dict(update_why)
         if grad_why and records:
-            # Once for each parameter: why its gradient has no norm in `grad_norms` (`record_grads`).
             records[0]["grads_not_read"] = dict(grad_why)
         for i, moved in self._moved_without_grad(names, steps, grad, grad_seen, weight_seen).items():
-            # Once for each parameter, on the weight check that found it: a weight that changed with no
-            # gradient read since the check before (`_moved_without_grad`).
             records[i]["grads_not_read"] = {**records[i].get("grads_not_read", {}), **moved}
         if system and records:
             records[-1]["system"] = system
         if scalar_records:
-            records.extend(scalar_records)  # after every key said once for the block, so none lands on one
+            records.extend(scalar_records)
         return records
 
 
-# The parts of a block queued for the writer, in `Session._decode`'s order.
 _BLOCK_FIELDS = (
     "steps", "lrs", "floats", "counts", "spreads", "clips", "clip_seen", "grad_seen", "weight_seen",
     "spread_seen", "scalars", "probes", "stamps", "amps", "data_rows", "checkpoints", "waits", "system",
@@ -6530,10 +5815,6 @@ _NO_OPTIMIZER_WHY = (
 )
 
 
-# The integers `log` takes: those of at most 4300 decimal digits, the most Python's `json` writes or reads by default
-# (`sys.int_info`'s `default_max_str_digits`). Fixed, not read from `sys`: a reader in another process has the
-# default. An integer of 14,284 bits or fewer has at most 4300 digits (2**14284 is about 10**4299.98), so only a
-# longer one is compared with 10**4300.
 _MOST_INT_BITS = 14284
 _TOO_MANY_DIGITS = 10**4300
 
@@ -6597,7 +5878,7 @@ def _group_sizes(optimizer: Any) -> tuple[int, ...]:
     if len(groups) == 1:
         return (len(groups[0]["params"]),)
     return tuple(len(group["params"]) for group in groups)
-_ONE_DTYPES = frozenset((torch.float32, torch.bfloat16, torch.float16))  # `Session._read_one`
+_ONE_DTYPES = frozenset((torch.float32, torch.bfloat16, torch.float16))
 
 
 def _main_grad(param: torch.Tensor, marked_refused: bool = True) -> tuple[torch.Tensor | None, str | None]:
@@ -6699,7 +5980,6 @@ def _own_step(cls: type) -> bool:
     return inherited is None or _bare_step(step) is not _bare_step(inherited)
 
 
-# The ids of the global optimizer step pre-hooks TensorQuill sessions registered (`_may_give_back`).
 _PRE_HOOK_IDS: set[int] = set()
 
 
@@ -6721,9 +6001,6 @@ def _not_adam(optimizer: Any) -> str | None:
     so an optimizer that keeps other state, or steps another way, would be misread.
     """
     name = type(optimizer).__name__
-    # Walk from the optimizer's own class towards PyTorch's: reaching Adam or AdamW before any
-    # class that defines its own step means the step is PyTorch's. AdamW is named beside Adam
-    # because it is a class of its own, with its own step, in PyTorch before 2.7.
     own = (torch.optim.Adam, torch.optim.AdamW)
     for cls in type(optimizer).__mro__:
         if cls in own:
@@ -6738,7 +6015,6 @@ def _not_adam(optimizer: Any) -> str | None:
     )
 
 
-# What `_given_rates` returns for a learning rate that is a tensor on a device: left out, never read.
 _ON_A_DEVICE: Any = object()
 
 
@@ -6768,7 +6044,7 @@ def _optimizer_snapshot(optimizer: Any, before: int) -> dict[str, Any]:
     counter after (a detached one-element clone on any device, read at the flush with the lead's, lane H1 round 4), its
     learning rates, and its
     parameters' count and sizes, by which it is matched with the checkpoint's optimizer it should have loaded."""
-    step = optimizer_step_value(optimizer)  # a detached clone of a tensor, on any device: read at the flush
+    step = optimizer_step_value(optimizer)
     params = [p for group in optimizer.param_groups for p in group.get("params", ())]
     return {"entries_before": before, "entries_after": optimizer_entries(optimizer),
             "step_after": step if isinstance(step, torch.Tensor) or (
@@ -6778,8 +6054,6 @@ def _optimizer_snapshot(optimizer: Any, before: int) -> dict[str, Any]:
 
 
 def _learning_rates(optimizer: Any) -> list[float] | None:
-    # A tensor learning rate on the GPU (capturable optimizers) would need a device sync
-    # to read, so it is left out rather than stalling the step.
     rates = []
     for group in optimizer.param_groups:
         lr = group.get("lr")
@@ -6835,28 +6109,6 @@ def _bounded(work: Callable[[], Any], seconds: float) -> None:
     thread.join(seconds)
 
 
-# --- The `atexit` close (WAVE_AS_CONTRACT.md section 9, the sidecar contract's Q3 b) --------------------
-#
-# A script that ends without `session.close()` would leave its file without an end marker, reading as
-# cut off. One `atexit` function, registered at the first session, closes every session still open
-# when the interpreter exits, newest first, through `close()` and so within its own limits, with
-# `EXIT_CLOSE_SECONDS` (10 s) for all of them together in place of `CLOSE_SECONDS` each; a stream's
-# own limits (the sender's `CLOSE_TIMEOUT`, the heartbeat's last beat) come on top. A second Ctrl-C
-# ends it. It wraps nothing: not `sys.exit`, not
-# `sys.excepthook`. An exception that ended the script is read from `sys.last_exc` (Python 3.12 and
-# later) or `sys.last_value` (3.10 and 3.11, where `sys.last_exc` does not exist), which the
-# interpreter sets when it prints an uncaught exception, before `atexit` runs; the outcome is then
-# `raised`, with its type. `sys.exit()` sets neither: it reads `closed`. Shown on an arm64 Mac on
-# Nov 28, 2026, with Python 3.12.3 (both set when `atexit` runs, and a thread can still be started
-# there) and 3.9.6 (`sys.last_value` set); 3.10 and 3.11 were not run. Python 3.12.0 to 3.12.2 refuse
-# to start a thread inside an `atexit` function (reported by projects that hit it, not run here): the
-# stop notice is then written on the exiting thread (`_bounded`), and a stream that has to be opened
-# again during this close cannot be, so its end is not sent and the server reads a dropped stream.
-# The limits: either can be left over from something else (an interactive session's earlier error,
-# pytest after a failed test), which then reads as `raised`; and nothing runs on SIGKILL,
-# `os._exit`, or a SIGTERM with no handler. In a process forked from the one that made a session,
-# that session is passed by: its file and its stream are the parent's.
-
 _open_sessions: "weakref.WeakSet[Session]" = weakref.WeakSet()
 _exit_registered = False
 _exit_lock = threading.Lock()
@@ -6873,7 +6125,7 @@ def _close_at_exit(session: Session) -> None:
 
 
 def _uncaught_exception() -> BaseException | None:
-    """The exception the interpreter printed as uncaught, if it did (see above)."""
+    """The exception the interpreter printed as uncaught, if it did (docs/adr/sdk-capture/atexit-close.md)."""
     found = getattr(sys, "last_exc", None)
     if found is None:
         found = getattr(sys, "last_value", None)
@@ -6937,7 +6189,7 @@ def _disabled_session(model: Any, run_id: Any, **given: Any) -> DisabledSession:
 
 
 @torch.compiler.disable
-@_manifest.at_the_caller  # every warning `init` gives names the line that called it (lane AR-7)
+@_manifest.at_the_caller
 def init(
     model: nn.Module,
     *,
@@ -7307,7 +6559,7 @@ def init(
         raise ValueError(f"enabled must be True, False or None, not {enabled!r}")
     if quiet is not None and not isinstance(quiet, bool):
         raise ValueError(f"quiet must be True, False or None, not {quiet!r}")
-    _environment.say_unknown()  # before `enabled` is read, so a misspelt TENSORQUILL_DISABLED is said
+    _environment.say_unknown()
     if not _environment.capture_on(enabled):
         session = _disabled_session(model, run_id, every=every, auto_step=auto_step, probe_every=probe_every,
                                     replica_every=replica_every, pinned_flush=pinned_flush, updates=updates)
@@ -7318,13 +6570,9 @@ def init(
     if not isinstance(pinned_flush, bool):
         raise ValueError(f"pinned_flush must be True or False, not {pinned_flush!r}")
     if isinstance(routers, str) and routers != "auto":
-        # Any other string was taken for a mapping and raised AttributeError ('str' object has no attribute
-        # 'items') from deep inside `init`.
         raise ValueError(f'routers must be "auto", or a mapping of router module names to their expert count or a '
                          f"Router, not the string {routers!r}")
     if sink is not None and not (callable(getattr(sink, "write", None)) and callable(getattr(sink, "close", None))):
-        # Checked here with the other options: a path given as `sink=` was taken, and capture then stopped on the
-        # writer thread at the first write, with an AttributeError.
         raise ValueError(f"sink must have write(records) and close() methods, as tensorquill.JsonlSink and MemorySink "
                          f"have, not {type(sink).__name__}; to write to a file, pass sink=tensorquill.JsonlSink(path)")
     compress = _compress_form(compress, sink)
@@ -7343,8 +6591,6 @@ def init(
         else:
             mode = env_mode
     else:
-        # `routers="auto"` keeps router-only capture even when the registry finds no router:
-        # never silently turn on full activation/gradient debugging when the user opted into routers.
         mode = "routers" if routers else "full"
     if mode not in CAPTURE_MODES:
         raise ValueError(f"capture must be one of {sorted(CAPTURE_MODES)}, got {capture!r}")
@@ -7354,18 +6600,13 @@ def init(
     layers = defaults["layers"] if layers is None else layers
     grads = defaults["grads"] if grads is None else grads
     weights = defaults["weights"] if weights is None else weights
-    # The explicit labels are checked before anything is opened; a bad one raises here.
     if project is not None:
         _manifest.resolve_project(project)
     if group is not None and not isinstance(group, str):
         raise ValueError(f"group must be a string, not {type(group).__name__}")
     _manifest.resolve_name(name, None)
-    # From here on the run ID is None or a string: a `Path` is its text, anything else raised (AO-04),
-    # as did one that could name a file outside the output folder (BUG-06).
     run_id = _manifest.check_run_id(run_id)
     tags, config = _manifest.clean_tags(tags), _manifest.clean_config(config)
-    # Every check of the model and the options too, before the run is resolved (which tells other
-    # ranks its ID) or anything is opened: an `init` that is rejected changes nothing.
     plan = _plan_session(
         model, every=every, layers=layers, routers=routers, grads=grads, weights=weights,
         replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
@@ -7373,17 +6614,12 @@ def init(
         mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
         replica_probe=replica_probe, optimizers=optimizers,
     )
-    # What `init` opens is undone if a later step fails (`_undo`): the default sink and its file,
-    # the run manifest, a rank's settings file, the stream to a server. A sink the caller passed in
-    # is never closed here.
     undo: list[Callable[[], Any]] = []
     try:
         run = resolve_run(run_id)
-        fitted = _manifest.fit_run_id(run.run_id, run.source)  # one TensorQuill was not given (BUG-06)
+        fitted = _manifest.fit_run_id(run.run_id, run.source)
         if fitted != run.run_id:
             run = _replace(run, run_id=fitted)
-        # Set when the default records file could not be opened in the working folder nor in the fall back
-        # (`_open_records_file`): the session is made with a sink that has no file and stopped at once.
         unwritable: tuple[str, BaseException] | None = None
         if sink is None:
             opened, message, error = _open_records_file(run, compress, undo)
@@ -7392,15 +6628,10 @@ def init(
                 sink = MemorySink()
             else:
                 sink = opened
-        # A second writer of the rank (its file was held: `<run_id>.rank<N>.<pid>.jsonl`) is not a start
-        # of the run: at rank 0 it writes no run manifest (item 8, lane AR-7), and its settings go
-        # beside its own file, as a second writer's of any rank.
         second_writer = getattr(sink, "other_writer", None) is not None
-        records_file = records_file_of(sink, say=True)  # None: no records file; a `path` that is none, said once
+        records_file = records_file_of(sink, say=True)
         _manifest.write_rank_settings(records_file, run.run_id, run.rank, undo,
-                                      second_writer=second_writer)  # ranks above 0 (AR-6), a second writer
-        # The project and the name are facts of the run, and a tracker's run exists on rank 0
-        # only, so rank 0 alone resolves and writes them: no collective call is needed.
+                                      second_writer=second_writer)
         run_manifest = None
         if run.rank == 0 and not second_writer:
             labels = tracker_labels()
@@ -7415,12 +6646,11 @@ def init(
                 manifest_file = _manifest.local_manifest_path(records_file, run.run_id)
                 undo.append(_restore_file(manifest_file))
                 _manifest.write_manifest(manifest_file, run_manifest)
-                # A run started again under its run ID keeps the first start's time.
                 run_manifest = _manifest.read_manifest(manifest_file) or run_manifest
-        from .flight import attach  # a no-op unless endpoint= or TENSORQUILL_ENDPOINT is set
+        from .flight import attach
 
         given = sink
-        if unwritable is None:  # with no records file there is nothing to stream
+        if unwritable is None:
             sink = attach(
                 sink, run.run_id, run.rank, endpoint, world_size=_world_size(), heartbeat_seconds=heartbeat_seconds,
                 stack_seconds=stack_seconds, manifest=run_manifest, attempt=_coming_attempt(),
@@ -7463,7 +6693,7 @@ def init(
     except BaseException:
         _undo(undo)
         raise
-    session.manifest = run_manifest  # the run manifest rank 0 wrote; None on every other rank and a second writer
+    session.manifest = run_manifest
     if unwritable is not None:
         session._stop(unwritable[1], reason="sink_error", said=unwritable[0])
     if records_file is not None and run.rank == 0 and not _environment.quiet(quiet):

@@ -65,16 +65,15 @@ from typing import Any
 
 import torch
 
-# Component names a manifest can list, in the order they are reported.
 COMPONENTS = ("model", "optimizer", "scheduler", "scaler", "rng", "data")
 _DATA_WORDS = ("dataloader", "data_loader", "sampler", "data_state", "data_position", "loops", "dataset")
 _COUNTER_KEYS = ("step", "global_step", "epoch", "iteration", "steps", "global_steps")
 _MAX_OTHER = 20
 
 
-HASH_PREFIX = "v2:"  # the version of the encoding below; the old writer's hashes have none
-MIXED_PREFIX = "v3:"  # a step that drew a batch of bools and other integers (C16, lane X4)
-_INTS, _ITEMS = b"i", b"t"  # a batch's first byte: int64 indices, or typed items
+HASH_PREFIX = "v2:"
+MIXED_PREFIX = "v3:"
+_INTS, _ITEMS = b"i", b"t"
 
 
 def _int_bytes(values: Any) -> bytes | None:
@@ -119,9 +118,6 @@ def _identity(values: Any) -> tuple[bytes | None, bool]:
     if values is None:
         return None, False
     if isinstance(values, list) and values and set(map(type, values)) == {int}:
-        # The common case: a batch sampler's list of Python ints. Only `int` itself: `array("q")`
-        # also takes anything with `__index__`, a one-element bool tensor among them, which would
-        # pack as 1. The rest are read item by item below, and an integer one packs the same.
         fast = _int_bytes(values)
         if fast is not None:
             return fast, False
@@ -132,11 +128,11 @@ def _identity(values: Any) -> tuple[bytes | None, bool]:
     else:
         values = [v.item() if isinstance(v, torch.Tensor) and v.numel() == 1 else v for v in values]
     if not values or any(v is None for v in values):
-        return None, False  # an IterableDataset's sampler yields None for every sample
+        return None, False
     if all(isinstance(v, numbers.Integral) and not isinstance(v, bool) for v in values):
         fast = _int_bytes(values)
         if fast is not None:
-            return fast, False  # else an index beyond int64: typed items below
+            return fast, False
     return _ITEMS + b"".join(_item_bytes(v) for v in values), _mixed(values)
 
 
@@ -332,7 +328,6 @@ def _pad_tokens_from_attention_mask(
         sentinel = torch.full((), -1, dtype=torch.int64, device=attention_mask.device)
         return torch.where(has_neg, sentinel, raw_pad).detach().reshape(()), True
 
-    # Floating-point 2D attention mask: distinguish binary 0/1 from additive 0/-inf masks.
     has_nan = torch.isnan(attention_mask).any()
     has_pos_inf = torch.isposinf(attention_mask).any()
     is_binary = (~has_nan) & ((attention_mask == 0) | (attention_mask == 1)).all() & (attention_mask == 1).any()
@@ -768,12 +763,10 @@ class _TokenStatsAccumulator:
         if self.entries_seen <= MAX_MICROBATCHES_RECORDED:
             return sorted(self._first, key=lambda e: e["mb"]), False
         selected: dict[int, dict[str, Any]] = {}
-        # Priority 1: never drop empty microbatches in favor of healthy ones.
         for entry in sorted(self._empty, key=lambda e: e["mb"]):
             if len(selected) >= MAX_MICROBATCHES_RECORDED:
                 break
             selected[entry["mb"]] = entry
-        # Priority 2: preserve the step's min and max supervised-fraction microbatches (and their refs).
         min_ext = self._min_frac_entry if self._min_frac_entry is not None else self._min_tokens_entry
         max_ext = self._max_frac_entry if self._max_frac_entry is not None else self._max_tokens_entry
         for extremum in (min_ext, max_ext):
@@ -783,7 +776,6 @@ class _TokenStatsAccumulator:
                 and len(selected) < MAX_MICROBATCHES_RECORDED
             ):
                 selected[extremum["mb"]] = extremum
-        # Priority 3: fill remaining slots with the earliest microbatches in order.
         for entry in sorted(self._first, key=lambda e: e["mb"]):
             if len(selected) >= MAX_MICROBATCHES_RECORDED:
                 break
@@ -823,7 +815,6 @@ class DataStep:
         if raw is None:
             self._known = False
         else:
-            # The length first, so [1, 2] + [3] and [1] + [2, 3] differ.
             self._hash.update(len(raw).to_bytes(8, "little"))
             self._hash.update(raw)
         self.batches += 1
@@ -965,7 +956,7 @@ def _int_or_none(value: Any) -> int | None:
         return None
     try:
         return int(value)
-    except (OverflowError, ValueError):  # infinity and NaN: no counter (AUDIT A-7)
+    except (OverflowError, ValueError):
         return None
 
 
@@ -986,15 +977,11 @@ def data_fields(
     return fields
 
 
-# --- the loader hook -------------------------------------------------------------------------
-
 
 def _sampler_info(loader: Any) -> tuple[Any, Any, Any]:
     """The sampler holding the epoch, whether it shuffles (None: unknown), and its rank."""
     from torch.utils.data import DistributedSampler, RandomSampler, SequentialSampler
 
-    # A loader built with a batch sampler may expose an unused SequentialSampler.
-    # Follow the object that actually chooses indices, through Accelerate's shard and skip wrappers.
     sampler = getattr(loader, "sampler", None)
     batch_sampler = getattr(loader, "batch_sampler", None)
     seen: set[int] = set()
@@ -1013,14 +1000,11 @@ def _sampler_info(loader: Any) -> tuple[Any, Any, Any]:
     return sampler, getattr(sampler, "shuffle", None), getattr(sampler, "rank", None)
 
 
-# Index batches a watched pass may hold before they are noted. A DataLoader draws ahead only as
-# far as its workers prefetch; a pass that draws further notes the rest of its batches as
-# unknown rather than risk pairing a batch with another batch's indices.
 _FIFO_LIMIT = 4096
 
-_claim = threading.local()  # .target, .fifo: the pass being opened on this thread
+_claim = threading.local()
 _swap_lock = threading.Lock()
-_swapped: dict[int, list[Any]] = {}  # id(target) -> [target, its own class, open windows]
+_swapped: dict[int, list[Any]] = {}
 _recording_classes: dict[type, type] = {}
 
 
@@ -1065,7 +1049,6 @@ def _recording_class(base: type) -> type:
         return cls
 
     def __iter__(self: Any) -> Iterator[Any]:
-        # A plain function, not a generator: the pass is claimed when the iterator is made.
         inner = base.__iter__(self)
         if getattr(_claim, "target", None) is not self:
             return inner
@@ -1073,8 +1056,6 @@ def _recording_class(base: type) -> type:
 
     def __reduce_ex__(self: Any, protocol: Any) -> Any:
         reduced = _plain_copy(self, base).__reduce_ex__(protocol)
-        # Pickle refuses `copyreg.__newobj__` whose class is not the pickled object's own;
-        # `copyreg._reconstructor` makes the same `object.__new__(base)` without that check.
         if isinstance(reduced, tuple) and len(reduced) >= 2 and reduced[0] is copyreg.__newobj__ \
                 and len(reduced[1]) == 1:
             reduced = (copyreg._reconstructor, (reduced[1][0], object, None), *reduced[2:])  # type: ignore[attr-defined]
@@ -1164,7 +1145,7 @@ class WatchedLoader:
         self._session = session
         self._loader = loader
         self._ids = ids
-        self._epoch = epoch - 1  # incremented at the start of each pass
+        self._epoch = epoch - 1
         self._warned = False
         self._batch_stats = bool(batch_stats)
         self._batch_refs = bool(batch_refs)
@@ -1227,7 +1208,7 @@ class WatchedLoader:
         if swapped:
             _claim.target, _claim.fifo = target, fifo
         elif fifo is not None:
-            self._indices = False  # the sampler's class cannot change: no indices from now on
+            self._indices = False
         try:
             iterator = iter(self._loader)
             try:
@@ -1266,8 +1247,6 @@ class WatchedLoader:
         self._session.data(values, **kwargs)
 
 
-# --- checkpoint manifests --------------------------------------------------------------------
-
 
 def _number(value: Any) -> float | int | None:
     if isinstance(value, torch.Tensor):
@@ -1294,8 +1273,8 @@ def _optimizer_step(state: Mapping[Any, Any]) -> float | int | None:
     return None
 
 
-RATES_KEPT = 64  # a scheduler's or an optimizer's learning rates kept in a manifest: one per parameter group
-SIZES_KEPT = 64  # an optimizer's per-parameter state sizes kept in a manifest
+RATES_KEPT = 64
+SIZES_KEPT = 64
 
 
 def _state_sizes(state: Mapping[Any, Any]) -> list[int] | None:
@@ -1346,21 +1325,9 @@ def _model_tensors(value: Mapping[Any, Any]) -> int:
     return tensors
 
 
-# The names a checkpoint gives the entry that holds a model: the last word of its last dotted
-# part is one of these (`model`, `ema_model`, `student_model`, `model_ema`, `teacher_net`), once
-# a trailing `state`, `states` or `dict` is set aside (`model_state`, `model_state_dict`), or
-# it is `state_dict` itself (Lightning's). The last word, since it says what the
-# entry is: `model_cache` and `weights_cache` are caches.
 _MODEL_WORDS = frozenset(("model", "models", "module", "modules", "net", "network", "ema", "weights"))
 _STATE_WORDS = frozenset(("state", "states", "dict"))
-# The last words that say an entry is a cache, which no key evidence overrides (lane Z6, L23):
-# `kv_cache` with `layers.0.k`, `embedding_cache` with `emb_weight`, `model_cache`.
 _CACHE_WORDS = frozenset(("cache", "caches"))
-# The names PyTorch's own modules give their parameters and buffers (`Linear`, `Embedding` and
-# the norms: `weight`, `bias`; `BatchNorm`: `running_*`, `num_batches_tracked`;
-# `MultiheadAttention`: `in_proj_*`, `bias_k`, `bias_v`; pruning and weight norm: `*_orig`,
-# `*_mask`, `weight_g`, `weight_v`; a rotary embedding's `inv_freq`). An RNN's are `weight_ih_l0`,
-# `bias_hh_l0`, ...: a `weight_` or `bias_` prefix, or a `_weight` or `_bias` suffix, is one too.
 _PARAMETER_NAMES = frozenset((
     "weight", "bias", "running_mean", "running_var", "num_batches_tracked", "in_proj_weight", "in_proj_bias",
     "bias_k", "bias_v", "weight_orig", "weight_mask", "bias_orig", "bias_mask", "weight_g", "weight_v", "inv_freq",
@@ -1444,19 +1411,16 @@ def _classify(key: str, value: Any) -> tuple[str, dict[str, Any]] | None:
             step = _optimizer_step(state)
             if step is not None:
                 identity["step"] = step
-            # Lane H1, round 3: each group's learning rate, saved at the instant the scheduler's `_last_lr` was, and the
-            # number of parameters, by which the optimizer that loads it is told from another (a GAN's two).
             rates = _rates([group.get("lr") if isinstance(group, Mapping) else None for group in groups])
             if rates is not None:
                 identity["lr"] = rates
-            # Counted only where a group's params is a list or tuple: `len` of anything else may raise (lane H1, round 5).
             identity["params"] = sum(len(group["params"]) for group in groups
                                      if isinstance(group, Mapping) and isinstance(group.get("params"), (list, tuple)))
             sizes = _state_sizes(state)
             if sizes:
                 identity["sizes"] = sizes
             return "optimizer", identity
-        if "last_epoch" in value or "_last_lr" in value:  # a ChainedScheduler's state holds `_last_lr` alone
+        if "last_epoch" in value or "_last_lr" in value:
             identity = {"last_epoch": _number(value["last_epoch"])} if "last_epoch" in value else {}
             if "_step_count" in value:
                 identity["step_count"] = _number(value["_step_count"])
@@ -1508,7 +1472,7 @@ def checkpoint_manifest(state: Mapping[str, Any]) -> dict[str, Any]:
         found = _classify(key, value)
         if found is not None:
             kind, identity = found
-            if kind == "optimizer" and isinstance(value, (list, tuple)):  # Lightning's `optimizer_states`
+            if kind == "optimizer" and isinstance(value, (list, tuple)):
                 optimizers.extend({**_classify(key, item)[1], "key": f"{key}.{i}"}  # type: ignore[index]
                                   for i, item in enumerate(value))
             elif kind == "optimizer":
@@ -1533,13 +1497,11 @@ def checkpoint_manifest(state: Mapping[str, Any]) -> dict[str, Any]:
     if other:
         manifest["other"] = other[:_MAX_OTHER]
     if len(optimizers) > 1:
-        # Each optimizer's identity in the order the checkpoint holds them (lane H1, round 3), where it holds more than
-        # one: `components.optimizer` is the first's.
         manifest["optimizers"] = optimizers[:_MAX_OTHER]
     return manifest
 
 
-TRAINER_STATE_MOST_BYTES = 1 << 20  # a trainer_state.json larger than this is not read
+TRAINER_STATE_MOST_BYTES = 1 << 20
 
 
 def trainer_global_step(folder: Any, names: Iterable[str]) -> int | None:
@@ -1572,8 +1534,6 @@ def files_manifest(names: Iterable[str]) -> dict[str, Any]:
             "scheduler" if lower.startswith("scheduler") else
             "scaler" if lower.startswith("scaler") else
             "rng" if lower.startswith(("rng_state", "random_states")) else
-            # The Trainer resumes its data from the step and epoch in trainer_state.json;
-            # Accelerate saves its samplers' and loaders' states.
             "data" if lower == "trainer_state.json" or lower.startswith(("sampler", "dl_state_dict")) else
             "model" if lower.endswith((".safetensors", ".bin")) and ("model" in lower) else
             None
@@ -1583,25 +1543,11 @@ def files_manifest(names: Iterable[str]) -> dict[str, Any]:
     return {"components": {name: components[name] for name in COMPONENTS if name in components}}
 
 
-# --- a checkpoint's tensors against the model's (CHECKPOINT_TENSOR_CONTRACT.md) ----------------
-#
-# At a load only. The model is read from each module's own parameter and buffer tables, through
-# `torch.nn.Module`'s own functions, never through `state_dict()`: a distributed wrapper's state
-# export can gather from other ranks, and a state-dict hook may do anything. Only names, shapes,
-# `requires_grad` and which names are one parameter are read; no tensor's values, so nothing waits
-# on a device. The checkpoint's side is the names and shapes of the mapping already in memory.
-
-NAMES_LISTED = 50  # a list's names in the manifest, sorted; `count` is the whole number
-# A folder load whose tensors are not listed: no `.safetensors` weights, or (with `refused`) their
-# headers refused (`safetensors_listing`).
+NAMES_LISTED = 50
 FOLDER_TENSORS = {"state": "unavailable", "why": "folder"}
-_WRAPPERS = ("module.", "_orig_mod.")  # DDP's and `torch.compile`'s, removed from every name on both sides
-# A key is conventional when its last word (a trailing `state`, `states` or `dict` set aside) is one
-# of these, or it is `state_dict`, and none of its words names an averaged copy.
+_WRAPPERS = ("module.", "_orig_mod.")
 _CONVENTIONAL_WORDS = frozenset(("model", "net", "module", "network", "weights"))
 _AVERAGED_WORDS = frozenset(("ema", "swa", "shadow", "avg", "average", "averaged"))
-# The functions of `torch.nn.Module` the walk below calls, and the ones the contract names: a module
-# that replaces any of them with its own is not read (`model_not_readable`).
 _WALK = ("named_parameters", "named_buffers", "named_modules", "named_children")
 
 
@@ -1660,7 +1606,7 @@ def _read_model(model: Any) -> list[tuple[str, list[int], str, int | None]]:
             if name not in not_saved:
                 out.append((prefix + name, list(buffer.shape), "b", None))
         for name, child in list(children.items()):
-            if child is not None and id(child) not in on_path:  # a module that holds itself: state_dict() would not end
+            if child is not None and id(child) not in on_path:
                 walk(f"{prefix}{name}.", child)
         on_path.discard(id(module))
 
@@ -1749,15 +1695,13 @@ class _Match:
     def __init__(self, key: str | None, mapping: Mapping[Any, Any], shapes: dict[str, list[int]],
                  model: dict[str, tuple[list[int], str, int | None]]) -> None:
         self.key, self.mapping, self.shapes = key, mapping, shapes
-        # The side on which two names became one when made comparable ("checkpoint" or "model"):
-        # such a match is never compared, since which of the two a name stands for cannot be told.
         self.collides: str | None = None
-        self.entry = {}  # comparable name -> the entry's own key
+        self.entry = {}
         for raw in shapes:
             self.entry.setdefault(_strip_wrappers(raw), raw)
         if len(self.entry) < len(shapes):
             self.collides = "checkpoint"
-        self.model = {name: name for name in model}  # comparable name -> the model's name
+        self.model = {name: name for name in model}
         self.prefix: dict[str, str] | None = None
         self.matched = sum(name in self.model for name in self.entry)
         if not self.passes():
@@ -1778,8 +1722,6 @@ class _Match:
                     bound[(side, len(path), path)] += (name[len(path):] in other) - (name in other)
         best: tuple[int, tuple[int, int, str]] | None = None
         for (side, length, path), gain in sorted(bound.items(), key=lambda kv: (-kv[1], kv[0])):
-            # A removal that adds no name in common cannot make a failing entry pass, and one whose
-            # bound is no more than the best counted cannot beat it (ties keep the first in order).
             if gain <= 0 or (best is not None and self.matched + gain <= best[0]):
                 break
             exact = len((_stripped(entry, path) & model) if side == 0 else (_stripped(model, path) & entry))
@@ -1825,7 +1767,7 @@ def _listed(names: Iterable[str]) -> dict[str, Any]:
 
 
 def _compared(match: _Match, by: str, model: dict[str, tuple[list[int], str, int | None]]) -> dict[str, Any]:
-    held = {match.model[name] for name in match.entry if name in match.model}  # the model's names the entry holds
+    held = {match.model[name] for name in match.entry if name in match.model}
     held_parameters = {model[name][2] for name in held if model[name][1] != "b"}
     lists: dict[str, list[str]] = {key: [] for key in (
         "missing", "missing_frozen", "missing_buffers", "unexpected", "shape_differs", "tied")}
@@ -1887,7 +1829,7 @@ def _model_table(model: Any) -> tuple[dict[str, tuple[list[int], str, int | None
     names: dict[str, tuple[list[int], str, int | None]] = {}
     for name, shape, kind, identity in rows:
         names.setdefault(_strip_wrappers(name), (shape, kind, identity))
-    if len(names) < len(rows):  # two of the model's names are one once a wrapper is removed
+    if len(names) < len(rows):
         return {}, _unavailable("ambiguous", collides="model")
     return names, None
 
@@ -1938,8 +1880,6 @@ def _saved_name(name: str, adapter: str) -> str | None:
         return name.replace(wrapped, ".", 1)
     parts = name.split(".")
     if parts[-3:] == ["lora_magnitude_vector", adapter, "weight"]:
-        # DoRA's magnitude: peft 0.22.0 saves it as `...lora_magnitude_vector` (`LoraModel._get_adapter_state_dict`
-        # takes `.weight` off), lane H1, round 3.
         return ".".join(parts[:-2])
     if len(parts) >= 2 and parts[-1] == adapter:
         return ".".join(parts[:-1])
@@ -2030,7 +1970,7 @@ def _storage_adapter(model: Any, match: Any, adapters: list[str], active: str) -
     mapping = getattr(match, "mapping", None)
     if not isinstance(mapping, Mapping) or len(adapters) < 2:
         return None
-    try:  # a sparse tensor has no data pointer (AUDIT B-18)
+    try:
         pointers = {t.data_ptr() for t in mapping.values() if isinstance(t, torch.Tensor) and t.numel() > 0}
         if not pointers:
             return None
@@ -2042,7 +1982,6 @@ def _storage_adapter(model: Any, match: Any, adapters: list[str], active: str) -
         if adapter == active:
             continue
         own = {ptr for ptr, name in owners.items() if f".{adapter}." in f".{name}."}
-        # Some tensor is this adapter's storage, and none is another parameter's.
         if pointers & own and not pointers & (set(owners) - own):
             return adapter
     return None
@@ -2087,8 +2026,6 @@ def adapter_config_identity(folder: Any, model: Any, adapter: str) -> dict[str, 
         ours = {k: _config_value(getattr(live, k, None)) for k in ADAPTER_CONFIG_KEYS}
         theirs["base_model"], ours["base_model"] = digest(saved.get("base_model_name_or_path")), digest(
             getattr(live, "base_model_name_or_path", None))
-        # The base model's name is kept in the hash and not compared: one base is named by a hub name in one place and a
-        # local path in another.
         differs = sorted(k for k in theirs if k != "base_model" and json.dumps(theirs[k], sort_keys=True, default=str)
                          != json.dumps(ours[k], sort_keys=True, default=str))
         return {"hash": digest(json.dumps(theirs, sort_keys=True, default=str)), "differs": differs}
@@ -2113,21 +2050,20 @@ def _by_rules(matches: list[_Match], names: dict[str, tuple[list[int], str, int 
     conventional = conventional or _conventional
     passing = [m for m in matches if m.passes()]
     named = [m for m in passing if conventional(m.key)]
-    if len(named) == 1:  # rule 2: the key says which entry is looked at, its names whether it is compared
+    if len(named) == 1:
         match = named[0]
         if _holds_half(match, names):
             return _compared_or_collides(match, "name", names)
         return _unavailable("weak_match", closest=match.closest()), None
-    if len(named) > 1:  # rule 3
+    if len(named) > 1:
         return _unavailable("ambiguous", candidates=sorted(str(m.key) for m in named)), None
-    if len(passing) == 1:  # rule 4
+    if len(passing) == 1:
         match = passing[0]
         if _holds_half(match, names):
             return _compared_or_collides(match, "names", names)
         return _unavailable("weak_match", closest=match.closest()), None
-    if len(passing) > 1:  # rule 5
+    if len(passing) > 1:
         return _unavailable("ambiguous", candidates=sorted(str(m.key) for m in passing)), None
-    # Rule 6: no entry passes. The closest is the one that shares the most names, when one shares any.
     sharing = sorted((m for m in matches if m.matched > 0), key=lambda m: (-m.matched, str(m.key)))
     return (_unavailable("not_identified", closest=sharing[0].closest()) if sharing
             else _unavailable("not_identified")), None
@@ -2144,8 +2080,6 @@ def tensor_coverage(
         return unavailable, None
 
     def compare(table: dict[str, tuple[list[int], str, int | None]]) -> tuple[dict[str, Any], _Match | None]:
-        # Rule 1: the loader named the entry (`model_state=`, the Lightning adapter): the very mapping
-        # given to `load_state_dict`, found among the entries by identity.
         if isinstance(model_state, Mapping):
             match = _Match(_key_of(state, model_state), model_state, _entry_shapes(model_state, loose=True) or {}, table)
             if match.passes():
@@ -2154,7 +2088,6 @@ def tensor_coverage(
         return _by_rules([_Match(key, mapping, shapes, table) for key, mapping, shapes in _entries(state)], table)
 
     found = compare(names)
-    # A `peft` adapter's own checkpoint names its tensors without the adapter's name: compared against those.
     return _as_adapter(model, names, found[0], compare) or found
 
 
@@ -2198,25 +2131,8 @@ def load_manifest(state: Mapping[str, Any], model: Any, *, model_state: Any = No
     return out
 
 
-# --- a checkpoint folder's tensors, from its `.safetensors` headers ------------------------------
-#
-# A folder load (`checkpoint_files`, as the Hugging Face `Trainer` and Accelerate's `save_state`
-# write) holds the model's weights in `.safetensors` files: `model.safetensors`, Accelerate's
-# `model_1.safetensors` for a second prepared model, or `save_pretrained`'s shards
-# `model-0000k-of-0000n.safetensors` listed by `model.safetensors.index.json` (its `weight_map`,
-# tensor name -> shard file). A `.safetensors` file starts with N, an unsigned little-endian 64-bit
-# integer, then N bytes of UTF-8 JSON: `{name: {"dtype", "shape", "data_offsets"}}`, with
-# `__metadata__`, which is not a tensor; the tensors' bytes follow. Only those 8 + N bytes are read,
-# with plain reads, the `safetensors` package not imported: no tensor byte, so no tensor's data is
-# needed or checked (`data_offsets` are not read). Pickled weights (`.bin`, `.pt`) are never opened.
-# Anything that cannot be trusted is refused, never raised: the load then reads as a folder always
-# has (`why: "folder"`), with `refused`, the reason, and `file`.
-
-SAFETENSORS_HEADER_CAP = 100_000_000  # the format's own cap on N: `safetensors` refuses a larger one
-FOLDER_FILES_READ = 1024  # index and weight files read at one load; a folder with more is refused
-# Header bytes read at one load, every file's N and each index's size together. The format allows
-# 100 MB per file; read on the training thread at a load, a folder's JSON is bounded much lower.
-# The largest real headers are a few MB (a model of ~100k tensors).
+SAFETENSORS_HEADER_CAP = 100_000_000
+FOLDER_FILES_READ = 1024
 FOLDER_HEADER_BYTES = 32 * 1024 * 1024
 _INDEX_SUFFIX = ".safetensors.index.json"
 _WEIGHTS_SUFFIX = ".safetensors"
@@ -2264,7 +2180,7 @@ def _read_file_start(folder: str, name: str, budget: list[int], *, header: bool)
             raise _Refused("too_many_header_bytes", name)
         budget[0] -= length
         raw = _read_exactly(fd, length, name)
-        if len(raw) < length:  # the file shrank while it was read
+        if len(raw) < length:
             raise _Refused("header_past_end" if header else "unreadable", name)
         return raw
     finally:
@@ -2360,7 +2276,7 @@ def safetensors_listing(folder: str | os.PathLike[str], names: Iterable[str] | N
         weights = sorted(n for n in present if n.endswith(_WEIGHTS_SUFFIX))
         if not indexes and not weights:
             return dict(FOLDER_TENSORS)
-        if len(indexes) + len(weights) > FOLDER_FILES_READ:  # every one of them is read
+        if len(indexes) + len(weights) > FOLDER_FILES_READ:
             raise _Refused("too_many_files")
         budget = [FOLDER_HEADER_BYTES]
         groups: list[tuple[str, list[str]]] = []
@@ -2413,7 +2329,6 @@ def folder_tensor_coverage(folder: str | os.PathLike[str], model: Any, names: It
             return _by_rules(matches, names, lambda key: _conventional(_weights_stem(key)))
 
         found = compare(table)
-        # `save_pretrained`'s `adapter_model.safetensors` of a `peft` model: compared against the adapter's saved names.
         tensors = (_as_adapter(model, table, found[0], compare) or found)[0]
         adapter = tensors.get("adapter") if isinstance(tensors, dict) else None
         if isinstance(adapter, str):
@@ -2421,7 +2336,6 @@ def folder_tensor_coverage(folder: str | os.PathLike[str], model: Any, names: It
             identity = adapter_config_identity(folder, model, adapter)
             if identity is not None:
                 tensors["adapter_config"] = identity
-            # `save_pretrained` writes a non-default adapter into a folder of its name.
             own = os.path.basename(os.path.normpath(os.fspath(folder)))
             active, adapters, _ = _peft_adapters(model)
             if own in adapters and own != active:
@@ -2443,9 +2357,6 @@ def optimizer_state_id(state: Mapping[str, Any], serials: Any) -> str | None:
     numbers, counter = serials
 
     def number(tensor: Any) -> int:
-        # Keyed by the tensor's id while it lives: a finalizer drops the entry when the tensor is freed, so an address
-        # used again is a new tensor with a new number. (A WeakKeyDictionary compares its keys with `==`, which a tensor
-        # answers element by element.)
         seen = numbers.get(id(tensor))
         if seen is None:
             seen = numbers[id(tensor)] = next(counter)
@@ -2484,7 +2395,7 @@ def shares_live(state: Mapping[str, Any], model: Any, optimizers: Iterable[Any])
            if isinstance(entry, Mapping) for t in entry.values() if isinstance(t, torch.Tensor)}
     if not own:
         return None
-    count = 0  # over the first 256 parameters' state on each side: enough to say whether the dict is the live one
+    count = 0
 
     def visit(value: Any, depth: int) -> None:
         nonlocal count

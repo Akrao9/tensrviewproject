@@ -32,7 +32,6 @@ DIR_ENV = "TENSORQUILL_DIR"
 
 #: Every `TENSORQUILL_*` name a part of the project reads or sets, with what does.
 KNOWN: dict[str, str] = {
-    # The SDK's capture and sender (`init`, `flight.py`, `sink.py`, `manifest.py`).
     DISABLED_ENV: "init: capture off",
     QUIET_ENV: "init: no lines on standard error",
     CAPTURE_ENV: "init: capture mode (routers or full)",
@@ -45,7 +44,6 @@ KNOWN: dict[str, str] = {
     "TENSORQUILL_COMPRESS": "init: the records file's form",
     "TENSORQUILL_PROJECT": "init: the run's project",
     "TENSORQUILL_RUN_NAME": "init: the run's name",
-    # The judge and `python -m tensorquill serve` (`judge.py`), and the server.
     "TENSORQUILL_JUDGE_TOKEN": "the server's judge intake",
     "TENSORQUILL_JUDGE_READS": "the judge: parts read at once",
     "TENSORQUILL_SERVER_BIN": "serve and the tests: the server binary",
@@ -53,7 +51,6 @@ KNOWN: dict[str, str] = {
     "TENSORQUILL_TEST_STORE_NO_LOCKS": "the server: no store locks",
     "TENSORQUILL_DECODE_TRACE": "the server's decode tests",
     "TENSORQUILL_DECODE_ITERATIONS": "the server's decode tests",
-    # Set by the trigger (`trigger.py`) for the command it runs, which may itself start a run.
     "TENSORQUILL_EVIDENCE": "the trigger's command",
     "TENSORQUILL_RUN_ID": "the trigger's command",
     "TENSORQUILL_INCIDENT_ID": "the trigger's command",
@@ -64,10 +61,6 @@ KNOWN: dict[str, str] = {
     "TENSORQUILL_INCIDENT_RANKS": "the trigger's command",
     "TENSORQUILL_INCIDENT_SUMMARY": "the trigger's command",
     "TENSORQUILL_INCIDENT_ASSESSMENT": "the trigger's command",
-    # The tests, the examples and the experiments. Three names in the SDK's tests are left out on purpose, since
-    # nothing reads them and a warning for one is right for a user: TENSORQUILL_PINNED (an overhead arm's setting
-    # quoted as data in tests/test_overhead_harness.py), TENSORQUILL_SERVER (cleared from a child's environment in
-    # tests/test_example_scripts.py) and TENSORQUILL_NAME (cleared in tests/test_docs_pages.py).
     "TENSORQUILL_S3_ENDPOINT": "the tests: an S3 emulator",
     "TENSORQUILL_LM_RESILIENCY": "the tests: an lm-resiliency checkout",
     "TENSORQUILL_GENERATED_SEEDS": "the tests: the generated runs' seeds",
@@ -77,13 +70,11 @@ KNOWN: dict[str, str] = {
 
 PREFIX = "TENSORQUILL_"
 
-# Unknown names already said, so each is said once a process.
 _said_unknown: set[str] = set()
 
 _TRUE = frozenset({"1", "true", "yes", "on", "y", "t"})
 _FALSE = frozenset({"0", "false", "no", "off", "n", "f"})
 
-# (name, value) pairs already said not to be true or false, so each is said once a process.
 _said_values: set[tuple[str, str]] = set()
 _said_lock = threading.Lock()
 

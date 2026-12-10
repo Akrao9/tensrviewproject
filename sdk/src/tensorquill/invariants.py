@@ -30,8 +30,8 @@ from pathlib import Path
 from typing import Any
 
 SUMMARY_NAME = "violations_summary.json"
-SHOWN = 10  # violated invariants listed in the incident
-LABEL = 200  # characters of a violated invariant's name shown; its identity is the whole name
+SHOWN = 10
+LABEL = 200
 
 
 def _step(value: Any) -> int | None:
@@ -96,7 +96,6 @@ def read_traincheck(source: str | Path) -> dict[str, Any]:
                 }
             )
     violations.sort(key=lambda v: (v["first_step"] is None, v["first_step"] if v["first_step"] is not None else 0))
-    # One invariant can be violated in several traces; count each whole name once.
     return {
         "files": [str(f) for f in files],
         "distinct_invariants_violated": len(names),

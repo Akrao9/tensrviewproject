@@ -57,7 +57,6 @@ impl futures::Stream for AckResponse {
         let next = match self.acks.poll_next_unpin(cx) {
             std::task::Poll::Ready(next) => next,
             std::task::Poll::Pending => {
-                // Registered before the slot is looked at, so an answer offered meanwhile wakes this.
                 self.keepalive.waker.register(cx.waker());
                 return match self.keepalive.take() {
                     Some(answer) => std::task::Poll::Ready(Some(Ok(answer))),
@@ -103,10 +102,6 @@ impl StreamEnd {
         if std::mem::replace(&mut self.said, true) {
             return;
         }
-        // Whether the response is open is read here, as the line is written, and means no more than
-        // that. A client that resets its call (a deadline that passed) ends the request and has
-        // its response dropped by the transport on another task, so such a call can be written as
-        // open or as closed; a response written as open may close a moment later.
         let response_open = self
             .held_at_end
             .unwrap_or_else(|| self.response_held.load(Ordering::SeqCst));
@@ -198,30 +193,15 @@ impl FlightService for IngestService {
                 said: false,
             };
             let stream_id = ingest.next_stream.fetch_add(1, Ordering::SeqCst);
-            // A panic anywhere in the stream's task, the decode's too, is caught here (lane AR-4), so the
-            // clean-up below runs as for any stream that ends in an error, and the client's call ends. The panic hook has
-            // printed it, a fault of the server. Sound to catch (`AssertUnwindSafe`): what the task
-            // may have left half changed is the rank's buffer, which `HeldBuffer` set back to what a
-            // restart leaves as the panic unwound, before its lock was let go; the stream, its
-            // decoder and the call are dropped; the mutexes the clean-up takes are taken whether a
-            // panic poisoned them or not, each held only for one change of a map that a stop at any
-            // point leaves whole.
             let run = std::panic::AssertUnwindSafe(ingest.run_stream(stream, &mut end.key, stream_id, &ack))
                 .catch_unwind()
                 .await;
             let panicked = run.is_err();
             let result = run.unwrap_or_else(|_| Err(Status::internal(STREAM_FAULT)));
             if panicked {
-                // Told first: nothing below can then keep the call open, not even a clean-up that
-                // panics in its turn.
                 let _ = ack.responses.send(Err(Status::internal(STREAM_FAULT)));
             }
             match result {
-                // The request ended with no error: a half-close, or the call's connection closed (`AckResponse`).
-                // The response ends once no sender of it is left (this task's and the rank buffer's), and how it
-                // ended decides: polled to its end, the stream ended as it ended; dropped, it is a stream whose
-                // connection closed, as one that ends in an error, unless it carried the rank's end, which only
-                // the sender sends and which counts once its rows are stored, as they are here.
                 Ok(close) => {
                     end.held_at_end = Some(end.response_held.load(Ordering::SeqCst));
                     if let Some(key) = &end.key {
@@ -304,8 +284,6 @@ impl FlightService for IngestService {
                 "the heartbeat is not taken",
             )));
         }
-        // A stack is what the sender says it is, so it is kept only as a JSON object of a
-        // bounded size: it goes into the status file as it came.
         let stack = kept_stack(beat.stack.take(), action.body.len());
         self.ingest.beat(beat, stack).await?;
         let reply = arrow_flight::Result { body: "{}".into() };

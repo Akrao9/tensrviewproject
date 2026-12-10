@@ -278,7 +278,6 @@ pub(crate) struct Columns {
     moe_top_k: MapColumn<Int32Builder>,
     moe_counts: MapColumn<ListBuilder<Int64Builder>>,
     replica_spread: MapColumn<ListBuilder<Float64Builder>>,
-    // A struct map's values are built in its StructValues beside it.
     layers: MapColumn<()>,
     layer_fields: StructValues,
     moe_stats: MapColumn<()>,

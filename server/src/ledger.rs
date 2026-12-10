@@ -471,8 +471,6 @@ fn settle_all_lines(lines: &mut BTreeMap<String, Vec<[i64; 3]>>, receipts: &BTre
 /// unreadable object for long: it fails the writes too (the part, the ledger's entry), and nothing is acknowledged
 /// before those succeed, so no offset is ever acknowledged on the strength of it.
 pub fn is_unreadable(object: &Path, error: &(dyn std::error::Error + 'static)) -> bool {
-    // The object's name is asked for so that a caller holds one: a listing, or anything not about one named object,
-    // has none to give, and its failure is the store's (lane S2, round 5, Dec 5, 2026).
     let _ = object;
     let mut at: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = at {
@@ -609,7 +607,6 @@ impl Ledger {
             )
             .into());
         }
-        // The listing is the numbers from 1 to the newest, each once: a number missing is a hole.
         let hole = if numbers[0] != 1 {
             Some(1)
         } else {
@@ -664,7 +661,6 @@ impl Ledger {
         for (entry, size) in entries {
             ledger.take(entry, size);
         }
-        // The newest checkpoint is the first: every finding is in the state, and so in `seen`.
         ledger.seen_complete = ledger.state.prev.is_none();
         Ok(ledger)
     }
@@ -700,8 +696,6 @@ impl Ledger {
     /// before `at` (so that a walk always ends, even were the check made when an entry is read taken away), and a
     /// checkpoint. An error names the object.
     async fn previous(&self, at: u64, p: u64) -> Result<Entry, Error> {
-        // A long walk over a store that answers at once never waits otherwise: it lets the runtime's other tasks
-        // (and a caller's timeout) run between checkpoints.
         tokio::task::yield_now().await;
         if p >= at {
             return Err(format!(
@@ -776,8 +770,6 @@ impl Ledger {
                 )
             })?;
             let (entry, bytes, adds_nothing) = self.make_entry(n, at_ms, &additions)?;
-            // Additions that held something, all of it held already: nothing is written (an empty append still writes
-            // an entry, as before).
             if adds_nothing && additions != Additions::default() {
                 return Ok(Appended::Unchanged { n: last });
             }
@@ -880,7 +872,6 @@ impl Ledger {
         for ranges in receipts.values_mut() {
             join(ranges);
         }
-        // Line receipts: those this entry adds, none the state holds or a range of the state or of this entry covers.
         let mut receipt_lines = additions.receipt_lines.clone();
         for (source, lines) in receipt_lines.iter_mut() {
             settle_lines(lines, receipts.get(source));
@@ -890,8 +881,6 @@ impl Ledger {
             }
         }
         receipt_lines.retain(|_, lines| !lines.is_empty());
-        // A key the window holds, or one these additions hold already, is dropped when its facts are the same and
-        // refused when they are not.
         let mut files: Vec<FileEntry> = Vec::new();
         for file in &additions.files {
             let held = match self.window.get(&file.key) {
@@ -921,7 +910,6 @@ impl Ledger {
             })
             .cloned()
             .collect();
-        // Member line counts: those this entry adds, none the state holds or a range covers.
         let mut member_lines = additions.member_lines.clone();
         for (source, members) in member_lines.iter_mut() {
             settle_lines(members, receipts.get(source));
@@ -959,8 +947,6 @@ impl Ledger {
         if !due {
             return Ok((delta, delta_bytes, adds_nothing));
         }
-        // The files since the previous checkpoint: those taken from the store first, then the deltas' since the newest
-        // checkpoint, then this entry's.
         let mut totals = self.state.totals;
         let mut taken: HashSet<&str> = HashSet::new();
         let mut files: Vec<FileEntry> = Vec::new();
@@ -1003,8 +989,6 @@ impl Ledger {
                 .extend_from_slice(members);
         }
         settle_all_lines(&mut member_lines, &receipts);
-        // The findings since the previous checkpoint: the deltas' since the newest checkpoint, then this entry's; the
-        // older ones stay in the checkpoints before, and the totals count them all.
         let mut findings = self.state.findings[self.findings_since.min(self.state.findings.len())..].to_vec();
         findings.extend_from_slice(&delta.findings);
         for finding in &delta.findings {
@@ -1135,7 +1119,6 @@ impl Ledger {
             )
             .into());
         }
-        // Single-pass parse on the happy path; only inspect `Version` when `Entry` fails or mismatches version.
         let entry: Entry = match serde_json::from_slice(&bytes) {
             Ok(entry) => entry,
             Err(error) => {

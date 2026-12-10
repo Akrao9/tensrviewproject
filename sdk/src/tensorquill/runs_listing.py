@@ -35,16 +35,12 @@ def list_runs(source: str | Path = DEFAULT_SOURCE, project: str | None = None) -
     `project` keeps one project's runs. See the module's text for what is read."""
     from .evidence import STATUS_RECHECK_BUDGET_SECONDS, status_wait_budget
 
-    # A status whose time disagrees with this reader's clock is watched a moment, for all the runs together at most
-    # this long (`evidence.read_status_once`).
     with status_wait_budget(STATUS_RECHECK_BUDGET_SECONDS):
         rows = [run_row(run) for run in discover_runs(source)]
     if project is not None:
         rows = [row for row in rows if row["project"] == project]
     return sorted(rows, key=lambda row: (row["project"], row["started"] is None, row["started"] or "", row["run_id"]))
 
-
-# --- The printed listing ------------------------------------------------------------------
 
 
 def _incidents_text(row: Mapping[str, Any]) -> str:
@@ -66,7 +62,6 @@ def _cells(row: Mapping[str, Any]) -> list[str]:
         str(row["name"]),
         str(row["run_id"]),
         str(row.get("run_state") or "?"),
-        # A count the files cannot settle: the ranks seen, and "+" (a note says why).
         str(row["rank_count"]) if row.get("rank_count") else f"{len(row['ranks'])}+" if row.get("ranks") else "?",
         "?" if row.get("last_step") is None else str(row["last_step"]),
         _incidents_text(row),

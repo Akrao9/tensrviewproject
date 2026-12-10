@@ -116,8 +116,6 @@ const SCAN_BATCH_ROWS: usize = 256;
 /// macOS).
 pub const MAX_RUN_ID_BYTES: usize = 255;
 
-// --- the store ----------------------------------------------------------------------------------
-
 /// The read API's view of the store: the paths it reads, each a `get`, a `head` or a listing.
 /// Whether the store refused a path because one of its folders is a file (`ENOTDIR` on a local disk: a
 /// stray file directly under `runs/` asked as a run). Nothing is under a file, so such a path holds

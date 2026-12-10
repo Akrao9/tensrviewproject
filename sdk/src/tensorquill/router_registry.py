@@ -186,7 +186,7 @@ class Resolution:
     top_k: int | None = None
     routers: dict[str, tuple[int, int, str]] = field(default_factory=dict)
     refused: dict[str, str] = field(default_factory=dict)
-    missing: set[str] = field(default_factory=set)  # refused names that are no module of the model
+    missing: set[str] = field(default_factory=set)
 
 
 class _Absent(Exception):
@@ -278,10 +278,6 @@ ENTRIES: tuple[Entry, ...] = (
     ]),
     _entry("DeepSeek-V3", "deepseek_v3", "DeepseekV3", "n_routed_experts", "num_experts_per_tok", _deepseek_layers,
            "num_hidden_layers and first_k_dense_replace", [
-               # One class name, three behaviours: 4.51 to 4.57 return (indices, weights); 5.0 to 5.12 return the
-               # logits only and choose in DeepseekV3MoE (sigmoid, correction bias, group-limited top-k), which
-               # the INDICES form refuses at the first forward; 5.13 and later return (logits, weights, indices).
-               # The family is absent before 4.51.
                Layout("layers.{i}.mlp.gate", _at("deepseek_v3", "DeepseekV3TopkRouter"), INDICES,
                       "4.51 to 4.57 and 5.13 and later, returns the chosen indices, and 5.0 to 5.12 return logits "
                       "only and are refused, read at the last patch of 4.51 to 5.23 and at 5.24.0.dev0, counted on "
@@ -293,8 +289,6 @@ ENTRIES: tuple[Entry, ...] = (
                       "5.13 and later, returns (indices, weights, logits) to 5.20 and (logits, weights, indices) "
                       "from 5.21, read at the last patch of 5.13 to 5.23 and at 5.24.0.dev0, run on 5.13.1, 5.20.2 "
                       "and 5.23.0"),
-               # Before 5.13 the router's output holds a sort order of the assignments as its first integer
-               # tensor, not expert ids, so its inner linear layer is read instead.
                Layout("layers.{i}.block_sparse_moe.router.layer", LINEAR, LOGITS,
                       "4.46 to 5.12, GraniteMoeTopKGating takes the top-k of this layer's logits, read at 4.46.0 "
                       "and the last patch of 4.46 to 5.12, run on 4.46.0, 4.51.3, 4.57.6, 5.0.0, 5.6.2 and 5.12.1",
@@ -328,8 +322,6 @@ def _rows(module: Any) -> int | None:
     shape = getattr(weight, "shape", None)
     if shape is not None and len(shape) == 2:
         return int(shape[0])
-    # Under FSDP1 sharding, `weight` can be flattened to 1D/empty; read the module's own expert
-    # dimension only when FSDP1 actually manages/flattens it.
     if getattr(module, "_is_fsdp_managed_module", False) is True or getattr(weight, "_fsdp_flattened", False) is True:
         for attr in ("out_features", "num_experts"):
             val = getattr(module, attr, None)
@@ -393,8 +385,6 @@ def resolve(model: Any) -> Resolution:
         _, mod, _ = _resolve_module_path(inner, root_prefix, prefix + lay.path.format(i=i))
         return mod is not None and qualified(_original_class(type(mod))) == lay.router
 
-    # The newest layout that has its router, of its exact class, in some layer the configuration gives
-    # one: one layer that does not fit is then refused by its own name, whichever layer it is.
     layout = next((lay for lay in entry.layouts if any(fits(lay, i) for i in layers)), None)
     if layout is None:
         looked = _looked_for(entry, prefix, layers[0])
@@ -428,8 +418,6 @@ def resolve(model: Any) -> Resolution:
             if mod is None or name not in modules:
                 found.missing.add(name)
     if layout.router != LINEAR:
-        # A router of the entry's class in a layer the configuration gives none is refused by name, not
-        # left out unsaid.
         for name, module in modules.items():
             if (
                 name not in found.routers

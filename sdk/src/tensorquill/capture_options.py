@@ -39,16 +39,9 @@ from .capture_stats import LayerFilter, _DTensor, _select_layers
 from .capture_routers import Router, _AutoIndices, _AutoLogits, _check_router, _entropy_refusal
 
 
-# Steps between weight checks when `weights=True`. A check reads every weight once, which
-# no per-step method can make cheap (about 1.5 ms for Granite's 2.6 GB of bf16 weights on
-# an RTX PRO 6000), so it is sampled, as wandb.watch (every 1,000 batches) and TrainCheck
-# (`sampling_interval`) also do.
 WEIGHT_EVERY = 50
 
 
-# Settings per capture mode. Router load is the always-on signal; layer statistics and
-# gradient and weight norms are a debugging mode, as in Composer's ActivationMonitor,
-# wandb.watch and Lightning's grad_norm.
 CAPTURE_MODES: dict[str, dict[str, Any]] = {
     "routers": {"layers": (), "grads": False, "weights": False},
     "full": {"layers": "blocks", "grads": True, "weights": True},
@@ -67,7 +60,7 @@ def _sharded(model: nn.Module) -> str | None:
     anything unexpected reads as not sharded: this is asked at `init`, which it must never fail.
     Not seen: a model sharded after `init`."""
     try:
-        fsdp = sys.modules.get("torch.distributed.fsdp")  # not imported: nothing here is FSDP's
+        fsdp = sys.modules.get("torch.distributed.fsdp")
         v1 = getattr(fsdp, "FullyShardedDataParallel", None)
         v2 = getattr(fsdp, "FSDPModule", None)
         for module in model.modules():
@@ -75,8 +68,6 @@ def _sharded(model: nn.Module) -> str | None:
                 return "FSDP1, FullyShardedDataParallel"
             if isinstance(v2, type) and isinstance(module, v2):
                 return "FSDP2, fully_shard"
-            # Inside a wrapper that is not part of `model` (Lightning's FSDP strategy with no wrap
-            # policy wraps the LightningModule, and its callback passes the LightningModule).
             if getattr(module, "_is_fsdp_managed_module", False) is True:
                 return "FSDP1, inside a FullyShardedDataParallel wrapper"
         for parameter in model.parameters():
@@ -137,7 +128,7 @@ class _Plan:
     grad_every: int
     weight_every: int
     probe_fn: Callable[[nn.Module], Any] | None
-    probe_off: str | None  # why `probe=` was given and is not run (`_sharded`), said once
+    probe_off: str | None
     params: list[tuple[str, torch.Tensor]]
     replicas: list[tuple[str, torch.Tensor]]
     selected: list[tuple[str, nn.Module]]
@@ -145,10 +136,8 @@ class _Plan:
     probe_blocks: list[tuple[str, nn.Module]]
     head: tuple[str | None, str | None, str | None]
     scaler: Any
-    mirror_scalars: bool = False  # wrap the trackers' logging calls (`mirror.py`)
-    auto: Any = None  # what `routers="auto"` resolved (`router_registry.Resolution`), or None without it
-    # `token_entropy=True`: the routers whose token entropy is read (`_token_entropy`), and those refused
-    # before any hook, with why (`_entropy_refusal`). Both empty without the option.
+    mirror_scalars: bool = False
+    auto: Any = None
     entropy_routers: tuple[str, ...] = ()
     entropy_refused: Any = None
 
@@ -181,9 +170,8 @@ def _plan_session(
     A layer filter, a `replica_params` filter and `get_output_embeddings` are each called once."""
     if hasattr(model, "_orig_mod"):
         raise ValueError("call tensorquill.init(model) before torch.compile(model)")
-    # `log`'s rule for `step=` (BUG-05): a bool, a float or anything not an integer raises `TypeError`.
     if not isinstance(every, bool) and isinstance(every, numbers.Integral) and int(every) < 1:
-        raise ValueError("every must be at least 1")  # the message it had
+        raise ValueError("every must be at least 1")
     _explicit_step(every, "every", least=1)
     _explicit_step(start_step, "start_step")
     if isinstance(grads, bool):
@@ -211,10 +199,6 @@ def _plan_session(
     probe_fn = probe_callable(probe) if probe is not None else None
     probe_off = None
     if probe_fn is not None:
-        # The author, Nov 24, 2026: on a sharded model the probe is off. Its forward would be a
-        # collective, and a rank that skipped it (a stopped session) or left it part-way (a probe
-        # that raised) leaves its peers' collectives to meet its next training ones: on two Gloo
-        # ranks one process aborted and the other waited. Not an error: the rest is captured.
         how = _sharded(model)
         if how is not None:
             probe_fn = None
@@ -223,7 +207,6 @@ def _plan_session(
                 " that every rank must enter"
             )
     if ends_step is not None:
-        # Wave AE, section 3, this page's reading: refused here, never inside a step.
         if not isinstance(ends_step, torch.optim.Optimizer):
             raise ValueError(f"ends_step must be a torch.optim.Optimizer, not {type(ends_step).__name__}")
         model_ids = {id(p) for p in model.parameters()}
@@ -235,16 +218,11 @@ def _plan_session(
             raise ValueError("ends_step cannot be combined with scaler=: scaler.update() ends each step there")
     _check_given_optimizers(optimizers, model, auto_step)
     params = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
-    # The parameters the cross-GPU drift check compares: every trainable parameter by
-    # default (data parallelism), or only the replicated ones under tensor parallelism.
     replicas = _select_replica_params(params, replica_params)
     selected = _select_layers(model, layers, root=True)
     modules = dict(model.named_modules())
     auto = None
     if isinstance(routers, str) and routers == "auto":
-        # Lane SR2: the routers from the registry, an exact class and the model's configuration, here,
-        # before any hook is registered; nothing is called in the model. Only this option reads the
-        # registry, so a run that does not pass it plans what it planned before.
         auto = _router_registry.resolve(model)
         family = auto.entry.family if auto.entry is not None else auto.model_class
         routers = {
@@ -274,10 +252,8 @@ def _plan_session(
     entropy_refused: dict[str, str] = {}
     if token_entropy:
         if not planned_routers and auto is None:
-            # Asked for and nothing to read: refused here, as an option is, never left to read as not configured.
             raise ValueError("token_entropy=True reads routers' logits, and no router is named: pass routers=")
         for name in auto.refused if auto is not None else ():
-            # `routers="auto"` refused it before any hook (or found none, under the model's class): no logits read.
             entropy_refused[name] = ("its expert loads are not counted (moe_refused says why), so its logits are not "
                                      "read either")
         for name, spec in planned_routers.items():
@@ -359,10 +335,8 @@ def _compress_form(compress: Any, sink: Any) -> str | None:
     if compress is None:
         given = os.environ.get(COMPRESS_ENV) or None
         if given is None or sink is not None:
-            return None  # the environment's setting is for init's own file; a sink of the caller's decides
+            return None
         if given not in COMPRESS_FORMS:
-            # As a project name from the environment is made to fit (`manifest.resolve_project`): a value
-            # TensorQuill was never given in the call does not stop a run from starting.
             _manifest._say(f"{COMPRESS_ENV} is {given!r}, not one of {list(COMPRESS_FORMS)}, so this session writes "
                            "the plain .jsonl records file. Pass compress= to choose.", stacklevel=4)
             return None

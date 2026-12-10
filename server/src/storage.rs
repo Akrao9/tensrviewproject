@@ -204,7 +204,7 @@ impl Storage {
             }
         };
         let (scheme, root) = object_store::ObjectStoreScheme::parse(&url)?;
-        let _ = (&env, options); // used only by the cloud arms, which a local-only build leaves out
+        let _ = (&env, options);
         let store: Arc<dyn ObjectStore> = match scheme {
             object_store::ObjectStoreScheme::Local => {
                 std::fs::create_dir_all(url.to_file_path().map_err(|_| format!("bad store URL {location}"))?)?;
@@ -227,7 +227,6 @@ impl Storage {
                     .into_iter()
                     .find_map(setting)
                     .is_some_and(|endpoint| endpoint.starts_with("http://"));
-                // The values `object_store` itself reads as true: 1, true, on, yes, y (any case).
                 let allowed = setting("aws_allow_http").is_some_and(|value| {
                     ["1", "true", "on", "yes", "y"]
                         .iter()

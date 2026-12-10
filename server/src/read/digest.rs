@@ -17,8 +17,6 @@ use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess
 use super::json::Json;
 use super::{blocking, under_a_file, ReadError, StoreReader, PARTS_AT_ONCE};
 
-// --- documents read as streams --------------------------------------------------------------------
-
 /// The buffer a document is read through.
 pub(super) const DOCUMENT_BUFFER: usize = 64 * 1024;
 

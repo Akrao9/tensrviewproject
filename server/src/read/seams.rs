@@ -17,8 +17,6 @@ use super::query::{token_from, token_of, token_query};
 #[cfg(doc)]
 use super::CatalogIndex;
 
-// --- the two seams ------------------------------------------------------------------------------
-
 /// What `GET /v1/runs` asks for (section 2.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunsQuery {

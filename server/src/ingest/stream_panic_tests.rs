@@ -36,8 +36,6 @@ const BOUND: Duration = Duration::from_secs(20);
 /// How long a reply that should come at once is waited for before the test says none came.
 const PROMPT: Duration = Duration::from_secs(5);
 
-// --- protocol 5's rows -----------------------------------------------------------------------------
-
 fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     let text: String = steps
         .map(|step| {
@@ -75,8 +73,6 @@ async fn messages(run: &str, steps: std::ops::Range<i64>, start: i64, end_byte_o
         })
         .collect()
 }
-
-// --- a server in this process ----------------------------------------------------------------------
 
 /// A batch stays in the buffer, not acknowledged, until its stream ends.
 async fn start(root: &Path) -> Server {
@@ -242,8 +238,6 @@ fn assert_the_server_failed(reply: &Reply, seen: &str) {
     }
 }
 
-// --- the tests -------------------------------------------------------------------------------------
-
 /// A stream whose second batch's task panics inside `accept`, with its first batch held in the
 /// buffer. The call ends with `INTERNAL`, the rank's stream reads `dropped`, what was held is
 /// dropped and its bytes given back to the quota, and a stream that sends the rows again from
@@ -268,7 +262,6 @@ async fn a_panic_inside_accept_ends_the_call_drops_what_was_held_and_the_rows_se
         server.ingest.buffered_bytes(),
         parts(dir.path(), run),
     );
-    // The sender sends again from the offset it last had acknowledged, 0: every row is stored.
     let again = open(&server.address, run).await;
     again.send(messages(run, 0..3, 0, 10).await);
     again.send(messages(run, 3..6, 10, 20).await);

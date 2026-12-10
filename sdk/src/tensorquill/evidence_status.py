@@ -23,7 +23,6 @@ from typing import Any, Iterable, Mapping
 from . import manifest as _manifest
 from .jsontext import loads as _json_loads
 from .identity import MAX_EXPECTED_RANKS
-# runs.py imports the evidence modules only inside its functions, so this import makes no cycle.
 from .runs import rows_not_newer_note
 from .evidence_common import SPIKE_SUSTAIN, _rank_ranges
 from .evidence_kinds import INCIDENT_CLASSES, KIND_CHECK_VALUES, KIND_INPUTS, SERVER_KINDS, incident_class, with_classes
@@ -60,7 +59,7 @@ def read_watchdog(source: str | Path | Mapping[str, Any] | None) -> dict[str, An
     if source is None:
         return None
     if isinstance(source, _LookedStatus):
-        document: Any = source  # read by a single look, with what was found of its time (`read_status_once`)
+        document: Any = source
     elif isinstance(source, Mapping):
         document = dict(source)
     else:
@@ -70,31 +69,14 @@ def read_watchdog(source: str | Path | Mapping[str, Any] | None) -> dict[str, An
             return None
     if (not isinstance(document, dict) or document.get("schema_version") != 1
             or not isinstance(document.get("ranks"), (list, tuple))):
-        return None  # `ranks` absent, or not a list: not a status this version reads
+        return None
     return document
 
 
-# How long a watcher waits for the server's report to cover the newest stored part before
-# it calls the report stale and works the incidents out itself. Measured with 64 ranks on an
-# 8-core laptop: the report followed a part by 0.1 ms at the median and 77 ms at worst, and
-# by 6 to 7 s while all 64 ranks were rebuilt from 10,000 stored steps after a restart or a
-# new attempt. That rebuild grows with the run, so raise this for runs of 50,000 steps or more.
 REPORT_GRACE_SECONDS = 30.0
-# While a run is unfinished the server rewrites `watchdog.json` at least every
-# `refresh_seconds`, which the status carries (three looks: 30 s by default), whether or not
-# anything changed. Older than this many times that while it claims a running server, and
-# nothing is watching the run for stalls.
 STATUS_STALE_FACTOR = 2.0
 
 
-# What a rank's `missing` report reads, by what the run's status says of the ranks with no current report. A server
-# with the judge's intake on (under `python -m tensorquill serve`) says the judge "has not yet reported" on them
-# (`JUDGE_PENDING` in server/src/watchdog.rs). A status is what the server last wrote, and a server does not write
-# it again for a finished run, nor at its stop when that run finished (the status then says its server runs
-# however long ago it stopped), nor if it is killed. So the reader says only what the status said and when, in the
-# past tense: never that a judge or a server is running now, and never to start one (it cannot know that none
-# runs). Every other server (one started on its own, or an older one with `--no-detect`) gets the sentence that
-# names the command.
 MISSING_NO_JUDGE = ("the server holds no incidents.json for this rank: no judge has reported on it (python -m"
                     " tensorquill serve runs the judge beside the server)")
 MISSING_JUDGE_PENDING = ("the server holds no incidents.json for this rank yet; when its status was written{written}"
@@ -105,9 +87,6 @@ _JUDGE_PENDING_WORDS = "which has not yet reported"
 _STATUS_UNREAD = object()
 
 
-# The times a status or report gives in milliseconds since the epoch (`written_at_ms`) that a reader turns into an
-# age: from Jan 1, 2000 to a day after this reader's clock. Any other value (not a number, a bool, NaN, an integer
-# too large for a float, 0, a negative number, a time far ahead) is no time: no age is said and nothing raises.
 _EARLIEST_MS = 946_684_800_000.0
 _AHEAD_MS = 86_400_000.0
 
@@ -238,8 +217,6 @@ def read_server_report(
     except OSError as error:
         return result("unreadable", f"incidents.json cannot be read ({error})")
     except UnicodeDecodeError:
-        # Not UTF-8 (a file cut or overwritten by something else): unreadable this time, as a cut file is,
-        # where it raised out of every reader until Nov 30, 2026.
         return result("unreadable", "incidents.json is not UTF-8 text")
     try:
         report = _json_loads(text)
@@ -251,10 +228,6 @@ def read_server_report(
         or not isinstance(report.get("checked") or [], list) or not isinstance(report.get("thresholds") or {}, dict)
     ):
         return result("unusable", "incidents.json is not a report this version can read")
-    # An incident's `sentence` (a judge's report gives each one, `judge.report_from_evidence`) is the line a summary
-    # prints for it (`incident_line`), for readers of the server: left out here, so every reader of the report has
-    # the incident as `build_evidence` gives it and makes its words from it. A report without the key reads the same.
-    # So is its `proven` (how the kind's rule has been proven, `kind_support`), which a reader takes from the kind.
     report["incidents"] = [{k: v for k, v in i.items() if k not in ("sentence", "proven")} if isinstance(i, dict) else i
                            for i in report["incidents"]]
     if f"rank={report.get('rank')}" != folder.resolve().name or str(report.get("run_id")) != folder.resolve().parent.name:
@@ -266,8 +239,6 @@ def read_server_report(
         return result("unusable", "the stored parts are not named by attempt and step, so the report cannot be dated", report)
     applied = report.get("thresholds") or {}
     if applied.get("spike_sustain") != SPIKE_SUSTAIN:
-        # A server from before Nov 16, 2026 judged gradients by their total alone and named
-        # stalled weights at the first onset only: its report is not what this version gives.
         return result("unusable", "the server's report was made without the per-parameter gradient and stalled-weight"
                       " rules (an older server wrote it)", report)
     asked = _given_thresholds({
@@ -275,20 +246,16 @@ def read_server_report(
         "starve_window": starve_window, "starve_ratio": starve_ratio,
         "update_window": update_window, "below_precision": below_precision,
     })
-    # Only what the reader gave is compared: the rest is taken as the server applied it.
-    # `below_precision` is compared as `_read_thresholds` reads it: a report that does not list it was made with
-    # "incident" (`BELOW_PRECISION_UNLISTED`).
     applied = {**applied, "below_precision": _read_thresholds(report)[0]["below_precision"]}
     differing = [name for name, value in asked.items() if not _same_threshold(value, applied.get(name))]
     if differing:
         what = ", ".join(f"{name} {applied.get(name)!r} where {asked[name]!r} was asked for" for name in differing)
         return result("other_thresholds", f"the server applied {what}", report)
-    last_step = _whole_attempt(report.get("last_step"))  # a whole number, never true or false
+    last_step = _whole_attempt(report.get("last_step"))
     reported = (report["attempt"], last_step if last_step is not None else -(2**63))
     where = f"step {last_step} of attempt {report['attempt']}"
     if reported == stored:
         return result("current", f"the server's report is current through {where}", report)
-    # Attempts compared by their place in the rank's stored order (contract 1), not by number.
     if (_attempt_place(order, reported[0]), reported[1]) < (_attempt_place(order, stored[0]), stored[1]):
         return result("behind", f"the server's report stops at {where} and the store holds step {stored[1]} of"
                       f" attempt {stored[0]}", report)
@@ -306,8 +273,6 @@ def _detection(look: Mapping[str, Any], source: str, rank: int | None) -> dict[s
         "rank": report.get("rank", rank),
         **({"stored_attempt": stored[0], "stored_last_step": stored[1]} if stored else {}),
         **({f"report_{key}": report[key] for key in ("attempt", "last_step", "steps", "rebuilds") if key in report}),
-        # How the store's attempts were ordered (contract 1): `first_seen`, `numeric_then_first_seen`
-        # or `numeric` for a store written before the order was kept.
         **({"attempt_order": look["attempt_order"]} if look.get("attempt_order") else {}),
     }
 
@@ -334,11 +299,9 @@ def _report_evidence(
     incidents = [i for i in record_incidents if i.get("kind") != "replica_drift"]
     if status is not None and isinstance(status.get("incidents"), list):
         stream_incidents = [dict(incident) for incident in status["incidents"]]
-    else:  # a status from a server that did not write the list yet
+    else:
         stream_incidents = detect_watchdog_incidents(status)
     incidents.extend(stream_incidents)
-    # The server lists these two as not checked in every report, since it never has their
-    # files. Here they are checked when asked for, as in `build_evidence`.
     not_checked = [
         dict(item) for item in report.get("not_checked") or ()
         if isinstance(item, dict) and item.get("check") not in ("flight_recorder", "traincheck")
@@ -355,9 +318,6 @@ def _report_evidence(
     )
     incidents.extend(i for i in record_incidents if i.get("kind") == "replica_drift")
     with_classes(incidents)
-    # The same values at the top as in `detection.thresholds` (lane AD1: the top took the report's
-    # values as they were, and `detection` only those it can read, so one that is not a threshold
-    # the detectors take was on top and the default below).
     applied, assumed = _read_thresholds(report)
     own_rank = report.get("rank") if _whole_attempt(report.get("rank")) is not None else _own_rank(folder)
     evidence = {
@@ -370,20 +330,13 @@ def _report_evidence(
         "starve_ratio": applied["starve_ratio"],
         "incidents": incidents,
         "samples": [],
-        # `thresholds`: the six the server judged by, which a reader takes unless it gave its own;
-        # `thresholds_assumed`: those of them the report does not list, given as the defaults.
         "detection": {**_detection(look, "server", None), "moe_flagged": report.get("moe_flagged"),
                       "thresholds": applied, **({"thresholds_assumed": assumed} if assumed else {})},
         **({"not_checked": not_checked} if not_checked else {}),
-        # The server's count of skipped updates by who reported them, passed on unchanged.
         **({"skipped_updates": dict(found)} if isinstance(found := report.get("skipped_updates"), Mapping) else {}),
-        # The server's `checkpoint_tensors` block (CHECKPOINT_TENSOR_CONTRACT.md, section 4), unchanged.
         **({"checkpoint_tensors": dict(served)} if isinstance(served := report.get("checkpoint_tensors"), Mapping) else {}),
         **({"head_trends": dict(heads)} if isinstance(heads := report.get("head_trends"), Mapping) and heads else {}),
-        # `moe_source` as the server carried it from the records (rules contract, part 7; wave AD's seam):
-        # without it a reader of a server's report could not say whose assignments the counts are.
         **({"moe_source": dict(source)} if isinstance(source := report.get("moe_source"), Mapping) and source else {}),
-        # The four measurements (rules contract, part 6) where the server's report has them, unchanged.
         **{name: dict(block) for name in MEASUREMENT_BLOCKS if isinstance(block := report.get(name), Mapping) and block},
         **({"flight_recorder": recorder_summary} if recorder_summary else {}),
         **({"traincheck": traincheck_summary} if traincheck_summary else {}),
@@ -392,9 +345,6 @@ def _report_evidence(
             "silent_floor_seconds", "critical_seconds",
         ) if k in status}, **_rank_dropped_rows_said(status, own_rank), **_clock_said(status)}} if status else {}),
     }
-    # What was checked: the server's own values for the kinds it judges, and this reader's for
-    # the rest. A store is expected to hold the server's status. A report from a server older
-    # than the key has none, and then this evidence does not say what was checked.
     rank_checks = report.get("kind_checks")
     if isinstance(rank_checks, Mapping) and all(
         isinstance(rank_checks.get(kind), Mapping) and rank_checks[kind].get("value") in KIND_CHECK_VALUES
@@ -412,36 +362,10 @@ def _report_evidence(
     return evidence
 
 
-# --- One run state -----------------------------------------------------------------------
-#
-# `evidence["run_state"]`: one word for the whole picture, with every reason behind it.
-#   healthy    every expected source is current and no invariant or anomaly is listed
-#   degraded   a kind is `unavailable` (see "What was checked"): a check listed in
-#              `not_checked`, no progress status where one is expected, so stalls are not
-#              watched, or a rank whose liveness the server cannot judge (a records folder's
-#              rank with no beat file, or on a network filesystem: `liveness_not_checked`).
-#              A kind that is `not_configured` does not degrade a run: a local
-#              file that no server was watching has no status to miss
-#   unknown    required evidence is stale or missing: no steps judged, a server report that is
-#              not current, ranks without a current report, an old status, a stopped server,
-#              or a status summary other than `active` or `finished` (a stall among them: the
-#              stream cannot tell a hang from a pause or a dead sender)
-#   unhealthy  an invariant or anomaly is listed, or a kind this version does not know
-#              (incidents are never closed, so it stays so)
-# Observations (`INCIDENT_CLASSES`) are listed as a reason of their own whose state is
-# `healthy`: they never make the state worse than the other reasons do.
-# The worst reason wins. `healthy` is only what is left when nothing at all was found
-# against it, and every status summary or report state not named here reads `unknown`.
 RUN_STATES = ("healthy", "degraded", "unknown", "unhealthy")
 _STATUS_HEALTHY = ("active", "finished")
-# The rank states a server's `watchdog.json` writes (`RankState` in watchdog.rs, and contract 3's
-# `capture_stopped`). A reader meeting another one says so and never calls the run healthy.
 RANK_STATES = ("active", "starting", "paused", "silent", "unresponsive", "reconnecting", "lost", "finished",
                "capture_stopped")
-# The most rank numbers the `ranks_unknown` reason lists: the lowest; `ranks_omitted` counts the others,
-# a key written only when some are left out, and the reason's `detail` gives the whole count. The
-# server's `LISTED_RANKS` in watchdog.rs (wave AR, lane AR-4), matched here by lane AS-1 of wave AS;
-# both are held to `sdk/tests/fixtures/ranks_unknown/cases.json`.
 LISTED_RANKS = 1_000
 
 
@@ -501,8 +425,6 @@ def _stop_reason(reason: Any) -> str:
 def _kinds_judged(checks: Any) -> dict[str, Any]:
     """Of one rank's own `kind_checks` (`stated_kind_checks`): how many kinds it checked of how many, for
     `judged_to_stop`; empty when its report or evidence does not say."""
-    # The kinds judged from a rank's step records (`KIND_INPUTS`), which its report and its evidence give alike: the
-    # other kinds (the run's stalls, the external sources) say nothing of its stored steps.
     if not isinstance(checks, Mapping):
         return {}
     own = [checks.get(kind) for kind in KIND_INPUTS]
@@ -535,7 +457,6 @@ def judged_to_stop_words(judged: Mapping[Any, Any] | None) -> str | None:
                 return through, "nothing could be checked"
             return through, (f"{checked} of the {kinds} kinds read from step records checked"
                              + (f": {incidents}" if incidents else ""))
-        # Without the kinds checked, "no incident" is not said: an incident found is, and that what was checked is not.
         if isinstance(count, int) and not isinstance(count, bool) and count > 0:
             return through, f"{incidents} found, what was checked not stated"
         return through, "what was checked not stated"
@@ -623,12 +544,12 @@ def _not_current_by_status(status: Mapping[str, Any], judged: Mapping[int, int |
             continue
         shown, was = _whole_attempt(entry.get("attempt")), judged[rank]
         if entry.get("attempt_without_steps") is True and shown is not None and shown == was:
-            continue  # written before this attempt's first batch, which the judgment covers
+            continue
         if entry.get("attempt_without_steps") is True:
             found[rank] = (f"started again{f' as attempt {shown}' if shown is not None else ''}, which has stored no"
                            " step yet: what was judged is an earlier attempt's")
         elif shown == 0 and "last_step" in entry and entry["last_step"] is None:
-            continue  # written before the rank's first batch: it names no attempt yet
+            continue
         elif shown is not None and was is not None and shown != was:
             found[rank] = f"attempt {was} was judged, and the server's status shows attempt {shown}"
     return found
@@ -717,9 +638,6 @@ def run_state(
         reasons.append(_reason("unknown", "no_steps", "no step has been judged yet"))
     if detection is not None and detection.get("source") == "server" and detection.get("state") != "current":
         if report_awaited:
-            # Inside the watcher's wait for a report (lane AD1, CLI-10): the last current result is
-            # shown as it is, as the all-ranks watcher shows it, beside a `freshness` block when the
-            # store holds steps it does not cover. Listed, and not deciding.
             reasons.append(_reason("healthy", "report_not_current",
                                    f"the incidents are from the server's last current report, while its next one is"
                                    f" awaited: {detection.get('reason')}"))
@@ -734,20 +652,15 @@ def run_state(
         expected = set(_missing_listed(status))
         if isinstance(world_size, int) and not isinstance(world_size, bool) and 0 < world_size <= MAX_EXPECTED_RANKS:
             expected |= set(range(world_size)) - listed
-        expected |= set(_missing_counted(status))  # those the status counts and does not list (lane AR-4)
+        expected |= set(_missing_counted(status))
         for rank in sorted(expected - judged):
             unknown.setdefault(rank, "the server's status expects it and it has not connected")
         for rank, why in _not_current_by_status(status, judged_attempts or {}).items():
             unknown.setdefault(rank, why)
-        # A rank whose capture stopped while training went on has no current report, whatever was judged of it
-        # before the stop, as the server counts it (Dec 4, 2026; Python judged it before).
         for rank in _capture_stopped_ranks(status):
             unknown.setdefault(rank, CAPTURE_STOPPED_WHY)
     if unknown:
-        # The count and the ranges from every unknown rank; the lowest `LISTED_RANKS` listed and the
-        # others counted, as the server's `run_state` writes the reason.
         ranks = sorted(unknown)
-        # Ranks judged up to their capture's stop (`judged_to_stop`): what was judged of their stored steps is said.
         judged_said = judged_to_stop_words({n: found for n, found in (judged_to_stop or {}).items() if int(n) in unknown})
         tail = ("nothing is said about incidents on them" if not judged_said
                 else f"{judged_said}; nothing is said of them after their stop"
@@ -756,7 +669,6 @@ def run_state(
         reasons.append(_reason("unknown", "ranks_unknown", f"{len(ranks)} rank{'s' if len(ranks) != 1 else ''} without"
                                f" a current report ({_rank_ranges(ranks, 8)}): {tail}", ranks=ranks[:LISTED_RANKS],
                                **({"ranks_omitted": len(ranks) - LISTED_RANKS} if len(ranks) > LISTED_RANKS else {})))
-    # The status's ranks and the local files' stop notices alike (contract 3; WAVE_AS_CONTRACT.md 5.1).
     entries = [r for r in (status.get("ranks") or () if status is not None else ()) if isinstance(r, Mapping)]
     stopped = {r.get("rank"): r["capture_stopped"] for r in entries if r.get("capture_stopped") is not None}
     for rank, stop in (stopped_here or {}).items():
@@ -764,8 +676,6 @@ def run_state(
     if stopped:
         ranks = sorted(stopped, key=str)
         why = {rank: _stop_reason(stop.get("reason") if isinstance(stop, Mapping) else None) for rank, stop in stopped.items()}
-        # The step each capture stopped at, where the status says (rules contract, part 7): step 0
-        # and null ("before any step") stay apart, and a status without the key gives none.
         at = {rank: stop["step"] for rank, stop in stopped.items() if isinstance(stop, Mapping) and "step" in stop}
         said = {rank: _stop_said(stopped[rank]) for rank in ranks}
         reasons.append(_reason(
@@ -796,11 +706,10 @@ def run_state(
             reasons.append(_reason("unknown", "status_old", f"{_status_old_words(status_age, clock)}: nothing is watching"
                                    " the run for stalls", **({"clock": dict(clock)} if clock else {})))
         if (disagree := _clock_reason(_status_clock(status))) is not None:
-            reasons.append(disagree)  # a status read once whose time disagrees with this reader's clock
+            reasons.append(disagree)
         if summary not in (*_STATUS_HEALTHY, "server_stopped"):
             reasons.append(_reason("unknown", "status_summary", f"the server's status says {summary!r}",
                                    summary=summary))
-    # Ranks of a records folder whose liveness the server cannot judge (WAVE_AS_CONTRACT.md 5.4, Q10 (a)).
     unjudged, why = _liveness_not_checked(status)
     if unjudged:
         reasons.append(_reason(
@@ -828,28 +737,18 @@ def run_state_line(evidence: Mapping[str, Any]) -> str | None:
         return None
     state = found.get("state")
     deciding = [r["detail"] for r in found.get("reasons") or () if r.get("state") == state]
-    # The clocks' disagreement is said whatever decides the state (`read_status_once`).
     deciding += [r["detail"] for r in found.get("reasons") or () if r.get("code") in ("clocks_disagree", "status_rewritten")
                  and r.get("state") != state]
     fresh = freshness_text(evidence.get("freshness"))
     return f"Run state: {state}" + (f" ({'; '.join(deciding)})" if deciding else "") + (f"; {fresh}" if fresh else "")
 
 
-# --- Steps newer than the last judgment (CLI-10, lane AD1) ---------------------------------------
-#
-# `evidence["freshness"]`, present only when the judgment does not cover the newest stored step
-# under the thresholds in force (the same names as `runs.py`'s rows):
-#   {"current": false, "judged_to_step": <int or null>, "records_to_step": <int or null>, "why": ...}
-#   records_newer       the store holds steps the last judgment does not cover. The last result is
-#                       shown as it is, and its state is not made unknown for it
-#   thresholds_changed  the last judgment was made under other thresholds than those in force: no
-#                       earlier result is carried over, and the state is unknown
-#   nothing_judged      steps are stored and none is judged: the state is unknown
 FRESHNESS_WHY = ("records_newer", "thresholds_changed", "nothing_judged")
 
 
 def freshness_block(judged_to_step: Any, records_to_step: Any, why: str) -> dict[str, Any]:
-    """The `freshness` block (see above): a whole step or None for each of the two steps."""
+    """The `freshness` block (docs/adr/sdk-evidence/freshness-block.md): a whole step or None for each of the
+    two steps."""
     whole = lambda step: step if isinstance(step, int) and not isinstance(step, bool) else None  # noqa: E731
     return {"current": False, "judged_to_step": whole(judged_to_step), "records_to_step": whole(records_to_step),
             "why": why}
@@ -872,11 +771,8 @@ def _per_rank_run_state(evidence: Mapping[str, Any], status: Mapping[str, Any] |
                         report_awaited: bool = False) -> dict[str, Any]:
     """`run_state` of one rank's evidence. `attempt` is the attempt its incidents were judged
     from: the report's, or the newest of the records the detectors read here."""
-    # Evidence that says what was checked says whether a status was expected at all; without
-    # the key (the server's report read by a watcher) one is, as before.
     checks = evidence.get("kind_checks")
     stall = checks.get("job_stalled") if isinstance(checks, Mapping) else None
-    # A local file with a stop notice beside it (`run_end` reads `capture_stopped`, WAVE_AS_CONTRACT.md 5.1).
     ended = evidence.get("run_end")
     stop = _ended_stop(evidence.get("rank", 0), ended)
     stopped_here = {evidence.get("rank", 0): stop} if stop is not None else None
@@ -907,15 +803,15 @@ def _status_age(status: Mapping[str, Any] | None) -> float | None:
     `refresh_seconds` is from a server that wrote only on a change, and its age says nothing."""
     clock = _status_clock(status)
     if clock is not None and clock.get("found") == "rewritten":
-        return None  # written again while a single look watched it: its server is writing it (`read_status_once`)
+        return None
     age = status_age_seconds((status or {}).get("written_at_ms"))
     if clock is not None and clock.get("found") == "not_rewritten":
-        return max(age or 0.0, float(clock["watched_seconds"]))  # unchanged for longer than its server rewrites it
+        return max(age or 0.0, float(clock["watched_seconds"]))
     refresh = _refresh_seconds((status or {}).get("refresh_seconds"))
     if not status or status.get("server_running") is not True or age is None:
         return None
     if status.get("summary") == "finished" or refresh is None or refresh <= 0:
-        return None  # every rank closed its stream: there is nothing left to watch
+        return None
     return age if age > STATUS_STALE_FACTOR * refresh else None
 
 
@@ -959,7 +855,7 @@ class _StatusAgeTracker:
             return None
         try:
             stale_after = STATUS_STALE_FACTOR * float(refresh)
-        except OverflowError:  # a refresh period too large for a float: the status is never old by it
+        except OverflowError:
             self._reset()
             return None
         key = self._NAN if isinstance(written, float) and written != written else written
@@ -980,28 +876,8 @@ class _StatusAgeTracker:
         return _status_age(status)
 
 
-# --- A single look at a status whose time disagrees with this reader's clock ---------------------------------------
-#
-# A status's age is this reader's clock less the server's `written_at_ms`, so a reader whose clock is ahead of the
-# server's calls a live status old, and one behind calls a dead server's status current. The watcher settles it over
-# its polls (`_StatusAgeTracker`); a reader that looks once (the command line without --watch, `runs`, `compare`,
-# the MCP server) cannot tell a dead server from a skewed clock by the time alone. When a status that claims a running
-# server is off by more than `STATUS_STALE_FACTOR` times its refresh period either way, such a reader watches the file
-# for a while, without the clock: a new `written_at_ms` means the server is writing it and the clocks disagree; none
-# within the bound means it is old. Only a status that looks off is watched, never one that looks current.
-#
-# The file's modification time is not used: it is stamped by whichever host wrote the file (the server's on its own
-# disk, a file server's on a shared one, the copying host's for a store copied from S3 or GCS), so beside
-# `written_at_ms` it compares two clocks on the writer's side and says nothing about now, and beside this reader's
-# clock it disagrees in the same way `written_at_ms` does. It is read only to tell when to read the file again.
-#
-# The longest a single look watches a status: a status whose refresh period would need longer (`_recheck_seconds`,
-# 30 s by default, which needs 45.25 s) is not watched, and the evidence says what is known.
 STATUS_RECHECK_SECONDS = 5.0
-# How often the file's size, time and inode are looked at while it is watched; it is read again only when they change.
 STATUS_RECHECK_POLL_SECONDS = 0.1
-# The most a listing of runs (`runs.list_runs`) waits in all, over every run it reads; a run met once it is spent is
-# not watched, and says so.
 STATUS_RECHECK_BUDGET_SECONDS = 15.0
 
 
@@ -1085,7 +961,6 @@ class _StatusLooks:
 
 
 _STATUS_LOOKS = _StatusLooks()
-# The seconds a listing may still wait (`status_wait_budget`), or None outside one: no bound but each look's own.
 _STATUS_WAIT_LEFT: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar("status_wait_left", default=None)
 
 
@@ -1114,8 +989,8 @@ def _file_mark(path: Path) -> Any:
 
 def read_status_once(path: str | Path | None) -> dict[str, Any] | None:
     """The status at `path` (`read_watchdog`) for a reader that looks once, with what was found of a time that
-    disagrees with this reader's clock (`_status_clock`): see the notes above `STATUS_RECHECK_SECONDS`. Waits only
-    for a status that looks off by this clock, at most `STATUS_RECHECK_SECONDS` (less inside `status_wait_budget`),
+    disagrees with this reader's clock (`_status_clock`): see docs/adr/sdk-evidence/status-age-and-clocks.md. Waits
+    only for a status that looks off by this clock, at most `STATUS_RECHECK_SECONDS` (less inside `status_wait_budget`),
     and returns the newest status read. Never raises: a file that cannot be read is None, as `read_watchdog` says."""
     if path is None:
         return None
@@ -1164,9 +1039,9 @@ def _looked(path: Path, status: dict[str, Any]) -> dict[str, Any]:
         return looked
 
     if entry["after"] is not None and now - entry["after"] <= window:
-        return rewritten(status, entry["before"], now - entry["after"])  # seen to change by an earlier look
+        return rewritten(status, entry["before"], now - entry["after"])
     if now - entry["first"] >= bound:
-        return found("not_rewritten", status, off, now - entry["first"])  # seen unchanged for long enough already
+        return found("not_rewritten", status, off, now - entry["first"])
     left = _STATUS_WAIT_LEFT.get()
     if bound > STATUS_RECHECK_SECONDS:
         return found("not_rechecked", status, off, now - entry["first"],
@@ -1189,7 +1064,7 @@ def _looked(path: Path, status: dict[str, Any]) -> dict[str, Any]:
             seen = time.monotonic()
             _STATUS_LOOKS.note(name, latest, seen, window)
             if latest.get("server_running") is not True or latest.get("summary") in ("finished", "server_stopped"):
-                return latest  # the server stopped, or the run finished, while watched: that status says it all
+                return latest
             return rewritten(latest, entry["key"], seen - started)
         _STATUS_LOOKS.note(name, status, time.monotonic(), window)
         return found("not_rewritten", status, off, time.monotonic() - entry["first"])
@@ -1229,7 +1104,6 @@ def _clock_reason(clock: Mapping[str, Any] | None) -> dict[str, Any] | None:
         return None
     ahead = clock.get("reader_ahead_seconds")
     if clock.get("found") == "rewritten" and clock.get("how", "offset") != "offset":
-        # Written again, and no offset of the clocks to say (`_looked`): listed, deciding nothing.
         watched, refresh = clock.get("watched_seconds"), clock.get("refresh_seconds")
         said = {
             "late": f"the server's status was late (older than twice its refresh period of {refresh:g} s) and was"
@@ -1273,7 +1147,7 @@ def _report_freshness(look: Mapping[str, Any], judged: bool) -> dict[str, Any] |
     if look.get("state") == "current" or not stored:
         return None
     if _same_place((report.get("attempt"), report.get("last_step")), stored):
-        return None  # e.g. a report torn for a moment, with nothing stored since the last current one
+        return None
     return freshness_block(report.get("last_step"), stored[1], "records_newer")
 
 
@@ -1300,7 +1174,6 @@ def _rows_not_newer(entries: Iterable[Any]) -> dict[str, Any] | None:
     return {"rows": rows, **({"late_steps_confirmed": late} if late else {}), "ranks": sorted(ranks)}
 
 
-# What the rows not stored as not newer hide from `repeated_steps` (said beside the page's sentence, not in it).
 REPEATS_NOT_SEEN = (
     "A step written twice within one attempt is among such rows: the server stored its first row only, so"
     " repeated_steps, judged from the stored rows, does not see the repeat, and it is not told apart from a row sent"
@@ -1392,13 +1265,7 @@ def _rank_dropped_rows_said(status: Mapping[str, Any] | None, rank: Any) -> dict
     return said
 
 
-# The look state the all-ranks view gives a rank whose report is current with its store while
-# the server's status shows that the job was started again on it (L6, Nov 19, 2026).
 EARLIER_ATTEMPT = "earlier_attempt"
-# The look state it gives a rank whose report is current while the server's status says its capture stopped while
-# training went on (`_capture_stopped_ranks`): its stored steps are judged and its incidents count, and it is named
-# apart (`capture_stopped_ranks`), never called current or clean, as `run_state` and the server count it in
-# `ranks_unknown` (Dec 4, 2026).
 CAPTURE_STOPPED_LOOK = "capture_stopped"
 CAPTURE_STOPPED_WHY = ("its capture stopped while training went on: its incidents on the steps it stored are listed, and nothing"
-                       " is judged there since")  # the reason a look gives; `capture_stopped_words` gives the step too
+                       " is judged there since")

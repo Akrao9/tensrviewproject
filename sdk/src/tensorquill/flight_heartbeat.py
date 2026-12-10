@@ -26,15 +26,12 @@ from .flight_auth import TOKEN_ENV, _read_tls_root_certs, _say_cleartext_token, 
 
 
 HEARTBEAT_SECONDS = 15.0
-LAST_BEAT_SECONDS = 1.5  # the bound on `Heartbeat.close()`'s last beat, under the join's 2 s
-# At most this long, a new process's first heartbeat waits for the session to name its attempt,
-# and its stream waits for that beat, so the server knows a job started again before the stream
-# opens (see `Heartbeat`). Background threads only: training never waits for it.
+LAST_BEAT_SECONDS = 1.5
 FIRST_BEAT_HOLD_SECONDS = 2.0
-STACK_SECONDS = 60.0  # no work for this long: the heartbeat carries where each thread is
-STACK_FRAMES = 40  # frames kept of the main thread, innermost first
-STACK_OTHER_FRAMES = 4  # and of each other thread
-STACK_THREADS = 8  # at most 68 frames in all: under 10 KB a rank in the server's status file
+STACK_SECONDS = 60.0
+STACK_FRAMES = 40
+STACK_OTHER_FRAMES = 4
+STACK_THREADS = 8
 
 
 _PACKAGE = os.path.dirname(os.path.abspath(__file__)) + os.sep
@@ -123,22 +120,19 @@ class Heartbeat:
         self.stack_seconds = stack_seconds
         self._work: int | None = None
         self._work_moved = time.monotonic()
-        self._place: Any = None  # the main thread's frames at the last look, and since when
+        self._place: Any = None
         self._place_since = 0.0
         self.phase = "train"
-        self.capture_stopped: str | None = None  # the stop's reason, once the session stopped capture
-        # The last step the session committed before it stopped, or None when it committed none
-        # (detector rules contract, part 7). Set before `capture_stopped`, so a beat that reads the
-        # reason reads the step that goes with it.
+        self.capture_stopped: str | None = None
         self.capture_stopped_step: int | None = None
-        self._stop_told = False  # a beat carrying the stop was taken by the server
-        self._counter: Any = None  # a callable returning the work done so far (steps + ticks)
-        self.attempt: int | None = None  # the session's attempt, once it has handed over its counter
+        self._stop_told = False
+        self._counter: Any = None
+        self.attempt: int | None = None
         self._location = _location(endpoint)
         self._run_id = run_id
         self._rank = rank
         self._token = token if token is not None else os.environ.get(TOKEN_ENV)
-        self._from_serve = token is None and not self._token  # as the sender: `served_token` at each connection
+        self._from_serve = token is None and not self._token
         _say_cleartext_token(self._location, self._token)
         self._tls_root_certs = (
             _read_tls_root_certs(tls_root_certs)
@@ -148,10 +142,8 @@ class Heartbeat:
         self._pid = os.getpid()
         self._changed = threading.Event()
         self._stopped = threading.Event()
-        self.first_sent = threading.Event()  # the first beat was tried
+        self.first_sent = threading.Event()
         self.sent = 0
-        # The last beat's failure, read as what it is (`ConnectionClosedAtOnce`) and set once per failed beat; None
-        # once a beat is taken. A connection closed at once is said once per heartbeat (`_said_closed`).
         self.last_error: BaseException | None = None
         self._said_closed = False
         self._thread = threading.Thread(target=self._run, name=f"tensorquill-heartbeat-rank{rank}", daemon=True)
@@ -217,30 +209,26 @@ class Heartbeat:
         headers = [(b"authorization", f"Bearer {self._token}".encode())] if self._token else []
         client = None
         if self._counter is None:
-            self._changed.wait(FIRST_BEAT_HOLD_SECONDS)  # the session names its attempt in a moment
+            self._changed.wait(FIRST_BEAT_HOLD_SECONDS)
         while not self._stopped.is_set():
-            # Clear first, so a phase change made while this beat is being sent wakes the next wait.
             self._changed.clear()
             client = self._beat(flight, client, headers, timeout=10.0)
             self.first_sent.set()
             self._changed.wait(self.interval)
         if self.capture_stopped is not None and not self._stop_told:
-            # The stop was not delivered yet: one last beat, bounded, so a session closed right after
-            # its capture stopped does not read as finished.
             client = self._beat(flight, client, headers, timeout=LAST_BEAT_SECONDS)
         _close_quietly(client)
 
     def _beat(self, flight: Any, client: Any, headers: list[Any], timeout: float) -> Any:
         """Send one beat; the client to use next (None after a failure, so the next beat reconnects)."""
         try:
-            if self._from_serve and client is None:  # a new connection presents the token a serve keeps now
+            if self._from_serve and client is None:
                 self._token = served_token(self._location)
             if self._from_serve:
                 headers = [(b"authorization", f"Bearer {self._token}".encode())] if self._token else []
             if client is None:
                 unusable = _grpc_proxy_unusable(self._location)
                 if unusable is not None:
-                    # No beat is sent through a proxy the SDK refuses: the heartbeat stops, said once with the sender.
                     self.last_error = ProxyUnusable(proxy_unusable_words(unusable))
                     _say_proxy_unusable(unusable)
                     self._stopped.set()
@@ -252,15 +240,15 @@ class Heartbeat:
                     kwargs["generic_options"] = _proxy_channel_options(self._location)
                 _say_trace_with_proxy_credentials(self._location)
                 client = flight.FlightClient(self._location, **kwargs)
-            stopped = self.capture_stopped  # read once: the same value is sent and marked told
-            stopped_step = self.capture_stopped_step  # set before the reason (`stop_capture`)
+            stopped = self.capture_stopped
+            stopped_step = self.capture_stopped_step
             payload: dict[str, Any] = {"run_id": self._run_id, "rank": self._rank, "phase": self.phase,
                                        "interval_seconds": self.interval}
             if self.attempt is not None:
                 payload["attempt"] = self.attempt
             if stopped is not None:
                 payload["capture_stopped"] = stopped
-                payload["capture_stopped_step"] = stopped_step  # null: no step committed (part 7)
+                payload["capture_stopped_step"] = stopped_step
             if self.counter is not None:
                 payload["work"] = int(self.counter())
                 stack = None if stopped is not None else self._stalled_stack(payload["work"])
@@ -277,7 +265,7 @@ class Heartbeat:
                 self._stop_told = True
             return client
         except BaseException as error:  # noqa: BLE001  a missed beat is the server's to notice
-            _close_quietly(client)  # its channel is closed now, not when the collector gets to it
+            _close_quietly(client)
             self._failed(error)
             return None
 
@@ -286,7 +274,7 @@ class Heartbeat:
         at once (`ConnectionClosedAtOnce`) once: the stream's line names only the stream, and a stream that is taken
         says nothing, while the server cannot tell this rank alive from frozen. Never raises."""
         try:
-            closed = _closed_at_once(self._location, f"{error}")  # its words name the endpoint, never the error's text
+            closed = _closed_at_once(self._location, f"{error}")
             self.last_error = closed or _scrubbed(_without_traceback(error), self._token)
             if closed is not None and not self._said_closed and not self._stopped.is_set():
                 self._said_closed = True

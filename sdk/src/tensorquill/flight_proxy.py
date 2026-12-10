@@ -2,8 +2,8 @@
 `_address_proxy_may_take`), the proxy values the sender refuses before it connects (`_grpc_proxy_unusable`,
 `_urllib_proxy_unusable`, `proxy_unusable_words`, said once by `_say_proxy_unusable`), and a proxy variable that
 holds credentials (`_proxy_with_credentials`, `_say_trace_with_proxy_credentials`). The rules follow gRPC's and
-urllib's own reading of those variables, as each comment says where. Moved out of `flight.py`, which still exports
-every name defined here.
+urllib's own reading of those variables: each function's docstring says where, and so, for gRPC's,
+docs/adr/sdk-flight/proxy-gate-mirrors-grpc.md. Moved out of `flight.py`, which still exports every name defined here.
 
 Imports `flight_endpoint` and no other module of the sender; no optional package.
 """
@@ -19,17 +19,11 @@ from .manifest import _say
 from .flight_endpoint import _host_and_port, _ipv4, _is_loopback
 
 
-# What gRPC's URI parser takes (src/core/util/uri.cc at grpc v1.81.1, the gRPC pyarrow 26.0.1 carries): a scheme of
-# letters, digits, "+", "-" and "." that starts with a letter; a query or fragment of RFC 3986's unreserved and
-# sub-delims characters, ":", "@", "/", "?" and "%".
 _SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-.")
 _QUERY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?%")
-# What absl::StripAsciiWhitespace and absl::SimpleAtoi take for blanks.
 _ASCII_BLANKS = " \t\n\v\f\r"
 
 PROXY_VARIABLES = ("grpc_proxy", "https_proxy", "http_proxy")
-# gRPC's address proxy (`HttpProxyMapper::MapAddress`): an address and port, used for an endpoint whose resolved
-# address is in the second variable's list; both read in upper case only.
 ADDRESS_PROXY_VARIABLE = "GRPC_ADDRESS_HTTP_PROXY"
 ADDRESS_PROXY_ENABLED_VARIABLE = "GRPC_ADDRESS_HTTP_PROXY_ENABLED_ADDRESSES"
 
@@ -63,7 +57,7 @@ def _grpc_uri(text: str) -> _ProxyValue | None:
         authority, remaining = remaining[:end], remaining[end:]
     after = remaining
     end = min([i for i in (remaining.find(c) for c in "?#") if i >= 0] or [len(remaining)])
-    remaining = remaining[end:]  # past the path, which is not checked
+    remaining = remaining[end:]
     if remaining.startswith("?"):
         query = remaining[1:].partition("#")[0]
         if not query or any(c not in _QUERY_CHARS for c in query):
@@ -93,9 +87,6 @@ def _grpc_refuses_proxy(environ: Mapping[str, str]) -> bool:
     return variable is not None and environ[variable] != "" and _grpc_uri(environ[variable]) is None
 
 
-# A plain host and port, the only proxy host the SDK sends through when a proxy variable holds a user part: a DNS name
-# of letters, digits, hyphens and dots (an IPv4 address among them), or an IPv6 address in brackets, and an optional
-# ":" and port of digits.
 _PLAIN_HOST = re.compile(r"(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.?|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?")
 
 
@@ -140,7 +131,7 @@ def _grpc_proxy_unusable(location: str, environ: Mapping[str, str] | None = None
         if listed is not None and _address_included(_as_address(name), name, listed):
             return None
         where = parsed.authority.rpartition("@")[2]
-        if "@" in parsed.after or not _plain_host(where):  # plain has no "%": decoding it once or twice changes nothing
+        if "@" in parsed.after or not _plain_host(where):
             return variable
         return None
     except Exception:  # noqa: BLE001  a value that cannot be read is refused by gRPC's own rules
@@ -339,7 +330,7 @@ def proxy_named(location: str, environ: Mapping[str, str] | None = None) -> str 
             value = _grpc_uri(env[variable])
             if value is not None and value.scheme == "http" and value.authority:
                 if "@" in value.after:
-                    return None  # gRPC tries a proxy made of the user and password: it reaches no proxy
+                    return None
                 listed = env["no_grpc_proxy"] if "no_grpc_proxy" in env else env.get("no_proxy")
                 if value.authority.rpartition("@")[2] and (listed is None or not _address_included(mine, name, listed)):
                     return variable

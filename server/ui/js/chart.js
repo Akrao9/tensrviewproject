@@ -1,8 +1,3 @@
-// An incident's series, drawn with the vendored uPlot (window.uPlot, loaded by index.html) on the same x extent as
-// the ribbon above it: the plot's left edge is the gutter's width in, its right edge RIGHT in, and step s sits at the
-// middle of its column [s, s + 1), as on the ribbon. The incident's steps are a shaded band (unless that covers more
-// than 90% of the run), the report's baseline or threshold a dashed rule named with its value, the firing step a mark.
-
 import { bandDrawn, formatNumber, formatStep, niceTicks, tickLabels } from "./logic.js";
 import { gutter, RIGHT } from "./ribbon.js";
 
@@ -12,8 +7,6 @@ function token(name) {
 
 const HEIGHT = 280;
 
-// `options`: points ([step, value] pairs), range ({first, last}: the x extent), span ({first, last}: the band), cls (the
-// incident's class), rule ({value, label} or null), step (the firing step), onZoom(from, to).
 export function drawChart(holder, options) {
   if (typeof window.uPlot !== "function") {
     holder.textContent = "The chart's library did not load; the points are in the table below.";

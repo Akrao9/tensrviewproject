@@ -122,8 +122,6 @@ impl Catalog {
         let CatalogSetting::Path(named) = &config.setting else {
             return Ok(());
         };
-        // Judged on the text given, before any `Path` method reads it: an empty name, and a name that
-        // ends with a slash (a folder's), are refused (lane AN-2, round 6).
         let given = named.as_os_str().as_encoded_bytes();
         if given.is_empty() {
             return Err("--catalog '': give a file to keep the catalog in, or --catalog off".to_string());
@@ -131,7 +129,6 @@ impl Catalog {
         if given.ends_with(b"/") {
             return Err(refused_flag(named, "it names a folder (it ends with /); name a file"));
         }
-        // The store's ID only names a default place; a path given by the flag does not use it.
         match place::resolve(&config.setting, "", SCHEMA, store_root) {
             Place::Refused { line, .. } => Err(line),
             Place::File { path, from } => match not_ours(&path) {
@@ -167,8 +164,6 @@ impl Catalog {
             Place::Off { reason, line } => return off(&inbox, reason, line),
             Place::File { path, from } => (path, from),
         };
-        // Something at the path that is not a catalog of ours is refused, or passed over, before anything
-        // is made beside it: no `<path>.lock` is left beside a folder or another program's file.
         if let Some(why) = not_ours(&path) {
             if from == PlaceFrom::Flag {
                 inbox.shared.set_state(CatalogState::Off);
@@ -188,7 +183,6 @@ impl Catalog {
             )
         };
         if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
-            // Made private, as the temporary folder is (`prepare_tmp_folder`), whatever the umask (AUDIT.md B-16).
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -270,8 +264,6 @@ impl Catalog {
             Ok(Ok(opened)) => opened,
             Ok(Err(writer::OpenError::NotOurs(why))) => {
                 let _ = thread.join();
-                // Something not a catalog took the path between the look above and the open: the lock this
-                // start made beside it goes, so nothing new is left there.
                 if !lock_was_there {
                     let _ = std::fs::remove_file(&lock_path);
                 }
@@ -396,7 +388,6 @@ impl Catalog {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
         }
         if stopping {
-            // Offers after the last put find no thread; they are not counted.
             self.shared.disabled.store(true, std::sync::atomic::Ordering::Release);
         }
         self.shared.set_state(CatalogState::Off);

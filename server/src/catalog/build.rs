@@ -116,8 +116,6 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
     let runs = match plan {
         Sweep::Runs(runs) => runs,
         Sweep::All => match storage.list_runs().await {
-            // A folder whose name ingest refuses is not a run, on this path as on the store path: one
-            // rule, `read::possible_run_id`.
             Ok(runs) => runs
                 .into_iter()
                 .filter(|run| crate::read::possible_run_id(run))
@@ -181,7 +179,6 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
             }
         }
     }
-    // Newest status first, then by run ID; a run with no status last.
     statuses.sort_by(|a, b| (b.written, &a.run).cmp(&(a.written, &b.run)));
     if sender
         .send(Message::Listed(statuses.iter().map(|s| s.run.clone()).collect()))

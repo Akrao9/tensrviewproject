@@ -22,8 +22,6 @@ from .manifest import thread_scratch_path
 from .sink import beside_records, is_gzip_records, is_records_path, read_members
 
 
-# --- The local file and its offset ----------------------------------------------------
-
 
 def offset_path(jsonl_path: str | Path) -> Path:
     """`<run_id>.rank<rank>.jsonl` -> `<run_id>.rank<rank>.offset`; the gzip form's
@@ -34,31 +32,8 @@ def offset_path(jsonl_path: str | Path) -> Path:
     return Path(jsonl_path).with_suffix(".offset")
 
 
-# The offset file says how many bytes of the local file the server stored, and also which
-# server (its address, the run and the rank) and which file: a digest of the file's first bytes
-# and of the bytes just before the offset. An append-only file never changes those bytes, so a
-# sender resumes at the offset only when the server's store (see below), the run, the rank and both digests
-# match;
-# anything else (another server, a file deleted and written again, a file rewritten in place,
-# a file shorter than the offset, an offset file that names no server) sends the file again
-# from its start, which is safe because the server drops the steps it already has. The file's
-# inode is not part of it: a copy of the same bytes resumes, which is right, and a new file under
-# the same inode is told apart by its bytes.
-#
-# Which store it is (L3). A server that names its store returns `store_id` with each ack
-# (`{"end_byte_offset": N, "store_id": "..."}`), and the offset file keeps it. The saved offset is
-# then bound to the store, not to the address: before a stream reuses a saved offset its first
-# message is an empty batch, and the answer to it names the store. The same store reached at
-# another address resumes; another store (wiped or replaced behind the same address), or an offset
-# saved before the server named its store, sends the file again from its start, said once per
-# sender.
-# W&B asks the server for its record of the run before it resumes a file stream
-# (`wandb/core/internal/runbranch/resume.go`, `processAllOffsets`); the empty first batch is how
-# this sender asks, with nothing but the ack the server already sends.
 OFFSET_VERSION = 2
 HEAD_BYTES = 64 * 1024
-# The longest line of a plain records file the sender reads: no longer one fits the server's largest message
-# (`MAX_MESSAGE_BYTES` in server/src/server.rs, 64 MiB), so the sender waits at it as at a line with no newline yet.
 LINE_BYTES_CAP = 64 * 1024 * 1024
 TAIL_BYTES = 4 * 1024
 
@@ -271,7 +246,7 @@ def source_id_of(path: str | Path) -> str | None:
             while True:
                 block = file.read(1 << 20)
                 if not block:
-                    return None  # no complete first line yet
+                    return None
                 cut = block.find(b"\n")
                 if cut >= 0:
                     digest.update(block[: cut + 1])
@@ -311,14 +286,14 @@ def _read_plain_lines(path: Path, offset: int, max_lines: int, max_bytes: int) -
             if b"\n" not in data:
                 if len(data) < max_bytes:
                     return [], offset
-                more = file.read(max(0, LINE_BYTES_CAP - len(data)))  # a line past max_bytes: read through its newline
+                more = file.read(max(0, LINE_BYTES_CAP - len(data)))
                 cut = more.find(b"\n")
                 if cut < 0:
-                    return [], offset  # no newline yet, or a line too long to send: waited at, never read whole
+                    return [], offset
                 data += more[: cut + 1]
     except OSError:
         return [], offset
-    lines = data.split(b"\n")[:-1][:max_lines]  # the last piece is the incomplete tail
+    lines = data.split(b"\n")[:-1][:max_lines]
     return lines, offset + sum(len(line) + 1 for line in lines)
 
 

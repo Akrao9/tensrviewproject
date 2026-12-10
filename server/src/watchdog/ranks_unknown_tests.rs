@@ -112,7 +112,6 @@ fn a_world_size_below_one_is_not_written_in_the_status() {
     let status = fresh.statuses(now, true).remove(RUN).unwrap();
     assert_eq!(status["world_size"], Value::Null, "{status}");
     assert_eq!(ranks(&status), [0, 1], "{status}");
-    // One below 1 after one the watchdog uses does not replace it.
     let t0 = Instant::now();
     let dog = watched(t0, &[0], Some(2));
     dog.batch(&key(0), 1, Some(20), Some(-5), at(t0, 70));
@@ -124,7 +123,6 @@ fn a_world_size_below_one_is_not_written_in_the_status() {
 /// it and walks nothing for it. On the base, 400,000 missing ranks.
 #[test]
 fn a_rank_over_the_limit_with_no_world_size_is_not_walked() {
-    // `i32::MAX`: on the base `highest + 1` overflowed (a panic in a debug build).
     for rank in [400_000, i32::MAX] {
         let (status, took) = settled(&[rank], None);
         let seen = format!(
@@ -136,7 +134,6 @@ fn a_rank_over_the_limit_with_no_world_size_is_not_walked() {
         assert_eq!(ranks(&status), [i64::from(rank)], "{seen}");
         assert_eq!(status["missing_ranks"], json!([]), "{seen}");
         assert_eq!(status["summary"], "active", "{seen}");
-        // Beside a rank below the limit, it names no gap either: rank 0 alone is expected.
         let (status, _) = settled(&[0, rank], None);
         assert_eq!(status["missing_ranks"], json!([]), "{seen}");
         assert_eq!(status["summary"], "active", "{seen}");
@@ -202,7 +199,6 @@ fn a_gap_up_to_the_limit_is_listed_and_counted_the_same_way() {
     let unknown = ranks_unknown(&status);
     assert_eq!(unknown["ranks"], json!((0..1_000).collect::<Vec<i32>>()), "{seen}");
     assert_eq!(unknown["ranks_omitted"], 99_000, "{seen}");
-    // A rank that connects is taken off the count, as off the list.
     let t0 = Instant::now();
     let dog = watched(t0, &[99_999, 5_000], None);
     let status = dog.statuses(at(t0, 71), true).remove(RUN).unwrap();
@@ -215,13 +211,11 @@ fn a_gap_up_to_the_limit_is_listed_and_counted_the_same_way() {
 /// of such a run is the same as before. One more is listed and counted.
 #[test]
 fn a_thousand_ranks_are_listed_whole_with_no_count() {
-    // A world of 1,000 with rank 0 alone: 999 missing, and 1,000 unknown (rank 0 is not judged).
     let (status, _) = settled(&[0], Some(1_000));
     assert_eq!(status["missing_ranks"], json!((1..1_000).collect::<Vec<i32>>()));
     let unknown = ranks_unknown(&status);
     assert_eq!(unknown["ranks"], json!((0..1_000).collect::<Vec<i32>>()));
     assert!(unknown.get("ranks_omitted").is_none(), "{unknown}");
-    // A world of 1,001: 1,000 missing, listed whole; 1,001 unknown, one counted.
     let (status, _) = settled(&[0], Some(1_001));
     assert_eq!(status["missing_ranks"], json!((1..=1_000).collect::<Vec<i32>>()));
     assert!(
@@ -233,7 +227,6 @@ fn a_thousand_ranks_are_listed_whole_with_no_count() {
     let unknown = ranks_unknown(&status);
     assert_eq!(unknown["ranks"], json!((0..1_000).collect::<Vec<i32>>()));
     assert_eq!(unknown["ranks_omitted"], 1);
-    // A world of 1,002: one missing rank counted, two unknown.
     let (status, _) = settled(&[0], Some(1_002));
     assert_eq!(status["missing_ranks"].as_array().unwrap().len(), 1_000);
     assert_eq!(status["missing_ranks_omitted"], 1);
@@ -262,7 +255,6 @@ const PINNED: &str =
 /// its status small. On the base both were taken up and 399,998 ranks listed missing.
 #[test]
 fn a_restored_status_over_the_limit_is_taken_up_without_its_world_size_or_its_rank() {
-    // 2^40: a rank no `i32` holds, which the base could not read, so it took up none of the run.
     for (world, rank) in [
         (400_000, 400_000),
         (i64::from(i32::MAX), i64::from(i32::MAX)),
@@ -289,7 +281,6 @@ fn a_restored_status_over_the_limit_is_taken_up_without_its_world_size_or_its_ra
         assert_eq!(status["missing_ranks"], json!([]), "{seen}");
         assert!(took < QUICK, "{seen}: {took:?}");
     }
-    // A run whose every rank is over the limit has nothing to take up.
     let t0 = Instant::now();
     let dog = watched(t0, &[1], None);
     let mut before = dog.statuses(at(t0, 71), true).remove(RUN).unwrap();
@@ -310,8 +301,6 @@ fn over_the_limit(status: &mut Value, world_size: i64, rank: i64) {
         }
     }
 }
-
-// --- the cases shared with the SDK (lane AS-1) -------------------------------------------------------
 
 mod shared_cases {
     //! Lane AS-1 of wave AS: the run state's `ranks_unknown` reason held to the cases it shares with

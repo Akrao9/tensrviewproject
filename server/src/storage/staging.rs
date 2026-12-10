@@ -179,7 +179,6 @@ impl StagingSwept {
 /// (`failed`) are said and change nothing else.
 pub fn remove_staging(root: &std::path::Path) -> StagingSwept {
     let mut swept = StagingSwept::default();
-    // A path under the root as said in the line: the root itself as `.`.
     let shown = |path: &std::path::Path| match path.strip_prefix(root) {
         Ok(under) if under.as_os_str().is_empty() => std::path::PathBuf::from("."),
         Ok(under) => under.to_path_buf(),

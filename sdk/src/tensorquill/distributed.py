@@ -16,9 +16,9 @@ except ImportError:  # pragma: no cover
     DTensor = None  # type: ignore[assignment,misc]
 
 F64 = torch.float64
-CHUNK = 1 << 24  # elements per float64 chunk: at most 128 MB extra memory
-PROJECTION_CHUNK = 1 << 22  # the projection also builds an int64 index chunk: 32 MB + 32 MB
-FINGERPRINT_WIDTH = 3  # norm, sum, seeded projection
+CHUNK = 1 << 24
+PROJECTION_CHUNK = 1 << 22
+FINGERPRINT_WIDTH = 3
 _MASK = 0xFFFFFFFF
 
 
@@ -38,9 +38,6 @@ def _as_real(p: torch.Tensor) -> torch.Tensor:
 
 
 def _sum_f64(p: torch.Tensor) -> torch.Tensor:
-    # p.sum(dtype=float64) on a bf16 tensor copies the whole tensor to float64 first.
-    # Apple MPS rejects float64, so move chunks to CPU before widening when on MPS.
-    # A complex tensor's sum is that of its real and imaginary parts together.
     p = _as_real(p)
     flat = p.reshape(-1)
     out_device = torch.device("cpu") if p.device.type == "mps" else p.device
@@ -52,10 +49,6 @@ def _sum_f64(p: torch.Tensor) -> torch.Tensor:
 
 
 def _norms_f64(tensors: list[torch.Tensor]) -> torch.Tensor:
-    # _foreach_norm's fused CUDA kernel requires each call's list to share one
-    # device and dtype, and be contiguous; mixed dtypes fall back to per-tensor
-    # vector_norm, which copies bf16 tensors to float64 first. A complex tensor's norm is
-    # that of its real pairs, which is |z|'s.
     tensors = [_as_real(p) for p in tensors]
     norms: list[torch.Tensor | None] = [None] * len(tensors)
     groups: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = {}
@@ -147,10 +140,6 @@ def parameter_fingerprints(params: Iterable[torch.Tensor], *, projection: bool =
     return _rows(list(enumerate(local)), projection)
 
 
-# Why a parameter's fingerprints are not read, by the code `_fingerprint_table` puts in its last
-# column (0: read; code `i` is `_UNREAD[i - 1]`). All but the last two are judged from the
-# tensor's device, layout and type alone, which hold no values, so no rank reads data to decide
-# them. The codes travel between ranks, so a new one is only ever added at the end.
 _SPARSE = ("sparse_coo", "sparse_csr", "sparse_csc", "sparse_bsr", "sparse_bsc")
 _UNREAD = (
     "it is on meta, which holds no values",
@@ -161,7 +150,7 @@ _UNREAD = (
     "the drift check's gather cannot run on this rank's replica group",
 )
 _RAISED = _UNREAD.index("reading it raised an error") + 1
-_NOT_GATHERED = len(_UNREAD)  # set by `_spread_and_unread` on every row, never gathered
+_NOT_GATHERED = len(_UNREAD)
 
 
 def _unread_code(p: torch.Tensor) -> int:
@@ -225,8 +214,6 @@ def _fingerprint_table(
             torch.device("cpu"),
         )
     table = torch.zeros(len(local), width + 1, dtype=F64, device=device)
-    # One pass over every parameter, as `parameter_fingerprints` makes, with an empty tensor in
-    # place of one not read (its row stays zero); only if that raises, one parameter at a time.
     empty = torch.zeros(0, dtype=F64, device=device)
     seed = list(range(len(local))) if seeds is None else [int(v) for v in seeds]
     try:
@@ -245,7 +232,7 @@ def _fingerprint_table(
                 reasons[i] = f"reading it raised {text if len(text) <= 200 else text[:199] + '…'}"
     for i, code in enumerate(codes):
         if code:
-            table[i, width].fill_(float(code))  # a fill with a number: no copy from the host
+            table[i, width].fill_(float(code))
     return table, reasons
 
 
@@ -255,7 +242,7 @@ def _alike_problem(group: object) -> str | None:
     wait for it) and a process group that was destroyed or never made. None otherwise, and for anything
     that cannot be read here. Never raises."""
     try:
-        if dist.distributed_c10d._rank_not_in_group(group):  # GroupMember.NON_GROUP_MEMBER
+        if dist.distributed_c10d._rank_not_in_group(group):
             return "this rank is not a member of the replica group, so it has no replica to compare with"
         if isinstance(group, dist.ProcessGroup) and not dist.is_initialized():
             return "torch.distributed has no default process group (it was destroyed, or never initialized)"
@@ -298,29 +285,16 @@ def _gather_problem(group: object, device: torch.device) -> str | None:
     return None
 
 
-# ---- the exchange before an explicit gather (L26, the author's decision 1 of Nov 20, 2026) --------
-# An explicit gather (`replica_spread`, `Session.record_replica_spread(group)`) first exchanges one
-# row per rank whose shape never depends on the inputs, then every rank of the group either gathers
-# or skips, all alike, each saying the same why. As PyTorch's DDP all-gathers each rank's parameter
-# count before it compares shapes (`verify_params_across_processes`, `reducer.cpp`), so unequal
-# inputs never reach a collective of unequal shapes. What the row holds:
-#   [0] the exchange's version, [1] how many parameters the rank compares, [2] its table's width (the
-#   fingerprint columns and the code column), [3] its table's device type (`_DEVICE_TYPES`, 0 for
-#   another), [4] 1 when the rank's own check (`_gather_problem`) says it cannot gather, [5] how many
-#   bytes of that check's text follow, then the text's UTF-8 bytes, one to an element.
-# The layout never changes: a new field is a new version, read by a rank that knows it, and a rank
-# that sees a version it does not know skips with every other rank.
 _EXCHANGE_VERSION = 1
 _TEXT_BYTES = 240
 _ROW_WIDTH = 6 + _TEXT_BYTES
 _DEVICE_TYPES = ("cpu", "cuda", "mps", "meta", "xpu", "hpu", "mtia", "npu", "privateuseone")
-# The device types tried, in this order, for the exchange's own row: the first the group has a
-# backend for. The group's backends are the same on every rank, so every rank picks the same type.
 _EXCHANGE_DEVICE_TYPES = ("cpu", "cuda", "xpu", "hpu", "npu", "mtia")
 
 
 def _exchange_row(count: int, width: int, device: torch.device, problem: str | None) -> torch.Tensor:
-    """One rank's row of the exchange (above), on the CPU: `_ROW_WIDTH` int64 whatever the inputs."""
+    """One rank's row of the exchange (`_exchange`; its layout is in
+    docs/adr/sdk-distributed/replica-explicit-gather-alike.md), on the CPU: `_ROW_WIDTH` int64 whatever the inputs."""
     row = torch.zeros(_ROW_WIDTH, dtype=torch.int64)
     kind = device.type
     text = (problem or "").encode("utf-8")[:_TEXT_BYTES]
@@ -476,7 +450,7 @@ def _spread_and_unread(
         return spread, unread, [f"the drift check's gather cannot run: {why}"] * n
     table, reasons = _fingerprint_table(params, projection=projection, device=device)
     out = [torch.empty_like(table) for _ in range(dist.get_world_size(group))]
-    dist.all_gather(out, table, group=group)  # 32 bytes per tensor per rank (24 without the projection)
+    dist.all_gather(out, table, group=group)
     gathered = torch.stack(out)
     return spread_from_fingerprints(gathered[..., :width]), gathered[..., width].amax(0), reasons
 
@@ -488,7 +462,7 @@ def spread_from_fingerprints(allfp: torch.Tensor) -> torch.Tensor:
     if allfp.ndim != 3 or allfp.shape[-1] not in (2, FINGERPRINT_WIDTH):
         raise ValueError(f"expected shape [ranks, n_params, 2 or 3], got {tuple(allfp.shape)}")
     spread = allfp.max(0).values - allfp.min(0).values
-    scale = allfp[..., 0].mean(0).clamp_min(1e-12)  # mean norm per tensor
+    scale = allfp[..., 0].mean(0).clamp_min(1e-12)
     return spread / scale[:, None]
 
 
@@ -533,12 +507,10 @@ def replica_spread(
     params = list(params)
     if not params:
         if isinstance(group, dist.ProcessGroup) and _alike_problem(group) is None:
-            # Take part in the exchange, which says this rank compares nothing, so a peer that does
-            # compare parameters skips the gather instead of waiting in it alone; then raise.
             _spread_and_unread([], group, projection=projection)
         raise ValueError("no replicated parameters to check")
     spread, unread, reasons = _spread_and_unread(params, group, projection=projection)
-    codes = unread.tolist()  # one transfer: which rows to name
+    codes = unread.tolist()
     if not any(codes):
         return spread
     spread = torch.where(unread[:, None] != 0, torch.full_like(spread, float("nan")), spread)
@@ -555,11 +527,6 @@ def replica_spread(
     )
     return spread
 
-
-# ---- the replica observation (replica observation contract, section 1) ---------------------------
-# Each rank's own record of its replicated parameters, with no collective and no store: the
-# fingerprints (`name-v1` projection) and an exact signature (`fold64-v1`), compared by a reader
-# that has every rank's record. Nothing here talks to another rank.
 
 PROJECTION_NAME = "name-v1"
 SIGNATURE_NAME = "fold64-v1"
@@ -579,8 +546,6 @@ def _signed(value: int) -> int:
     return value - (1 << 64) if value >> 63 else value
 
 
-# `fold64-v1`'s constants: the golden-ratio increment and the two multipliers of SplitMix64's
-# finaliser (Steele, Lea and Flood, 2014), as signed int64 so torch can hold them.
 _FOLD_STEP = 0x9E3779B97F4A7C15
 _FOLD_M1 = 0xBF58476D1CE4E5B9
 _FOLD_M2 = 0x94D049BB133111EB

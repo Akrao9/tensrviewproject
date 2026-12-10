@@ -77,8 +77,6 @@ impl Ingest {
                     message
                 };
                 let message: String = message.chars().take(200).collect();
-                // The transport's own errors under the status: hyper's, then h2's or the socket's. A
-                // status can wrap another whose words hold the whole message again; it is left out.
                 let mut causes: Vec<String> = Vec::new();
                 let mut source = std::error::Error::source(status);
                 while let (false, Some(error)) = (refused, source) {
@@ -125,7 +123,6 @@ impl Ingest {
         if let Some(at) = buffer.owed.iter().position(|owed| owed.ack.same_channel(ack)) {
             buffer.owed.remove(at);
         }
-        // Its counts not told go (another stream's stay); its rows waiting are stored and recorded, uncounted.
         proving::forget(&mut buffer, ack.id);
     }
 
@@ -138,17 +135,9 @@ impl Ingest {
     ) -> Result<StreamClose, Status> {
         let mut decoder = Decoder::new();
         let mut named = false;
-        // The end message (section 9 of the folder route's page): whether a batch declared it, and the
-        // last end sent. It counts only once the request has ended without error and the rank's rows
-        // are stored, below; on any error before that the stream is no end.
         let (mut declared, mut rank_end) = (false, None);
         let tally = &ack.tally;
-        // A message read while the batch before it is still being taken (`queued`), and whether the request ended
-        // then: the take is never dropped half done, and only one message is read ahead of it, so a keep-alive behind
-        // a batch waiting on a slow store is answered at once (lane S2, contract point 9) and anything else waits its
-        // turn in order.
         let mut queued: Option<Result<DecodedFlightData, Status>> = None;
-        // The quota's charge of the message read ahead (decided Dec 5, 2026), given back once it is taken in turn.
         let mut queued_charge = Charge {
             used: &self.used,
             bytes: 0,
@@ -164,9 +153,6 @@ impl Ingest {
                 None => {
                     let Some(data) = stream.next().await else { break };
                     self.messages.fetch_add(1, Ordering::SeqCst);
-                    // A message is read from the transport first, then decoded on its own (`Decoder`). A malformed
-                    // batch ends the stream here with `INVALID_ARGUMENT`, before anything of it is counted,
-                    // placed or kept, and `do_put` cleans up as for any stream that ends in an error.
                     let message = decoder.decode(data?)?;
                     let inner = &message.inner;
                     let bytes = inner.data_header.len() + inner.data_body.len() + inner.app_metadata.len();
@@ -177,9 +163,6 @@ impl Ingest {
             if key.is_none() {
                 if let Some(descriptor) = &message.inner.flight_descriptor {
                     let parsed = parse_descriptor(descriptor)?;
-                    // A stream is told to the watchdog at its opening, whatever its run's history; one of
-                    // a rank of a run this server let go of brings the run back first, every rank it named
-                    // with it, from what is remembered of it (`told`; nothing is read from the store).
                     self.told(&parsed, Comeback::Unknown, || {
                         self.watchdog.stream_opened(&parsed, Instant::now())
                     });
@@ -203,10 +186,6 @@ impl Ingest {
             let key = key
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("the first message needs a FlightDescriptor"))?;
-            // The message read ahead of this batch is charged to the quota as it is read (decided Dec 5, 2026). Nothing
-            // is read ahead until the batch has been taking 20 ms (a batch taken at once reads nothing ahead, and its
-            // own charges come first) and the quota has room for a message of this batch's size; with the quota full
-            // the stream waits there, looking again every 20 ms. A message read is charged whole.
             let inner = &message.inner;
             let allowance = inner.data_header.len() + inner.data_body.len() + inner.app_metadata.len();
             let mut armed = false;
@@ -242,7 +221,6 @@ impl Ingest {
                                         self.answer_keepalive(keepalive, ack);
                                     }
                                     None => {
-                                        // Charged whole, read already; given back when it is taken in turn.
                                         self.used.fetch_add(bytes, Ordering::SeqCst);
                                         queued_charge.bytes = bytes;
                                         queued = Some(Ok(message));
@@ -264,7 +242,7 @@ impl Ingest {
             if tally.faults.load(Ordering::SeqCst) != 0 {
                 after_a_fault(&*self.buffer(key).lock().await, tally)?;
             }
-            self.flush_key(key).await?; // end of stream
+            self.flush_key(key).await?;
         }
         Ok(match (rank_end, declared) {
             (Some(end), _) => StreamClose::Clean(Some(end)),
@@ -288,19 +266,11 @@ impl Ingest {
     ) -> Result<(bool, Option<RankEnd>), Status> {
         let mut metadata = batch_metadata(key, app_metadata)?;
         check_unique_fields(&batch)?;
-        // A keep-alive is answered here, before anything of the batch is placed or taken: no lock, no store, no
-        // watermark, and nothing told to the watchdog beyond the message having been received.
         if let Some(keepalive) = keepalive_of(&batch, &metadata) {
             self.answer_keepalive(keepalive, ack);
             return Ok((false, None));
         }
         if let (false, Some(sender)) = (*named, metadata.sender_attempt) {
-            // The first batch names the attempt whose process sends the stream: a claim, placed in the rank's
-            // order and then told to the watchdog as a heartbeat's attempt is (`attempt_seen`), so a newer
-            // attempt owns the rank from its stream's first batch, a store query or a batch of an earlier
-            // attempt's rows alike, as the order stored says and a restart reads. (Until Dec 3, 2026 the claim
-            // was only placed: `attempts.json` named the newer attempt while the status went on showing the
-            // earlier one and its `last_step` until a row of the newer attempt came, or the server started again.)
             self.place(key, Some(sender), &[]).await?;
             self.told(key, Comeback::Attempt(sender), || {
                 self.watchdog.attempt_seen(key, sender, Instant::now())
@@ -321,8 +291,6 @@ impl Ingest {
         if !question {
             ack.tally.accepted.store(metadata.end_byte_offset, Ordering::SeqCst);
         }
-        // After the rows, which matter more: a manifest that cannot be stored never
-        // refuses a batch.
         if let Some(manifest) = metadata.run_manifest.take() {
             self.store_manifest(&key.0, manifest).await;
         }
@@ -351,8 +319,6 @@ impl Ingest {
         if let Some(id) = self.store_id.get() {
             reply["store_id"] = serde_json::json!(id);
         }
-        // Held in the stream's one slot, a newer answer replacing an older one not taken (the sender may be gone, or
-        // not reading: it asks again).
         ack.keepalive.offer(put_result(&reply));
     }
 
@@ -363,7 +329,6 @@ impl Ingest {
     /// the next stream's first batch tries again.
     async fn store_manifest(&self, run_id: &str, raw: Box<serde_json::value::RawValue>) {
         let raw_text = raw.get();
-        // Reject oversized raw JSON before allocating a DOM tree (allow generous whitespace headroom up to 4x).
         if raw_text.len() > MANIFEST_MAX_BYTES * 4 {
             crate::say_err!(
                 "tensorquill-server: the run manifest of {run_id} is {} bytes (limit {MANIFEST_MAX_BYTES}); not stored",

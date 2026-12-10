@@ -24,8 +24,6 @@ pub struct BudgetSeen {
     pub given_back: u64,
 }
 
-// --- the bodies' budget -------------------------------------------------------------------------
-
 /// The budget of bytes the reads hold (`HttpConfig::body_budget`), in two lanes. A read takes its
 /// estimate in one acquisition before it builds: at most half the budget from the shared lane (`used`,
 /// at most `cap`), and what is past that half from the overdraft lane (`over`), which holds at most

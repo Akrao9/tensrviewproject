@@ -24,13 +24,11 @@ from .mcp_series import get_series
 from .mcp_tools import TOOLS, _HANDLERS
 
 
-MAX_ANSWER_BYTES = 50_000  # one whole reply line, so a long run cannot flood an agent's context
+MAX_ANSWER_BYTES = 50_000
 
 
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS = -32700, -32600, -32601, -32602
 
-
-# --- Replies ------------------------------------------------------------------------------
 
 
 def _strict(value: Any) -> Any:
@@ -57,8 +55,6 @@ def _text(payload: Any) -> str:
     return json.dumps(payload, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
 
 
-# What `fit` keeps at least of a part it cuts: a map's entries, a string's characters, a list's items. The second
-# pass, made only when the first finds nothing to cut, cuts smaller maps and strings down to the smaller floors.
 _KEEP = {"entries": 8, "characters": 128, "items": 4}
 _KEEP_LOOSE = {"entries": 1, "characters": 64, "items": 4}
 
@@ -85,7 +81,6 @@ def _largest(value: Any, path: str, found: list[tuple[int, str, Any, Any]], pare
             found.append((size, path, parent, key))
         return size
     size = len(json.dumps(value))
-    # Over the floor and the two characters of " …" the cut adds, so that each cut makes it shorter.
     if isinstance(value, str) and len(value) > (_KEEP_LOOSE["characters"] + 2 if loose else 256):
         found.append((size, path, parent, key))
     return size
@@ -158,7 +153,7 @@ def call_tool(source: Source, request_id: Any, params: Mapping[str, Any], margin
         return _tool_reply(request_id, _text(fit(_strict(answer), fits)), False)
     except ToolError as error:
         return _tool_reply(request_id, str(error)[:4000], True)
-    except (Exception, SystemExit) as error:  # a request must never take the server down
+    except (Exception, SystemExit) as error:
         traceback.print_exc(file=sys.stderr)
         text = f"{name} failed inside the server ({type(error).__name__}: {str(error)[:1000]}). The server is still running."
         return _tool_reply(request_id, text, True)

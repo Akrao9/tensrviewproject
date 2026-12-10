@@ -185,9 +185,6 @@ impl Storage {
             .into_iter()
             .filter(|object| is_part(&object.location))
             .map(|object| StoredPart {
-                // The partition directly under the rank's folder, read relative to it: a folder
-                // above it (in the store's root) that looks like a partition says nothing about
-                // the part (until Nov 19, 2026 the first `attempt=` anywhere in the path was taken).
                 attempt: attempt_of(&dir, &object.location),
                 first_step: name_min_step(&object.location),
                 location: object.location,

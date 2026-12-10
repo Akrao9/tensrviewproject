@@ -1,10 +1,6 @@
-// Pieces every view shares: the line that says how fresh the page is, the error state and the loading state.
-
 import { h, shape } from "../dom.js";
 import { freshnessWords, isLastKnownText, retimeLastKnown } from "../logic.js";
 
-// The line above every view, its words and its live dot from logic.freshnessWords. The shell draws it again every
-// second, and at once when a read fails (`trouble`: {failing, lastGood}), so it never says live while reads fail.
 export function freshness(state, live, note, stale) {
   const line = h("p", { class: "freshness", "data-freshness": JSON.stringify({ state: state || null, live: Boolean(live), note: note || "" }),
     "data-read-ms": String(Date.now()) });
@@ -26,14 +22,10 @@ export function drawFreshness(line, trouble) {
   line.replaceChildren(...(words.dot ? [h("span", { class: "live-dot", "aria-hidden": "true" })] : []), h("span", null, words.text));
 }
 
-// After a view is drawn as last known: the elements whose own text is a last-known text get data-last-known, so that
-// each second's tick can bring their age up to now in place (focus, hover and the elements stay as they are). Text
-// inside an aria-live region is left out: a live region is announced once, when the view enters the last-known state.
 export function markLastKnown(target) {
   const walk = (node, live) => {
     for (const child of node.children) {
       const inLive = live || child.hasAttribute("aria-live");
-      // childNodes is a NodeList, not an array: read through Array.from (a text node is nodeType 3).
       const own = Array.from(child.childNodes).filter((sub) => sub.nodeType === 3).map((sub) => sub.textContent).join("");
       if (!inLive && isLastKnownText(own)) child.setAttribute("data-last-known", "");
       walk(child, inLive);
@@ -53,8 +45,6 @@ export function retimeLastKnownIn(target, lastGood, now) {
   }
 }
 
-// The only ways a view draws a class's mark or a live dot: through the view's logic.lastKnown, so that a view drawn
-// as last known can show neither a check nor a live dot (a source test holds the views to these).
 export function markShape(known, kind, label) {
   return shape(known.mark(kind), label);
 }
@@ -63,14 +53,12 @@ export function liveDot(known, live) {
   return known.live(Boolean(live)) ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null;
 }
 
-// A sentence's first letter in capital, unless its first word is a name from the code (it has an underscore).
 export function capital(text) {
   const word = String(text).split(/\s/)[0];
   if (word.includes("_") || word.includes(".")) return text;
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-// A dotted name with places to break after each dot, so a long module path wraps at its parts.
 export function breakable(name) {
   const parts = String(name).split(".");
   const out = [];
@@ -81,11 +69,8 @@ export function breakable(name) {
   return out;
 }
 
-// What a view last drew for a route, so a read again that finds the same data only says when it read (the page is not
-// rebuilt: focus, selection, folds and the chart stay as they are).
 const drawn = new Map();
 
-// After a failed read the next good one draws every view whole again.
 export function forgetDrawn() {
   drawn.clear();
 }
@@ -107,7 +92,6 @@ export function loading(target, text) {
   target.replaceChildren(h("p", { class: "loading", role: "status" }, text));
 }
 
-// The error state: which read failed, with the HTTP status the server gave and its own words.
 export function failed(target, headline, error) {
   const status = error && error.status ? "answered " + error.status + (error.code ? " (" + error.code + ")" : "") : "did not answer";
   target.replaceChildren(

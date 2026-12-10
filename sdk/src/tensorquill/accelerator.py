@@ -32,9 +32,6 @@ class Watch:
         self.checkpoints = checkpoints
         self._loss: Any = None
         self._loss_step = -1
-        # Whether this watch turned on the session's `DataLoader` timer (`data_wait=True` on a
-        # session that was not watching its loaders), and so turns it off at `close()`; and whether
-        # the session recorded `data_wait` before (`time_data`), which it then still does.
         self._timed_loaders = False
         self._timing_before = False
 
@@ -53,23 +50,14 @@ class Watch:
             return
         if self.session._closed:
             return
-        loss = loss.detach().reshape(())  # 0-dim: added across the CPU and a device, no sync (AUDIT B-10)
+        loss = loss.detach().reshape(())
         if accumulation_steps != 1:
-            loss = loss / accumulation_steps  # as `Accelerator.backward` scales it
-        # Logged on every backward as the sum so far, and the last value logged in a step
-        # is the one kept, so no hook on the optimizer is needed to know when a step ends.
-        # (Wrapping `AcceleratedOptimizer.step` would not do: a learning-rate scheduler
-        # replaces `step` on the instance.) The sum starts again once the session has
-        # moved to a new step, which also holds when a GradScaler skipped the update.
+            loss = loss / accumulation_steps
         first = self._loss is None or step != self._loss_step
         self._loss, self._loss_step = (loss, step) if first else (self._loss + loss, step)
         if self.session._next_step == step:
             self.session.log({self.loss_name: self._loss})
         elif self.session._newest_scalars() is not None:
-            # The step ended inside the backward: under DeepSpeed `Accelerator.backward` also
-            # steps the optimizer at the end of an accumulation (`DeepSpeedEngineWrapper.backward`
-            # calls `engine.step()`). The loss is that step's, the newest: added to what its
-            # earlier microbatches logged there.
             self.session._add_to_newest(self.loss_name, loss)
 
 
@@ -110,7 +98,7 @@ def watch_accelerator(
     """
     watch = Watch(session, loss_name, checkpoints)
     if isinstance(session, DisabledSession):
-        return watch  # capture is off: `Accelerator` is left as it is, and the watch's close() does nothing
+        return watch
     if not _patches:
         _patch("clip_grad_norm_", _clip_grad_norm)
         _patch("backward", _backward)
@@ -118,16 +106,12 @@ def watch_accelerator(
         _patch("load_state", _load_state)
     _active.append(watch)
     if data_wait and not session._closed and session not in datawait._watching:
-        # Turned on here, so turned off at `Watch.close()`; a session already watching its loaders
-        # (`init(..., data_wait=True)`, `watch_loaders()`) keeps them watched.
         watch._timing_before = session._data_timing
         session.watch_loaders()
         watch._timed_loaders = True
     close = session.close
 
     def close_and_unwatch(*args: Any, **kwargs: Any) -> None:
-        # Whatever `close` takes is passed on: `Session.__exit__` calls
-        # `close(_exception=...)`, which the end marker records.
         try:
             close(*args, **kwargs)
         finally:
@@ -147,7 +131,6 @@ def _patch(name: str, hook: Any) -> None:
 
     @wraps(original)
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-        # Callers can keep this bound method beyond the life of this patch.
         patch = _patches.get(name)
         if patch is None or patch[1] is not wrapped:
             return original(self, *args, **kwargs)
@@ -167,22 +150,15 @@ def _restore_if_unused() -> None:
 
 def _clip_grad_norm(original: Any, self: Any, parameters: Any, *args: Any, **kwargs: Any) -> Any:
     if isinstance(parameters, torch.Tensor):
-        # Unlike torch's, Accelerate's clip_grad_norm_ (1.15 and 1.16.0.dev0) iterates a
-        # single tensor into its rows, which have no gradients, and returns 0. Recording
-        # that would be a false norm, so a bare tensor is passed through unrecorded.
         norm = original(self, parameters, *args, **kwargs)
         _restore_if_unused()
         return norm
     parameters = list(parameters)
-    # The same match and the same norm rule as torch's wrapper (`capture._clips_session`,
-    # `capture._clip_is_l2`): any of the session's trainable parameters, an L2 norm only.
     sessions = [w.session for w in _live() if w.session._clip_watched and _clips_session(w.session, parameters)]
     before = [s._clip_calls for s in sessions]
     norm = original(self, parameters, *args, **kwargs)
     if norm is not None and _clip_is_l2(args, kwargs):
         for session, calls in zip(sessions, before):
-            # Accelerate up to 1.15 clips through `torch.nn.utils.clip_grad_norm_`, which
-            # TensorQuill already wraps; record only when that did not happen.
             if session._clip_calls == calls:
                 session.record_grad_norm(norm)
     _restore_if_unused()
@@ -190,9 +166,6 @@ def _clip_grad_norm(original: Any, self: Any, parameters: Any, *args: Any, **kwa
 
 
 def _backward(original: Any, self: Any, loss: Any, **kwargs: Any) -> Any:
-    # A loss counts once its backward has returned: one whose backward raises (a loss with no
-    # gradient, an out-of-memory error a loop catches) is not added to the step. The step each
-    # session was at is taken before, for a backward that ends a step itself (DeepSpeed).
     watched = [(watch, watch.session._next_step) for watch in _live()]
     try:
         result = original(self, loss, **kwargs)
@@ -237,8 +210,6 @@ def _save_state(original: Any, self: Any, output_dir: Any = None, *args: Any, **
 
 def _load_state(original: Any, self: Any, input_dir: Any = None, *args: Any, **kwargs: Any) -> Any:
     result = original(self, input_dir, *args, **kwargs)
-    # Without a folder Accelerate picks the newest under its project folder, which is not
-    # known here: nothing is recorded.
     _note_folder(input_dir, "load")
     _restore_if_unused()
     return result

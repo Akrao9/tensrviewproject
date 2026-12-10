@@ -1,8 +1,8 @@
 """A records file read without parsing every line: its first record (`_first_record`), its last megabyte
 (`_tail_from`, `_tail_parts`; of a `.jsonl.gz` file, its whole members there), its last record (`_last_record`), and
 the scan of the part before the last megabyte for the ranks, runs and attempts its lines name, read from each line's
-start (`_scan_file`, L21; the comment above `_JSON_STRING` says how, and what it costs). Within one process a file
-that only grew is scanned from where the last scan stopped (`_SCANNED`).
+start (`_scan_file`, L21; docs/adr/sdk-runs/scan-before-last-megabyte.md says how, and what it costs). Within one
+process a file that only grew is scanned from where the last scan stopped (`_SCANNED`).
 
 Divided out of `runs.py` on Dec 6, 2026, moved without a change: `tensorquill.runs` still gives every name
 defined here. `_scan_file` looks up `_scan_lines` here, so a
@@ -25,7 +25,7 @@ from .identity import is_scalar_record
 from .sink import is_gzip_records, read_members
 
 
-_TAIL_BYTES = 1 << 20  # the most of a `.jsonl` file's end read for its last step
+_TAIL_BYTES = 1 << 20
 _HEAD_BYTES = 1 << 20
 
 
@@ -128,53 +128,22 @@ def _tail_parts(path: Path) -> tuple[list[bytes], bool, int, bytes]:
         return [], False, 0, b""
     lines = tail.split(b"\n")
     if size > _TAIL_BYTES:
-        cut = len(lines[0]) + 1  # the first piece starts mid-line
+        cut = len(lines[0]) + 1
         lines = lines[1:]
-        at = at + cut if len(lines) > 1 else size  # no whole line in the window: all of it is before
-    # What follows the last newline is not finished as a line; it starts a line where a newline is before it.
+        at = at + cut if len(lines) > 1 else size
     return lines[:-1], size <= _TAIL_BYTES, at, lines[-1] if lines else b""
 
 
-# --- The attempts in the part of a file before its last megabyte (L21) ---------------------
-#
-# A rank's last line stands only when its attempt is the newest in the file, and an attempt seen
-# only in the middle of a file larger than a megabyte was not seen (L21, lane Z5, Nov 20, 2026).
-# The part before the last megabyte is read for the attempts its lines name, without parsing the
-# lines: a record as the sink writes it starts with `schema_version`, `run_id`, `rank` and
-# `attempt`, in that order (`json.dumps` of the record, with or without spaces), and those four
-# are read from the line's start. Each line after it that starts with the same bytes is of the
-# same rank, run and attempt, and one search in C passes over them all. A line that does not start
-# so (another writer's order, no `attempt`, a value of another type) is parsed whole, as `compare`
-# reads it, so the attempts found are the ones a full parse finds. The two differ only for a line
-# that is not JSON whose start reads as a record (a killed process's half line with the next
-# record written onto it): its attempt is counted here and not by a reader. That can only add an
-# attempt, and so only make the file be read whole (slower, never wrong). A record that names
-# `rank` or `attempt` twice is read by its first here and by its last by a reader; no writer of
-# ours does that.
-#
-# Cost (measured here, the files in the page cache; from disk it is the disk's read rate): every
-# byte of each file larger than a megabyte is read at each listing, about 1.5 GB a second on the
-# recorded 6 to 17 MB captures (a full parse is about 120 MB a second) and 0.9 GB a second on a
-# file of a million 114-byte lines of one rank. A file whose ranks change from one line to the
-# next is stepped a line at a time: 8 or 2,000 ranks line by line, about 0.6 times a full parse's
-# time; a new rank or attempt on nearly every line (100,000 ranks), about 1.3 times. Lines that
-# start in another order are each parsed, at a full parse's rate. Within one process (the MCP server lists the
-# runs at each call) a file that only grew is read from where the last scan stopped (`_SCANNED`).
-# The file is read whole, parsed, only when an attempt newer than the last megabyte's is in the
-# part before it.
-
 _JSON_STRING = rb'"(?:[^"\\\r\n]|\\.)*"'
-_SPACE = rb"[ \t\r]*"  # JSON's spaces within a line
-# The start of a line as the sink writes a record, to the character after `attempt`'s value: its
-# groups are the run ID, rank and attempt as JSON.
+_SPACE = rb"[ \t\r]*"
 _RECORD_HEAD = re.compile(
     rb"\{" + _SPACE + rb'"schema_version"' + _SPACE + rb":" + _SPACE + rb"-?\d+" + _SPACE + rb"," + _SPACE
     + rb'"run_id"' + _SPACE + rb":" + _SPACE + rb"(" + _JSON_STRING + rb")" + _SPACE + rb"," + _SPACE
     + rb'"rank"' + _SPACE + rb":" + _SPACE + rb"(-?\d+)" + _SPACE + rb"," + _SPACE
     + rb'"attempt"' + _SPACE + rb":" + _SPACE + rb"(-?\d+|" + _JSON_STRING + rb")" + _SPACE + rb"[,}]"
 )
-_SCAN_BLOCK = 8 << 20  # read and matched at a time
-_CHECK_BYTES = 256  # the bytes before where a scan stopped, kept to see the file is the one scanned
+_SCAN_BLOCK = 8 << 20
+_CHECK_BYTES = 256
 _SCANNED: dict[str, tuple[tuple[int, int], int, bytes, bytes, dict[int, dict[Any, None]]]] = {}
 _SCANNED_MOST = 4096
 _SKIPS_MOST = 1024
@@ -210,16 +179,12 @@ def _scan_block(block: bytes, found: dict[int, dict[Any, None]], decoded: dict[A
             end = block.index(b"\n", at) + 1
             record = _record_of(block[at:end])
             rank = _record_rank(record)
-            # A scalar-only record names no attempt of its own here: the training records' attempts
-            # are the ones resolved (WAVE_AL_CONTRACT.md section 4.6).
             if record is not None and rank is not None and not is_scalar_record(record):
                 key = (rank, (_run_of(record), record.get("attempt", 0)))
             at = end
         else:
             start = block[at:head.end()]
             at = block.index(b"\n", at) + 1
-            # The search pays only where the next line starts the same way: a file whose ranks
-            # change from line to line is stepped a line at a time, never a pattern a line.
             if block.startswith(start, at):
                 skip = skips.get(start)
                 if skip is None:
@@ -231,7 +196,7 @@ def _scan_block(block: bytes, found: dict[int, dict[Any, None]], decoded: dict[A
         if key is not None:
             try:
                 found.setdefault(key[0], {}).setdefault(key[1], None)
-            except TypeError:  # an attempt that is not a number or a string: no reader orders it
+            except TypeError:
                 continue
 
 
@@ -248,8 +213,8 @@ def _scan_lines(file: Any, start: int, before: int, found: dict[int, dict[Any, N
         if not block:
             break
         if not block.endswith(b"\n"):
-            block += file.readline()  # the line that starts in the block, whole
-            if not block.endswith(b"\n"):  # the file's last line, not finished
+            block += file.readline()
+            if not block.endswith(b"\n"):
                 block = block[: block.rfind(b"\n") + 1]
                 if block:
                     _scan_block(block, found, decoded, skips)
@@ -306,8 +271,6 @@ def _scan_file(path: Path, before: int) -> tuple[dict[int, list[tuple[str, Any]]
         _SCANNED[name] = (ident, end, check, head, {rank: dict(keys) for rank, keys in found.items()})
     except OSError:
         pass
-    # `before` is where a line starts (`_tail_from`), so a scan that read every line before it
-    # stops on it; one that stopped short (a read that failed, a file cut) did not.
     return {rank: list(keys) for rank, keys in found.items()}, end == before
 
 

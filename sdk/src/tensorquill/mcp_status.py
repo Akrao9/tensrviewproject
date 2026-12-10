@@ -37,8 +37,6 @@ from .mcp_render import (
 from .mcp_incidents import DEFAULT_INCIDENTS
 
 
-# --- The all-ranks status -----------------------------------------------------------------
-
 
 def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]:
     rank = _integer(arguments, "rank", minimum=0)
@@ -74,19 +72,19 @@ def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[s
     if isinstance(evidence.get("stopped_stacks"), dict):
         answer["stopped_stacks"] = evidence["stopped_stacks"]
     dropped = _dropped(opened)
-    if dropped is not None:  # L22: no key when no rank dropped a row
+    if dropped is not None:
         answer["dropped_rows"] = _dropped_shown(dropped)
     refused = _refused(opened)
-    if refused is not None:  # RS10: no key when no rank refused a batch
+    if refused is not None:
         answer["refused_batches"] = _dropped_shown(refused)
     not_newer = _not_newer(opened)
-    if not_newer is not None:  # L30: no key when no rank has rows not newer
+    if not_newer is not None:
         answer["rows_not_newer"] = _dropped_shown(not_newer)
     if rank is not None:
         answer["rank"] = _rank_entry(evidence, rank)
         mine = _rank_dropped(dropped, rank)
         if mine is not None:
-            answer["rank"] = {**answer["rank"], "dropped_rows": mine}  # a copy: the entry is the kept evidence's
+            answer["rank"] = {**answer["rank"], "dropped_rows": mine}
         theirs = _rank_dropped(refused, rank)
         if theirs is not None:
             answer["rank"] = {**answer["rank"], "refused_batches": theirs}
@@ -100,7 +98,6 @@ def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[s
              "last_step": (entry.get("detection") or {}).get("report_last_step"),
              **({"incidents": [i.get("kind") for i in entry["incidents"] if isinstance(i, dict)]}
                 if isinstance(entry.get("incidents"), list) else {}),
-             # Of the kinds this rank's own report judges (`SERVER_KINDS`): where a rank differs from the others.
              **({"kinds": {key: entry["kind_counts"].get(key) for key in (
                  "checked", "not_enough_history", "not_configured", "unavailable")}}
                 if isinstance(entry.get("kind_counts"), dict) else {}),
@@ -108,7 +105,6 @@ def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[s
              **({"dropped_rows": mine["rows"]} if (mine := _rank_dropped(dropped, number)) is not None else {}),
              **({"refused_batches": theirs["batches"]} if (theirs := _rank_dropped(refused, number)) is not None
                 else {}),
-             # L30: each count as the status writes it, each only when the rank has it.
              **({"rows_not_newer": late["rows"],
                  **({"late_steps_confirmed": late["late_steps_confirmed"]} if "late_steps_confirmed" in late else {})}
                 if (late := _rank_dropped(not_newer, number)) is not None else {})}
@@ -116,14 +112,10 @@ def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[s
         ]
     else:
         answer["per_rank_note"] = f"{len(rows)} ranks: pass rank= for one rank's entry"
-    # L29 (lane AD5): each judged rank's skipped updates and checkpoint tensors, and what `kinds`
-    # leaves out of a kind's entry for the run (replica coverage, the no-peer words).
     _carry_blocks(evidence, answer, ranks=[rank] if rank is not None else None)
     kind_keys = _kind_check_keys(evidence)
     if kind_keys is not None:
         answer["kind_checks"] = kind_keys
-    # A rank whose capture stopped, as the server's status says it (DETECTOR_RULES_CONTRACT.md, part 7):
-    # its `capture_stopped` as written, so `step` 0, `step` null and no `step` stay three things.
     stopped = _capture_stopped(opened)
     if rank is not None and rank in stopped:
         answer["rank"] = {**answer["rank"], "capture_stopped": stopped[rank]}

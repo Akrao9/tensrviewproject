@@ -32,7 +32,7 @@ from torch import nn
 
 
 STATS = ("mean", "std", "abs_max", "zero_frac")
-_SEEN = len(STATS)  # last column: 1.0 when the hook ran this step
+_SEEN = len(STATS)
 _LOW_PRECISION = (torch.float16, torch.bfloat16)
 
 
@@ -56,11 +56,6 @@ def _first_tensor(output: Any, *, integer: bool) -> torch.Tensor | None:
     return None
 
 
-# The tensor types a hook reads under `torch.compile` (the author's decision on lane T2's item 3,
-# option (b)): a plain tensor, or a parameter a module returns as it is. Any other subclass is
-# refused there by its type alone: under tracing an op it refuses fails the trace before any
-# `except` could see it, and its type does not tell such a subclass from one that would be read.
-# In eager mode the hooks' `try` still catches what raises, so nothing is refused for its type.
 _PLAIN_TYPES = (torch.Tensor, nn.Parameter)
 
 
@@ -146,19 +141,14 @@ def _stats_hook(
 
     def refuse(why: Callable[[], str]) -> None:
         if torch.compiler.is_compiling():
-            # Stored, never read, in a traced hook: reading `problems` there guarded the graph on the
-            # list's length, so the first refusal recompiled it once. The reason is a constant of the
-            # trace, decided from types and shapes alone.
             traced.why = why()
             return
-        # Built only the first time; the hook still runs on every forward.
         if not problems:
             problems.append(why())
 
     def read(output: Any) -> None:
         x = _first_tensor(output, integer=False)
         if x is None:
-            # Decided from types alone: an integer, bool or complex tensor, None, or no tensor at all.
             refuse(lambda: (
                 "its output holds no real floating-point tensor at its top level (a tensor, or a tuple, list or "
                 "dict of them)"
@@ -183,7 +173,7 @@ def _stats_hook(
             refuse(lambda: wrong)
             return
         if x.numel() == 0:
-            return  # no values this forward, as an expert given no tokens has: not a block that cannot be read
+            return
         x = x.detach()
         xf = x.float()
         if x.numel() > 1:
@@ -191,13 +181,9 @@ def _stats_hook(
         else:
             mean = xf.reshape(())
             std = torch.zeros_like(mean)
-        # Retain the largest magnitude across forwards until the optimizer step.
-        # maximum propagates NaN, so a later clean microbatch cannot hide it.
         peak = xf.abs().amax()
-        # float8 has no `==` on every device and PyTorch release; its float32 copy holds the same zeros.
         zfrac = ((xf if x.dtype.itemsize == 1 else x) == 0).float().mean()
         if x.device != buf.device:
-            # One copy of the four numbers to the buffer's device (see `_output_unread`).
             mean, std, peak, zfrac = torch.stack((mean, std, peak, zfrac)).to(buf.device).unbind()
         kept = _row_max_compiled(buf, row) if torch.compiler.is_compiling() else buf[row, 2]
         amax = torch.maximum(peak, kept)
@@ -221,8 +207,6 @@ def _stats_hook(
 
     def hook(module: nn.Module, args: Any, output: Any) -> None:
         if torch.compiler.is_compiling():
-            # No `try` in a traced hook: the checks in `read` are what keep it from raising there.
-            # Nothing is held here: Dynamo runs a reentrant checkpoint as a non-reentrant one.
             if _evaluating(module, phase):
                 return
             read(output)
@@ -232,7 +216,6 @@ def _stats_hook(
         try:
             read(output)
         except Exception as error:  # noqa: BLE001
-            # What the checks do not foresee leaves the block out as they do, and training goes on.
             refuse(lambda: f"reading its output raised {_short(error)}")
 
     hook.problems = problems  # type: ignore[attr-defined]
@@ -241,41 +224,18 @@ def _stats_hook(
 
 
 def _short(error: BaseException) -> str:
-    # One bounded line: it is written into a record and printed in the evidence, which joins
-    # several routers' reasons with "; ".
     text = " ".join(f"{type(error).__name__}: {error}".split()).replace("; ", ", ")
     return text if len(text) <= 200 else text[:199] + "…"
 
 
-try:  # DTensor (tensor parallelism); absent from builds of PyTorch without torch.distributed
+try:
     from torch.distributed.tensor import DTensor as _DTensor
 except Exception:  # noqa: BLE001
     _DTensor = None
 
 
-# The two writes below are what a hook does to its buffer when it is compiled. Dynamo puts each
-# call into the graph as one opaque node instead of tracing its body.
-#
-# Under a backend that runs Dynamo's graph as it is (`backend="eager"`, or a custom backend that
-# returns `gm.forward`), the body runs at execution time on the real buffer. A block wrapped in
-# `torch.utils.checkpoint.checkpoint` (reentrant or not: Dynamo runs both as non-reentrant) then
-# runs as one region whose tensor inputs include the buffer, lifted from the hook's closure, and
-# non-reentrant checkpointing saves every input with its version. Bumping the buffer's version in
-# the forward made `backward()` raise "modified by an inplace operation". The region's forward is
-# also replayed in eager mode during backward, from the graph, where `_recomputing()` was decided
-# at trace time; a replayed write would count the same tokens twice.
-#
-# So on a real buffer the write keeps the buffer's version (nothing differentiable reads it) and
-# is skipped while the autograd engine runs, as `_recomputing()` does in eager mode. `_commit`
-# keeps the versions too when it zeroes the buffers, for an optimizer step taken between a
-# forward and its backward. Under AOTAutograd (aot_eager, Inductor) the body is traced on fake
-# tensors instead and adds exactly the operations the hook added before, so those graphs are
-# unchanged. There the hook's read and write of its buffer are traced outside the checkpointed
-# block's recompute set (`_NotRecomputed`), which PyTorch 2.6 needs and later versions do not.
-
 
 def _real(buf: torch.Tensor) -> bool:
-    # The buffers are plain tensors; tracing passes fake or functional tensor subclasses.
     return type(buf) is torch.Tensor
 
 
@@ -294,10 +254,6 @@ def _version_setter_takes_sequences() -> bool | None:
     return True
 
 
-# Chosen once, at import, with no tensor: a call in the wrong form raises a `TypeError` whose text
-# prints each tensor it was given (`Tensor.__repr__` runs inside the C call), and an exception raised
-# while it prints, such as the `SystemExit` of a job's SIGTERM handler, is lost there (SIG-26: on
-# PyTorch 2.6 the tuple form was tried first at every step with hooked buffers).
 _VERSION_SETTER_TAKES_SEQUENCES = _version_setter_takes_sequences()
 
 
@@ -312,7 +268,7 @@ def _restore_versions(tensors: Sequence[torch.Tensor], versions: Sequence[int]) 
         setter = torch._C._autograd._unsafe_set_version_counter
         if form:
             setter(tuple(tensors), tuple(versions))
-        else:  # PyTorch 2.6 takes one tensor at a time
+        else:
             for tensor, version in zip(tensors, versions):
                 setter(tensor, version)
     except Exception:  # noqa: BLE001
@@ -400,8 +356,6 @@ def _set_row_compiled(buf: torch.Tensor, row: int, stats: torch.Tensor) -> None:
 
 
 def _mark_static(buf: torch.Tensor) -> None:
-    # Tells Inductor the address never changes, so in-place hook writes do not turn CUDA
-    # graphs off under mode="reduce-overhead". Private API, so it is best effort.
     try:
         torch._dynamo.mark_static_address(buf)
     except Exception:  # noqa: BLE001
@@ -433,7 +387,7 @@ def _block_layers(model: nn.Module) -> list[tuple[str, nn.Module]]:
     block locates a problem to a block at a fraction of the cost of one per leaf module.
     """
     blocks: list[tuple[str, nn.Module]] = []
-    inside: set[int] = set()  # every module in a block taken so far, the blocks themselves included
+    inside: set[int] = set()
     for name, module in model.named_modules():
         if not isinstance(module, nn.ModuleList) or len(module) < 2 or id(module) in inside:
             continue
@@ -588,21 +542,13 @@ def _add_square(acc: torch.Tensor, value: torch.Tensor | float) -> None:
     one float32 squares added up gave, bit for bit: scaling by a power of two is exact. A NaN or an
     infinite norm stays one. Called once per clipping call: a dozen element-wise operations on two
     numbers, traced like any other under `torch.compile`."""
-    # Each kind of value as `m2 * 4**e`, `m2` its squared mantissa in `acc`'s dtype, rounded as the
-    # float32 buffer rounded it: a tensor moved to float32 and squared there, a Python float squared in
-    # float64 and then rounded.
     if isinstance(value, torch.Tensor) and value.dtype == torch.float64:
-        mantissa, exponent = torch.frexp(value)  # on its own device: float64 is never on MPS
+        mantissa, exponent = torch.frexp(value)
         m, e = mantissa.to(acc), exponent.to(acc)
         m2 = m * m
     elif isinstance(value, torch.Tensor):
-        # float32 or narrower (or an integer) fits float32's range, and its square needs only one split:
-        # above 2**60, scaled by 2**-66 (exact), with exponent 66; else as it is. No `frexp`, which
-        # PyTorch 2.6 does not have on MPS, and no log.
         v = value.to(acc)
         big = v.abs() > _SQUARE_SPLIT
-        # Below 2**-60 the mirror: scaled by 2**100 (exact), with exponent -100, so a tiny norm's square does not
-        # underflow to 0 (AUDIT B-18).
         small = v.abs() < _SQUARE_TINY
         m = torch.where(big, v * _SQUARE_SHRINK, torch.where(small, v * _SQUARE_GROW, v))
         e = big.to(acc) * _SQUARE_SHIFT - small.to(acc) * _SQUARE_GROW_SHIFT
@@ -612,8 +558,6 @@ def _add_square(acc: torch.Tensor, value: torch.Tensor | float) -> None:
         m2 = torch.full((), mantissa_host * mantissa_host, dtype=acc.dtype, device=acc.device)
         e = torch.full((), exponent_host, dtype=acc.dtype, device=acc.device)
     s0, e0 = acc[0], acc[1]
-    # The larger exponent of the two, a zero having none; the other term is scaled down to it. A zero or
-    # a value that is not finite is left as it is (scaling it could make `0 * inf`, a NaN).
     top = torch.where(s0 == 0, e, torch.where(m2 == 0, e0, torch.maximum(e0, e)))
     plain0 = (s0 == 0) | ~torch.isfinite(s0)
     plain = (m2 == 0) | ~torch.isfinite(m2)
@@ -635,15 +579,13 @@ def _norm_of_squares(s: float, e: float) -> float:
         return root
     try:
         return math.ldexp(root, int(e))
-    except OverflowError:  # past float64's range: the norms are finite, their total is not
+    except OverflowError:
         return math.inf
 
 
 def _foreach_norm(
     tensors: list[torch.Tensor], dtype: torch.dtype | None
 ) -> tuple[torch.Tensor, ...] | list[torch.Tensor]:
-    # `torch._foreach_norm` is private (clip_grad_norm_ uses it). One list must share a
-    # device and dtype and be contiguous to stay on the fused path.
     foreach = getattr(torch, "_foreach_norm", None)
     if foreach is not None:
         try:

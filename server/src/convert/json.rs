@@ -75,7 +75,6 @@ impl<'a> Text<'a> {
     /// The text as UTF-8, or `None` when it holds a surrogate, which neither UTF-8 nor Arrow can hold.
     pub fn as_str(&self) -> Option<&str> {
         if self.utf8 {
-            // Checked when the text was read: no surrogate, and the scheme is UTF-8's.
             std::str::from_utf8(&self.bytes).ok()
         } else {
             None
@@ -403,7 +402,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.at = at;
-        // ASCII digits, signs, '.' and 'e' only.
         let token = std::str::from_utf8(&text[start..at]).ok()?;
         if float {
             return token.parse::<f64>().ok().map(Value::Float);
@@ -432,7 +430,6 @@ impl<'a> Parser<'a> {
         let text = self.text;
         let start = self.at;
         let mut at = start;
-        // The plain run: no escape, no control character.
         loop {
             match *text.get(at)? {
                 b'"' => {
@@ -571,10 +568,8 @@ fn once_each<'a>(entries: Vec<(Text<'a>, Value<'a>)>) -> Vec<(Text<'a>, Value<'a
             return entries;
         }
     }
-    // Places in key order, a key's places in line order (a stable sort).
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by(|a, b| entries[*a].0.bytes().cmp(entries[*b].0.bytes()));
-    // For the first place of each key, the place of its last value; usize::MAX for the places that go.
     let mut last = vec![usize::MAX; entries.len()];
     let mut repeated = false;
     let mut group = 0;
@@ -600,7 +595,6 @@ fn once_each<'a>(entries: Vec<(Text<'a>, Value<'a>)>) -> Vec<(Text<'a>, Value<'a
         let Some((key, value)) = slots[first].take() else {
             continue;
         };
-        // The last value's place comes after the first's and is the first of no other key, so it is untaken.
         let value = if from == first {
             value
         } else {
@@ -610,8 +604,6 @@ fn once_each<'a>(entries: Vec<(Text<'a>, Value<'a>)>) -> Vec<(Text<'a>, Value<'a
     }
     kept
 }
-
-// --- The writer: `json.dumps(value, separators=(",", ":"), allow_nan=False)`, sorted or not ---
 
 /// A value to write: one read from the line, or an object made of parts of one (what `flight._row` puts
 /// in `extra_json`: the entries of a map its column could not hold, the fields of a struct).
@@ -703,8 +695,6 @@ pub fn write_float(out: &mut String, value: f64) {
         out.push_str(if value.is_sign_negative() { "-0.0" } else { "0.0" });
         return;
     }
-    // Rust's `{:e}` gives the shortest digits that read back as the same double, as Python's repr does;
-    // where two texts of that length are equally near the double, Python takes the even last digit.
     let mut scientific = String::with_capacity(32);
     let _ = write!(scientific, "{:e}", value.abs());
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
@@ -712,7 +702,7 @@ pub fn write_float(out: &mut String, value: f64) {
     let mut digits: Vec<u8> = mantissa.bytes().filter(u8::is_ascii_digit).collect();
     even_at_a_tie(&mut digits, exponent, value.abs());
     let digits = String::from_utf8(digits).unwrap_or_default();
-    let point = exponent + 1; // the value is 0.<digits> times ten to `point`
+    let point = exponent + 1;
     if value < 0.0 {
         out.push('-');
     }
@@ -771,7 +761,6 @@ fn even_at_a_tie(digits: &mut [u8], exponent: i32, value: f64) {
         if text(&other).parse::<f64>().ok() != Some(value) {
             continue;
         }
-        // Halfway: the exact value is the lower of the two texts with a 5 after it, and nothing more.
         let lower = if step < 0 { &other } else { &*digits };
         let exact = format!("{value:.780e}");
         let exact: Vec<u8> = exact
@@ -820,7 +809,6 @@ fn write_text(out: &mut String, bytes: &[u8]) {
             at += 1;
             continue;
         }
-        // A code point in UTF-8's scheme (checked when read; a surrogate is three bytes like any other).
         let (code, width) = if byte >= 0xF0 {
             (
                 (u32::from(byte & 0x07) << 18)

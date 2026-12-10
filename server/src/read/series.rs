@@ -178,7 +178,6 @@ impl Kind {
                 json_number(document.get(*part)?.get(field)?)
             }
             Kind::TokenEntropy(router) => {
-                // Most rows' extra_json holds no token entropy: such a row is passed over unparsed.
                 let extra = text(column("extra_json")?, row).filter(|extra| extra.contains("\"token_entropy\""))?;
                 let document: serde_json::Value = serde_json::from_str(extra).ok()?;
                 json_number(document.get("token_entropy")?.get(router)?.get("mean")?)
@@ -238,8 +237,6 @@ impl StoreReader {
             .map(|part| part.size * 8)
             .sum::<u64>()
             .min(KEEP_BYTES as u64);
-        // A small scalars object is read whole and its points held (about eight times its size); a
-        // larger one is read by its row groups, the largest of them held at once.
         let mut scalars = 0u64;
         if matches!(query.kind, Kind::Scalar(_)) {
             for object in &view.scalars {
@@ -358,7 +355,6 @@ impl StoreReader {
         } else {
             SmallScalars::default()
         };
-        // Objects found out of step order are read whole and sorted from then on.
         let mut sorted_whole: BTreeSet<usize> = BTreeSet::new();
         let n = loop {
             let counted = if scalar {
@@ -470,8 +466,6 @@ impl StoreReader {
         cache: &mut PartCache,
         total: &mut usize,
     ) -> Result<(), ReadError> {
-        // A small part is fetched whole and decoded on a thread of its own, several at once (the cost
-        // of a store of many small parts is theirs); a larger one is counted from its footer.
         let counted = futures::stream::iter(parts.iter().enumerate())
             .map(|(at, part)| async move {
                 if part.size > SMALL_PART {
@@ -526,7 +520,6 @@ impl StoreReader {
         keep: bool,
         each: &mut dyn FnMut(SeriesKey, i64, i64, Json),
     ) -> Result<(), ReadError> {
-        // The parts not kept, fetched in their order, several at once.
         let wanted: Vec<usize> = (0..parts.len()).filter(|at| !cache.has(*at)).collect();
         let mut fetched = futures::stream::iter(wanted)
             .map(|at| async move { self.object_bytes(&parts[at]).await.map(|bytes| (at, bytes)) })
@@ -753,7 +746,6 @@ fn footer_count(
         return None;
     }
     let Some(value_at) = leaf(column) else {
-        // No column of that name gives no point; a nested one of that name is decoded.
         return number_type(column).is_none().then_some(0);
     };
     if !matches!(

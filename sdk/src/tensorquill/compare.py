@@ -97,14 +97,12 @@ COMPARE_VIEW = "compare"
 COMPARE_VIEW_VERSION = 1
 DEFAULT_OUTPUT = "compare.json"
 SETUP_FIELDS = ("project", "group", "world_size", "sdk_version", "torch_version")
-_WHERE_NAMES = 8  # the most names of one list an incident's `where` carries
+_WHERE_NAMES = 8
 
 
 def _labels(count: int) -> list[str]:
     return [chr(ord("A") + i) if i < 26 else f"R{i + 1}" for i in range(count)]
 
-
-# --- Opening a run --------------------------------------------------------------------------
 
 
 def _is_step(value: Any) -> bool:
@@ -115,12 +113,9 @@ def _read_local(path: Path) -> tuple[list[dict[str, Any]], bool]:
     """Every record of a `.jsonl` file, and whether a line that is not whole was left out."""
     from .evidence import _load_counted, _Tail
 
-    # A record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1): it raises here.
     records, left_out = _load_counted(path, None)
     if not left_out:
         return records, False
-    # A line the job is still writing, or one torn by a killed process: the whole lines are read, as
-    # the watcher reads them, and the result says so.
     tail = _Tail(Path(path), None)
     tail.poll()
     return tail.records, True
@@ -197,8 +192,6 @@ def _open_local(run: Mapping[str, Any], rank: int | None) -> dict[str, Any]:
     from .sink import read_end_marker
 
     files: Mapping[int, Path] = run.get("files") or {}
-    # A rank two processes wrote at once (`runs.discover_runs`' `other_writers`): its files are not
-    # one rank's records, so it is not compared, as the listing claims nothing for it.
     others = {n: paths for n, paths in (run.get("other_writers") or {}).items() if rank is None or n == rank}
     if others:
         number = min(others)
@@ -214,12 +207,7 @@ def _open_local(run: Mapping[str, Any], rank: int | None) -> dict[str, Any]:
     path = files[key]
     records, unfinished = _read_local(path)
     if rank is None and len(files) > 1:
-        # Every rank's file is read, whether or not the lowest rank's holds a whole record yet:
-        # a rank whose process has written none is unknown there, never a reason to compare
-        # nothing while the other ranks have records.
         return _open_local_all_ranks(run, files, path, records, unfinished)
-    # The rank's other files (`runs.discover_runs`' `more_files`): read with it, and the attempts
-    # across them resolved as within one file (`build_evidence`, `_last_step`) (lane V4, CLI-13).
     extra = [Path(more) for more in ((run.get("more_files") or {}).get(key) or ())]
     own, torn = list(records), unfinished
     seen = {_record_key(record) for record in records} if extra else set()
@@ -235,19 +223,14 @@ def _open_local(run: Mapping[str, Any], rank: int | None) -> dict[str, Any]:
         raise _runs.RunLookupError(f"run {run['run_id']} has no whole record in {path} yet: nothing to compare")
     held = sorted({_rank_of(r) for r in own})
     ranks = sorted(set(files) | set(held))
-    # A rank the manifest's world size counts that no file holds is unknown, as a store's rank its
-    # status expects that stored nothing: the run is read whole, never as the ranks it has.
     if rank is None and (len(ranks) > 1 or _world_over_cap(run.get("manifest"))
                          or any(n not in ranks for n in range(_world_size(run.get("manifest"))))):
         return _open_local_all_ranks(run, files, path, records, unfinished)
-    # The rank asked for; a run with one rank is read on the rank it has, and says which.
     picked = rank if rank in held else held[0] if held and (rank is None or len(ranks) == 1) else None
     if picked is None:
         raise _runs.RunLookupError(f"run {run['run_id']} has no rank {rank} here: it has rank{'s' if len(ranks) != 1 else ''} "
                                    f"{', '.join(map(str, ranks))}")
     records = [r for r in own if _rank_of(r) == picked]
-    # How the rank's file ended (`sink.read_end_marker`), as the single-file reader reads it: a stop notice beside it is
-    # the rank's capture stopping (`evidence.capture_stopped_in`), in its run state and named in `read_from`.
     ended = read_end_marker(path)
     evidence = build_evidence(records, run_manifest=run.get("manifest") or {}, records_file=path)
     stop = capture_stopped_in(None, [picked], {picked: ended}).get(picked)
@@ -288,11 +271,10 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
     paths: dict[int, str] = {}
     held_in: dict[str, set[int]] = {}
     unfinished_in: list[str] = [str(first)] if unfinished else []
-    # A rank's other files (`more_files`): its records there are read with it (lane V4, CLI-13).
     more_of = {str(path): number for number, more in (run.get("more_files") or {}).items() for path in more}
     extra_read: dict[int, list[str]] = {}
-    seen: dict[int, set[str]] = {}  # of a rank with other files: the records read so far, from the files before
-    per_file: dict[int, dict[str, list[dict[str, Any]]]] = {}  # of a rank with other files: its records by file
+    seen: dict[int, set[str]] = {}
+    per_file: dict[int, dict[str, list[dict[str, Any]]]] = {}
     for path in [first, *(files[n] for n in sorted(files) if files[n] != first),
                  *(Path(p) for p in more_of if Path(p) not in files.values())]:
         found, torn = (records, unfinished) if path == first else _read_local(path)
@@ -302,9 +284,9 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
         for record in found:
             number = _rank_of(record)
             held_in.setdefault(str(path), set()).add(number)
-            if paths.setdefault(number, str(path)) == str(path):  # a rank is read from the first file that holds it
+            if paths.setdefault(number, str(path)) == str(path):
                 by_rank.setdefault(number, []).append(record)
-            elif more_of.get(str(path)) == number:  # and from its other files, a record already read there once
+            elif more_of.get(str(path)) == number:
                 if _record_key(record) in seen.get(number, ()):
                     continue
                 by_rank.setdefault(number, []).append(record)
@@ -323,11 +305,9 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
     unknown: dict[int, str] = {}
     for number in sorted(n for n in files if n not in by_rank):
         holds = sorted(held_in.get(str(files[number])) or ())
-        # A file named for a rank whose records are another rank's says so, not that it is empty.
         unknown[number] = (f"its file {files[number].name} holds no record of rank {number}: its whole records are "
                            f"{_rank_text(holds)}'s" if holds else f"its file {files[number].name} holds no whole record yet")
     world = _world_size(run.get("manifest"))
-    # A run given as the path of one file: its other ranks' files were not looked for.
     names = ", ".join(sorted({p.name for p in files.values()}))
     why = (f"the run manifest says world size {world}, and only {names} {'was' if len(files) == 1 else 'were'} given: "
            "this rank was not read" if run.get("files_given") else
@@ -340,11 +320,7 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
     per_rank = {}
     for number, own in sorted(by_rank.items()):
         per_rank[number] = {**build_evidence(own, run_manifest=run.get("manifest") or {}), "last_step": _last_step(own),
-                            # How the rank's file ended (`sink.read_end_marker`), as the single-file reader and `runs`
-                            # read it: a stop notice beside it is the rank's capture stopping (`capture_stopped_in`).
                             "run_end": read_end_marker(Path(paths[number]))}
-    # SDK-22: the ranks' replica observations are compared across ranks from every rank's records
-    # as written (each rank's in its own order, a rank of several files in its attempts' order).
     combined = combine_rank_evidence(per_rank, unknown_ranks=unknown,
                                      replica_records=[r for n in sorted(by_rank) for r in by_rank[n]])
     last = combined.get("last_step")
@@ -352,8 +328,6 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
     over = _world_over_cap(run.get("manifest"))
     beyond = max(over - len(ranks), 0)
     if beyond:
-        # XC6: the ranks above the cap are counted and unknown, as a rank of `unknown` is: in no
-        # value, and the run is not healthy for them.
         said = (f"the run manifest says world size {over:,}, more than the {MAX_EXPECTED_RANKS:,} ranks this reader "
                 f"lists: {beyond:,} rank{'s' if beyond != 1 else ''} beside the {len(ranks)} read {'are' if beyond != 1 else 'is'}"
                 " not judged")
@@ -392,8 +366,6 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
     folders = _discover_rank_folders(folder)
     if not folders:
         raise _runs.RunLookupError(f"run {run['run_id']} at {folder} has no rank=<n> folder yet: nothing to compare")
-    # Several ranks, as the all-ranks view counts them: the folders, and the ranks the server's
-    # status expects that stored nothing (unknown, never clean).
     expected = _ranks_without_folder(folders, read_watchdog(folder / "watchdog.json")) if rank is None else {}
     if rank is None and len(folders) + len(expected) > 1:
         return _open_store_all_ranks(run, folder, folders, read_parts)
@@ -404,12 +376,8 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
     look = read_server_report(folders[picked])
     earlier = _earlier_attempt_reason(folder, folders, picked) if look["state"] == "current" else None
     if earlier is not None:
-        # Its report is current, and the server's status shows the job started again on it: what
-        # the report judged is an earlier attempt's, so the rank is unknown with why, as the
-        # all-ranks view leaves it, and its parts (the same attempt's) are not judged again (L14).
         return _unread_store_rank(run, folder, folders, picked, earlier)
     if look["state"] == "current":
-        # One look: a status whose time disagrees with this reader's clock is watched a moment (`read_status_once`).
         evidence = _report_evidence(folders[picked], look, read_status_once(folder / "watchdog.json"))
         last = look["report"].get("last_step")
         judged = "the server's report (incidents.json), with the thresholds the server applied; no part was read"
@@ -419,18 +387,15 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
             f"({look['reason']}). Nothing current to compare without reading its parts and judging them here, which "
             f"`python -m tensorquill compare` does")
     else:
-        # The report cannot be used (see `read_server_report`), so the parts are read and judged
-        # here, as the watcher does: with the thresholds the server applied, when a report says
-        # them, so the incidents do not change with who judged them.
         applied = applied_thresholds(look["report"]) if isinstance(look.get("report"), Mapping) else {}
         try:
             records = load_records(folder, rank=picked, all_attempts=True)
         except MalformedRecordError:
-            raise  # a record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1)
-        except (OSError, ValueError, ImportError) as error:  # ImportError: the parts need pyarrow
+            raise
+        except (OSError, ValueError, ImportError) as error:
             return _unread_store_rank(run, folder, folders, picked,
                                       f"{look['state']}: {look['reason']}; its parts could not be read here ({error})")
-        if not records:  # nothing to judge: unknown, never clean (lane V4, CLI-08)
+        if not records:
             return _unread_store_rank(run, folder, folders, picked,
                                       f"{look['state']}: {look['reason']}; its parts hold no record")
         looked = read_status_once(folder / "watchdog.json")
@@ -440,7 +405,6 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
         judged = ("the Python detectors, here, on the stored parts, with "
                   + ("the thresholds the server's last report applied" if applied else "the default thresholds")
                   + f": the server's report is {look['state']} ({look['reason']})")
-    # A rank whose capture stopped (`evidence.capture_stopped_in`): judged on the steps it stored, unknown since.
     stop = _store_rank_stop(folder, picked)
     return {
         "evidence": evidence, "last_step": last if _is_step(last) else None,
@@ -533,9 +497,8 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
             + "). Nothing current to compare without reading its parts and judging them here, which "
               "`python -m tensorquill compare` does")
     judged_here: list[int] = []
-    not_read: dict[int, str] = {}  # ranks whose parts were tried here and give no record: part 4 does not read them again
+    not_read: dict[int, str] = {}
     if read_parts and stale:
-        # Read as the view above read it: a second wait is not made (`read_status_once` remembers what it saw).
         status = read_status_once(folder / "watchdog.json")
         per_rank: dict[int, dict[str, Any]] = {}
         memory: dict[int, Any] = {}
@@ -551,12 +514,12 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
             try:
                 records = load_records(folder, rank=number, all_attempts=True)
             except MalformedRecordError:
-                raise  # a record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1)
-            except (OSError, ValueError, ImportError) as error:  # ImportError: the parts need pyarrow
+                raise
+            except (OSError, ValueError, ImportError) as error:
                 unknown[number] = not_read[number] = (f"{look['state']}: {look['reason']}; its parts could not be read "
                                                       f"here ({error})")
                 continue
-            if not records:  # nothing to judge: unknown, never clean (lane V4, CLI-08)
+            if not records:
                 unknown[number] = not_read[number] = f"{look['state']}: {look['reason']}; its parts hold no record"
                 continue
             per_rank[number] = {**build_evidence(records, watchdog=status if status is not None else folder / "watchdog.json",
@@ -575,9 +538,6 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
                    "reports are not current: the Python detectors judged their stored parts here, with the thresholds "
                    "the server's last report applied")
     unknown_now = list(combined.get("unknown_ranks") or ())
-    # A rank whose report is current and that the status shows was judged by an earlier attempt
-    # is moved to the unknown ranks by `combine_rank_evidence`, which keeps no reason: it is the
-    # view's (`earlier_attempt: why`), or the status's again (L14, lane Y3: it was null).
     for number in unknown_now:
         if not unknown.get(number):
             unknown[number] = (reasons.get(number) or _earlier_attempt_reason(folder, folders, number)
@@ -663,7 +623,7 @@ def open_run(wanted: str | Path, source: str | Path | None = None, project: str 
             run = _runs.find_run(source, wanted, project)
         except FileNotFoundError as error:
             lookup_error = _runs.RunLookupError(str(error))
-        except _runs.AmbiguousRunName:  # several runs of that name: never guessed around
+        except _runs.AmbiguousRunName:
             raise
         except _runs.RunLookupError as error:
             lookup_error = error
@@ -681,7 +641,6 @@ def open_run(wanted: str | Path, source: str | Path | None = None, project: str 
                 f"{path} holds {len(found)} runs; name one by its ID or name with source={str(path)!r}")
         run = found[0]
     opened = _open_local(run, rank) if run["source"] == "local" else _open_store(run, rank, read_parts)
-    # With `rank`, the rank read: a run of one rank is read on the rank it has (`_open_store`).
     read = opened["read_from"].get("rank") if rank is not None else None
     dropped = _store_dropped(Path(run["path"]), read) if run["source"] != "local" else None
     refused = _store_refused(Path(run["path"]), read) if run["source"] != "local" else None
@@ -729,8 +688,6 @@ def _store_dropped(folder: Path, rank: int | None) -> dict[str, Any] | None:
     if not mine:
         return None
     (item,) = mine
-    # The note of the rank's own reasons: a rank that dropped rows for null keys alone is not
-    # said to have dropped any for their schema version because another rank did.
     note = (_runs.DROPPED_ROWS_NOTE_WITH_VERSIONS if _runs.UNSUPPORTED_VERSION_KEY in (item.get("by_key") or {})
             else _runs.DROPPED_ROWS_NOTE)
     return {"rows": item["rows"], **({"by_key": item["by_key"]} if item.get("by_key") else {}), "ranks": mine,
@@ -781,15 +738,13 @@ def _store_not_newer(folder: Path, rank: int | None) -> dict[str, Any] | None:
             "includes_replays": True, "note": _runs.rows_not_newer_note(item["rows"], late)}
 
 
-# --- Part 1: the setup ----------------------------------------------------------------------
-
 
 def _differ(values: list[Any]) -> bool:
     return any(json.dumps(v, sort_keys=True, default=str) != json.dumps(values[0], sort_keys=True, default=str)
                for v in values[1:])
 
 
-_SETTING_COMPARED = _manifest.SETTING_COMPARED  # what of an entry of `numerical_settings` is compared
+_SETTING_COMPARED = _manifest.SETTING_COMPARED
 
 
 def _starts_differ(block: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -805,7 +760,7 @@ def _starts_differ(block: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     starts = [*earlier, block]
     names: list[str] = []
-    for start in reversed(starts):  # the latest start's order first
+    for start in reversed(starts):
         settings = start.get("settings")
         names += [str(n) for n in (settings if isinstance(settings, Mapping) else ()) if str(n) not in names]
 
@@ -848,8 +803,6 @@ def _compare_numerical_settings(known: list[tuple[str, Mapping[str, Any]]],
             entry = settings.get(name)
             entries.append(entry if isinstance(entry, Mapping) else
                            {"not_read": whole or "the run manifest does not list this setting"})
-        # What was read decides, not a warning given while reading it; a value cut to its first
-        # characters also carries its length, so two cut alike and of other lengths differ.
         if not _differ([{key: entry[key] for key in _SETTING_COMPARED if key in entry} for entry in entries]):
             same.append(name)
             continue
@@ -899,7 +852,6 @@ def _compare_rank_settings(opened: list[Mapping[str, Any]], labels: list[str]) -
         compared: list[int] = []
         differ: list[dict[str, Any]] = []
         missing: list[int] = []
-        # A run ID with a path in it, read from a record, would name a file outside the folder (as `find_manifest`).
         own = os.path.basename(str(run["run_id"])) == str(run["run_id"])
         for number, path in sorted(others.items()):
             document = (_manifest.read_rank_settings(_manifest.rank_settings_path(path, str(run["run_id"]), number))
@@ -937,8 +889,6 @@ def compare_setup(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[st
                 differs.append({"field": field, "values": {label: value for (label, _), value in zip(known, values)}})
             else:
                 same.append(field)
-    # A config that was too large for the stream is not in the store's copy of the manifest
-    # (`manifest.manifest_to_send`): not known, which is not the same as "no keys set".
     config_unknown = [label for label, m in known if m.get("config_left_out")]
     with_config = [(label, m) for label, m in known if label not in config_unknown]
     same_config: list[str] = []
@@ -955,15 +905,12 @@ def compare_setup(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[st
                     **({"not_set_in": missing} if missing else {}),
                 })
         same_config = [key for key in keys if not any(d["field"] == f"config.{key}" for d in differs)]
-    # `init`'s pinned-flush switch (lane AR-6): compared among the runs whose manifest records it; a
-    # manifest older than it says so, and is never read as off.
     switches = [(label, _manifest.pinned_flush_of(m)) for label, m in known]
     with_switch = [(label, value) for label, value in switches if value is not None]
     switch_unknown = [label for label, value in switches if value is None] if with_switch else []
     if len(with_switch) > 1 and _differ([value for _, value in with_switch]):
         differs.append({"field": _manifest.PINNED_FLUSH_KEY, "values": dict(with_switch)})
     settings_same, settings_unknown = _compare_numerical_settings(known, differs)
-    # A run whose own starts differ in them (a run started again): said, and compared by its latest start.
     starts_differ = {}
     for label, m in known:
         block = _manifest.numerical_settings(m)
@@ -980,14 +927,10 @@ def compare_setup(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[st
         "numerical_settings_same": settings_same,
         **({"numerical_settings_not_recorded": settings_unknown} if settings_unknown else {}),
         **({"numerical_settings_starts_differ": starts_differ} if starts_differ else {}),
-        # Each rank above 0 against rank 0 within one run of local files (lane AR-6).
         **({"numerical_settings_ranks": by_rank} if by_rank else {}),
-        # A run without a manifest says nothing of its setup; it is left out of the differences.
         "no_manifest": [label for label, run in zip(labels, opened) if not isinstance(run.get("manifest"), Mapping)],
     }
 
-
-# --- Part 2: what was checked ---------------------------------------------------------------
 
 
 def _check_of(evidence: Mapping[str, Any], kind: str) -> Mapping[str, Any] | None:
@@ -1007,9 +950,6 @@ def _looked(evidence: Mapping[str, Any], kind: Any) -> str:
         return "not_said"
     value = check.get("value")
     if value == "checked" and "judged_ranks" in evidence:
-        # The whole run's (the all-ranks rule): `checked` on every judged rank, and its history
-        # is enough only when every one of them says so. A rank that does not say is not read
-        # as enough.
         from .evidence import kind_history
 
         return {"enough": "checked", "not_enough": "not_enough_history"}.get(kind_history(check), "history_not_stated")
@@ -1022,7 +962,7 @@ def compare_checked(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[
     from .evidence import INCIDENT_CLASSES
 
     kinds = list(INCIDENT_CLASSES)
-    for run in opened:  # kinds a newer writer lists and this version does not know
+    for run in opened:
         checks = run["evidence"].get("kind_checks")
         kinds += [kind for kind in (checks if isinstance(checks, Mapping) else ()) if kind not in kinds]
     not_said = [label for label, run in zip(labels, opened) if not isinstance(run["evidence"].get("kind_checks"), Mapping)]
@@ -1042,7 +982,6 @@ def compare_checked(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[
         needs = next((c["needs"] for _, run in said if (c := _check_of(run["evidence"], kind)) and c.get("needs")), None)
         if needs:
             entry["needs"] = needs
-        # In a run read on every rank, the ranks by value when they differ within that run.
         by_rank = {label: c["ranks"] for label, run in said
                    if (c := _check_of(run["evidence"], kind)) and isinstance(c.get("ranks"), Mapping)}
         if by_rank:
@@ -1050,14 +989,11 @@ def compare_checked(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[
         differs.append(entry)
     whole = {label: run["read_from"].get("judged_ranks") or [] for label, run in zip(labels, opened)
              if run["read_from"].get("all_ranks")}
-    # The stalls of weights held as 16-bit floats each run shows and does not raise (`stalled_weights.below_precision`).
     below = {label: {key: found[key] for key in ("count", "step", "ranks", "optimizer", "reason") if key in found}
              for label, run in said if isinstance(found := (_check_of(run["evidence"], "stalled_weights") or {})
                                                      .get("below_precision"), Mapping)}
     return {
         "ranks_read": {label: run["read_from"].get("rank") for label, run in zip(labels, opened)},
-        # Runs read on every rank (`ranks_read` is None for them): the judged ranks, which are
-        # the ones the run's `kind_checks` count.
         **({"all_ranks_read": whole} if whole else {}),
         "differs": differs,
         "same": same if len(said) > 1 else 0,
@@ -1070,18 +1006,11 @@ def compare_checked(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[
     }
 
 
-# --- Part 3: the incidents ------------------------------------------------------------------
 
-
-# The run's own kinds: from the server's status, the checks across ranks, and the sources read
-# beside the records. The all-ranks view never groups them across ranks, so
-# `evidence._incident_identity` does not know them; their identity here is `_run_level_parts`.
 RUN_LEVEL_KINDS = ("job_stalled", "rank_silent", "duplicate_batches", "memory_imbalance", "collective_hang",
                    "collective_desync", "traincheck_violation", "replica_activation_mismatch")
 _STALL_KINDS = ("job_stalled", "rank_silent")
 _COLLECTIVE_KINDS = ("collective_hang", "collective_desync")
-# A hang is suspected from the status alone and confirmed when Flight Recorder dumps given beside
-# it show a stuck collective: the same stall, whether or not dumps were given.
 _HANG_ASSESSMENTS = ("suspected_hang", "confirmed_hang")
 
 
@@ -1097,9 +1026,8 @@ def _run_level_parts(incident: Mapping[str, Any]) -> list[Any]:
     if kind == "traincheck_violation":
         return sorted({str(v.get("display_name")) for v in incident.get("violations") or () if isinstance(v, Mapping)})
     if kind == "replica_activation_mismatch":
-        # The blocks whose outputs differ, in the model's order; the launch and the group of ranks are each run's own.
         return [str(block) for block in incident.get("blocks") or ()] if isinstance(incident.get("blocks"), list) else []
-    return []  # duplicate_batches, memory_imbalance: the ranks are each run's own, in `where`
+    return []
 
 
 def incident_identity(incident: Mapping[str, Any]) -> str:
@@ -1135,10 +1063,10 @@ def incident_identity(incident: Mapping[str, Any]) -> str:
     elif kind == "starved_experts" and isinstance(parts, list):
         parts = sorted({json.dumps(part[:2]) for part in parts if isinstance(part, list)})
     elif (kind in ATTN_KINDS or kind == "routing_entropy_collapse") and isinstance(parts, list) and len(parts) == 2:
-        parts = parts[1]  # without the step the excursion was confirmed at
+        parts = parts[1]
     elif kind == "replica_drift" and incident.get("source") is not None and isinstance(parts, list):
-        parts = parts[:2]  # the parameters and the source, without the launch and the group
-    elif isinstance(parts, dict):  # a kind this version does not know
+        parts = parts[:2]
+    elif isinstance(parts, dict):
         parts = {k: v for k, v in parts.items() if k not in ("step", "class")}
     return json.dumps([kind, parts], sort_keys=True, default=str)
 
@@ -1151,7 +1079,7 @@ def _name(item: Any) -> Any:
             return item[key]
     if "expert" in item:
         return {key: item[key] for key in ("layer", "router", "expert") if key in item}
-    if "router" in item:  # a router of a routing entropy collapse: its name, not its numbers
+    if "router" in item:
         return item["router"]
     return dict(item)
 
@@ -1186,7 +1114,7 @@ def incident_where(incident: Mapping[str, Any]) -> dict[str, Any]:
         where["group"] = list(incident["group"])
     for key in _WHERE_LISTS:
         if key == "routers" and not (isinstance(incident.get(key), list) and len(incident[key]) > 1):
-            continue  # one router is `router` above
+            continue
         value = incident.get(key)
         names = list(value) if isinstance(value, Mapping) else [_name(i) for i in value] if isinstance(value, list) else None
         if names is None or not (names or key in ("overloaded", "dead")):
@@ -1206,8 +1134,6 @@ def compare_incidents(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
             group = groups.setdefault(incident_identity(incident), {"kind": incident["kind"], "runs": {}})
             step = incident.get("step") if _is_step(incident.get("step")) else None
             shown = group["runs"].get(label)
-            # A router flagged since its first sample began at `step` and became reportable later
-            # (DETECTOR_RULES_CONTRACT.md, part 3, lane AD5): kept apart, never read as found at `step`.
             reportable = incident.get("reportable_step") if incident.get("since_start") is True else None
             if shown is None:
                 shown = group["runs"][label] = {"first_step": step, "count": 1, "where": incident_where(incident), "ranks": set(),
@@ -1228,8 +1154,6 @@ def compare_incidents(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
             if label in shown:
                 continue
             looked = _looked(run["evidence"], group["kind"])
-            # A run that looked and stopped before the step the others first show it at never
-            # reached the place where it could have shown it.
             if looked == "checked" and first_steps and run.get("last_step") is not None and run["last_step"] < min(first_steps):
                 looked = "ended_before_step"
             absent[label] = looked
@@ -1244,30 +1168,21 @@ def compare_incidents(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
                if any(s["reportable_step"] is not None for s in shown.values()) else {}),
             "where": {label: shown[label]["where"] for label in labels if label in shown},
             **({"count": {label: s["count"] for label, s in shown.items()}} if any(s["count"] > 1 for s in shown.values()) else {}),
-            # For a run read on every rank: the ranks that show it there.
             **({"ranks": {label: sorted(shown[label]["ranks"]) for label in labels if label in shown and shown[label]["ranks"]}}
                if any(s["ranks"] for s in shown.values()) else {}),
-            # For each run that does not show it: `checked` (it looked, with enough history, and
-            # found none), or why its silence is not a "none": `not_enough_history`,
-            # `not_configured`, `unavailable`, `not_said`, `ended_before_step`.
             "absent_from": absent,
         })
     entries.sort(key=lambda e: (min((s for s in e["first_step"].values() if s is not None), default=float("inf")),
                                 order.get(e["kind"], len(order)), json.dumps(e["where"], sort_keys=True, default=str)))
     only = {label: [i for i, e in enumerate(entries) if e["in"] == [label]] for label in labels}
-    # The ranks of each run whose incidents are not here: the others, when one rank was read
-    # (`rank=`), or those with no current report or evidence, when every rank was.
     other: dict[str, list[int]] = {}
     for label, run in zip(labels, opened):
         read = run["read_from"]
         if read.get("all_ranks"):
-            # A rank whose capture stopped is compared on the steps it stored (`read_from.capture_stopped`).
             unread = [n for n in read.get("unknown_ranks") or () if str(n) not in (read.get("capture_stopped") or {})]
             if unread:
                 other[label] = unread
         elif (read.get("ranks") and len(read["ranks"]) > 1) or read.get("unknown_ranks"):
-            # One rank read (`rank=`): the others, and that rank itself when it could not be judged. A rank whose capture
-            # stopped was judged on the steps it stored and its incidents are compared: never listed here.
             judged_alone = str(read.get("rank")) in (read.get("capture_stopped") or {}) and read.get("judged_ranks") != []
             listed = sorted({r for r in read.get("ranks") or () if r != read["rank"]}
                             | {r for r in read.get("unknown_ranks") or () if not (judged_alone and r == read["rank"])})
@@ -1295,8 +1210,6 @@ def _shown_incidents(evidence: Mapping[str, Any]) -> list[tuple[Mapping[str, Any
         return found
     return [(i, None) for i in evidence.get("incidents") or () if isinstance(i, Mapping) and "kind" in i]
 
-
-# --- Part 4: where two runs part -------------------------------------------------------------
 
 
 def where_runs_part(opened: list[Mapping[str, Any]], labels: list[str], *, read_parts: bool = True) -> dict[str, Any]:
@@ -1335,11 +1248,10 @@ def where_runs_part(opened: list[Mapping[str, Any]], labels: list[str], *, read_
     try:
         read = [_step_records(run["records"].get("paths") or run["records"]["path"], run["records"]["rank"]) for run in opened]
     except MalformedRecordError:
-        raise  # a record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1)
-    except (OSError, ValueError, ImportError) as error:  # ImportError: a store's parts need pyarrow
+        raise
+    except (OSError, ValueError, ImportError) as error:
         return {"state": "no_records", "detail": f"the step records could not be read for where the runs part ({error})"}
     left_out = {label: [rank] for label, rank, (_, torn) in zip(labels, ranks, read) if torn}
-    # Resolved already (`_step_records`): not resolved a second time (lane AD5).
     found = first_divergence(read[0][0], read[1][0], rank=ranks[0], resolved=True)
     lines = divergence_summary(found)
     series = found.get("series") or {}
@@ -1368,8 +1280,8 @@ def _whole_lines(source: Path, rank: int) -> list[dict[str, Any]]:
     AO-6, BUG-22)."""
     from .identity import check, in_file
 
-    data, _ = read_records(source)  # a `.jsonl.gz` file's complete members, a cut one as a torn line
-    end = data.rfind(b"\n") + 1  # a last line with no newline is still being written
+    data, _ = read_records(source)
+    end = data.rfind(b"\n") + 1
     found: list[dict[str, Any]] = []
     for number, line in enumerate(data[:end].splitlines(), 1):
         if not line.strip():
@@ -1377,7 +1289,7 @@ def _whole_lines(source: Path, rank: int) -> list[dict[str, Any]]:
         try:
             record = _json_loads(line)
         except ValueError:
-            continue  # a line torn by a killed process
+            continue
         if isinstance(record, dict):
             check(record, in_file(source, number))
             if record.get("rank", 0) == rank:
@@ -1401,10 +1313,8 @@ def _step_records(path: str | Path | list[str], rank: int) -> tuple[list[dict[st
     scalar-only point would otherwise come after the newer attempt's records and stand (BUG-20)."""
     from .evidence import _load_counted, resolve_attempts_across
 
-    # A record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1): it raises here.
-    # `left_out` counts a `.jsonl` file's lines that are not a JSON object (0 for a store's parts).
     if isinstance(path, (list, tuple)):
-        per_file: list[list[dict[str, Any]]] = []  # each file's own order kept (contract 1, lane W3)
+        per_file: list[list[dict[str, Any]]] = []
         seen: set[str] = set()
         torn = False
         for one in path:
@@ -1457,8 +1367,6 @@ def _where_ranks_part(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
     """
     from .divergence import divergence_summary, first_divergence
 
-    # Each run's step records by rank, and its ranks: all of them, whether or not a rank has
-    # records yet, so that a run of two ranks is never taken for a run of one.
     paths: list[dict[int, Any]] = []
     sets: list[list[int]] = []
     not_read: dict[int, list[str]] = {}
@@ -1489,8 +1397,8 @@ def _where_ranks_part(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
             try:
                 read.append(_step_records(own[rank], rank))
             except MalformedRecordError:
-                raise  # a record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1)
-            except (OSError, ValueError, ImportError) as error:  # ImportError: a store's parts need pyarrow
+                raise
+            except (OSError, ValueError, ImportError) as error:
                 not_read.setdefault(rank, []).append(f"{label}: its step records could not be read ({error})")
         if rank in not_read:
             del read
@@ -1500,7 +1408,7 @@ def _where_ranks_part(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
                 torn_in.setdefault(label, []).append(rank)
         pair = [records for records, _ in read]
         del read
-        found = first_divergence(pair[0], pair[1], rank=rank, resolved=True)  # `_step_records` resolved them
+        found = first_divergence(pair[0], pair[1], rank=rank, resolved=True)
         summaries[rank] = divergence_summary(found)
         series = found.get("series") or {}
         answers[rank] = {**found, "series": {name: e for name, e in series.items() if e.get("status") != "agrees"},
@@ -1552,7 +1460,7 @@ def _where_ranks_part(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
         if found["answer"] == "diverged":
             item.update(step=(found.get("divergence") or {}).get("step"), series=(found.get("divergence") or {}).get("series"))
         elif found["answer"] == "no_answer" and (rank == picked or found["reason"] != chosen["reason"]):
-            item["reason"] = found["reason"]  # the same paragraph as the chosen rank's is given once
+            item["reason"] = found["reason"]
         brief.append(item)
     return {
         "state": state, "detail": detail,
@@ -1566,8 +1474,6 @@ def _where_ranks_part(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
         **({"unfinished_lines_left_out": left_out} if left_out else {}),
     }
 
-
-# --- The whole comparison ---------------------------------------------------------------------
 
 
 def _ev_budget() -> Any:
@@ -1590,8 +1496,6 @@ def compare_runs(*runs: str | Path, source: str | Path | None = None, project: s
     """
     if len(runs) < 2:
         raise _runs.RunLookupError("compare needs at least two runs")
-    # A status whose time disagrees with this reader's clock is watched a moment, for all the runs together at most
-    # this long (`evidence.read_status_once`).
     with _ev_budget():
         opened = [open_run(wanted, source, project, rank, paths=paths, read_parts=read_parts) for wanted in runs]
     seen: dict[tuple[str, str], int] = {}
@@ -1612,21 +1516,14 @@ def compare_runs(*runs: str | Path, source: str | Path | None = None, project: s
             "run_state": (run["evidence"].get("run_state") or {}).get("state"),
             "last_step": run["last_step"],
             "incidents": len([i for i in run["evidence"].get("incidents") or () if isinstance(i, Mapping)]),
-            # None where the ranks are more than are listed (XC6): `read_from.ranks_not_counted` says how many.
             "rank_count": (len(run["read_from"]["ranks"]) if run["read_from"].get("ranks")
                            and not run["read_from"].get("ranks_not_counted") else None),
             "read_from": run["read_from"],
-            # L22: only for a store run whose server dropped rows (of the rank read, with `rank`).
             **({"dropped_rows": run["dropped_rows"]} if run.get("dropped_rows") else {}),
-            # RS10 (lane AB5): the batches it refused whole, apart from the rows.
             **({"refused_batches": run["refused_batches"]} if run.get("refused_batches") else {}),
-            # L30: the rows not stored because their step was not newer, apart from both.
             **({"rows_not_newer": run["rows_not_newer"]} if run.get("rows_not_newer") else {}),
-            # A server's status whose time disagreed with this reader's clock (`evidence.read_status_once`).
             **({"status_clock": clock} if (clock := _runs._status_clock_cell(run["evidence"])) else {}),
         } for label, wanted, run in zip(labels, runs, opened)],
-        # The order of the four parts is part of the format: what was checked is read before
-        # the incidents.
         "setup": compare_setup(opened, labels),
         "checked": compare_checked(opened, labels),
         "incidents": compare_incidents(opened, labels),
@@ -1635,8 +1532,6 @@ def compare_runs(*runs: str | Path, source: str | Path | None = None, project: s
     result["summary"] = summary_text(result)
     return result
 
-
-# --- The printed summary ----------------------------------------------------------------------
 
 _LOOKED_TEXT = {
     "checked": "checked",
@@ -1711,11 +1606,10 @@ def summary_text(result: Mapping[str, Any]) -> str:
             of = f" of {len(read['ranks'])}" if read.get("ranks") and len(read["ranks"]) > 1 else ""
             stop = (read.get("capture_stopped") or {}).get(str(read.get("rank")))
             if isinstance(stop, Mapping) and read.get("judged_ranks") != []:
-                # Judged on the steps it stored, unknown since (`evidence.capture_stopped_words`).
                 from .evidence import capture_stopped_words
 
                 of += f" ({capture_stopped_words({read['rank']: stop})})"
-            elif read.get("unknown_ranks"):  # the one rank read could not be judged
+            elif read.get("unknown_ranks"):
                 why = (read.get("unknown_why") or {}).get(read["rank"], "no current report")
                 if isinstance(stop, Mapping) and str(why).find("capture stopped") < 0:
                     from .evidence import capture_stopped_words
@@ -1850,8 +1744,6 @@ def summary_text(result: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# --- The command line -------------------------------------------------------------------------
-
 
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(prog="tensorquill compare", description=__doc__,
@@ -1872,11 +1764,11 @@ def main(argv: list[str]) -> None:
     try:
         result = compare_runs(*args.runs, source=args.source, project=args.project, rank=args.rank)
     except MalformedRecordError:
-        raise  # a record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1)
+        raise
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))
     from .evidence import write_evidence
 
-    written = write_evidence(result, args.output)  # by a temporary file and a rename
+    written = write_evidence(result, args.output)
     print(result["summary"])
     print(f"wrote comparison -> {written}")

@@ -179,10 +179,6 @@ impl Ingest {
         let resume = match how {
             Comeback::Same => false,
             Comeback::Unknown => true,
-            // News of an attempt the store's order places before the one the rank settled with (a late row of
-            // an earlier attempt) is not a resume: that attempt does not own the rank, and the rank keeps its
-            // settled state and its `last_step`. The order is the one the news placed its attempts in, read
-            // from the store before (`place`); none is known for news that placed nothing.
             Comeback::Attempt(attempt) => remembered.ranks.get(&key.1).is_none_or(|rank| {
                 let settled = rank.attempt();
                 let order = self.watchdog.order(key);
@@ -255,9 +251,6 @@ impl Ingest {
             .filter(|(_, since)| now.saturating_duration_since(**since) >= self.config.evict_after)
             .map(|(run_id, _)| run_id.clone())
             .collect();
-        // What a folder's rows with nothing new made for a run let go of: such a run is not held, so never
-        // settled again, and is let go of here once it is idle. One that came back since is the watchdog's
-        // again, and let go of when it settles.
         let residue: Vec<String> = locked(&self.residue).iter().cloned().collect();
         let mut back = Vec::new();
         for run_id in residue {
@@ -331,9 +324,6 @@ impl Ingest {
             return Vec::new();
         }
         {
-            // What a look or a folder's rows at a run are compared against from now (its status as it was
-            // let go of with). When nothing of it was held (what rows with nothing new made, let go of again),
-            // what is remembered of it stays.
             let mut let_go = locked(&self.let_go);
             let mut statused = locked(&self.statused);
             for (run_id, status) in &evicted {

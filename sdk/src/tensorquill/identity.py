@@ -39,24 +39,12 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-# The record versions (a record's own `schema_version`, as in the `.jsonl` file) this package reads.
-# They are neither the batch metadata's version (`flight.SCHEMA_VERSION`) nor a stored row's
-# (`flight.ROW_VERSION`, with the record's own in `record_version`): `WAVE_AL_CONTRACT.md` section 3
-# keeps the four numbers apart.
 SCHEMA_VERSIONS = (0, 1, 2)
-# The scalar-only record's version and kind (`WAVE_AL_CONTRACT.md` section 4.2).
 SCALAR_VERSION = 2
 SCALAR_RECORD = "scalars"
-# Checked in this order; the first field that is not valid is the one named.
 FIELDS = ("schema_version", "rank", "attempt", "step")
-# The largest value each integer field's column holds (`flight.flight_schema()`), and the column's type:
-# a larger value is not valid (`WAVE_AF_CONTRACT.md` section 12; AQ5-D6, the author's answer).
 BOUNDS = {"rank": (2**31 - 1, "Int32"), "attempt": (2**63 - 1, "Int64"), "step": (2**63 - 1, "Int64"),
           "seq": (2**63 - 1, "Int64")}
-# The most ranks a run has: the server's `watchdog::MAX_RANKS`, which refuses a stream of a rank at or
-# over it and a batch of a larger `world_size` (wave AR, lane AR-4). A reader takes no larger
-# `world_size` as a list to expand (`evidence`, `compare`, `runs`), and the sender streams nothing of a
-# session over it (`flight.attach`). Here so that `flight` can read it without importing `evidence`.
 MAX_EXPECTED_RANKS = 100_000
 _ABSENT = object()
 
@@ -88,7 +76,7 @@ def _shown(value: Any) -> str:
         return repr(value).replace("'", '"') if '"' not in value else repr(value)
     try:
         text = repr(value)
-    except ValueError:  # an integer past the digits Python writes as text (`sys.set_int_max_str_digits`)
+    except ValueError:
         return f"an integer of {value.bit_length()} bits" if isinstance(value, int) else f"a {type(value).__name__}"
     return text if len(text) <= 80 else text[:77] + "..."
 

@@ -1,7 +1,3 @@
-// A run's ranks: one sentence on how many are live and which are in trouble, then one row a rank: its state in the
-// server's words with a mark, its last step as a bar against the furthest rank, its attempt, its host when given and
-// when it was last heard from. States come from the run's status as served; none is made up here.
-
 import { apiPath, read } from "../api.js";
 import { h, on } from "../dom.js";
 import { ago, formatStep, isLive, lastKnown, rankColumns, rankMark, rankNotes, ranksSentence, routeHash, stateWords } from "../logic.js";
@@ -35,11 +31,8 @@ export async function render(target, route, ctx, again) {
   ctx.read(Array.isArray(listed.ranks) && listed.ranks.some((rank) => isLive(rank.state)));
 }
 
-// What was drawn last, so that a failed read can draw it again as last known.
 let lastDrawn = null;
 
-// Draws the ranks from what was read ({ranks, token, status}); `stale` ({lastGood}) when the latest read failed, and
-// then the sentence says what was last known as last known and no rank shows a live dot (logic.lastKnown).
 export function draw(target, model, route, stale) {
   lastDrawn = { model, route };
   const known = lastKnown(stale, Date.now());
@@ -52,7 +45,6 @@ export function draw(target, model, route, stale) {
   const drawList = () => {
     const ranks = model.ranks;
     const furthest = Math.max(0, ...ranks.map((rank) => (typeof rank.last_step === "number" ? rank.last_step : 0)));
-    // The host column only when a rank gives one; else said once under the table.
     const heads = rankColumns(ranks);
     const hosts = heads.includes("Host");
     list.classList.toggle("no-host", !hosts);
@@ -107,7 +99,6 @@ function row(rank, watched, furthest, written, hosts, known) {
   const fill = h("span", { class: "bar-fill" + (state === "lost" ? " lost" : isLive(state) && last !== null && last < furthest ? " behind" : "") });
   fill.style.width = (share * 100).toFixed(2) + "%";
   const since = watched && typeof watched.seconds_since_progress === "number" && written !== null ? written - watched.seconds_since_progress * 1000 : null;
-  // An attempt is one init of the rank's process, named by its start time in milliseconds: shown as that time.
   const attemptText = typeof rank.attempt === "number" && rank.attempt > 1e11
     ? "started " + new Date(rank.attempt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
     : typeof rank.attempt === "number" ? String(rank.attempt) : "unknown";

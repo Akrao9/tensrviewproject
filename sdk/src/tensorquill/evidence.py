@@ -42,8 +42,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from . import manifest as _manifest
-# A record's identity fields (WAVE_AF_CONTRACT.md, section 1): checked where records are loaded,
-# before either engine is chosen, by lane F's one check (`identity.check`).
 from .jsontext import loads as _json_loads
 from .flight import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead, _encodable
 from .identity import (
@@ -86,7 +84,6 @@ from .evidence_system import (
     _median,
     _number as _finite,
 )
-# runs.py imports from this module only inside its functions, so this import makes no cycle.
 from .runs import rows_not_newer_note
 from .kind_support import proven_words
 
@@ -268,7 +265,7 @@ def _main_all_ranks(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             traincheck=args.traincheck, compact_window=args.compact_window, trigger=args.trigger,
         )
     except MalformedRecordError:
-        raise  # said by `main`, never as a usage error (this view reads no step record today)
+        raise
     except ValueError as error:
         parser.error(str(error))
     if written is None and not args.watch:
@@ -336,21 +333,15 @@ def main() -> None:
 
 
 def _main() -> None:
-    # Two verbs come before the path: `runs` (list the runs of a folder or store) and `compare`.
-    # The first argument alone decides, whatever is on disk, so the same command means the same
-    # thing everywhere; a file or folder with one of those names is read as `./runs` or
-    # `./compare`. Both `python -m tensorquill` and the `tensorquill` console script come here.
     if len(sys.argv) > 1 and sys.argv[1] in ("runs", "compare"):
         from . import runs as _runs
 
         _runs.main(sys.argv[1], sys.argv[2:])
         return
-    # `serve`: the server as a child and the Python detectors judging its store (since Nov 30, 2026).
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
         from .judge import serve_main
 
         raise SystemExit(serve_main(sys.argv[2:]))
-    # `send`: a run's records files sent to a server after the run (`send.py`, since Dec 4, 2026).
     if len(sys.argv) > 1 and sys.argv[1] == "send":
         from .runs import _note_shadowed
         from .send import main as send_main
@@ -431,9 +422,6 @@ def _main() -> None:
         "its violated invariants become one incident",
     )
     parser.add_argument("--flight-recorder-prefix", help="common start of the dump file names, if PyTorch cannot infer it")
-    # The five detector thresholds. None of them has a value until it is typed: the detectors
-    # run here with the defaults named below, and a server's report is taken with the values the
-    # server applied (`tensorquill-server --thresholds`), which the evidence lists.
     parser.add_argument(
         "--overload-threshold",
         type=float,
@@ -476,11 +464,11 @@ def _main() -> None:
     _compact.add_arguments(parser)
     _trigger.add_arguments(parser)
     args = parser.parse_args()
-    args.compact_window = _compact.window_from_args(args)  # None: the full file
-    args.trigger = _trigger.from_args(args, parser)  # None without --on-incident or --webhook
-    args.thresholds = _given_thresholds(vars(args))  # only the ones typed
+    args.compact_window = _compact.window_from_args(args)
+    args.trigger = _trigger.from_args(args, parser)
+    args.thresholds = _given_thresholds(vars(args))
     try:
-        check_thresholds(**args.thresholds)  # a usage error, never a traceback
+        check_thresholds(**args.thresholds)
         if args.watch:
             check_interval(args.interval)
     except ValueError as error:
@@ -497,7 +485,7 @@ def _main() -> None:
     rank = args.rank
     announced_rank = False
     if rank is None and args.input.is_dir() and len(list(args.input.glob("rank=*"))) > 1:
-        rank = 0  # the detectors read one rank's steps
+        rank = 0
         announced_rank = True
         print("several ranks here; reading rank 0 (choose another with --rank N, or every rank with --rank all)")
     if args.watch:
@@ -528,11 +516,7 @@ def _main() -> None:
         )
         return
 
-    # A file is read whole and its rank picked by `build_evidence`, which then says which ranks the
-    # file held (L21); a directory is read a rank at a time, as before.
     whole_file = not args.input.is_dir()
-    # The scalar-only records are read for the Rerun export's series (section 4.6) and, in a file,
-    # for the check that the rank's records are of one run, theirs included (BUG-29).
     every, left_out = _load_counted(args.input, None if whole_file else rank, scalars=whole_file or args.rerun is not None)
     if not every and not left_out and not whole_file:
         _say_nothing_read(args.input)
@@ -544,11 +528,9 @@ def _main() -> None:
     judged = rank if rank is not None else held[0] if len(held) == 1 else None
     own = records if rank is None else [r for r in records if r.get("rank", 0) == rank]
     try:
-        # A usage error, never a traceback.
         check_one_run([*own, *(r for r in scalar_only if judged is None or r.get("rank", 0) == judged)])
     except ValueError as error:
         parser.error(str(error))
-    # One look: a status whose time disagrees with this reader's clock is watched a moment (`read_status_once`).
     beside = _watchdog_beside(args.input)
     looked = read_status_once(beside)
     evidence = build_evidence(
@@ -566,7 +548,6 @@ def _main() -> None:
     print(run_state_line(evidence))
     print(f"wrote {'evidence' if args.compact_window is None else 'compact evidence'} -> {out_json}")
     if args.rerun is not None:
-        # The judged rank's records: another rank's scalar-only points are not this recording's.
         exported = [r for r in every if judged is None or r.get("rank", 0) == judged]
         export_rerun(evidence, args.rerun, records=resolve_attempts(exported), attempt_order=attempts_first_seen(exported))
         print(f"wrote Rerun recording -> {args.rerun}")

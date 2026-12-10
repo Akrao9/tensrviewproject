@@ -28,8 +28,6 @@ from .sink import _finite
 
 HIST_BINS = 64
 MAP_SIZE = 64
-# Elements of one chunk of attention scores, [batch, heads, rows, keys]: 2^26 float32
-# values are 256 MB, so long sequences are processed a block of query rows at a time.
 CHUNK_ELEMENTS = 1 << 26
 FLASH_IMPLEMENTATIONS = ("flash_attention_2", "flash_attention_3")
 
@@ -49,29 +47,21 @@ class ProbeState:
         self.thread: int | None = None
         self.block: str | None = None
         self.histograms: dict[str, dict[str, Any]] = {}
-        # The watched blocks of the last probe whose output has no histogram, with why (`_output_unread`, or no
-        # floating-point tensor): the session says each once (`Session._probe`), since the record has no key for it.
         self.histograms_unread: dict[str, str] = {}
         self.attention: dict[str, dict[str, Any]] = {}
         self.bins = HIST_BINS
         self.map_size = MAP_SIZE
-        # The language-model head (`find_head`): its name and how it was found, or why it
-        # is not read. `head_off` leaves the `head` key out of the record altogether.
         self.head_name: str | None = None
         self.head_found_by: str | None = None
         self.head_note: str | None = None
         self.head_off = False
         self.head_calls: list[dict[str, Any]] = []
         self.head_problem: str | None = None
-        # The cross-rank activation compare (`replica_probe=True`): each watched block's output signed and
-        # summed (`_note_block`), left on the device until the probe ends, and the blocks not read, with why.
         self.compare = False
         self.compare_blocks: dict[str, tuple[torch.Tensor, torch.Tensor, list[int], str, str]] = {}
         self.compare_unread: dict[str, str] = {}
         self.compare_seeded = False
         self.device_names: dict[int, str | None] = {}
-        # The probed module's buffers as they are when the probe's forward starts, each `fold64_sum`ed on its device
-        # (`_note_buffers`), or why one could not be read.
         self.compare_buffers: list[tuple[str, torch.Tensor, list[int], str]] = []
         self.compare_buffers_unread: str | None = None
 
@@ -90,7 +80,7 @@ def install_probe_hooks(blocks: list[tuple[str, nn.Module]], state: ProbeState) 
                 if why is None:
                     state.histograms[name] = _histogram(tensor, state.bins)
                     state.histograms_unread.pop(name, None)
-                else:  # a block called twice keeps its last call
+                else:
                     state.histograms.pop(name, None)
                     state.histograms_unread[name] = why
                 if state.compare:
@@ -117,13 +107,6 @@ def _first_float(output: Any) -> torch.Tensor | None:
     return None
 
 
-# The cross-rank activation compare (`replica_probe=True`): every rank runs the same probe batch through the same
-# weights, and each watched block's whole output is signed as a replicated parameter is (`fold64-v1`), with two
-# numbers for a reader. The process's global generators are seeded with this constant inside the probe's fork (PyTorch's
-# CPU generator and the CUDA ones of the devices forked, Python's `random`, and NumPy's global generator when NumPy is
-# already imported), so a forward that draws from them draws the same numbers on every rank; the fork puts training's
-# own state back afterwards. A generator the model holds itself (a `torch.Generator` or a NumPy `Generator` made and
-# seeded per rank) cannot be reached: a forward that draws from one computes different outputs on each rank.
 REPLICA_PROBE_SEED = 0
 
 
@@ -152,7 +135,6 @@ def _note_block(state: ProbeState, name: str, tensor: torch.Tensor | None) -> No
             return
         why = _output_unread(tensor)
         if why is not None:
-            # Kept, its sums on `meta` would fail the host read of every block's (`_replica_probe_result`).
             state.compare_blocks.pop(name, None)
             state.compare_unread[name] = why
             return
@@ -219,7 +201,6 @@ def _replica_probe_result(state: ProbeState, devices: list[torch.device]) -> dic
     buffer_sums: list[tuple[str, int, list[int], str]] = []
     for device in [*by_device, *(d for d in buffers_on if d not in by_device)]:
         group, kept = by_device.get(device, []), buffers_on.get(device, [])
-        # Two host reads a device: the blocks' numbers (float64) and their counts with the buffers' sums (int64).
         numbers = torch.stack([state.compare_blocks[n][0] for n in group]).tolist() if group else []
         counts = torch.stack([*(state.compare_blocks[n][1] for n in group),
                               *(torch.stack([state.compare_buffers[i][1], state.compare_buffers[i][1] * 0])
@@ -312,8 +293,6 @@ def _tensor_signature(tensor: torch.Tensor) -> dict[str, Any]:
 
 
 def _histogram(tensor: torch.Tensor, bins: int) -> dict[str, Any]:
-    # `torch.histc` rejects bf16 and fp16 on CUDA and needs min < max, so cast to float32
-    # and widen equal bounds. The probe is rare, so reading the bounds (a sync) is fine.
     x = tensor.detach().float().reshape(-1)
     finite = torch.isfinite(x)
     values = x[finite]
@@ -322,17 +301,9 @@ def _histogram(tensor: torch.Tensor, bins: int) -> dict[str, Any]:
         return {"lo": 0.0, "hi": 0.0, "counts": [0] * bins, "nonfinite": nonfinite}
     lo, hi = (float(v) for v in torch.aminmax(values))
     if lo == hi:
-        # Every value is the same one. `torch.histc` needs min < max, and for a huge value
-        # `lo - 0.5 == lo` in floating point, which PyTorch before 2.10 refuses. The bounds are
-        # reported widened as before and the values all fall in the middle bin, where histc
-        # puts them when the widening holds.
         counts = [0] * bins
         counts[min(bins // 2, bins - 1)] = int(values.numel())
         return {"lo": lo - 0.5, "hi": hi + 0.5, "counts": counts, "nonfinite": nonfinite}
-    # The bin index is `(v - lo) * bins / (hi - lo)` in float32, which overflows once
-    # `(hi - lo) * bins` passes float32's range: histc then counts nothing or misses values.
-    # Values that large are scaled down by a power of two first, which is exact (values that
-    # become subnormal or zero are within a bin of zero), so every bin edge stays where it was.
     span_lo, span_hi, scaled = lo, hi, values
     if max(abs(lo), abs(hi)) * bins > _HIST_SCALE_ABOVE:
         span_lo, span_hi, scaled = lo * _HIST_SCALE, hi * _HIST_SCALE, values * _HIST_SCALE
@@ -343,7 +314,7 @@ def _histogram(tensor: torch.Tensor, bins: int) -> dict[str, Any]:
     return {"lo": lo, "hi": hi, "counts": counts, "nonfinite": nonfinite}
 
 
-_HIST_SCALE_ABOVE = 2.0**120  # about 1.3e36: below it the bin arithmetic stays within float32
+_HIST_SCALE_ABOVE = 2.0**120
 _HIST_SCALE = 2.0**-64
 
 
@@ -547,32 +518,22 @@ def _head_logit_sums(hidden: torch.Tensor, weight: torch.Tensor, bias: torch.Ten
         chunk_finite = zf.isfinite().all(-1)
         logits_finite &= chunk_finite.to(sums_on)
         if shift is None:
-            # The mean of finite float32 logits is finite, so the cast back is too.
             shift = _row_sum(zf, acc, zf.shape[-1], sums_on).to(device=x.device, dtype=torch.float32).unsqueeze(-1)
-        # One pass each, reduced in float32 within the chunk and added up across chunks
-        # in `acc`: per-element float64 sums cost as much as the two GEMMs on CPU.
         lse = torch.logaddexp(lse, torch.logsumexp(zf, -1).to(sums_on).to(acc))
         sq += _square_norm(zf, acc, sums_on)
         part_gap = _square_norm(zb.sub_(zf), acc, sums_on)
-        d = zf.sub_(shift)  # zf is not used again in this chunk
-        part_mean = _row_sum(d, acc, vocab, sums_on)  # each chunk's share of the mean
+        d = zf.sub_(shift)
+        part_mean = _row_sum(d, acc, vocab, sums_on)
         part_sq = _square_norm(d, acc, sums_on)
-        # A float64 squared norm of finite float32 values cannot overflow, so one that is not finite
-        # is a row of `d`, or of `zb - zf`, holding an Inf or a NaN: with finite FP32 logits, a
-        # difference that overflowed, or a BF16 pass that is not finite. Read from one value per
-        # position, so the chunk is not passed over again; one sync for both.
         fine = chunk_finite.to(sums_on)
         where = fine & ~part_sq.isfinite()
         gap_where = fine & ~part_gap.isfinite()
-        if bool((where | gap_where).any()):  # a sync, as the probe's histograms make: it is rare
+        if bool((where | gap_where).any()):
             if bool(where.any()):
                 broke = where.to(x.device)
                 z = F.linear(xf[broke], w.float(), None if b is None else b.float())
                 part_mean[where], part_sq[where] = _centred(z, shift[broke], acc, vocab, sums_on)
             if bool(gap_where.any()):
-                # Both passes again for those rows only. Where the BF16 logits are finite the gap is
-                # read from halves (SDK-05: 2e38 and -2e38 are finite, their float32 difference is
-                # not); where they are not, it stays non-finite and the position is counted.
                 broke = gap_where.to(x.device)
                 zf_rows = F.linear(xf[broke], w.float(), None if b is None else b.float())
                 zb_rows = F.linear(xb[broke], w.to(torch.bfloat16),
@@ -618,7 +579,7 @@ def _row_sum(t: torch.Tensor, acc: torch.dtype, divide: int, device: torch.devic
     total = t.sum(-1)
     bad = ~total.isfinite()
     out = total.to(device).to(acc) / divide
-    if not bool(bad.any()):  # a sync, as the probe's histograms make: it is rare
+    if not bool(bad.any()):
         return out
     rows = t[bad]
     top = rows.abs().amax(-1, keepdim=True)
@@ -636,7 +597,7 @@ def _square_norm(t: torch.Tensor, acc: torch.dtype, device: torch.device | None 
     float32's largest value is squared in `acc`. A row holding a NaN or an Inf stays non-finite."""
     device = t.device if device is None else device
     norm = torch.linalg.vector_norm(t, dim=-1)
-    if not bool(norm.isinf().any()):  # a sync, as the probe's histograms make: it is rare
+    if not bool(norm.isinf().any()):
         return norm.to(device).to(acc).square()
     top = t.abs().amax(-1, keepdim=True)
     top = torch.where(top.isfinite() & (top > 0), top, torch.ones_like(top))
@@ -764,12 +725,8 @@ def _attention_stats_fp32(
             attn_mask = attn_mask.unsqueeze(1)
     heads, rows, dim = q.shape[1:]
     keys = k.shape[-2]
-    # SDPA broadcasts the batch dimension (Hugging Face passes key and value with batch 1
-    # in some paths), so count the batch the scores actually have.
     batch = max(q.shape[0], k.shape[0])
     if k.shape[-3] != heads:
-        # Grouped-query attention: SDPA's `enable_gqa` shares each key head across
-        # several query heads, so repeat the keys to the query's head count.
         k = k.repeat_interleave(heads // k.shape[-3], dim=-3)
     scale = scale if scale is not None else 1 / math.sqrt(dim)
 
@@ -791,7 +748,6 @@ def _attention_stats_fp32(
         scores = torch.matmul(q[:, :, r0:r1], k.transpose(-1, -2)) * scale
         valid = torch.ones_like(scores, dtype=torch.bool)
         if is_causal:
-            # SDPA's is_causal aligns the mask to the top left: query i sees keys 0..i.
             valid &= cols <= torch.arange(r0, r1, device=dev)[:, None]
         if attn_mask is not None:
             mask = attn_mask[..., r0:r1, :] if attn_mask.shape[-2] == rows else attn_mask
@@ -801,7 +757,7 @@ def _attention_stats_fp32(
                 scores = scores + mask.float()
         bad = valid & (scores.isnan() | (scores == math.inf))
         visible = valid & ~bad & (scores > -math.inf)
-        n_visible = visible.sum(-1)  # [batch, heads, chunk rows]
+        n_visible = visible.sum(-1)
         row_invalid = bad.any(-1)
         row_masked = (n_visible == 0) & ~row_invalid
         row_ok = ~row_invalid & ~row_masked
@@ -817,10 +773,9 @@ def _attention_stats_fp32(
         share += (ent / n_visible.clamp_min(2).float().log() * rich).sum(dim=(0, 2))
         informative += rich.sum(dim=(0, 2))
 
-        ok0 = row_ok[0].float()  # [heads, chunk rows]
+        ok0 = row_ok[0].float()
         heads_ok = ok0.sum(0)
         sample = (probs[0] * ok0.unsqueeze(-1)).sum(0) / heads_ok.clamp_min(1).unsqueeze(-1)
-        # Sum the keys in each column bin, so each pooled row stays a distribution.
         pooled = sample.new_zeros(r1 - r0, out_cols).index_add_(1, col_bins, sample)
         bins = torch.arange(r0, r1, device=dev) * out_rows // rows
         attn_map.index_add_(0, bins, pooled)
@@ -842,23 +797,11 @@ def _attention_stats_fp32(
     }
 
 
-# The probe reads attention by replacing `F.scaled_dot_product_attention`, which is one
-# attribute for the whole process. While any probe is open one wrapper is installed: it is made,
-# around the function then in place, when the first probe opens, and taken out when the last one
-# closes (`_open_probe`). It reads a call only on a thread with a probe open, the newest one
-# there, and only while it is the installed wrapper; any other call goes straight to the function
-# it wraps, with the arguments it was given. A wrapper that something else wrapped in turn is
-# left in place when its probes close and from then on only passes calls through, so a later
-# probe's wrapper, made around that chain, never calls itself.
-# The compiler's stance is also the process's (`torch._dynamo.eval_frame._stance`, a module
-# global in PyTorch 2.6 and later), so it too is set by the first probe to open and put back by
-# the last to close: two probes that closed in the order they opened used to leave the process
-# on `force_eager`.
 _sdpa_lock = threading.Lock()
-_sdpa_installed: tuple[Any, Any] | None = None  # (wrapper, the function it wraps) while open
+_sdpa_installed: tuple[Any, Any] | None = None
 _sdpa_open = 0
-_open_stack: contextlib.ExitStack | None = None  # undoes the first probe's process-wide changes
-_sdpa_probes: dict[int, list[ProbeState]] = {}  # thread id -> its open probes, newest last
+_open_stack: contextlib.ExitStack | None = None
+_sdpa_probes: dict[int, list[ProbeState]] = {}
 
 
 def _make_probe_sdpa(original: Any) -> Any:
@@ -905,8 +848,6 @@ def _uninstall_sdpa() -> None:
         return
     wrapper, original = _sdpa_installed
     _sdpa_installed = None
-    # Something that replaced the wrapper since stays; the wrapper it may call now passes
-    # every call through.
     if F.scaled_dot_product_attention is wrapper:
         F.scaled_dot_product_attention = original
 
@@ -940,7 +881,6 @@ def _open_probe(state: ProbeState) -> Iterator[None]:
         with _sdpa_lock:
             probes = _sdpa_probes.get(thread, [])
             if state in probes:
-                # The newest entry for this state: probes on one thread close in reverse order.
                 del probes[len(probes) - 1 - probes[::-1].index(state)]
             if not probes:
                 _sdpa_probes.pop(thread, None)
@@ -1066,23 +1006,21 @@ def run_probe(
     the histograms count without `histc` (`_histc_counts`) and `index_add_` takes PyTorch's
     deterministic path on CUDA, so the probe's own work runs either way."""
     training = {module: module.training for module in model.modules()}
-    # The generators forked: of every parameter's and buffer's device, frozen ones too (AUDIT B-18); `devices` alone
-    # still says where the compare ran.
     held = {t.device for t in (*model.parameters(), *model.buffers())} | set(devices)
     cuda = sorted((d for d in held if d.type == "cuda"), key=str)
     state.histograms, state.attention, state.block = {}, {}, None
-    state.histograms_unread = {}  # left after the probe for the session to read
+    state.histograms_unread = {}
     state.head_calls, state.head_problem = [], None
     state.compare_blocks, state.compare_unread = {}, {}
     state.thread = threading.get_ident()
     try:
-        for module in training:  # the flags alone: a module's own train() may change weights (AUDIT A-13)
+        for module in training:
             module.training = False
         if state.compare:
-            _note_buffers(state, model)  # as they are when the forward starts
+            _note_buffers(state, model)
         with contextlib.ExitStack() as stack:
             stack.enter_context(torch.random.fork_rng(devices=cuda))
-            if any(d.type == "mps" for d in held):  # fork_rng forks one device type a call (AUDIT B-18)
+            if any(d.type == "mps" for d in held):
                 stack.enter_context(torch.random.fork_rng(devices=["mps"], device_type="mps"))
             numpy = stack.enter_context(_fork_host_rng())
             if state.compare:
@@ -1096,8 +1034,6 @@ def run_probe(
             finally:
                 state.active = False
     finally:
-        # Restore each module's own flag rather than calling model.train(), which would
-        # unfreeze submodules kept in eval mode and trip Dynamo's `training` guards.
         for module, flag in training.items():
             module.training = flag
     result: dict[str, Any] = {"histograms": state.histograms, "attention": state.attention}

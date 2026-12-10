@@ -19,8 +19,6 @@ use super::json::Json;
 use super::runs::integer_of;
 use super::{blocking, possible_run_id, under_a_file, ReadError, StoreReader};
 
-// --- documents written as they are read ------------------------------------------------------------
-
 /// A document's bytes as they are read from the store, compact, a piece at a time.
 pub type DocumentStream = tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>;
 
@@ -245,7 +243,6 @@ fn stream_document(store: Arc<dyn ObjectStore>, location: Path, behind: bool, fr
                 range,
             ),
             Checked::Version(e_tag) => {
-                // The version that was checked, or a failure: a body never mixes two versions.
                 let options = object_store::GetOptions {
                     if_match: e_tag,
                     ..Default::default()
@@ -413,7 +410,6 @@ impl StoreReader {
                     };
                     file.seek(std::io::SeekFrom::Start(range.start))
                         .map_err(|error| ReadError::store(format!("{location}: {error}")))?;
-                    // The copy starts from this file: it must still be the version opened.
                     let now = file
                         .metadata()
                         .map_err(|error| ReadError::store(format!("{location}: {error}")))?;

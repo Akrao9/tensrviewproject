@@ -193,9 +193,6 @@ fn probe_refusal(path: &Path, error: object_store::Error) -> String {
             store: "LocalFileSystem",
             ref source,
         } if source.to_string().starts_with("Unable to rename file") => {
-            // `LocalFileSystem` gives this text for any failure of its hard link but an existing name: a filesystem
-            // without hard links, and a refusal of permission alike. The operating system's error number, which its
-            // error keeps as its source, tells them apart where it is there.
             let io = source
                 .source()
                 .and_then(|inner| inner.downcast_ref::<std::io::Error>())
@@ -218,8 +215,6 @@ fn probe_refusal(path: &Path, error: object_store::Error) -> String {
                 ),
             }
         }
-        // Any other step of a local put (the staging file, its folder) refused for permission or a read-only
-        // filesystem, before any hard link is tried.
         object_store::Error::Generic {
             store: "LocalFileSystem",
             ref source,
@@ -466,8 +461,6 @@ impl Storage {
             Ok(_) => Some(self.store.put_opts(&path, payload(), create()).await),
             Err(_) => None,
         };
-        // Removed on every way out, also when the first create's reply was lost after it landed: a probe left
-        // behind is harmless, but not to be left on purpose. A removal that fails is not said.
         let _ = self.store.delete(&path).await;
         let second = match (first, second) {
             (Err(error), _) => return Err(probe_refusal(&path, error).into()),

@@ -38,57 +38,16 @@ from pathlib import Path
 from typing import Any
 
 MANIFEST_SCHEMA_VERSION = 1
-DEFAULT_PROJECT = "uncategorized"  # W&B's default project
+DEFAULT_PROJECT = "uncategorized"
 PROJECT_ENV = "TENSORQUILL_PROJECT"
 NAME_ENV = "TENSORQUILL_RUN_NAME"
-# W&B's rule for a project name (`wandb/sdk/lib/...`: at most 128 characters, none of these),
-# applied because the name becomes part of a path in listings.
 PROJECT_MAX_LENGTH = 128
 PROJECT_FORBIDDEN = "/\\#?%:"
-# A run ID names the files of a run beside its records (`<run_id>.rank<N>.jsonl`, `<run_id>.run.json`),
-# so it may hold no path separator, no drive mark (`C:x` is a path of its own on Windows) and no
-# control character, and may not be `.` or `..` (BUG-06: `../../escaped` wrote outside the output
-# folder, `sweep1/trial2` into a subfolder whose manifest landed in a doubled one). Narrower than the
-# server's rule for the folder it makes of the ID (`possible_run_id` in `server/src/read.rs`: letters,
-# digits, `-`, `_` and `.` only, at most 255 bytes): an ID such as `exp 1` stays in the folder and is still
-# taken here. Its length is bounded too, more tightly than the server's 255 bytes (`RUN_ID_MAX_BYTES`).
 RUN_ID_FORBIDDEN = "/\\:"
-# The most bytes (UTF-8) a run ID may hold, so that every file name the SDK builds from it fits in 255
-# bytes, the most a file name may hold on Linux's and macOS's file systems (before Dec 4, 2026 a run ID of
-# 240 bytes started a run whose manifest, beat file and end marker could not be written, and one of 250
-# raised `OSError: File name too long` out of `init`). The longest such name is a scratch file beside a
-# second writer's records (`<id>.rank<N>.<pid>.jsonl`), with the rank, the pid and the thread at their
-# widest: a rank to 2**31 - 1 (`identity.BOUNDS`, 10 digits; the server takes fewer), a pid to 2**31 - 1
-# (10 digits; Linux's is at most 7), a thread ident to 2**64 - 1 (20 digits). Beside the ID:
-#   `.rank<N>.<pid>` 5 + 10 + 1 + 10 = 26 bytes, the stem's part, then the longest of
-#   - the compact copy a `Trigger(compact_window=...)` writes of the compact file `watch(compact_window=...)`
-#     wrote (`compact.compact_path` of `<stem>.evidence.compact.json`, a name kept so that no state file
-#     is renamed: `trigger.state_path_handed`), `<stem>.evidence.compact.compact.json`, and its
-#     scratch file (`token_scratch_path`), `.<pid>.<12 hex>.tmp` after it: 30 + 1 + 10 + 1 + 12 + 4 = 58,
-#     so 84 in all;
-#   - the beat file's, the stop notice's or the offset file's scratch (`thread_scratch_path`),
-#     `.<stem>.beat.json.<pid>.<thread>.tmp`: 1 + 10 + 1 + 10 + 1 + 20 + 4 = 47, so 73;
-#   - the settings' and the end marker's (`process_scratch_path`), `.<stem>.settings.json.<pid>.tmp`:
-#     1 + 14 + 1 + 10 + 4 = 30, so 56;
-#   - the gzip records file, `<stem>.jsonl.gz`: 9; the run manifest's scratch, `.<id>.run.json.<pid>.tmp`: 25
-#     in all; the all-ranks view's, `<id>.all-ranks.evidence.compact.compact.json` and its scratch: 68.
-# So 255 - 84 = 171. `tests/test_run_id_length.py` builds each of these names through the functions that
-# name the files and their scratch files, and holds this sum.
 RUN_ID_MAX_BYTES = 171
 
 
-# --- Scratch files ---------------------------------------------------------------------------------
-#
-# A file beside a run's records is replaced by writing a scratch file beside it and renaming that over
-# it. The scratch names are the longest names made of a run ID (`RUN_ID_MAX_BYTES`), so every writer
-# builds its scratch name through one of these, and the test of the bound calls them too. `pid`,
-# `thread` and `token` default to this process's, this thread's and a fresh random one.
 
-
-# Folders this process writes for one user alone (`init`'s fall back folder, `sink.fallback_folder`): a file
-# written there beside the records (the run manifest, a rank's settings, the end marker, the stop notice, the
-# beat file) is made 0600 whatever the umask (`keep_private`). Compared by the folder's path as written,
-# since those files are named beside the records file's own path.
 _private_folders: set[str] = set()
 
 
@@ -127,23 +86,13 @@ def token_scratch_path(path: Path, pid: int | None = None, token: str | None = N
     write at once (`evidence.replace_atomically`: an evidence file, its compact form, a trigger's state)."""
     token = secrets.token_hex(6) if token is None else token
     return path.with_name(f"{path.name}.{os.getpid() if pid is None else pid}.{token}.tmp")
-MANIFEST_SUFFIX = ".run.json"  # local: <run_id>.run.json
-STORE_MANIFEST = "run.json"  # a server's store: runs/<run_id>/run.json
-METADATA_KEY = "run_manifest"  # the key in a Flight batch's app_metadata
-# The largest manifest sent on a stream, as JSON text. The server stores none over 64 KiB
-# (`MANIFEST_MAX_BYTES` in `server/src/ingest.rs`); this is below it, since the two write
-# numbers a little differently.
+MANIFEST_SUFFIX = ".run.json"
+STORE_MANIFEST = "run.json"
+METADATA_KEY = "run_manifest"
 MANIFEST_SEND_BYTES = 60_000
-# A rank's records file, `<run_id>.rank<N>.jsonl`, or a second writer's of the same rank,
-# `<run_id>.rank<N>.<pid>.jsonl` (`sink.JsonlSink`, lane AQ-2): read from the right, ASCII digits
-# only, as `sink.records_file_parts` reads it (lane AR-6). The run ID may hold dots. Either form: the
-# gzip one ends in `.jsonl.gz` (lane GZ).
 _RANK_FILE = re.compile(r"^(?P<run_id>.+)\.rank[0-9]+(?:\.[0-9]+)?\.jsonl(?:\.gz)?$")
 
 
-# The frame that called `tensorquill.init`, on this thread, while that call runs (`at_the_caller`), or
-# None. Every warning `init` gives points there (lane AR-7): `init` runs under `torch.compiler.disable`,
-# whose wrapper adds frames that a fixed `stacklevel` cannot count on every PyTorch version.
 _caller = threading.local()
 
 
@@ -233,8 +182,6 @@ def conform_project(project: str) -> str:
 
 
 def _run_id_forbidden(c: str) -> bool:
-    # `Cs`: a lone surrogate, which UTF-8 cannot encode and so names no file (`os.environ` gives one for
-    # each byte of a variable that is not UTF-8: `MLFLOW_RUN_ID=x\xff` raised `OSError` out of `init`).
     return c in RUN_ID_FORBIDDEN or unicodedata.category(c) in ("Cc", "Cs")
 
 
@@ -257,8 +204,6 @@ def run_id_problem(run_id: str) -> str | None:
 
 
 def _run_id_bytes(text: str) -> int:
-    # `surrogatepass`: an ID from the environment can hold a lone surrogate (`os.environ` decodes with
-    # `surrogateescape`), and counting it must not raise where a run ID is made to fit.
     return len(text.encode("utf-8", "surrogatepass"))
 
 
@@ -280,7 +225,6 @@ def conform_run_id(run_id: str) -> str:
     return "-" if cleaned in ("", ".", "..") else cleaned
 
 
-# Whether `init` takes an `os.PathLike` run ID (a `Path`) by its text. False refuses it like an `int`.
 RUN_ID_TAKES_PATHS = True
 
 
@@ -329,9 +273,6 @@ def fit_run_id(run_id: Any, source: str) -> Any:
     and a stand-in tracker may give any object) is taken by its text, with a warning, and then fitted
     the same way: what comes back is a string, unless `run_id` is None or empty."""
     if run_id is not None and not isinstance(run_id, str):
-        # Strings by construction from every source this package reads, except a rank 0 on an older
-        # TensorQuill given `run_id=123` (shared through the store as JSON) or a tracker object that is
-        # not the real one: taken by its text, which is what such a rank named its files with.
         try:
             text = os.fspath(run_id) if isinstance(run_id, os.PathLike) else str(run_id)
         except Exception:  # noqa: BLE001  a value whose __str__ or __fspath__ raises
@@ -399,11 +340,6 @@ def resolve_name(argument: str | None, run_id: str | None, tracker: str | None =
     return _text(argument) or _text(os.environ.get(NAME_ENV)) or _text(tracker) or run_id
 
 
-# How deep a config is kept, counting the config's own dictionary as the first level: a dictionary or list nested
-# deeper is replaced by a short text that says so (`_plain`). Well under the 100 levels this package's readers take
-# (`jsontext.DEPTH_LIMIT`), with the manifest's own levels around it, so that nothing this package writes is refused
-# by its own readers: until Nov 30, 2026 `init(config=...)` with a value 99 dictionaries deep wrote a manifest that
-# `read_manifest` then returned None for, and a dictionary that held itself raised RecursionError out of `init`.
 CONFIG_DEPTH = 32
 
 
@@ -471,37 +407,18 @@ def _versions() -> tuple[str | None, str | None]:
     return getattr(package, "__version__", None), getattr(torch, "__version__", None) and str(torch.__version__)
 
 
-# --- The run's numerical settings (item OG1) -------------------------------------------------
-#
-# Whether healthy data-parallel replicas come out bit-identical depends on these settings, so a
-# replica result is only read against them. They are read as `init` finds them, on the rank that
-# writes the manifest (rank 0), and never set. OpGuard's `runtime_policy.py` records the first six
-# before and after it sets them; `CUDA_DEVICE_MAX_CONNECTIONS` is the seventh, since its value hid
-# two DeepSpeed races in their reproductions. Warn-only is its own read of the first setting, and
-# two more TF32 controls are read beside `allow_tf32`: `cuda.matmul.fp32_precision` (newer
-# PyTorch) and `cudnn.allow_tf32`.
-#
-# Each entry is named by what was read, and is `{"value": v}` (an environment variable that is not
-# set is `{"value": None}`) or `{"not_read": why}`: a setting this PyTorch lacks, or whose read
-# raised, is said, never left out or guessed. A warning given while reading is kept beside the
-# value (`"warning"`) and never shown or raised, so `python -W error` does not stop `init`. None of
-# these reads initialises CUDA: they are flags of the process and of the C++ context.
-
 NUMERICAL_SETTINGS_KEY = "numerical_settings"
-PINNED_FLUSH_KEY = "pinned_flush"  # `init(pinned_flush=...)` as it was given (lane AR-6)
+PINNED_FLUSH_KEY = "pinned_flush"
 NOT_RECORDED = "the run manifest was written before TensorQuill recorded the run's numerical settings"
-SETTING_TEXT_MAX = 256  # an environment variable's value, or a value's text, kept to this many characters
+SETTING_TEXT_MAX = 256
 _ERROR_TEXT_MAX = 200
 _TORCH_SETTINGS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
-    # (name, attribute path below `torch`, whether it is called)
     ("torch.are_deterministic_algorithms_enabled()", ("are_deterministic_algorithms_enabled",), True),
     ("torch.is_deterministic_algorithms_warn_only_enabled()", ("is_deterministic_algorithms_warn_only_enabled",), True),
     ("torch.backends.cudnn.deterministic", ("backends", "cudnn", "deterministic"), False),
     ("torch.backends.cudnn.benchmark", ("backends", "cudnn", "benchmark"), False),
     ("torch.backends.cuda.matmul.allow_tf32", ("backends", "cuda", "matmul", "allow_tf32"), False),
     ("torch.utils.deterministic.fill_uninitialized_memory", ("utils", "deterministic", "fill_uninitialized_memory"), False),
-    # The newer control of the same choice as `allow_tf32` (PyTorch 2.9 and later; "none", "ieee" or
-    # "tf32"), and cuDNN's own TF32 switch for convolutions.
     ("torch.backends.cuda.matmul.fp32_precision", ("backends", "cuda", "matmul", "fp32_precision"), False),
     ("torch.backends.cudnn.allow_tf32", ("backends", "cudnn", "allow_tf32"), False),
 )
@@ -595,7 +512,7 @@ def _torch_reader(torch: Any, path: tuple[str, ...], call: bool) -> Any:
 
 
 def _read_numerical_settings(keep_warning: bool = True) -> dict[str, Any]:
-    torch = sys.modules.get("torch")  # never imported here: `init` has imported it already
+    torch = sys.modules.get("torch")
     settings: dict[str, Any] = {}
     for name, path, call in _TORCH_SETTINGS:
         settings[name] = ({"not_read": "torch is not imported"} if torch is None
@@ -606,7 +523,6 @@ def _read_numerical_settings(keep_warning: bool = True) -> dict[str, Any]:
     return {"read_at": "init", "settings": settings}
 
 
-# The three entries a replica observation's settings carry besides the manifest's (`observation_settings`).
 TORCH_VERSION_SETTING = "torch.__version__"
 THREADS_SETTING = "torch.get_num_threads()"
 DEVICE_NAME_SETTING = "device_name"
@@ -661,27 +577,10 @@ def numerical_settings(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
     return {"recorded": True, **block}
 
 
-# --- A run started again under its run ID ----------------------------------------------------
-#
-# The latest start's settings stay where a reader looks for them (`settings`, `read_at_utc`, and
-# `starts`, the starts in a row that had them). An earlier start's are kept only when they differ
-# from the start after it, as one entry of `earlier_starts`, oldest first, in the same shape: a run
-# resumed many times with the same settings grows by a count, never by an entry. Settings are the
-# same when every entry's value, reason for not being read and cut length are (`SETTING_COMPARED`;
-# a warning given while reading is no difference).
-#
-# The cap: at most `EARLIER_STARTS_MAX` earlier starts, and the whole `numerical_settings` block at
-# most `NUMERICAL_SETTINGS_MAX_BYTES` of compact JSON, a quarter of the server's 64 KiB limit for a
-# whole manifest. Over either, the oldest earlier start after the first is dropped, and counted in
-# `earlier_starts_left_out`: the first start (the one the replicas began under) and the latest
-# are always kept. One start's block is at most about 6 KB (ten entries of a 256-character value and
-# a 200-character warning), so the first and the latest always fit. A start whose manifest was
-# written before the settings were recorded sets `earlier_starts_not_recorded`, which stays.
-
 EARLIER_STARTS_MAX = 8
 NUMERICAL_SETTINGS_MAX_BYTES = 16_384
-SETTING_COMPARED = ("value", "not_read", "cut_from_length")  # what of an entry decides that two starts differ
-_START_KEYS = ("read_at_utc", "starts", "settings", "not_read")  # what of a block one start is
+SETTING_COMPARED = ("value", "not_read", "cut_from_length")
+_START_KEYS = ("read_at_utc", "starts", "settings", "not_read")
 
 
 def _comparable(block: Mapping[str, Any]) -> Any:
@@ -697,8 +596,8 @@ def _block_bytes(block: Mapping[str, Any]) -> int:
 
 def merge_numerical_settings(earlier: Mapping[str, Any], document: Mapping[str, Any]) -> dict[str, Any]:
     """`document`, the manifest of a start of the run whose manifest was `earlier`, with the earlier
-    starts' numerical settings kept as the comment above says. Never raises: what cannot be merged
-    is left as `document` has it."""
+    starts' numerical settings kept as docs/adr/sdk-manifest/numerical-settings-across-restarts.md says.
+    Never raises: what cannot be merged is left as `document` has it."""
     document = dict(document)
     new = document.get(NUMERICAL_SETTINGS_KEY)
     if not isinstance(new, Mapping):
@@ -713,7 +612,6 @@ def merge_numerical_settings(earlier: Mapping[str, Any], document: Mapping[str, 
         left_out = left_out if isinstance(left_out, int) and not isinstance(left_out, bool) and left_out > 0 else 0
         merged = dict(new)
         if _comparable(before) == _comparable(new):
-            # The same settings again: one more start of the run of starts that had them.
             starts = before.get("starts")
             merged["starts"] = (starts if isinstance(starts, int) and not isinstance(starts, bool) else 1) + 1
             if "read_at_utc" in before:
@@ -772,20 +670,12 @@ def build_manifest(
         "world_size": world_size,
         "sdk_version": sdk_version,
         "torch_version": torch_version,
-        # Where the run ID came from: explicit, env (MLFLOW_RUN_ID), mlflow, wandb, launcher or generated.
         "run_id_source": run_id_source,
         "config": dict(config or {}),
-        # As `init` found them on this rank, read and never set (item OG1; `numerical_settings_block`).
-        # This start's: when they were read, and one start so far (`write_manifest` counts the starts
-        # with the same settings and keeps an earlier start's that differ, `merge_numerical_settings`).
         NUMERICAL_SETTINGS_KEY: {**numerical_settings_block(), "read_at_utc": created_at, "starts": 1},
     }
     if pinned_flush is not None:
         document[PINNED_FLUSH_KEY] = bool(pinned_flush)
-    # A lone surrogate, which `os.environ` gives for each byte of a variable that is not UTF-8 (TENSORQUILL_RUN_NAME,
-    # TENSORQUILL_PROJECT), becomes `-` wherever it is in the manifest, as in a run ID (`conform_run_id`): UTF-8
-    # cannot encode one, so measuring the copy a stream carries raised out of `init` (AUDIT.md B-7), and the server
-    # refuses a batch whose metadata holds one.
     try:
         text = json.dumps(document, ensure_ascii=False, default=str)
     except Exception:  # noqa: BLE001  nothing here may stop a run (a config integer past Python's digit limit)
@@ -864,7 +754,6 @@ def write_manifest(path: str | Path, manifest: Mapping[str, Any]) -> bool:
         if earlier and _text(earlier.get("created_at")) and earlier.get("run_id") == document.get("run_id"):
             document["created_at"] = earlier["created_at"]
         if earlier and earlier.get("run_id") == document.get("run_id"):
-            # A run started again keeps its earlier starts' numerical settings that differ.
             document = merge_numerical_settings(earlier, document)
         path.parent.mkdir(parents=True, exist_ok=True)
         scratch = process_scratch_path(path)
@@ -878,8 +767,6 @@ def write_manifest(path: str | Path, manifest: Mapping[str, Any]) -> bool:
                 scratch.unlink(missing_ok=True)
             except Exception:  # noqa: BLE001  a scratch file that stays is untidy, never a failure
                 pass
-        # Four frames up is the caller of `tensorquill.init` (this function, `init`, the
-        # `torch.compiler.disable` wrapper around it, the caller); three named the wrapper.
         _say(
             f"tensorquill could not write the run manifest {path} ({error}); the run goes on, and is listed "
             f"under {DEFAULT_PROJECT!r} with its run ID as its name.",
@@ -903,9 +790,6 @@ def manifest_candidates(source: str | Path, run_id: str | None = None) -> list[P
     if source.name == STORE_MANIFEST or source.name.endswith(MANIFEST_SUFFIX):
         return [source]
     if source.is_dir():
-        # Imported here: `evidence` imports this module. The one reader of `rank=<n>` (ASCII
-        # digits, as the server writes it), so every module reads a store's folders alike
-        # (lane X5, DET-17: `isdecimal()` here took `rank=٣` for rank 3).
         from .evidence import rank_number
 
         folder = source.resolve()
@@ -929,7 +813,7 @@ def find_manifest(source: Any, run_id: Any = None) -> dict[str, Any] | None:
         found: dict[str, Any] | None = dict(source)
     elif isinstance(source, (str, Path)):
         if run_id is not None and os.path.basename(str(run_id)) != str(run_id):
-            return None  # a run ID with a path in it, read from a record, would name a file outside the folder
+            return None
         found = next((m for m in map(read_manifest, manifest_candidates(source, _text(run_id))) if m is not None), None)
     else:
         return None
@@ -951,18 +835,6 @@ def run_block(run_id: Any, manifest: Mapping[str, Any] | None) -> dict[str, Any]
     }
 
 
-# --- The other ranks' numerical settings (lane AR-6, item 9's option A) ----------------------
-#
-# Rank 0's settings are in the run manifest. Each rank above 0 writes its own, the same block, to
-# `<run_id>.rank<N>.settings.json` beside its records at `init` (`write_rank_settings`, one line
-# of `capture.init`). The file follows the sink's file as the end marker does: a second writer of
-# the rank (`<run_id>.rank<N>.<pid>.jsonl`, `sink.JsonlSink`) writes
-# `<run_id>.rank<N>.<pid>.settings.json` and never replaces the first writer's; so does a second
-# writer of rank 0, which writes no run manifest (lane AR-7). A rank started
-# again under its run ID keeps an earlier start's settings that differ, as the manifest does
-# (`merge_numerical_settings`). The file is local only: a server's store never sees it.
-# It ends in neither `.jsonl` nor `.run.json`, so no folder scan takes it for records or a manifest.
-
 RANK_SETTINGS_SUFFIX = ".settings.json"
 RANK_SETTINGS_SCHEMA_VERSION = 1
 
@@ -978,7 +850,7 @@ def rank_settings_path(records_file: str | Path, run_id: str, rank: int) -> Path
     name = records_file.name
     stem = name[: -len(".jsonl.gz")] if name.endswith(".jsonl.gz") else name[: -len(".jsonl")]
     if found is not None and found.group("run_id") == run_id:
-        rest = stem[len(run_id):]  # `.rank<N>` or `.rank<N>.<pid>`
+        rest = stem[len(run_id):]
         if rest.split(".")[1] == f"rank{rank}":
             return records_file.with_name(stem + RANK_SETTINGS_SUFFIX)
     return records_file.parent / f"{run_id}.rank{rank}{RANK_SETTINGS_SUFFIX}"
@@ -1015,7 +887,7 @@ def write_rank_settings(records_file: str | Path | None, run_id: Any, rank: Any,
         return False
     if rank == 0 and not second_writer:
         return False
-    path: Any = records_file  # what the warning names if the path itself cannot be made
+    path: Any = records_file
     scratch: Path | None = None
     try:
         path = rank_settings_path(records_file, str(run_id), rank)
@@ -1027,7 +899,6 @@ def write_rank_settings(records_file: str | Path | None, run_id: Any, rank: Any,
         }
         earlier = read_manifest(path)
         if earlier and earlier.get("run_id") == document["run_id"] and earlier.get("rank") == rank:
-            # A rank started again keeps its earlier starts' settings that differ (item 8).
             document = merge_numerical_settings(earlier, document)
         scratch = process_scratch_path(path)
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
@@ -1040,7 +911,6 @@ def write_rank_settings(records_file: str | Path | None, run_id: Any, rank: Any,
                 scratch.unlink(missing_ok=True)
             except Exception:  # noqa: BLE001
                 pass
-        # Four frames up is the caller of `tensorquill.init`, as for `write_manifest`.
         _say(f"tensorquill could not write rank {rank}'s numerical settings to {path} ({error}); the run goes on, "
              "and only rank 0's settings are recorded for it.", stacklevel=4)
         return False

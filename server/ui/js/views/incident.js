@@ -1,7 +1,3 @@
-// An incident: its class in words, its sentence, its steps, rank and what it names; the ribbon with its span
-// emphasised; the series that carries its evidence on the same x extent, zoomed by selecting a range (read again
-// with from_step and to_step); the scalars logged at its step; its fields, and the raw record on request.
-
 import { apiPath, read } from "../api.js";
 import { command, h, on } from "../dom.js";
 import {
@@ -16,9 +12,6 @@ import { breakable, capital, drawFreshness, failed, freshness, loading, markLast
 import { ribbonCaption, signature } from "./run.js";
 
 const LIST_CAP = 20;
-// What the page holds while one incident is shown (one owner, released when the route changes): the zoom and the open
-// folds a reader set, the chart drawn, a count of the series reads (an answer to an older read is dropped) and the
-// redraw a change of theme calls.
 let mount = null;
 
 function mountFor(key, ctx) {
@@ -38,7 +31,6 @@ function mountFor(key, ctx) {
   return own;
 }
 
-// Every read of the series in flight is dropped and the chart let go of (uPlot's own listeners removed).
 function release(own) {
   if (!own) return;
   own.seq += 1;
@@ -78,8 +70,6 @@ export async function render(target, route, ctx, again) {
     ctx.read(live);
     return;
   }
-  // The incident is found by its identity, never by its place in the list: when no incident has it now (its report
-  // changed), the page says so and shows no other.
   const index = findIncident(data.incidents, route.key);
   const incident = index >= 0 ? data.incidents[index] : null;
   release(kept);
@@ -107,7 +97,6 @@ export async function render(target, route, ctx, again) {
       where ? h("span", { class: "code" }, breakable(locationText(where))) : null),
     h("div", { class: "ribbon-wrap" }, h("div", { class: "ribbon-holder" }), h("p", { class: "ribbon-caption", "aria-live": "polite" })),
   ];
-  // A router's kinds: its tokens per expert as a heatmap above the series (heatmap.js), or why no router can be read.
   const router = routerFor(incident);
   const heatPart = router ? h("section", { class: "chart-part heatmap-part", "aria-label": "The router's experts" }) : null;
   if (router && router.none) heatPart.append(h("p", { class: "no-series" }, router.none));
@@ -128,7 +117,6 @@ export async function render(target, route, ctx, again) {
     if (kept.open.has(fold.getAttribute("data-fold"))) fold.open = true;
     on(fold, "toggle", () => (fold.open ? kept.open.add(fold.getAttribute("data-fold")) : kept.open.delete(fold.getAttribute("data-fold"))));
   }
-  // The report calls both totals grad_norm. seriesFor picks the pre-clipping series from the row at the spike.
   const needsGradientRow = incident.kind === "grad_spike" && spec.kind === "grad_norm";
   const stepRow = fillScalars(target, route.run, rank, incident, needsGradientRow);
   if (needsGradientRow) {
@@ -144,9 +132,6 @@ export async function render(target, route, ctx, again) {
   ctx.read(live);
 }
 
-// The line above the sentence: the class's mark (through the view's logic.lastKnown) and heading, the kind, and the
-// label of how the kind's rule has been proven where the incident's report gives it (logic.provenLabel). The label
-// says nothing of the run's health, so it is drawn the same when the view is last known.
 export function kicker(incident, cls, known) {
   const proven = provenLabel(incident);
   return h("p", { class: "kicker" }, markShape(known, cls, null), h("span", null, CLASS_HEADINGS[cls] + ", "), h("span", { class: "code" }, incident.kind),
@@ -215,7 +200,6 @@ async function chart(part, state) {
     await heatDrawn;
   };
   on(reset, "click", () => { kept.zoom = null; ribbon(null); drawWith(null); });
-  // The chart's colours are read when it is drawn: a change of theme draws it again (the mount's one listener).
   kept.redraw = () => drawWith(kept.zoom);
   await drawWith(kept.zoom);
 }
@@ -248,7 +232,6 @@ function atStep(incident) {
     h("div", { class: "at-step" }, h("p", { class: "soft" }, "Reading the scalars logged at this step ...")));
 }
 
-// The scalars logged at the incident's step (a page of one row), beside each one's median before as the report gives it.
 async function fillScalars(target, run, rank, incident, needsGradientRow) {
   const place = target.querySelector(".at-step");
   const reported = incident.scalars && typeof incident.scalars === "object" ? incident.scalars : {};
@@ -292,7 +275,6 @@ async function fillScalars(target, run, rank, incident, needsGradientRow) {
   return row;
 }
 
-// The command that writes the incident's rank to a Rerun recording (logic.rerunCommand), as text with a copy button.
 export function rerunPart(run, rank, incident, span) {
   const ranks = Array.isArray(incident.ranks) ? incident.ranks : Array.isArray(incident.group) ? incident.group : null;
   const said = rerunCommand({ run, rank, span, ranks });
@@ -357,16 +339,12 @@ function objectTable(rows) {
 }
 
 
-// What was drawn last, so that a failed read can say it is last known.
 let lastDrawn = null;
 
-// After a failed read: the incident's own record and chart stay as read; what is said of the run's judging (the
-// ribbon's caption) is said as last known (logic.lastKnown). The shell draws the read line.
 export function stale(target, info) {
   if (!lastDrawn) return;
   const known = lastKnown(info, Date.now());
   ribbonCaption(target, lastDrawn.data, known);
-  // The router's heatmap and the series' note say they are what was last read.
   if (mount && mount.heat) mount.heat.stale(known);
   for (const note of target.querySelectorAll(".chart-note")) {
     if (!note.hasAttribute("data-fresh")) note.setAttribute("data-fresh", note.textContent);

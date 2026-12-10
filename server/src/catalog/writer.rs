@@ -157,7 +157,6 @@ fn run(setup: WriterSetup, reply: oneshot::Sender<Result<Opened, OpenError>>) {
         batch,
         lock,
     } = setup;
-    // Dropped when the thread ends, and not before: no writer runs without the lock.
     let _lock = lock;
     let (connection, opened) = match open(&path, &store_id) {
         Ok(found) => found,
@@ -182,8 +181,6 @@ fn run(setup: WriterSetup, reply: oneshot::Sender<Result<Opened, OpenError>>) {
         ended: false,
     };
     match action {
-        // After a stop that was not clean, every run is read again, finished ones too: an event lost
-        // in the channel at a crash is known to no list, and a finished run can still be written to.
         StartAction::Build(_) | StartAction::Resync => writer.start_sweep(Sweep::All),
         StartAction::Open => {
             let built: Option<i64> = writer
@@ -244,7 +241,6 @@ fn open(path: &Path, store_id: &str) -> Result<(Connection, Opened), OpenError> 
     };
     let (opened, facts) = match facts {
         Ok((connection, facts)) => (Some(connection), facts),
-        // Ours by its header, and SQLite calls it corrupt: damaged (section 1.5).
         Err(_) => (None, schema::StartFacts::damaged()),
     };
     let action = schema::start_action(&facts);
@@ -305,7 +301,6 @@ impl Writer {
             return;
         }
         if runs.iter().any(String::is_empty) {
-            // A listing of the store failed: read every run again.
             self.start_sweep(Sweep::All);
         } else {
             self.start_sweep(Sweep::Runs(runs));
@@ -472,7 +467,6 @@ impl Writer {
                 _ => {}
             }
         }
-        // The next status tick picks up the runs listed for a resync (section 1.4).
         if status_written {
             self.resync_stale();
         }
@@ -502,17 +496,12 @@ fn apply_event(
     event: &CatalogEvent,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
-    // A run whose ID the read API takes for none (`read::possible_run_id`, the rule ingest also takes a run ID
-    // by since Dec 2, 2026; an object store written before then can hold one longer than a folder's name) is not
-    // a run here either, as a build passes its folder over.
     if event
         .run_id()
         .is_some_and(|run_id| !crate::read::possible_run_id(run_id))
     {
         return Ok(());
     }
-    // Every run the store holds an object of is a run of the catalog, as a build lists it, before its
-    // first status or manifest.
     if let Some(run_id) = event.run_id() {
         transaction
             .prepare_cached("INSERT OR IGNORE INTO runs (run_id) VALUES (?1)")?
@@ -544,9 +533,7 @@ fn apply_event(
         } => {
             put_file(transaction, key, run_id, *rank, *attempt, ObjectFamily::Scalars, None)?;
         }
-        CatalogEvent::Attempts { .. } => {
-            // The run's row, made above, is all the catalog keeps of an attempt order.
-        }
+        CatalogEvent::Attempts { .. } => {}
         CatalogEvent::Manifest { run_id, document } => {
             if let Some(manifest) = Doc::parse(document) {
                 put_manifest(transaction, memo, run_id, &manifest, stamp)?;
@@ -562,9 +549,7 @@ fn apply_event(
                 put_report(transaction, memo, run_id, *rank, &report, stamp)?;
             }
         }
-        CatalogEvent::StoreId { .. } => {
-            // The file is named by the store's ID and was opened for it: nothing to change.
-        }
+        CatalogEvent::StoreId { .. } => {}
     }
     Ok(())
 }
@@ -696,8 +681,6 @@ fn put_status(
             last_step,
             written
         ])?;
-    // The status's ranks replace the run's: a rank a later status no longer lists is not kept from an earlier one,
-    // as the store, which holds only the latest status, does not keep it.
     transaction
         .prepare_cached("DELETE FROM ranks WHERE run_id = ?1")?
         .execute([run_id])?;
@@ -763,7 +746,6 @@ fn put_report(
     transaction
         .prepare_cached("DELETE FROM kind_checks WHERE run_id = ?1 AND rank = ?2")?
         .execute(params![run_id, rank])?;
-    // One row a kind: the first of the report's entries for it, in the report's order.
     let mut incidents = transaction.prepare_cached(
         "INSERT OR IGNORE INTO incidents (run_id, rank, kind, class, step, reportable_step, entry_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

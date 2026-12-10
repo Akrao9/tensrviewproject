@@ -261,7 +261,6 @@ impl Plan {
     fn scan(&self, source: Source, attempt: i64, scanned: &mut Scanned) -> Result<Vec<String>, String> {
         let mut rows: Vec<ScanRow> = Vec::new();
         let mut size = 0usize;
-        // Once the rows kept fill a page, the last of them bounds the rows worth making.
         let mut bound: Option<(usize, i64)> = None;
         let mut wanted: Vec<String> = IDENTITY.iter().map(|name| name.to_string()).collect();
         wanted.extend(self.columns.iter().cloned());
@@ -284,7 +283,6 @@ impl Plan {
                 if bound.is_some_and(|bound| key > bound) {
                     continue;
                 }
-                // Sized from the row before, so a row's text is one allocation.
                 let mut text = Vec::with_capacity(last_len + last_len / 8);
                 let run_id = runs
                     .and_then(|runs| text_of_array(runs.as_ref(), row))
@@ -313,8 +311,6 @@ impl Plan {
                     step,
                     text,
                 });
-                // Every row of the part is looked at, in whatever order the part holds them (one another
-                // tool wrote need not be in step order); what is held stays within a page and a quarter.
                 if rows.len() > self.page_size + 1 + self.page_size / 4 + 1 || size > PAGE_BYTES + PAGE_BYTES / 4 {
                     let full = trim_rows(&mut rows, self.page_size);
                     size = rows.iter().map(ScanRow::len).sum();
@@ -375,8 +371,6 @@ impl StoreReader {
             }
         };
         parts.sort_by_key(|part| key_of(part.attempt, part.first));
-        // A page after a token starts past the token's row, as `rows_prepared` reads it (a token it refuses
-        // is refused there).
         let after: Option<(usize, i64)> = query
             .page_token
             .as_deref()
@@ -387,11 +381,6 @@ impl StoreReader {
                 Some(key_of(attempt, step))
             });
         parts.retain(|part| after.is_none_or(|after| key_of(part.attempt, part.last) > after));
-        // The parts the page reads, in order, until its rows and its bytes are filled, each sized from its own
-        // footer (`part_shape`), `FOOTERS_AT_ONCE` of them read ahead of the walk: every part the page reads
-        // is sized, wherever its wide part sits among them.
-        // As the writer takes them: rows while the page has room (its first row whatever its size), then
-        // one row past them, which tells it a token is owed.
         let (mut written, mut size) = (0u64, 0u64);
         let mut page = 0usize;
         let mut largest = PartShape::default();
@@ -413,7 +402,6 @@ impl StoreReader {
                 }
             }
             let last = query.to_step.map_or(part.last, |to| part.last.min(to - 1));
-            // In i128: a part from step 0 to i64::MAX holds more steps than i64 counts.
             let in_part = u64::try_from((i128::from(last) - i128::from(first) + 1).max(0)).unwrap_or(u64::MAX);
             largest = PartShape {
                 width: largest.width.max(shape.width),
@@ -432,16 +420,12 @@ impl StoreReader {
             size += take * width;
             page += (take * width) as usize;
             if take < in_part {
-                // The row past the page's, from this part.
                 page += width as usize;
                 break;
             }
         }
         drop(shapes);
         let page = page + PAGE_WRAPPER_BYTES;
-        // While it scans: the rows kept (a page and a quarter), the row group fetched and a decoded batch,
-        // the batch's pages decompressed beside it; while it writes: the rows and the body they are copied
-        // into. Measured against a counting allocator (`read_api_page_memory`).
         let scan = page + page / 4 + largest.fetch + 2 * largest.batch;
         let cost = scan.max(2 * page) + DECODE_FLOOR_BYTES;
         Ok(RowsPrepared { view, cost })
@@ -502,7 +486,6 @@ impl StoreReader {
         if part.size <= SMALL_PART {
             fetch = part.size as usize;
         }
-        // A width past what a `usize` holds is held as its largest, and refused below.
         let width = ((bytes / rows) as usize).saturating_add(names + ROW_IDENTITY_BYTES);
         if [width, fetch, batch].iter().any(|size| *size > LARGEST_SHAPE) {
             return Err(past_counting(&part.location));
@@ -589,7 +572,6 @@ impl StoreReader {
             if full && last_key.is_some_and(|last| key_of(part.attempt, part.first) > last) {
                 break;
             }
-            // A small part is fetched whole; a larger one by the row groups' columns the page reads.
             let source = if part.size <= SMALL_PART {
                 Source::Whole(self.object_bytes(part).await?)
             } else {
@@ -616,8 +598,6 @@ impl StoreReader {
             read.insert(part.location.clone());
             seen.extend(names);
         }
-        // A column no part of the rank has is refused (section 3.2); the parts not read are asked by their
-        // footers only when a named column was in none of the parts read.
         let mut missing: Vec<&String> = query.columns.iter().filter(|name| !seen.contains(*name)).collect();
         if !missing.is_empty() {
             for part in view.parts.iter().filter(|part| !read.contains(&part.location)) {
@@ -635,9 +615,6 @@ impl StoreReader {
         let all = query.all;
         let stored_through = view.stored_through();
         blocking(move || {
-            // Written in pieces, each row's own text (written by serde_json in `scan`) given back once
-            // written: the rows and the body together hold about a page. The page's own keys around them
-            // are fixed text; its values are written by serde_json.
             let mut body = Pieces::new();
             let total = scanned.rows.len();
             body.push(b"{\"rows\":[");

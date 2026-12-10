@@ -70,7 +70,6 @@ impl Lenient {
     fn into_json(self) -> serde_json::Value {
         match self {
             Lenient::Scalar(value) => value,
-            // Not a word and not a number: read as no reason, no outcome and no step.
             Lenient::Other => serde_json::Value::Array(Vec::new()),
         }
     }

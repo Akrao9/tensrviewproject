@@ -1,10 +1,3 @@
-// The view a location hash names, and the hash of a view.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports nothing, and must import nothing.
-
-// --- routes ---------------------------------------------------------------------------------------------------
-
-// The view a location hash names: #/runs, #/runs/<id>, #/runs/<id>/incidents/<key> (percent-encoded incidentKey), #/runs/<id>/ranks.
 export function parseRoute(hash) {
   const path = String(hash || "").replace(/^#/, "");
   const parts = path.split("/").filter((part) => part !== "");

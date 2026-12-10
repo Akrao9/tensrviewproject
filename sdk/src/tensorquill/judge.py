@@ -75,25 +75,14 @@ from .identity import is_scalar_record
 ENGINE = "python"
 TOKEN_ENV = "TENSORQUILL_JUDGE_TOKEN"
 DEFAULT_INTERVAL = 2.0
-# The address `serve` gives the server when neither --http-listen nor --ui is given (D17 of the read API's
-# contract: the server's own `--ui` turns on `--http-listen 127.0.0.1:50052` when no address is given).
 DEFAULT_HTTP = "127.0.0.1:50052"
 FLIGHT_EXTRA = "pip install 'tensorquill[flight]'"
-
-# --- the server binary and its protocol ----------------------------------------------------------------
 
 BINARY_ENV = "TENSORQUILL_SERVER_BIN"
 BINARY_NAME = "tensorquill-server"
 INSTALL_HINT = "pip install tensorquill-server"
-# The number `tensorquill-server protocol` must print for `serve` to start the binary. It is `PROTOCOL` in
-# server/src/main.rs, and the two go up together whenever what one side reads, takes or prints changes in a way
-# the other would get wrong. Only the same number is taken: a larger one is a newer binary.
-# 8 since Dec 5, 2026: the upload proof (batch metadata version 3, the record's hash and place, the ledger, seven
-# verdict counts in the acknowledgement). A sender of this package sends metadata version 3, which a binary of 7
-# refuses.
 PROTOCOL = 8
 _PROTOCOL_TIMEOUT = 10.0
-# What each binary answered, by path, modification time and size: one probe per binary and process.
 _protocols: dict[tuple[str, int, int], int | str] = {}
 
 
@@ -106,10 +95,9 @@ def _beside_interpreter() -> str | None:
     folders: list[str] = []
     try:
         folders.append(sysconfig.get_path("scripts"))
-    except (KeyError, OSError):  # an interpreter with no such scheme
+    except (KeyError, OSError):
         pass
     if sys.executable:
-        # Not resolved: a virtual environment's interpreter is a link to the one it was made from.
         folders.append(os.path.dirname(os.path.abspath(sys.executable)))
     try:
         folders.append(sysconfig.get_path("scripts", sysconfig.get_preferred_scheme("user")))
@@ -177,13 +165,9 @@ def protocol_problem(binary: str | os.PathLike[str]) -> str | None:
                 "tensorquill-server), or rebuild the binary from this source")
     return None
 
-# Each part the judge reads, appended here when it is a list (tests read it), and one JSON line a part in
-# the file this variable names: how a test counts the reads of a `serve` command in another process.
 PART_READS: list[dict[str, Any]] | None = None
 PART_READS_ENV = "TENSORQUILL_JUDGE_READS"
 
-
-# --- the report ------------------------------------------------------------------------------------
 
 
 def report_thresholds(options: Mapping[str, Any]) -> dict[str, Any]:
@@ -229,9 +213,6 @@ def _context_nulls(incident: dict[str, Any]) -> dict[str, Any]:
     return incident
 
 
-# The longest `sentence` an incident of a report carries, in characters: a longer one is cut to this length, its
-# last character an ellipsis. The summaries' sentences list at most a few names each; this only bounds what a name
-# that is itself very long could make of one.
 SENTENCE_CAP = 1000
 
 
@@ -241,7 +222,7 @@ def incident_sentence(incident: Mapping[str, Any]) -> str | None:
     incident without a sentence, as a report from before the key did, and the rank's report is still made."""
     try:
         text = _ev.incident_line(incident)
-    except Exception:  # a sentence that cannot be made must not cost the rank its report
+    except Exception:
         return None
     if not isinstance(text, str):
         return None
@@ -420,11 +401,9 @@ def _bounded_report(made: Mapping[str, Any], cap: int) -> tuple[dict[str, Any], 
             doc["incidents_omitted"] = omitted
         return doc, report_body(doc)
 
-    # Binary search how many extra incidents fit alongside the essential per-(kind, class) representatives.
     lo, hi = 0, len(extra_idx)
     best_doc, best_body = build(essential_idx)
     if len(best_body) > cap:
-        # Even one per (kind, class) exceeds cap: binary search essential_idx.
         elo, ehi = 1, len(essential_idx) - 1
         best_doc, best_body = build([])
         while elo <= ehi:
@@ -452,10 +431,6 @@ def report_body(document: Mapping[str, Any]) -> bytes:
     return json.dumps(wire_safe(document), ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
 
-# --- the cross-rank object -------------------------------------------------------------------------
-
-# What the replica comparison reads of an observation (`_observation_read`, `_compare_one_group`, `_attribution`),
-# and of each of its parameters: the rest of an observation is not kept.
 _OBSERVATION_KEYS = ("v", "launch", "group", "device", "projection", "signature", "params", "unread", "settings")
 _PARAMETER_KEYS = ("fp", "sig", "shape", "dtype")
 _IDENTITY = ("schema_version", "run_id", "rank", "attempt", "step")
@@ -468,7 +443,6 @@ def _replica_part(record: Mapping[str, Any]) -> dict[str, Any]:
             if key in _IDENTITY or (key.startswith("replica") and key != "replica")}
     mark = record.get(COLUMNS_NOT_READ)
     if isinstance(mark, ColumnsNotRead) and "extra_json" in mark:
-        # A spread on a row whose extra_json was not read raises nothing (`_ReplicaObservations.unread_over`).
         part[COLUMNS_NOT_READ] = ColumnsNotRead(extra_json=mark["extra_json"])
     observation = record.get("replica")
     if isinstance(observation, Mapping):
@@ -519,26 +493,16 @@ class RankCross:
         self.hashed: deque[tuple[int, int, str]] = deque(maxlen=DUPLICATE_WINDOW)
         self.pending: list[dict[str, Any]] = []
         self.names: set[str] = set()
-        # Each attempt of the rank, in the order its records first came: its first and newest step and the launches
-        # its observations named. What its run's comparison reads to know whether the rank is past a step.
         self.attempts: dict[Any, list[Any]] = {}
-        # Of the columns the comparisons read (`evidence.CROSS_RANK_COLUMNS`), those the store's reader could not read
-        # on some records: column to [records, lowest step, highest step].
         self.unread: dict[str, list[int]] = {}
-        # Of the rows whose extra_json was not read, what `_hold_back` needs, kept as they are noted so that its check
-        # costs the same however many there are: each attempt's lowest such step, and the steps of all of them.
         self.unread_low: dict[Any, int] = {}
         self.unread_steps: set[int] = set()
-        # What the cross-rank activation compare reads of the rank's records (`activation_compare.probe_part`) that
-        # its run's compare has not taken yet, as `pending` is for the replica comparison.
         self.probe_pending: list[dict[str, Any]] = []
 
     def reached(self, record: Mapping[str, Any]) -> None:
         step = record["step"]
         if not isinstance(step, int):
             return
-        # The ranks' comparison of observations reads every row of every attempt (a launch is kept by the first attempt
-        # that names it, and a later one's rows are read to be set aside), so extra_json not read on any row counts.
         self.note_unread([record], "extra_json")
         held = self.attempts.setdefault(record.get("attempt", 0), [step, step, set()])
         held[0], held[1] = min(held[0], step), max(held[1], step)
@@ -571,8 +535,6 @@ class RankCross:
             self.reached(record)
         resolved = _ev.resolve_attempts(training)
         self.hashed.extend(_hashed_steps(resolved).get(self.rank, []))
-        # The batches compared are those of the rows that count: data_json not read on a row a later attempt
-        # replaced changes nothing the comparison reads.
         self.note_unread(resolved, "data_json")
         self.pending.extend(_replica_part(r) for r in training if _observed(r))
         self.probe_pending.extend(_ac.probe_part(r) for r in training if _ac.wanted(r))
@@ -618,20 +580,18 @@ class RunReplica(_ev._ReplicaObservations):
 
     def __init__(self, tolerance: float) -> None:
         super().__init__(tolerance)
-        # The run's activation compare (`activation_compare.ProbeCompare`), kept with its replica comparison and given
-        # each rank's probe records as they come; a step is let go once final.
         self.probes = _ac.ProbeCompare()
         self.shares: dict[tuple[Any, int], Any] = {}
         self.touched: set[tuple[Any, int]] = set()
         self.final: set[tuple[Any, int]] = set()
         self.parts: dict[tuple[Any, int], tuple[list[tuple[Any, ...]], list[dict[str, Any]]]] = {}
-        self.observing: dict[Any, set[int]] = {}  # launch: every rank that sent an observation under it
+        self.observing: dict[Any, set[int]] = {}
         self.rank_covers: dict[int, dict[Any, dict[str, set[str]]]] = {}
-        self.forgotten: dict[int, set[tuple[Any, int]]] = {}  # final steps a forgotten rank is to give again
+        self.forgotten: dict[int, set[tuple[Any, int]]] = {}
         self.covers_before: dict[Any, Any] = {}
-        self.progress: dict[int, list[tuple[int, int, frozenset[str]]]] = {}  # rank: its attempts (`RankCross.progress`)
-        self.after: dict[Any, set[Any]] = {}  # launch: the launches known to come after it (`_launch_order`)
-        self.ended: set[int] = set()  # ranks the run's status says have ended
+        self.progress: dict[int, list[tuple[int, int, frozenset[str]]]] = {}
+        self.after: dict[Any, set[Any]] = {}
+        self.ended: set[int] = set()
         self.spoiled = False
 
     def _observed_again(self, key: tuple[Any, int]) -> None:
@@ -649,14 +609,14 @@ class RunReplica(_ev._ReplicaObservations):
     def take(self, rank: int, records: Iterable[Mapping[str, Any]]) -> None:
         """One rank's next records (`_replica_part` of each, in the rank's order)."""
         given = _ev._ReplicaObservations(self.tolerance)
-        given.keeps = self.keeps  # which attempt keeps a launch is the run's
+        given.keeps = self.keeps
         given.feed(records)
         for key, seen in given.cells.items():
             for number, observation in seen.items():
                 self.observing.setdefault(key[0], set()).add(number)
                 if key in self.final:
                     if self.cells[key].get(number) == _digest(observation):
-                        self.forgotten.get(number, set()).discard(key)  # the same observation given again
+                        self.forgotten.get(number, set()).discard(key)
                     else:
                         self.spoiled = True
                     continue
@@ -825,7 +785,7 @@ def _launch_order(progress: Mapping[int, list[tuple[int, int, frozenset[str]]]])
                 for one in earlier:
                     after.setdefault(one, set()).update(other for other in later if other not in earlier)
     changed = True
-    while changed:  # through the ranks: after L1 comes L2, after L2 comes L3, so after L1 comes L3
+    while changed:
         changed = False
         for one, laters in after.items():
             more = set().union(*(after.get(other, set()) for other in laters)) - laters - {one}
@@ -851,7 +811,7 @@ def _duplicates(ranks: Mapping[int, RankCross]) -> tuple[dict[str, Any] | None, 
 def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: float) -> dict[str, Any]:
     duplicates, compared = _duplicates(ranks)
     result = dict(replica.current())
-    if "legacy" in result:  # in step order, then rank, whatever order the ranks' records were given in
+    if "legacy" in result:
         result["legacy"] = sorted(result["legacy"], key=lambda entry: (entry["step"], entry["rank"]))
     replica_object = _ev._replica_object(result, tolerance)
     unread = {str(rank): {column: {"records": count, "first_step": first, "last_step": last,
@@ -859,12 +819,8 @@ def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: floa
                           for column, (count, first, last) in sorted(cross.unread.items())}
               for rank, cross in sorted(ranks.items()) if cross.unread}
     if unread:
-        # The ranks whose batches or observations the store's reader could not read on some records: the readers call
-        # the kind not checked (`evidence._cross_unread`). Under `replica`, the one key of the three that may hold more.
         replica_object["columns_not_read"] = unread
         _hold_back(replica_object, ranks)
-    # The ranks' activations compared (`activation_compare`), under `replica` as `probe`: only for a run where a rank
-    # wrote a `replica_probe` (the intake takes `replica` as it is; its three top-level keys are fixed).
     probes = getattr(replica, "probes", None)
     if probes is not None and probes.asked():
         replica_object["probe"] = _probe_object(probes, replica, ranks)
@@ -906,11 +862,11 @@ class _Gaps:
             if not cross.unread_steps:
                 continue
             order = list(cross.attempts)
-            lowest: list[Any] = [None]  # lowest[i]: the lowest step not read in the attempts before order[i]
+            lowest: list[Any] = [None]
             for attempt in order:
                 low, held = cross.unread_low.get(attempt), lowest[-1]
                 lowest.append(low if held is None or (low is not None and low < held) else held)
-            keeper: dict[Any, int] = {}  # launch: where the attempt keeping it for this rank is in `order`
+            keeper: dict[Any, int] = {}
             for at, attempt in enumerate(order):
                 for launch in cross.attempts[attempt][2]:
                     keeper.setdefault(launch, at)
@@ -946,11 +902,6 @@ def _hold_back(replica_object: dict[str, Any], ranks: Mapping[int, RankCross]) -
     gaps = _Gaps(ranks)
     if not gaps.ranks:
         return
-    # A drift from observations whose comparison needed a row not read is withheld here. A drift from gathered
-    # spreads is not: the comparison raises one only from rows read (a row whose extra_json was not read has no scope,
-    # which travels only in extra_json, and its typed spread may have been replaced, so it puts nothing over the
-    # tolerance), and lists what such a row's typed spread puts over under `not_raised` itself, with its `legacy`
-    # entry (`_ReplicaObservations.unread_over`).
     kept, held = [], []
     for entry in replica_object.get("replica_drift") or ():
         if isinstance(entry, Mapping) and entry.get("source") == "replica":
@@ -1028,8 +979,6 @@ def _object_body(document: Mapping[str, Any]) -> bytes:
         return report_body(document)
 
 
-# The two entries the retired Rust detectors' report always listed in `not_checked`, in its words: the server never has
-# these files. Readers leave them out (`_report_evidence`, the server's run state); a report keeps the format.
 _SERVER_NOT_CHECKED = (
     {"check": "flight_recorder", "kinds": ["collective_hang", "collective_desync"],
      "reason": "PyTorch's Flight Recorder dumps stay on the training nodes; python -m tensorquill reads them"},
@@ -1038,12 +987,7 @@ _SERVER_NOT_CHECKED = (
 )
 
 
-# --- the worker ------------------------------------------------------------------------------------
-
-# The intake's cap on one body (one-engine contract I3).
 INTAKE_CAP = 64 * 1024 * 1024
-# The activation compare's result when the object is over the cap: cut to this many JSON bytes (its counts, spans and
-# first incident), so the replica comparison is kept wherever the rest fits.
 PROBE_STUB = 64 * 1024
 
 
@@ -1062,12 +1006,10 @@ class _Rank:
         self.read: set[str] = set()
         self.rebuilds = 0
         self.pending = False
-        # J4: a rank whose stored report was current when the judge started is left alone, with the names of the
-        # parts then stored and the report's attempt and last step, until a part is added.
         self.skipped: set[str] | None = None
         self.skipped_at: tuple[int, int] | None = None
         self.bad: dict[str, tuple[int, int] | None] = {}
-        self.waits_at: str | None = None  # the part the rank waits at, named in its run's object
+        self.waits_at: str | None = None
 
     def drop(self) -> None:
         """Forget what was judged: the rank is judged again from its first part at the next look."""
@@ -1086,11 +1028,11 @@ class _Run:
         self.given: dict[int, int] = {}
         self.next_at = 0.0
         self.took = 0.0
-        self.remakes = 0  # how often in a row the comparison was made again from every rank's parts
-        self.remake_look = 0  # the first look at which it may be made so again
-        self.last_remake = -(10**9)  # the look of the last remake
-        self.last_made: dict[str, Any] | None = None  # the last object taken whole, for the status while one waits
-        self.pending_sent = False  # that object was sent again saying a remake waits
+        self.remakes = 0
+        self.remake_look = 0
+        self.last_remake = -(10**9)
+        self.last_made: dict[str, Any] | None = None
+        self.pending_sent = False
 
 
 class _Stopped(Exception):
@@ -1277,12 +1219,12 @@ class Judge:
         self.options = {**_ev.THRESHOLD_DEFAULTS, **self.given}
         self.timeout = timeout
         self.interval = interval
-        self.statuses = statuses  # False: the server writes no status (--watchdog-seconds 0), so none holds an object
+        self.statuses = statuses
         self.log = log if log is not None else (lambda line: print(f"tensorquill judge: {line}", file=sys.stderr, flush=True))
         self.ranks: dict[tuple[str, int], _Rank] = {}
         self.runs: dict[str, _Run] = {}
-        self.dirty: set[str] = set()  # runs whose cross-rank object is to be made and handed over
-        self.remake: set[str] = set()  # runs whose comparison is made again from every rank's parts
+        self.dirty: set[str] = set()
+        self.remake: set[str] = set()
         self.looks = 0
         self._said: dict[Any, str] = {}
         self._stop: threading.Event | None = None
@@ -1290,8 +1232,6 @@ class Judge:
     @property
     def tolerance(self) -> float:
         return float(self.options["drift_tolerance"])
-
-    # --- one look ---------------------------------------------------------------------------------
 
     def look(self, stop: threading.Event | None = None) -> None:
         """One pass over the store: every rank fed its new parts and reported, then the cross-rank objects."""
@@ -1324,7 +1264,7 @@ class Judge:
                         self.dirty.add(run)
                 except _Stopped:
                     return
-                except Exception as error:  # one rank's error is its own (J7)
+                except Exception as error:
                     state = self.ranks.get((run, rank))
                     if state is not None:
                         state.drop()
@@ -1332,17 +1272,16 @@ class Judge:
                               " again from its first part at the next look")
             if self.looks == 0 and run not in self.dirty and not self._object_covers_reports(run, run_folder):
                 self.dirty.add(run)
-            # A run whose status shows every rank ended: one last object, then its comparison is let go.
             ended = run in self.runs and self._all_ended(run, run_folder)
             if ended and run in self.dirty:
-                self.runs[run].next_at = 0.0  # not held back by its pace: it is the last
+                self.runs[run].next_at = 0.0
             if run in self.dirty and not (stop is not None and stop.is_set()):
                 try:
                     self._cross_rank(run, run_folder)
                 except _Stopped:
                     return
                 except Exception as error:
-                    self.remake.add(run)  # what its comparison was given may be lost: made again from every rank
+                    self.remake.add(run)
                     self._say(("cross", run), f"run {run}: its cross-rank object was not made ({type(error).__name__}:"
                               f" {error}); tried again at the next look")
             if ended and run not in self.dirty:
@@ -1379,7 +1318,7 @@ class Judge:
                 state.judge, state.cross, state.read = None, None, set()
                 released.add(rank)
             elif state.judge is None and not state.pending and state.waits_at is None and not state.bad:
-                state.cross = None  # a rank left alone had only its share of the comparison, which a remake reads again
+                state.cross = None
                 released.add(rank)
         for key in [key for key in self._said if isinstance(key, tuple) and len(key) >= 2 and key[1] == run
                     and (len(key) == 2 or key[2] in released)]:
@@ -1393,19 +1332,16 @@ class Judge:
         names = [part.relative_to(folder).as_posix() for part in parts]
         if state is None:
             state = self.ranks[(run, rank)] = _Rank()
-            # Current with every threshold this judge applies: a report judged by other thresholds is judged again.
             asked = {name: value for name, value in self.options.items() if value is not None}
             look = _ev.read_server_report(folder, **asked) if self.looks == 0 and parts else None
             if look is not None and look["state"] == "current":
                 state.skipped, state.skipped_at = set(names), tuple(look["stored"])
                 return False
         for name in [name for name in state.bad if name not in names]:
-            del state.bad[name]  # gone from the store: nothing to wait for
+            del state.bad[name]
         if state.waits_at is not None and state.waits_at not in names:
             state.waits_at = None
         if not parts and state.judge is None:
-            # A rank folder with no part yet (its attempts file, or scalar-only objects): nothing to judge, and
-            # nothing it gives the run's cross-rank object, which must not wait for it.
             state.cross = state.cross or RankCross(rank)
             return False
         if state.skipped is not None:
@@ -1417,8 +1353,6 @@ class Judge:
         fed = False
         if new:
             if state.judge is None:
-                # From its first part, a part at a time: the first feed takes its part in any order, each later
-                # part forward (`RankJudge`).
                 state.judge, state.cross, state.read = _ev.RankJudge(rank=rank, samples=False, **self.options), \
                     RankCross(rank), set()
             fed = self._forward(run, rank, folder, state, new)
@@ -1463,7 +1397,6 @@ class Judge:
             try:
                 answer = state.judge.feed(records)
             except Exception as error:
-                # The judge refuses from now on (R8): judged again up to the part before, which is then waited at.
                 self._wait_at(run, rank, state, part, name, error, "judged")
                 del records
                 self._judge_parts(run, rank, folder, state, [p for p, n in self._listed(folder, rank) if n in state.read])
@@ -1476,7 +1409,7 @@ class Judge:
             state.read.add(name)
             fed = True
             state.waits_at = None
-            self._said.pop(("part", run, rank), None)  # read past what it waited at: a new problem is said again
+            self._said.pop(("part", run, rank), None)
         return fed
 
     def _listed(self, folder: Path, rank: int) -> list[tuple[Path, str]]:
@@ -1511,7 +1444,7 @@ class Judge:
 
         def chunks() -> Iterator[list[dict[str, Any]]]:
             calls[0] += 1
-            built = _Whole(rank) if calls[0] == 1 else None  # the first reading reads every part
+            built = _Whole(rank) if calls[0] == 1 else None
             for part in parts:
                 name = part.relative_to(folder).as_posix()
                 at[:] = [(part, name)]
@@ -1537,7 +1470,7 @@ class Judge:
 
     def _read(self, run: str, rank: int, part: Path) -> list[dict[str, Any]]:
         if self._stop is not None and self._stop.is_set():
-            raise _Stopped  # a stop asked in the middle of a rank: what it read so far is dropped
+            raise _Stopped
         records = _read_records(part)
         said = {"run": run, "rank": rank, "part": part.name, "records": len(records)}
         if PART_READS is not None:
@@ -1567,7 +1500,6 @@ class Judge:
         except _Stopped:
             raise
         except Exception as error:
-            # The judge is not stopped by it (R8's exception for the evidence): said once, tried at the next look.
             self._say(("evidence", run, rank), f"{where}: its evidence could not be built ({type(error).__name__}:"
                       f" {error}); tried again at the next look")
             return
@@ -1585,7 +1517,6 @@ class Judge:
                           f"omitted {omitted} incidents so the server can store it")
         status, code, message = self.put(path, body)
         if status == 413:
-            # Server refused size even if under our cap constant (e.g. smaller intake cap): trim once or stop retrying.
             if omitted == 0 and isinstance(made.get("incidents"), list) and made["incidents"]:
                 target_cap = max(len(body) // 2, 4096)
                 made, body, omitted = _bounded_report(made, target_cap)
@@ -1599,8 +1530,6 @@ class Judge:
             state.pending = False
             self._said.pop(("put", run, rank), None)
         elif status == 409 and code == "report_before_held":
-            # J7: the server holds a later report than this judge's (another judge's, or one made before a
-            # restart from parts since replaced): what is judged here is dropped and made again from the first part.
             state.drop()
             self._say(("put", run, rank), f"{where}: the server holds a later report ({message}); judged again"
                       " from its first part")
@@ -1608,24 +1537,9 @@ class Judge:
             self._say(("put", run, rank), f"{where}: the report was not taken ({status or 'no answer'} {code}:"
                       f" {message}); tried again at the next look")
 
-    # --- the cross-rank object --------------------------------------------------------------------
-
     def made_with(self) -> dict[str, Any]:
         """What the cross-rank functions read besides the records (`compare_replicas`'s `tolerance`, the judge's
         `drift_tolerance`; `detect_duplicate_batches`'s window, a constant): part of the object's mark."""
-        # `columns_not_read`: the object says which ranks' columns could not be read (1, since Nov 30, 2026), withholds a
-        # drift only where its comparison needed a row not read (2), and lists the steps such a row left not compared
-        # (3, both since Dec 1, 2026), and withholds a drift from a gathered spread as one from observations (4, Dec 1,
-        # 2026), withholding one from spreads only where none read with no scope is over the tolerance and never one
-        # from scoped spreads (5), and raising one with no scope with only the parameters a row read puts over the
-        # tolerance and the legacy entries of rows not read alone marked (6), and listing every spread over the
-        # tolerance on a row not read, its scope possibly lost (7), and giving a row not read no judgment of its own in
-        # `legacy` and its rank's spreads not raised bounded (8, all Dec 1, 2026), so one made before is made again at
-        # the first look. `numerical_settings`: the step entries compare the ranks' numerical settings and a drift
-        # names them (1, since Dec 1, 2026), held once in the object's `settings` table that the step entries point at,
-        # with `bitwise_expected` in it (2, since Dec 1, 2026): an object made before is made again once.
-        # `activation_compare`: the object carries the ranks' activations compared under `replica.probe` (1, since Dec 1,
-        # 2026), so an object made before is made again once.
         return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 8,
                 "numerical_settings": 2, "activation_compare": 1}
 
@@ -1636,7 +1550,7 @@ class Judge:
         expected = {str(rank): list(state.skipped_at) for (named, rank), state in self.ranks.items()
                     if named == run and state.skipped is not None and state.skipped_at is not None}
         if not expected or not self.statuses:
-            return True  # nothing to cover, or no status to hold the object (made again only as ranks change)
+            return True
         status = _ev.read_watchdog(run_folder / "watchdog.json")
         replica = (status or {}).get("replica")
         if not isinstance(replica, Mapping) or not isinstance(replica.get("covers"), Mapping):
@@ -1651,7 +1565,7 @@ class Judge:
         now = time.monotonic()
         held = self.runs.get(run)
         if held is not None and now < held.next_at:
-            return  # made no more often than ten times its last duration: the reports go meanwhile
+            return
         crosses: dict[int, RankCross] = {}
         covers: dict[str, list[int]] = {}
         waiting: dict[str, str] = {}
@@ -1659,12 +1573,11 @@ class Judge:
             if named != run:
                 continue
             if state.cross is None and state.skipped is not None:
-                # Left alone at the start (J4): its parts read for the run's object only.
                 state.cross = self._whole(run, rank, run_folder / f"rank={rank}", state)
             if state.waits_at is not None:
                 waiting[str(rank)] = state.waits_at
             if state.cross is None:
-                continue  # being judged again: the object is made from the ranks that have something
+                continue
             crosses[rank] = state.cross
             newest = _newest_of(run_folder / f"rank={rank}", state.cross.names)
             if newest is not None:
@@ -1676,18 +1589,11 @@ class Judge:
                 crosses = self._remade(run, run_folder, crosses)
         self._give(held, crosses)
         if held.replica.spoiled or held.replica.probes.spoiled:
-            # A final step's observations changed (a rank judged again that gives it otherwise, an observation for a
-            # step a missing rank was thought past): made again from every rank's records, read from the parts each
-            # rank's share was made from. The k-th time in a row for a run no sooner than 2**(k-1) looks after the one
-            # before (at most 64), so that a rank that keeps doing so cannot make every look read every rank; the
-            # count falls back to one once 64 looks pass with no remake. While one waits, the status says so
-            # (`_pending`).
             if self.looks < held.remake_look:
                 self._say(("remake", run), f"run {run}: its cross-rank comparison is to be made again from every"
                           f" rank's parts, which waits until look {held.remake_look}")
                 self._pending(run, held)
-                return  # stays dirty: the status keeps the object it has, whose covers say what it covers
-            # The count of remakes in a row falls back to one once 64 looks went by with none: a remake that held.
+                return
             remakes = held.remakes + 1 if self.looks - held.last_remake <= 64 else 1
             last_made = held.last_made
             held = self.runs[run] = _Run(self.tolerance)
@@ -1781,7 +1687,6 @@ class Judge:
                 "covers": replica.get("covers"), "made_with": replica.get("made_with"), "not_made": why,
                 **({"waiting": replica["waiting"]} if "waiting" in replica else {}),
                 **({"columns_not_read": replica["columns_not_read"]} if "columns_not_read" in replica else {}),
-                # The activation compare stays, cut to a stub: what was compared and raised is still said.
                 **({"probe": _ac.bounded(replica["probe"], PROBE_STUB)} if isinstance(replica.get("probe"), dict) else {})}
         return report_body({**made, "replica": kept})
 
@@ -1808,8 +1713,6 @@ class Judge:
                 break
             built.add(name, records)
         return built.finish()
-
-    # --- the intake -------------------------------------------------------------------------------
 
     def put(self, path: str, body: bytes) -> tuple[int, str, str]:
         """One PUT on a connection of its own (every intake answer closes it): the status, the error's code and
@@ -1872,7 +1775,6 @@ class _Whole:
                 self.slim.append(batch)
             mark = record.get(COLUMNS_NOT_READ)
             if isinstance(mark, ColumnsNotRead) and "data_json" in mark:
-                # Kept slim too, so that it is counted only if its row counts once the attempts are resolved.
                 self.slim.append({"run_id": record.get("run_id"), "rank": rank, "attempt": key[1], "step": step,
                                   COLUMNS_NOT_READ: ColumnsNotRead(data_json=mark["data_json"])})
             if _observed(record):
@@ -1895,8 +1797,6 @@ def _quote(text: str) -> str:
 
     return quote(text, safe="")
 
-
-# --- the command -----------------------------------------------------------------------------------
 
 USAGE = """usage: python -m tensorquill serve [--judge-interval SECONDS] <tensorquill-server's own flags>
 
@@ -2001,15 +1901,11 @@ class _Child:
     def __init__(self, command: list[str], env: Mapping[str, str],
                  on_listening: Callable[[str], None] | None = None) -> None:
         self.address: str | None = None
-        # Called with the Flight listener's address from its start line, before that line is passed on: a caller
-        # that starts a sender on seeing the line finds what this hands over (`serve_main`'s token file) in place.
         self._on_listening = on_listening
         self.store: str | None = None
-        self.started = threading.Event()  # the read API's start line came, or the server ended
-        self.exited = threading.Event()  # the process ended (its lines may still be passed on)
-        self.ended = threading.Event()  # and its lines were passed on, or 2 s each went by
-        # A session of its own: a Ctrl-C (or a hang-up) at the terminal reaches this process alone, which stops the
-        # server once, by SIGTERM. The server stays this process's child, which is what --exit-with-parent watches.
+        self.started = threading.Event()
+        self.exited = threading.Event()
+        self.ended = threading.Event()
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, env=dict(env), start_new_session=True)
         self._threads = [
@@ -2100,12 +1996,9 @@ def server_command(binary: str, args: list[str], parent: int) -> list[str]:
     listener on `DEFAULT_HTTP` unless `--http-listen` or `--ui` is given."""
     command = [binary, *_without_flag(args, "--thresholds")]
     if not any(arg == "--exit-with-parent" or arg.startswith("--exit-with-parent=") for arg in args):
-        # The server stops when this process ends, however it ends (a SIGKILL among them): never left running. With
-        # this process's pid, a server that starts after this process ended (a SIGKILL a moment after the start)
-        # sees it at once.
         command.append(f"--exit-with-parent={parent}")
     if not _flag_value(args, "--listen")[0] and not _flag_value(args, "--records")[0]:
-        command += ["--listen", "127.0.0.1:50051"]  # the server's default, given: without it --http-listen is a viewer's
+        command += ["--listen", "127.0.0.1:50051"]
     if not _flag_value(args, "--http-listen")[0] and "--ui" not in args:
         command += ["--http-listen", DEFAULT_HTTP]
     return command
@@ -2131,7 +2024,7 @@ def _write_sender_token(path: Path, token: str) -> None:
         if found.st_uid != os.getuid():
             raise PermissionError(f"{folder} belongs to another user")
         if found.st_mode & 0o077:
-            os.fchmod(handle, 0o700)  # serve's own folder: nothing but its token files is kept there
+            os.fchmod(handle, 0o700)
         written = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=handle)
         try:
             data = (token + "\n").encode("utf-8")
@@ -2269,12 +2162,6 @@ def serve_main(argv: list[str]) -> int:
         _say(f"{TOKEN_ENV} is set in this environment and is not used: the server gets a fresh token of its own")
     token = secrets.token_urlsafe(32)
     env[TOKEN_ENV] = token
-    # The senders' token (TENSORQUILL_TOKEN), a secret apart from the judge's: without one the server takes a stream
-    # from any process that reaches its port, on loopback too, and a row with a huge attempt hides a rank's steps.
-    # One given in the environment is the user's and is used as it is; otherwise, for a listener on
-    # loopback, a fresh one is made (`sender_token_wanted` says when), handed to this user's senders on this host in a
-    # file of mode 0600 once the Flight listener is up, and removed when this command ends. A listener beyond loopback
-    # with no token of the user's is left to the server, which refuses it unless --allow-unauthenticated is given.
     sender_token: str | None = None
     token_file: list[Path] = []
     if sender_token_wanted(args, env) is None:
@@ -2310,12 +2197,6 @@ def serve_main(argv: list[str]) -> int:
     child: _Child | None = None
 
     def on_signal(number: int, _frame: Any) -> None:
-        # Takes no lock: Python runs a handler in the main thread between two of its steps, which may be inside
-        # `stop.wait()` while it holds the Event's lock, and `stop.set()` here then waits for that lock forever, before
-        # the server is sent SIGTERM (a serve whose main thread had been blocked for hours in a lock acquire inside
-        # this handler was found on macOS on Nov 30, 2026; a Linux CI run the same day saw a SIGTERM'd serve not end
-        # within 60 s). The signal is noted and passed on to the server; `stop` is set by `_stop_on_signal`'s
-        # thread. Popen.poll and send_signal take their lock without waiting.
         signalled.append(number)
         if child is not None and child.process.poll() is None:
             try:
@@ -2327,7 +2208,6 @@ def serve_main(argv: list[str]) -> int:
     threading.Thread(target=_stop_on_signal, args=(signalled, stop), daemon=True).start()
     try:
         child = _Child(command, env, on_listening=hand_over if sender_token is not None else None)
-        # The read API's start line, or the server's end (a refusal at its start, --version, a port in use).
         while not child.started.wait(0.2):
             if signalled or stop.is_set():
                 break
@@ -2372,7 +2252,6 @@ def serve_main(argv: list[str]) -> int:
             statuses = True
         judge = Judge(store, child.address, token, thresholds=thresholds, interval=interval, statuses=statuses)
         if "--ui" in args:
-            # The page is the server's (--ui); its address is said once the judge that fills it is on.
             _say(f"the page: http://{child.address}/")
         threading.Thread(target=lambda: (child.exited.wait(), stop.set()), daemon=True).start()
         failed = ""
@@ -2380,7 +2259,7 @@ def serve_main(argv: list[str]) -> int:
             try:
                 judge.look(stop)
                 failed = ""
-            except Exception as error:  # a fault of the judge itself: said once, and the next look tries again
+            except Exception as error:
                 said = f"a look at the store failed ({type(error).__name__}: {error}); tried again at each look"
                 if said != failed:
                     _say(said)
@@ -2394,8 +2273,8 @@ def serve_main(argv: list[str]) -> int:
     finally:
         if child is not None and child.process.poll() is None:
             child.stop()
-        for path in token_file:  # once the server has stopped: no sender can be taken with it any more
+        for path in token_file:
             _remove_sender_token(path, sender_token or "")
-        stop.set()  # ends _stop_on_signal's thread
+        stop.set()
         for number, handler in previous.items():
             signal.signal(number, handler)

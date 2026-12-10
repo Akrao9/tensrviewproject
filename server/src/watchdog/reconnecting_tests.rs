@@ -82,11 +82,9 @@ fn a_healthy_rank_that_disconnects_gets_the_ordinary_grace() {
     assert_eq!(reads(&grace, 1), ("reconnecting".into(), Value::Null, Value::Null));
     assert_eq!(grace["summary"], "active");
     assert_eq!(stall(&grace), None);
-    // The whole floor after the drop, as before: nothing is held, whatever its last batch's age.
     let late = status(&dog, at(t0, 61));
     assert_eq!(reads(&late, 1), ("reconnecting".into(), Value::Null, Value::Null));
     assert_eq!(late["summary"], "active");
-    // Then lost, counted from the drop.
     let lost = status(&dog, at(t0, 70));
     assert_eq!(reads(&lost, 1), ("lost".into(), json!("warning"), Value::Null));
     assert_eq!(lost["summary"], "degraded");
@@ -101,7 +99,6 @@ fn a_critical_rank_that_disconnects_keeps_its_severity_and_its_incident() {
     assert_eq!(reads(&before, 1), ("silent".into(), json!("critical"), Value::Null));
     assert_eq!(stall(&before), names("rank_silent", "critical", "suspected_hang", &[1]));
     dog.stream_ended(&key(1), false, at(t0, 200));
-    // `reconnecting` is the connection state; the stall it was in stays.
     let grace = status(&dog, at(t0, 210));
     assert_eq!(
         reads(&grace, 1),
@@ -124,7 +121,6 @@ fn a_warning_becomes_critical_during_the_grace_period_on_the_same_clock() {
         ("reconnecting".into(), json!("warning"), json!("silent"))
     );
     assert_eq!(stall(&warning), names("rank_silent", "warning", "suspected_hang", &[1]));
-    // 189 s since its last step, inside the grace (which ends 60 s after the drop, at 210 s).
     let critical = status(&dog, at(t0, 190));
     assert_eq!(
         reads(&critical, 1),
@@ -141,8 +137,6 @@ fn when_the_grace_period_ends_the_rank_is_lost_and_its_severity_has_not_gone_dow
     let t0 = Instant::now();
     let dog = two_ranks(t0, 500);
     dog.stream_ended(&key(1), false, at(t0, 200));
-    // Never below critical from the drop on: not in the grace, not when it turns lost (a clock
-    // started again at the drop would read warning from 261 s to 380 s).
     for second in (200..=500).step_by(5) {
         let now = status(&dog, at(t0, second));
         assert_eq!(rank(&now, 1)["severity"], "critical", "at {second} s");
@@ -163,21 +157,18 @@ fn opening_a_stream_again_without_progress_clears_nothing() {
     let back = status(&dog, at(t0, 221));
     assert_eq!(reads(&back, 1), ("silent".into(), json!("critical"), Value::Null));
     assert_eq!(stall(&back), names("rank_silent", "critical", "suspected_hang", &[1]));
-    // A beat whose work counter has not moved, and a resend of rows already stored, are not progress.
     dog.heartbeat(&key(1), "train", 1.0, Some(10), None, at(t0, 222));
     dog.heartbeat(&key(1), "train", 1.0, Some(10), None, at(t0, 223));
     dog.batch(&key(1), 1, None, Some(2), at(t0, 224));
     let still = status(&dog, at(t0, 225));
     assert_eq!(reads(&still, 1), ("silent".into(), json!("critical"), Value::Null));
     assert_eq!(stall(&still), names("rank_silent", "critical", "suspected_hang", &[1]));
-    // Dropping again holds it again, on the clock of its last step.
     dog.stream_ended(&key(1), false, at(t0, 230));
     let again = status(&dog, at(t0, 231));
     assert_eq!(
         reads(&again, 1),
         ("reconnecting".into(), json!("critical"), json!("silent"))
     );
-    // And after the grace of the first drop, when it turned lost, a reopen is silent, critical.
     let dog = two_ranks(t0, 300);
     dog.stream_ended(&key(1), false, at(t0, 200));
     assert_eq!(reads(&status(&dog, at(t0, 270)), 1).0, "lost");
@@ -199,7 +190,6 @@ fn a_new_step_recovers_the_rank_by_the_rules_there_were() {
     assert_eq!(reads(&recovered, 1), ("active".into(), Value::Null, Value::Null));
     assert_eq!(recovered["summary"], "active");
     assert_eq!(stall(&recovered), None);
-    // A drop now is a healthy rank's drop.
     dog.stream_ended(&key(1), false, at(t0, 232));
     let grace = status(&dog, at(t0, 240));
     assert_eq!(reads(&grace, 1), ("reconnecting".into(), Value::Null, Value::Null));
@@ -218,7 +208,6 @@ fn a_newer_attempt_that_takes_the_rank_clears_the_earlier_attempts_stall() {
     assert_eq!(rank(&taken, 1)["attempt"], 2);
     assert_eq!(taken["summary"], "active");
     assert_eq!(stall(&taken), None);
-    // Its stream opens: a new attempt before its first step, under the start window.
     dog.stream_opened(&key(1), at(t0, 207));
     assert_eq!(
         reads(&status(&dog, at(t0, 208)), 1),
@@ -243,8 +232,6 @@ fn an_unresponsive_rank_that_disconnects_is_held_as_unresponsive() {
 
 #[test]
 fn with_every_other_rank_finished_a_killed_critical_rank_leaves_the_job_stalled() {
-    // Proof 1, phase C: rank 0 closed, rank 1 was critical and was then killed. Until wave AH the
-    // run read `active` with no incident for the whole floor.
     let t0 = Instant::now();
     let dog = two_ranks(t0, 190);
     dog.stream_ended(&key(0), true, at(t0, 195));

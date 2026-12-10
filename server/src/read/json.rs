@@ -9,8 +9,6 @@ use std::fmt;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
 
-// --- JSON, written in the order given ---------------------------------------------------------
-
 /// A JSON value whose objects keep their members' order, written by serde_json (its `Serialize`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -39,7 +37,6 @@ impl Json {
 
     pub fn push(&mut self, key: &str, value: impl Into<Json>) {
         if let Json::Obj(members) = self {
-            // An object of the read API's own never names a key twice (a stored document is read as it is).
             debug_assert!(
                 !members.iter().any(|(name, _)| name == key),
                 "the key {key:?} is written twice"
@@ -355,10 +352,6 @@ impl<'de> Deserialize<'de> for Json {
                 Ok(Json::Arr(items))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
-                // A key named twice keeps its first place and its last value, as Python's `json` reads
-                // it into a `dict` (the SDK's readers are the reference), and as serde_json's own map
-                // keeps the last value: one document reads the same on the store path and in the catalog.
-                // A small object is searched in place; past 16 keys an index of their places is kept.
                 let mut members: Vec<(String, Json)> = Vec::new();
                 let mut places: Option<HashMap<String, usize>> = None;
                 while let Some((key, value)) = map.next_entry::<String, Json>()? {

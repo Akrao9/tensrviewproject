@@ -157,7 +157,6 @@ impl<'a> ScalarMerge<'a> {
         hold: &SortHold,
     ) -> Result<Self, ReadError> {
         let cap = hold.cap;
-        // What the objects read whole hold together, for the read's one cap.
         let mut held = 0usize;
         let mut opened = Vec::with_capacity(objects.len());
         for (at, object) in objects.iter().enumerate() {
@@ -166,11 +165,6 @@ impl<'a> ScalarMerge<'a> {
                 continue;
             }
             if sorted_whole.contains(&at) {
-                // Held compact (a step, a number and its place: `SORTED_POINT_BYTES`), sorted by step,
-                // the sort stable: a step's points keep their row order, which is their `seq` order (the
-                // writer's), and each is given `first + its row` as its `seq`, which orders it as its own
-                // `seq` does among this object's and every other object's of the attempt (their ranges
-                // do not meet).
                 let bytes = handle.block_on(reader.object_bytes(object))?;
                 let (mut steps, mut values, mut others) = (Vec::new(), Vec::new(), HashMap::new());
                 let mut points = 0usize;
@@ -190,7 +184,6 @@ impl<'a> ScalarMerge<'a> {
                 })
                 .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
                 if held.saturating_add(points.saturating_mul(SORTED_POINT_BYTES)) > cap {
-                    // The read's count: the objects sorted before this one and this one's.
                     return Err(ReadError::out_of_order(held / SORTED_POINT_BYTES + points, cap));
                 }
                 held += points.saturating_mul(SORTED_POINT_BYTES);

@@ -26,15 +26,12 @@ import threading
 from pathlib import Path
 from typing import Any, Iterator
 
-# The name of the logger the analyzer reports through (`fr_logger.FlightRecorderLogger`).
 _LOGGER_NAME = "Flight Recorder"
 
-# The threads running an analysis now, each with the list its messages go to. One filter on the
-# analyzer's logger (`_TAKE`) takes their records, and only theirs, while any of them runs.
 _lock = threading.Lock()
 _taking: dict[int, list[str]] = {}
-_users: dict[int, int] = {}  # id(logger) -> how many analyses are taking its messages now
-_lowered: dict[int, int] = {}  # id(logger) -> its level before an analysis lowered it to INFO
+_users: dict[int, int] = {}
+_lowered: dict[int, int] = {}
 
 
 class _TakeThreads(logging.Filter):
@@ -104,7 +101,7 @@ def _by_rank(item: tuple[str, Any]) -> tuple[int, int, str]:
     try:
         return (0, int(dump["rank"]), name)
     except (KeyError, TypeError, ValueError):
-        return (1, 0, name)  # a dump with no readable rank goes last, by name
+        return (1, 0, name)
 
 
 def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None) -> dict[str, Any]:
@@ -119,11 +116,6 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
     it goes (`incomplete_dumps` says so).
     """
     try:
-        # The analyzer logs a note at import when `tabulate` is not installed, on the logger it then
-        # reports through; taken like its other messages (`_messages_of_this_thread`). Not by swapping
-        # `sys.stdout` and `sys.stderr`: they are the whole process's, so two analyses at once could
-        # leave either one a dead buffer, and the analyzer's own console handler, made at that import,
-        # would write into the buffer for good.
         with _messages_of_this_thread(logging.getLogger(_LOGGER_NAME), lower=False):
             from torch.distributed.flight_recorder.components.builder import build_db
             from torch.distributed.flight_recorder.components.config_manager import JobConfig
@@ -143,23 +135,12 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
         details, version = read_dir(config)
     except (AssertionError, EOFError, OSError, ValueError, pickle.UnpicklingError) as error:
         raise ValueError(f"no readable Flight Recorder dumps in {directory}: {error}") from error
-    # The loader lists the dumps in the order the file system gives (`os.walk`), and the
-    # analyzer takes the first rank it reads as the reference: where two ranks disagree, the
-    # one it calls the culprit, and the collective it names, followed that order, which
-    # differs between machines. In rank order the same dumps give the same answer everywhere.
-    # It is no more right for that: with two ranks that disagree, nothing says which is at fault.
     details = dict(sorted(details.items(), key=_by_rank))
 
-    # The analyzer reports what it finds through a logger that prints to the console; take this
-    # thread's messages instead of printing them, leaving the logger's handlers alone.
     with _messages_of_this_thread(FlightRecorderLogger().logger) as messages:
         try:
             db = build_db(details, config, version)
         except Exception as error:  # noqa: BLE001  PyTorch's analyzer, on dumps it read and cannot put together
-            # Its own errors are not this reader's to let through: PyTorch 2.15's Gloo dumps, for one,
-            # name the process group in their entries and not in `pg_config`, and `build_db` raises
-            # `KeyError: ('0', 2)` (fixed upstream after 2.15). A reader given such dumps says they were
-            # not checked, and why (wave AI, Nov 22, 2026; until then the error escaped as a traceback).
             raise ValueError(
                 f"PyTorch's Flight Recorder analyzer could not put the dumps in {directory} together"
                 f" ({type(error).__name__}: {error}); they are not read"
@@ -204,10 +185,6 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
             return "hang"
         return None
 
-    # Each rank's buffer is a ring of the last N entries (2000 by default) and ranks dump at
-    # different moments, so the oldest collectives of one rank may have been overwritten on
-    # another. The analyzer then calls them unmatched. A collective older than the newest
-    # first entry of any rank in its group cannot be judged and is left out.
     edge: dict[str, int] = {}
     for dump in details.values():
         firsts: dict[str, int] = {}
@@ -244,16 +221,11 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
     expected = sorted(int(r) for r in first.expected_ranks)
     group = group_of(first, expected)
     missing = sorted(int(r) for r in (first.missing_ranks or ()))
-    # Each line of a report is its own log record; a report starts at "sequence number: N", and
-    # names its group in a line of its own, "group info: <pg_desc>" (`Op.log`): the uid, followed by
-    # ":<description>" only when the group has one other than "undefined". The whole line is
-    # matched, so group "1" is not taken for "10" or "1:tp".
     blocks: list[list[str]] = []
     for message in messages:
         if "sequence number:" in message or not blocks:
             blocks.append([])
         blocks[-1].append(message)
-    # The sequence number too is matched whole, so #1 is not taken for #12.
     numbered = re.compile(rf"sequence number: {re.escape(str(first.collective_seq_id))}(?!\d)")
     named = f"group info: {first.pg_desc}"
     detail = next(("\n".join(block) for block in blocks if numbered.search(block[0]) and named in block), None)
@@ -262,8 +234,6 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
         culprit = detail[detail.index("Culprit rank"):].splitlines()[0][:300]
     result["problem"] = {
         "type": kind,
-        # The description as the analyzer prints it ("0", "0:default_pg"), whether or not the group
-        # was found: "undefined" is PyTorch's word for none. The size is the group's.
         "group": {"id": first.group_id, "desc": first.pg_desc, "size": group.size if group else None},
         "collective": str(first.collective_name).split(":")[-1],
         "collective_seq_id": seq(first),

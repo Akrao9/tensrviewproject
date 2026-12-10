@@ -35,7 +35,7 @@ from .runs_scan import _first_record, _tail_from, _scan_file, _last_record, _rec
 from .runs_ranks import _run_ids_by_rank, _several_run_ids, _named_rank
 
 
-DEFAULT_SOURCE = "tensorquill-out"  # where `tensorquill.init` writes without a sink
+DEFAULT_SOURCE = "tensorquill-out"
 
 
 class RunLookupError(ValueError):
@@ -45,8 +45,6 @@ class RunLookupError(ValueError):
 class AmbiguousRunName(RunLookupError):
     """A name fits several runs. Never guessed around: the message lists their IDs."""
 
-
-# --- Finding the runs ---------------------------------------------------------------------
 
 
 def _rank_of_file(path: Path, first: Mapping[str, Any] | None) -> int:
@@ -58,14 +56,12 @@ def _rank_of_file(path: Path, first: Mapping[str, Any] | None) -> int:
 
 
 def _is_run_folder(folder: Path) -> bool:
-    # `rank=<n>` read as the evidence readers read it, ASCII digits only (lane X5, DET-17: any
-    # folder whose name began `rank=` made a run folder here).
     from .evidence import rank_number
 
     try:
         if (folder / _manifest.STORE_MANIFEST).is_file() or (folder / "watchdog.json").is_file():
             return True
-        with os.scandir(folder) as entries:  # closed here: `any` may stop before the iterator ends
+        with os.scandir(folder) as entries:
             return any(entry.is_dir() and rank_number(entry.name) is not None for entry in entries)
     except OSError:
         return False
@@ -80,7 +76,7 @@ def _store_runs(runs_folder: Path) -> list[dict[str, Any]]:
         return []
     for entry in entries:
         folder = Path(entry.path)
-        if _is_run_folder(folder):  # False for a file and for a link that cannot be followed
+        if _is_run_folder(folder):
             found.append({"run_id": entry.name, "source": "store", "path": folder,
                           "manifest": _manifest.find_manifest(folder, entry.name)})
     return found
@@ -90,22 +86,16 @@ def _local_runs(folder: Path, files: Iterable[Path] | None = None) -> list[dict[
     by_id: dict[str, dict[str, Any]] = {}
 
     def entry(run_id: str) -> dict[str, Any]:
-        # `files_given`: the run is the file given, and its other ranks' files were not looked for.
         return by_id.setdefault(run_id, {"run_id": run_id, "source": "local", "path": None, "files": {},
                                          "manifest": None, **({"files_given": True} if files is not None else {})})
 
-    # A file given alone brings its rank's other writers' files with it (`sink.writers_of`), so a
-    # rank of two writers is never read as the one file given.
     given = None if files is None else list(dict.fromkeys(p for path in files for p in writers_of(path)))
     listed = sorted([*folder.glob(f"*{RECORDS_SUFFIX}"), *folder.glob(f"*{GZIP_SUFFIX}")]) if given is None else given
     for path in listed:
         if not path.is_file():
             continue
-        # Only when the folder is listed: a gzip file given by name is read, as `build_evidence` of it reads it.
         twin = other_form(path) if given is None and is_gzip_records(path) else None
         if twin is not None and twin.is_file():
-            # The same file in both forms (`x.rank0.jsonl` and `x.rank0.jsonl.gz`): the plain one is read,
-            # this one is listed beside it and never merged with it (`sink.resolve_records_path`).
             parts = records_file_parts(path)
             if parts is not None:
                 run_id = _manifest.run_id_of_file(path) or parts[0]
@@ -113,22 +103,19 @@ def _local_runs(folder: Path, files: Iterable[Path] | None = None) -> list[dict[
                 continue
         parts = records_file_parts(path)
         if parts is not None and parts[2] is not None:
-            # `<run_id>.rank<N>.<pid>.jsonl`: a second process that wrote rank N of the run at once
-            # with the first (`sink.JsonlSink`). Kept apart, never read as a restart of the rank.
             entry(parts[0]).setdefault("other_writers", {}).setdefault(parts[1], []).append(path)
             continue
         first = None
         run_id = _manifest.run_id_of_file(path)
-        if run_id is None:  # a file with a name of its own: its records say whose it is
+        if run_id is None:
             first = _first_record(path)
             run_id = str(first["run_id"]) if first and first.get("run_id") else records_stem(path)
         found = entry(run_id)
         rank = _rank_of_file(path, first)
-        if found["files"].setdefault(rank, path) != path:  # another file of this rank: kept, never left out
+        if found["files"].setdefault(rank, path) != path:
             found.setdefault("more_files", {}).setdefault(rank, []).append(path)
     if files is None:
         for path in sorted(folder.glob(f"*{_manifest.MANIFEST_SUFFIX}")):
-            # A manifest whose rank 0 has not written a record yet is still a run that started.
             entry(path.name[: -len(_manifest.MANIFEST_SUFFIX)])
     for run_id, found in by_id.items():
         ranks = sorted(found["files"])
@@ -178,7 +165,7 @@ def discover_runs(source: str | Path) -> list[dict[str, Any]]:
         return _local_runs(source.parent, [source])
     if (source / "runs").is_dir() and not _is_run_folder(source):
         return _once(_local_runs(source), _store_runs(source / "runs"))
-    if _is_run_folder(source):  # one run of a store
+    if _is_run_folder(source):
         folder = source.resolve()
         return [{"run_id": folder.name, "source": "store", "path": source,
                  "manifest": _manifest.find_manifest(source, folder.name)}]
@@ -206,9 +193,9 @@ def records_folder_runs(folder: str | Path) -> list[dict[str, Any]] | None:
             return None
         if rank_number(folder.resolve().name) is not None:
             return None
-        with os.scandir(folder) as entries:  # closed here: `any` may stop before the iterator ends
+        with os.scandir(folder) as entries:
             if any(entry.is_dir() and _is_run_folder(Path(entry.path)) for entry in entries):
-                return None  # a store's `runs/` folder, whose folders are runs
+                return None
         runs = [run for run in _local_runs(folder) if run["files"]]
     except OSError:
         return None

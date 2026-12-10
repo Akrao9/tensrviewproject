@@ -1,5 +1,3 @@
-// A run's verdict: one sentence, the ribbon, the incidents earliest first, what was checked and the run's facts.
-
 import { command, h, on, s, SHAPE_WORDS } from "../dom.js";
 import {
   checkedParts, checkedShapes, clearStanding, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentsNote, incidentSentence,
@@ -36,33 +34,25 @@ export async function render(target, route, ctx, again) {
   ctx.read(live);
 }
 
-// What was drawn last, so that a failed read can draw it again as last known.
 let lastDrawn = null;
 const following = new WeakSet();
 
-// The ranks' reports and attempts come a page of ranks at a time (run-data.js): after each page the view is drawn
-// again from what was read, as last known when its latest read failed. Once a view's owner (ctx), released with it.
 function follow(target, route, ctx) {
   if (following.has(ctx)) return;
   following.add(ctx);
   ctx.onTeardown(listenReads(route.run, () => {
-    // A view drawn as last known is drawn once; the next good read draws it whole with what the reader holds then.
     if (!ctx.current() || !lastDrawn || lastDrawn.data.runId !== route.run || lastDrawn.stale) return;
-    // Compared here, not with `unchanged`, which would also say the view was read just now.
     const data = withReads(lastDrawn.data);
     if (JSON.stringify(signature(data)) === lastDrawn.signature) return;
     draw(target, data, route, lastDrawn.stale);
   }));
 }
 
-// Draws a run's view from what was read (loadRun's data); `stale` ({lastGood}) when the latest read failed, and then
-// the view says what was last known as last known (logic.lastKnown): its lead and caption with their age, no live dot.
 export function draw(target, data, route, stale) {
   lastDrawn = { data, route, stale, signature: JSON.stringify(signature(data)) };
   const known = lastKnown(stale, Date.now());
   const live = known.live(isLive(data.summary.state));
   target.replaceChildren(...build(data, route, live, known));
-  // The read line says when the run was read, also when the view is drawn again from the reader's pages.
   if (typeof data.readAt === "number") {
     for (const line of target.querySelectorAll(".freshness")) {
       line.setAttribute("data-read-ms", String(data.readAt));
@@ -82,8 +72,6 @@ export function stale(target, info) {
   if (lastDrawn) draw(target, lastDrawn.data, lastDrawn.route, info);
 }
 
-// What the view shows of a run's reads; the times the server wrote them are left out, so a live run that has not
-// moved is not drawn again.
 export function signature(data) {
   const state = data.status && data.status.run_state;
   return [data.summary.state, data.first, data.last, data.judged, data.incidents, state, data.reports.map((report) => report && report.kind_checks),
@@ -93,8 +81,6 @@ export function signature(data) {
 function build(data, route, live, known) {
   const parts = checkedParts(data.reports, data.incidents);
   const out = [freshness(data.summary.state, live, "", known.stale ? known.info : null)];
-  // One rule for the verdict and the runs list's mark (logic.runStanding): liveness leads when the job stalled or a
-  // rank stopped, the server's run state is never contradicted, and the detectors' range is the judged one.
   const verdict = verdictLines({ incidents: data.incidents, parts, first: data.first, last: data.last, ranks: data.ranks,
     status: data.status, omitted: data.summary.ranks_omitted, reading: data.reading });
   out.push(h("h1", { class: "verdict" }, known.lead(verdict.lead)));
@@ -102,7 +88,6 @@ function build(data, route, live, known) {
   const hint = judgeHint(data.ranks);
   if (hint && hint.command) out.push(h("div", { class: "commands" }, command(hint.text, "python -m tensorquill serve --ui <this server's flags>")));
   else if (hint) out.push(h("p", { class: "under-verdict small" }, hint.text));
-  // The server's lines that add to the verdict and do not contradict the reports read (logic.serverLines).
   const notes = serverLines({ status: data.status, ranks: data.ranks, shown: [verdict.lead, verdict.second], stopped: Boolean(verdict.standing.stopped) });
   if (notes.length) out.push(h("div", { class: "under-verdict small" }, notes.map((note) => h("p", null, note))));
   out.push(h("div", { class: "ribbon-wrap" }, h("div", { class: "ribbon-holder" }),
@@ -115,14 +100,11 @@ function build(data, route, live, known) {
 
 
 
-// The ribbon's caption says what it shows until a span is pointed at or focused.
 export function ribbonCaption(target, data, known) {
   const caption = target.querySelector(".ribbon-caption");
   if (!caption) return null;
   const resumes = data.attemptsReading ? { notches: resumeNotches(data.attempts), reading: data.attemptsReading } : null;
   const text = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents, omitted: data.summary.ranks_omitted, resumes });
-  // The caption is an aria-live region, announced once: while last known it says so without an age, and the age that
-  // counts on each second is in an element beside it, outside the region (logic.captionLastKnown).
   const words = captionLastKnown(text, known || lastKnown(null, 0));
   caption.textContent = words.caption;
   caption.setAttribute("data-rest", caption.textContent);
@@ -164,7 +146,6 @@ function incidentRow(incident, key, run, known) {
   const span = incidentSpan(incident);
   const where = locate(incident);
   const proven = provenLabel(incident);
-  // A liveness incident is about the ranks: its row leads to the ranks view.
   const href = LIVENESS_KINDS.includes(incident.kind) ? routeHash({ view: "ranks", run }) : routeHash({ view: "incident", run, key });
   return h("li", null, h("a", { class: "incident-row", href },
     markShape(known, cls, SHAPE_WORDS[cls]),
@@ -183,7 +164,6 @@ function checkedPart(parts, data, known) {
     h("h2", { id: "checked-head" }, "What was checked", h("span", { class: "count" }, plural(total, "kind", "kinds"))));
   const readNote = known.fact(reportsReadNote(data.reading));
   if (readNote) section.append(h("p", { class: "soft small prose reports-read" }, readNote));
-  // Whether the clear part is drawn whole, and its words, are logic.clearStanding's.
   const standing = clearStanding({ ranks: data.ranks, first: data.first, last: data.last, omitted: data.summary.ranks_omitted,
     reading: data.reading, stale: known.stale, count: clear });
   const bar = s("svg", { class: "checked-bar", role: "img", "aria-label": fired + " fired, " + standing.legend + ", " + off + " not checked",

@@ -572,13 +572,10 @@ impl Watchdog {
         if entries.is_empty() {
             return Ok(false);
         }
-        // Within the limit (module notes): a store written before it may hold a world size or a rank
-        // over it, which this server takes as it would from a sender now: not at all.
         let world_size = status["world_size"]
             .as_i64()
             .filter(|size| world_size_used(*size))
             .and_then(|size| i32::try_from(size).ok());
-        // Each rank's first carry, found once: a search per entry is quadratic in the world size.
         let mut carries: HashMap<i64, &Value> = HashMap::new();
         for carry in carried {
             if let Some(rank) = carry["rank"].as_i64() {
@@ -590,7 +587,6 @@ impl Watchdog {
             let bad = || format!("the entry of rank {} cannot be read", entry["rank"]);
             let rank = entry["rank"].as_i64().ok_or_else(bad)?;
             if rank >= i64::from(MAX_RANKS) {
-                // A rank whose stream and heartbeats this server refuses: not taken up.
                 continue;
             }
             let rank = i32::try_from(rank).ok().filter(|rank| *rank >= 0).ok_or_else(bad)?;
@@ -630,10 +626,7 @@ impl Watchdog {
             p.stream = Stream::Open;
             p.last_change = now;
             p.fresh = None;
-            // Judged by its own clocks from here, which the reopening did not move: a rank that
-            // was stopped reads stopped again at once (wave AH, P1-1).
             p.held = None;
-            // Its end was the stream's before (section 9): a stream that opens again has its own.
             p.ended = None;
         });
     }
@@ -666,15 +659,9 @@ impl Watchdog {
         let config = &self.config;
         self.with(key, now, |p| {
             let clean = matches!(close, StreamClose::Clean(_));
-            // What the rank read with its stream still open: a rank already stopped keeps that
-            // through the drop (wave AH, P1-1). Judged here, as of the drop, and never later: a
-            // healthy rank that was killed has an old last batch and stale beats within seconds.
             let before = p.state(now, config);
             let was_open = p.stream == Stream::Open;
             if let StreamClose::Clean(Some(end)) = &close {
-                // The rank's end for its attempt (section 9: it counts once the stream's input has ended
-                // without error), whatever other connection of the rank is still counted: the rank reads
-                // its end from now, and a later error of an older connection does not unsay it.
                 if let RankEnd::CaptureStopped { reason, step } = end {
                     p.stop_capture(reason, *step, now);
                 }
@@ -861,7 +848,6 @@ impl Watchdog {
             match p.refused_at.get_mut(column).and_then(|sources| sources.get_mut(source)) {
                 Some(furthest) if at <= *furthest => return false,
                 Some(furthest) => *furthest = at,
-                // Past the bound a refusal is counted and not remembered: the same bytes again are counted again.
                 None if kept >= REFUSALS_KEPT => {}
                 None => {
                     p.refused_at
@@ -930,9 +916,6 @@ impl Watchdog {
         let config = &self.config;
         self.with(key, now, |p| {
             p.settle(now, config);
-            // A beat naming no attempt is never taken for a rank that ended (closed by its end marker, ended by a
-            // stop notice or a stream dropped after declaring its end): it cannot say which session it is, and
-            // nothing of a settled rank moves back for it (round 7 of lane FR-4, the coordinator's decision).
             if beat.attempt.is_none() && p.ended.is_some() {
                 return false;
             }
@@ -950,7 +933,6 @@ impl Watchdog {
             let phase: String = beat.phase.chars().take(40).collect();
             p.heartbeat(&phase, beat.interval_seconds, beat.work, None, now);
             if p.stream == Stream::Dropped {
-                // Fresh again: as a stream that opens again, judged by its own clocks from here.
                 p.stream = Stream::Open;
                 p.last_change = now;
                 p.fresh = None;
@@ -993,9 +975,6 @@ impl Watchdog {
             }
             None => {
                 if p.ended.take().is_some() && p.stream == Stream::Finished {
-                    // A session opened the file again (it removed the marker, or wrote past it): the rank
-                    // is judged afresh from the withdrawal, as at a restart, never by the clocks of the
-                    // time it read finished. Its beat counts from now until the new session's first beat.
                     p.stream = Stream::Open;
                     p.last_change = now;
                     p.restarted = Some(now);
@@ -1017,7 +996,6 @@ impl Watchdog {
         self.with(key, now, |p| {
             p.liveness_not_checked = not_checked.map(liveness_reason);
             if p.liveness_not_checked.is_some() && p.stream == Stream::Dropped {
-                // Never a dropped stream: shown open, as it reads (`active`), unless the folder ends it.
                 p.stream = Stream::Open;
                 p.last_change = now;
                 p.fresh = None;
@@ -1064,7 +1042,6 @@ impl Watchdog {
     pub fn batch(&self, key: &Key, attempt: i64, new_last: Option<i64>, world_size: Option<i32>, now: Instant) {
         let window = self.config.start_limit;
         self.with(key, now, |p| {
-            // A world size the watchdog does not use does not replace one it does.
             if world_size.is_some_and(|size| world_size_used(i64::from(size))) {
                 p.world_size = world_size;
             }
@@ -1072,15 +1049,9 @@ impl Watchdog {
                 p.order.place_rows(attempt, None, epoch_ms());
             }
             if attempt != p.owner() {
-                // Rows of an attempt that does not own the rank (contract 1): a backlog, or a
-                // process of an earlier attempt still alive. Stored, counted by the caller, and
-                // never progress: `last_step` and the clocks stay the owner's (RS05).
                 return;
             }
             if let Some(step) = new_last {
-                // The first gap is the time to the first batch: all there is to judge a slow job by
-                // until a second batch arrives (it holds the same number of steps). For a new attempt,
-                // the time from its first heartbeat.
                 let from = if let Some(since) = p.attempt_since {
                     since
                 } else if p.last_step.is_some() {
@@ -1088,13 +1059,9 @@ impl Watchdog {
                 } else {
                     p.created
                 };
-                // A new attempt's first stored rows (one that resumed from an earlier checkpoint
-                // stores steps below the earlier attempt's): its step is the rank's from here on.
-                // Decided before `attempt` is taken, which a heartbeat may already have raised.
                 let new_attempt = attempt != p.attempt || p.attempt_since.is_some();
                 if attempt != p.attempt {
                     if p.attempt != 0 || p.last_step.is_some() {
-                        // A newer attempt's rows before any claim of it: what the earlier one left goes.
                         p.leave_earlier_attempt(now, window);
                     } else {
                         p.capture_stopped = None;
@@ -1252,8 +1219,6 @@ impl Watchdog {
                 continue;
             }
             if except == Some(rank) {
-                // Watched afresh, as a rank first seen is, and in the same change as the others, so no
-                // status pass sees the run without it.
                 let mut fresh = Progress::new(now);
                 if let Some(order) = locked(&self.pending_orders).remove(&key) {
                     fresh.attempt = order.newest().unwrap_or(0);
@@ -1323,10 +1288,6 @@ impl Watchdog {
         let written_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
-        // The ranks are copied out under the lock and the documents built after it is let go, so a
-        // stream or a beat waits only for the copy (lane AD2; until Nov 21, 2026 the lock was held
-        // while every run's status was built, 21 ms at 4,096 ranks in a release build). A document is
-        // of the ranks as they were at one moment, as before.
         let held = self.snapshot(now);
         self.statuses_of(&held, now, written_at_ms, running)
     }

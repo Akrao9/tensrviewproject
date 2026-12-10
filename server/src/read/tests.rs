@@ -91,7 +91,6 @@ async fn a_footer_that_counts_past_any_part_is_unreadable_when_a_page_is_sized()
         ],
     )
     .unwrap();
-    // `grad_norm`'s uncompressed size in every row group set to `sizes` in turn, one more group per size.
     let forged = |sizes: Vec<i64>| {
         let batch = batch.clone();
         async move {
@@ -140,9 +139,7 @@ async fn a_footer_that_counts_past_any_part_is_unreadable_when_a_page_is_sized()
                 .err()
         }
     };
-    // The same rewrite with a size a part can hold is sized as before.
     assert!(forged(vec![64]).await.is_none());
-    // A width past what a `usize` holds; a group's columns past an `i64`; a column's groups past one.
     for sizes in [
         vec![7_000_000_000_000_000_000],
         vec![i64::MAX],
@@ -325,8 +322,6 @@ fn the_listing_orders_the_lowest_and_highest_times_without_arithmetic() {
 fn the_cutoffs_are_resolves_and_an_attempt_of_scalar_rows_only_cuts_nothing() {
     let cut = cutoffs(&[(1, Some(0)), (2, None), (3, Some(6))]);
     assert_eq!((cut[&1], cut[&2], cut[&3]), (Some(6), Some(6), None));
-    // As `resolve_attempts` in `evidence.py` gives them, and as `detect.rs`'s `resolve` gave them while the server
-    // had detectors (compared here until Nov 30, 2026): each attempt is cut at the first step of the next.
     let both = cutoffs(&[(1, Some(0)), (3, Some(6))]);
     assert_eq!((both[&1], both[&3]), (Some(6), None));
 }

@@ -557,7 +557,6 @@ mod tests {
         assert_eq!(facts.last_step, Some(9));
         assert_eq!(facts.kinds, ["grad_spike", "non_finite"]);
         assert_eq!(facts.checks, ["a"]);
-        // As `Value` reads it: the last naming of a key is the one kept, also inside an entry.
         let twice = GOOD
             .replace("\"attempt\":2", "\"attempt\":\"x\",\"attempt\":3")
             .replace("{\"kind\":\"non_finite\"}", "{\"kind\":\"non_finite\",\"kind\":7}");
@@ -594,7 +593,6 @@ mod tests {
         let deep = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
         let rest =
             r#""schema_version":1,"source":"tensorquill-server","run_id":"r","rank":0,"attempt":1,"last_step":9"#;
-        // Where the fault goes: a key passed over, and a field of an incident.
         type Place<'a> = Box<dyn Fn(&[u8]) -> Vec<u8> + 'a>;
         let places: [Place; 2] = [
             Box::new(|value: &[u8]| {
@@ -641,7 +639,6 @@ mod tests {
                 assert!(serde_json::from_slice::<Value>(&text).is_ok());
                 assert!(read_report(&text, "r", 0).is_ok(), "{}", String::from_utf8_lossy(&text));
             }
-            // The depth limit is the same one: the deepest each takes at this place is the same.
             let deepest = |reads: &dyn Fn(&[u8]) -> bool| {
                 (1..200)
                     .take_while(|depth| reads(&place(deep(*depth).as_bytes())))

@@ -35,11 +35,6 @@ def _optimizer_evidence(ownership: Mapping[str, Any] | None, stalled: list[str])
             "held_count": len(stalled) - len(not_held)}
 
 
-# A stall of a weight held as a 16-bit float. An update smaller than half the weight's spacing rounds away, and the
-# spacing below a power of two is half the one above it: around 1.0 in BF16 the next values are 0.99609375 and
-# 1.0078125, so 1.0 + 0.0039 gives 1.0 but 1.0 - 0.002 gives 0.99609375, and only a step of 0.00195 or less leaves
-# 1.0 unchanged either way (rounded from float32, PyTorch 2.15 on CPU, Dec 1, 2026). So such a stall is shown under `kind_checks.stalled_weights.below_precision` and is not an incident unless
-# `below_precision="incident"` is asked for, which judges every stall as before the option.
 SIXTEEN_BIT_DTYPES = frozenset({"bfloat16", "float16"})
 BELOW_PRECISION_SHOWN = "shown"
 BELOW_PRECISION_INCIDENT = "incident"
@@ -266,13 +261,13 @@ class _StalledWeights:
     def __init__(self, steps: int = STALL_STEPS) -> None:
         self.steps = steps
         self.streak: dict[str, int] = {}
-        self.order: dict[str, int] = {}  # each parameter's place in the streak order (the order a check lists them)
-        self.changed: set[str] = set()  # not shown unchanged at some weight check: changed, or not compared
+        self.order: dict[str, int] = {}
+        self.changed: set[str] = set()
         self.reported: set[str] = set()
         self.klass: dict[str, str] = {}
-        self.info: dict[str, dict[str, Any]] = {}  # a parameter classed late, waiting, or 16-bit: its onset's facts
+        self.info: dict[str, dict[str, Any]] = {}
         self.waiting: dict[frozenset[str], int] = {}
-        self.waits: set[str] = set()  # the parameters classed `pending`
+        self.waits: set[str] = set()
         self.unread: list[str] = []
         self.every = _StallTrack()
         self.other = _StallTrack()
@@ -311,8 +306,6 @@ class _StalledWeights:
         for index, record in enumerate(records, self.index):
             attempt = record.get("attempt", 0)
             if index and attempt != attempt_before:
-                # A new attempt: every streak starts again (an unclassed stall ends, `unread`); what was seen changing
-                # and reported is kept.
                 for name in streak:
                     streak[name] = 0
                 for name in self._pending() if self.waits else ():
@@ -321,10 +314,6 @@ class _StalledWeights:
             unchanged = _unchanged_names(record)
             if unchanged is None:
                 continue
-            # A step whose total gradient norm is not finite is no evidence of a stall (`non_finite` is
-            # its finding). A value the column refuses (a bool, other text, a list, an integer too large
-            # for a float) is absent, as Rust reads it, and so is evidence (AQ5-D3, the author: "a top-level
-            # grad_norm that is not a number is absent in Python too").
             total = _wire_float(record.get("grad_norm"))
             evidence = (total is None or total is _UNCARRIED or math.isfinite(total)) and skipped_by(record) is None
             grads = _object(record, "grad_norms")
@@ -344,7 +333,6 @@ class _StalledWeights:
                     self.order[name] = len(self.order)
             changed.update(name for name in streak if name not in unchanged_set)
             readable = not _class_not_read(record)
-            # An unclassed stall: classed at this weight check when it goes on and the row can say, `unread` once it ended.
             for name in self._pending() if self.waits else ():
                 if streak.get(name, 0) < steps:
                     self._settle(name, "unread", None)
@@ -415,8 +403,6 @@ class _StalledWeights:
             track, unread = self.other, list(self.unread)
             waiting = self._pending() if self.waits else []
             if waiting:
-                # Not yet classed: raised as the stall rule raised it before the 16-bit rule, on copies, so a later row
-                # that says can still move it.
                 track, held = copy.deepcopy(self.other), dict(self.waiting)
                 for name in waiting:
                     counted = 0
@@ -459,8 +445,6 @@ class _StalledWeights:
             optimizer = optimizer or {"state": "known", "not_held": [], "not_held_count": 0, "held_count": 0}
             optimizer["held_count"] += found["held_count"]
         dtypes = self.info[sixteen[0]]["dtypes"]
-        # A stall classed at a later row than its onset (that row's extra_json not read), with that row's step: a
-        # reader that saw it raised from its onset sees why it is shown now.
         late = {name: self.info[name]["classed_at"] for name in sixteen if self.info[name].get("classed_at") is not None}
         return {"step": self.info[sixteen[0]]["step"], "parameters": sixteen[:20], "count": len(sixteen),
                 "trained_before": sum(1 for name in sixteen if self.info[name]["trained"]), "optimizer": optimizer,

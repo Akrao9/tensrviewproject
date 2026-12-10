@@ -15,20 +15,7 @@ from .flight_rows import flight_schema, rows_to_send
 from .flight_file import Unit, parse_lines, record_sha256
 
 
-# The proof's columns, after `flight_schema()`'s on every row sent: the SHA-256 of the record's line (its bytes
-# without the final newline; for a `.jsonl.gz` file, the line of the member's text) and its place in the file.
 PROOF_COLUMNS = ("record_sha256", "source_start", "source_end", "source_line", "source_lines")
-# What a server of the proof says of each record its acknowledgement covers (`"verdicts"`, counts by kind), and
-# the kinds that are neither stored nor proven the same as stored: any of them makes `close()` False.
-# On the Flight route "replayed" means the server found, for a key it holds, the same hash and place and the same
-# row, value by value (floats by their bits, JSON text as text; since Dec 5, 2026): the row sent equals the row stored.
-# The hash and the place remain the sender's word (the server has no line of its own to hash there), so a row sent
-# with the stored hash and place and another value is a conflict, and one it cannot compare (a value in a
-# column only one side has, or a stored part it cannot read) is unproven. "dropped" is a row the server could not
-# store (a null key, say). A server of the proof sends all seven counts on each acknowledgement, for the
-# batches its offset covers (rows that replay rows still in its buffer are counted on the ack after that buffer is
-# stored), with "ledger" (an entry's number, or null when the batch needed none) and "ledgers" ({attempt: number})
-# when more than one attempt was touched.
 VERDICTS = ("stored", "replayed", "conflict", "gap", "late", "unproven", "dropped")
 NOT_PROVEN = ("conflict", "gap", "late", "unproven", "dropped")
 
@@ -82,7 +69,7 @@ def prove_batch(units: list[Unit], run_id: str, schema: Any = None) -> BatchProo
     import pyarrow as pa
 
     lines: list[bytes] = []
-    where: list[tuple[int, int]] = []  # each line's unit and index in it
+    where: list[tuple[int, int]] = []
     for unit_index, unit in enumerate(units):
         for line_index, line in enumerate(unit.lines):
             lines.append(line)

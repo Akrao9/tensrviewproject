@@ -1,13 +1,6 @@
-// A router's tokens per expert, drawn as a heatmap: the router an incident names, the heatmap's title, label, query,
-// cells, legend and words (its summary and a cell's text).
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js, heatmap-colour.js and heatmap-layout.js; no module under logic/ imports it.
-
 import { finite, formatStep, joinWords, plural, stepText, trimZeros } from "./words.js";
 import { HEATMAP_CLIP, heatmapColour } from "./heatmap-colour.js";
 import { heatmapFeatured, rankedOf } from "./heatmap-layout.js";
-
-// --- a router's tokens per expert, drawn as a heatmap ---------------------------------------------------------
 
 function expertNumbers(list) {
   return Array.isArray(list) ? list.filter((n) => Number.isInteger(n) && n >= 1) : [];
@@ -17,8 +10,6 @@ function sortedUnique(numbers) {
   return [...new Set(numbers)].sort((a, b) => a - b);
 }
 
-// The router whose counts show an incident, with the experts it names (numbered from 1, as the report numbers them),
-// a note, or {none} with why no router can be read; null for a kind that has no router.
 export function routerFor(incident) {
   const kind = incident && incident.kind;
   if (kind === "moe_imbalance") {
@@ -34,7 +25,6 @@ export function routerFor(incident) {
     if (!first) return { none: "The report names no router for its starved experts, so no router's counts can be read." };
     const here = entries.filter((e) => e.router === first.router);
     const elsewhere = entries.length - here.length;
-    // The farthest from an even share first: the lowest share over the window.
     const byShare = here.filter((e) => Number.isInteger(e.expert) && e.expert >= 1)
       .sort((a, b) => (finite(a.window_share) ? a.window_share : 1) - (finite(b.window_share) ? b.window_share : 1) || a.expert - b.expert);
     const seen = new Set();
@@ -50,13 +40,10 @@ export function routerFor(incident) {
   return null;
 }
 
-// The heatmap's heading, its label for screen readers, and the line under it before the pointer is on a cell.
 export function heatmapTitle(router) {
   return "Tokens per expert of " + router;
 }
 
-// The label says what a row is as the legend and the summary say it: `layout` is heatmapRows' (or heatmapGeometry's);
-// without one it says nothing of the rows.
 export function heatmapLabel(router, range, layout) {
   let rows = "";
   if (layout && layout.banded && layout.band > 1) {
@@ -71,14 +58,12 @@ export function heatmapLabel(router, range, layout) {
     "; the text below it says what it shows.";
 }
 
-// What a row is when rows are bands of `band` experts, in the same words in the legend, the summary and the label.
 export function heatmapBandWords(band) {
   return "a row is a band of up to " + plural(band, "expert", "experts");
 }
 
 export const HEATMAP_HINT = "Point at a cell to read its shares.";
 
-// The query string of a router read: the router, the step range (to_step exclusive) and the most columns.
 export function routerQuery(router, range) {
   const pairs = [["name", router]];
   if (range && finite(range.from)) pairs.push(["from_step", String(Math.floor(range.from))]);
@@ -87,13 +72,6 @@ export function routerQuery(router, range) {
   return pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(value)).join("&");
 }
 
-// What a cell shows. A column holds each expert's lowest and highest share of one step's tokens: the cell shows the
-// one farther from an even share (1 / experts) on a log scale, so one starved or dominant step of a wide column is not
-// averaged away; a share of 0 is the farthest of all (a step on which the expert took no token). `value` is that
-// distance as -1 (8 times less or none) to 1 (8 times more). A row that is a band of experts (`expert` to `last`)
-// keeps the band's lowest and highest share, as a column keeps its steps'. Where the lowest is at most half an even
-// share and the highest at least twice one, both are drawn (`split`: the upper half fewer, the lower half more). A
-// column with no step of the router is "absent", one whose steps routed no token "idle".
 export function heatmapCell(column, expert, experts, last) {
   if (!column) return { state: "absent" };
   if (!Array.isArray(column.low) || !Array.isArray(column.high)) return { state: "idle" };
@@ -116,12 +94,8 @@ export function heatmapCell(column, expert, experts, last) {
   return { state: "read", value: scale(far), zero: far === -Infinity, low, high, split };
 }
 
-// How a cell with no share is drawn, so that neither reads as a colour of the scale: a column that routed no token
-// hatched, one with no counts stored dotted.
 export const HEATMAP_EMPTY = { idle: "hatch", absent: "dots" };
 
-// The legend's swatches, fewest tokens first: each a colour (or a kind of empty cell) and its words; then a split
-// cell, and when rows are bands (`band` experts or more a row, heatmapGeometry), what a row is.
 export function heatmapLegend(dark, band, marked) {
   const at = (value) => heatmapColour(value, dark);
   const rows = band > 1 ? [{ band, label: heatmapBandWords(band) + ", its cell the band's lowest and highest share; " +
@@ -142,7 +116,6 @@ export function heatmapLegend(dark, band, marked) {
   ];
 }
 
-// A share of tokens in words, never rounded to 0 when it is not 0.
 export function shareText(share) {
   if (!finite(share)) return "unknown";
   if (share === 0) return "0%";
@@ -156,7 +129,6 @@ function columnSteps(matrix, at) {
   return { first, last: Math.min(first + matrix.width, matrix.to_step) - 1 };
 }
 
-// Each expert's lowest and highest share over the columns read, with the column where it was found (the first).
 function expertExtremes(matrix, expert) {
   let low = null;
   let high = null;
@@ -171,8 +143,6 @@ function expertExtremes(matrix, expert) {
   return { low, high };
 }
 
-// The text beside the heatmap, for every reader and for screen readers: what it covers, how a cell is chosen, the
-// named experts' lowest and highest shares, the most starved and most loaded expert, and what is not drawn.
 export function heatmapSummary(matrix, spec, layout) {
   const router = spec.router;
   if (!matrix || !finite(matrix.experts) || !Array.isArray(matrix.columns)) {
@@ -202,8 +172,6 @@ export function heatmapSummary(matrix, spec, layout) {
     return "Expert " + expert + (why ? " (" + why + ")" : "") + ": " + (low.share === 0 ? "no token on a step" : "lowest " + shareText(low.share)) +
       ", first in " + stepText(lowAt.first, lowAt.last) + "; highest " + shareText(high.share) + ", first in " + stepText(highAt.first, highAt.last) + ".";
   };
-  // The experts the report names, by what it says of them: how many are on rows of their own, and how many only
-  // inside the rows marked at the left; the featured ones by name, in the report's order.
   const ranked = rankedOf(spec).filter((e) => e.expert >= 1 && e.expert <= experts);
   const roles = [];
   for (const entry of ranked) if (!roles.includes(entry.why)) roles.push(entry.why);
@@ -260,7 +228,6 @@ export function heatmapSummary(matrix, spec, layout) {
   return lines;
 }
 
-// The words for the cell under the pointer: an expert's, or a band's (experts `expert` to `last`, from 0).
 export function heatmapCellText(matrix, at, expert, last, holds) {
   const through = last === undefined ? expert : last;
   const held = holds > 0 ? " It holds " + plural(holds, "expert", "experts") + " the report names." : "";

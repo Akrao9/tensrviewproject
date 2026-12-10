@@ -401,9 +401,6 @@ pub fn list_following(folder: &Path, followed: &BTreeMap<RankKey, String>) -> st
             listed(&mut listing, &name, reason);
             continue;
         }
-        // The rule ingest takes a stream's run ID by (`read::possible_run_id`): a records file of any other run ID is
-        // listed with the reason and not read, since ingest refuses its stream. Its length cannot pass the bound
-        // here: the ID is part of the file's name.
         if !crate::read::possible_run_id(&records.run_id) {
             let reason =
                 "its run ID holds a character other than letters, digits, '-', '_' and '.'; nothing of it is stored";
@@ -426,9 +423,6 @@ pub fn list_following(folder: &Path, followed: &BTreeMap<RankKey, String>) -> st
         candidates.entry(key).or_default().push(records);
     }
     for (key, files) in candidates {
-        // The file a follower already follows for the rank stays the one read until the server stops, whichever
-        // form or name comes beside it later; otherwise the name as the SDK writes it, the plain form before the
-        // gzip one, else the first by name (a restart so reads a rank kept in both forms from the plain file).
         let plain = format!("{}.rank{}{}", key.run_id, key.rank, names::RECORDS_SUFFIX);
         let gz = format!("{plain}.gz");
         let canonical = |file: &str| if file == plain { 2 } else { u8::from(file == gz) };
@@ -444,8 +438,6 @@ pub fn list_following(folder: &Path, followed: &BTreeMap<RankKey, String>) -> st
             if Some(at) == chosen {
                 continue;
             }
-            // What a server starting now would read: the reason says "until the server is restarted" only where
-            // a restart would read another file than the one followed, and never says a file gone is read.
             let best = files.iter().map(|name| canonical(&name.file)).max().unwrap_or(0);
             let at_start = files.iter().find(|name| canonical(&name.file) == best);
             let reason = match (followed, chosen) {
@@ -595,7 +587,6 @@ impl Watcher {
         let due = self
             .full_at
             .is_none_or(|at| now.duration_since(at) >= FULL_LISTING_EVERY);
-        // A folder stamp too young to be trusted is listed again at the next poll, until it is old enough.
         let racy = self.stamp.is_some_and(|seen| seen.racy(clock));
         if self.stamp != Some(stamp) || due || racy {
             let listing = list_following(&self.folder, &self.followed)?;
@@ -640,8 +631,6 @@ impl Watcher {
                     continue;
                 }
             }
-            // A stamp too young to be trusted as unchanged: the follower is woken for a look at the file's
-            // identity at its offset, every poll until the stamp is old enough.
             if records.is_some_and(|stamp| stamp.racy(clock)) {
                 watched.changed_at = now;
                 racy.push(key.clone());
@@ -713,7 +702,6 @@ pub async fn run<S: FolderSink, O: Offsets>(
     let (stopping, stopped) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     let mut followed: BTreeMap<RankKey, watch::Sender<u64>> = BTreeMap::new();
-    // The file each rank's follower follows: the listing keeps it the rank's until the server stops.
     let mut followed_files: BTreeMap<RankKey, String> = BTreeMap::new();
     let mut writers: BTreeMap<RankKey, Vec<String>> = BTreeMap::new();
     let mut said_listing = false;
@@ -746,7 +734,6 @@ pub async fn run<S: FolderSink, O: Offsets>(
             .with_changes(changed);
             tasks.spawn(follower.run());
         }
-        // A rank whose file is no longer listed (gone): woken once, to see it gone.
         for (key, changes) in followed.iter() {
             if !listing.sigs.contains_key(key) {
                 changes.send_if_modified(|seen| std::mem::replace(seen, 0) != 0);
@@ -822,8 +809,6 @@ pub async fn run<S: FolderSink, O: Offsets>(
         }
     }
     let _ = stopping.send(true);
-    // Every follower stops at its next wait; one held in a call that does not return within the bound is left
-    // (its task aborted: what it had not sent is not sent, and its offset stays where it was stored).
     let mut rows = Vec::new();
     let deadline = tokio::time::Instant::now() + STOP_WITHIN;
     loop {

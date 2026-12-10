@@ -9,8 +9,6 @@ use object_store::path::Path;
 
 use super::json::Json;
 
-// --- errors -------------------------------------------------------------------------------------
-
 /// An error of section 2.5: its HTTP status, its code and a sentence for the client. `cause`, when there
 /// is one, is for the server's log only (it can name a local path or the store's own words); `http.rs`
 /// writes the error as `{"error": {"code", "message"}}` and logs the cause of every 5xx but `busy`.

@@ -147,9 +147,6 @@ fn header_at<R: Read + Seek>(file: &mut R, at: u64, size: u64) -> std::io::Resul
         }
     }
     if flags & 0x02 != 0 {
-        // The header's CRC-16 (FHCRC, RFC 1952 section 2.3.1): the low 16 bits of the CRC-32 of the header before it,
-        // checked as zlib checks it (the SDK's reader) and as flate2's own header parser does (`gz/mod.rs`, 1.1.11): one
-        // that does not match is not a member.
         if head.len() < pos + 2 {
             return Ok(short_or_bad);
         }
@@ -384,8 +381,6 @@ mod tests {
 
     #[test]
     fn an_empty_file_reads_nothing_and_two_bytes_of_a_header_wait_or_are_one_cut_line() {
-        // The shared cases (sdk/tests/fixtures/gz_members/cases.json) are read in server/tests/lane_gz_members_test.rs;
-        // here the two smallest files: no byte, and the first two bytes of a header.
         let mut file = std::io::Cursor::new(Vec::<u8>::new());
         let read = read_members(&mut file, 0, 0, None, None, false, MEMBER_MOST_BYTES).unwrap();
         assert_eq!((read.end, read.cut, read.members, read.waiting), (0, 0, 0, false));

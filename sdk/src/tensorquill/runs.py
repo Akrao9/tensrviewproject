@@ -47,7 +47,7 @@ attempt newer than the last megabyte's is there, the file is read whole the same
 Z5, Nov 20, 2026: an attempt seen only in the middle of such a file was not seen, and a late row of
 the attempt it replaced was taken as the last step). That scan reads every byte of each such file
 at each listing, about 1.5 GB a second on the recorded captures here from the page cache, and as
-slowly as a full parse for some files (the notes above `_RECORD_HEAD`);
+slowly as a full parse for some files (docs/adr/sdk-runs/scan-before-last-megabyte.md);
 within one process a file that only grew is scanned from where the last scan stopped.
 
 A store's run whose server dropped rows (`dropped_rows` and `dropped_row_keys` on a rank's entry
@@ -174,13 +174,6 @@ from .sink import (
     writers_of,
 )
 
-# This module's code is divided into the modules below (Dec 6, 2026), each of which imports only modules listed
-# before it, and never this one: `runs_scan` (a records file read at its ends and scanned between), `runs_ranks` (a
-# local run's ranks), `runs_find` (finding runs, and one run by ID or name for `compare`), `runs_freshness` and
-# `runs_not_stored` (what a row says beside its result), `runs_rows` (one row a run) and `runs_listing` (`list_runs`
-# and the printed listing). This module keeps the docstring, which `tensorquill runs --help` prints, and the command
-# line, and gives every name of those modules as it gave them when it held them. A test that replaces a name
-# replaces it in the module whose code reads it.
 from .runs_scan import (  # noqa: F401
     _TAIL_BYTES,
     _HEAD_BYTES,
@@ -301,8 +294,6 @@ from .runs_listing import (  # noqa: F401
     listing_text,
 )
 
-
-# --- The command line ---------------------------------------------------------------------
 
 
 def _note_shadowed(verb: str) -> None:

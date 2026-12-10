@@ -54,8 +54,6 @@ fn poison<T: Send>(mutex: &Mutex<T>) {
     assert!(mutex.is_poisoned(), "the mutex was not poisoned");
 }
 
-// --- protocol 5's rows -----------------------------------------------------------------------------
-
 /// Rows of rank 0 for `steps`, and one more row with no step, which is dropped and counted.
 fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     let mut rows: Vec<Value> = steps
@@ -100,8 +98,6 @@ async fn messages(run: &str, steps: std::ops::Range<i64>, end_byte_offset: i64) 
         })
         .collect()
 }
-
-// --- a server in this process ----------------------------------------------------------------------
 
 /// A batch stays in the buffer until its stream ends, and a settled run is let go of at the first
 /// pass after it settles.
@@ -189,21 +185,17 @@ async fn serves(server: &Server, root: &Path, lock: &str) {
         server.ingest.watchdog_statuses().contains_key(&run),
         "{lock} poisoned: the run has no status"
     );
-    // The read API's reader of what a rank holds and has not stored (lane FR-4).
     let _ = server.ingest.held(&run, 0);
-    // The watchdog's pass: the run's status is written, and the run, finished, is let go of.
     server.ingest.write_watchdog().await;
     assert!(
         root.join("runs").join(&run).join("watchdog.json").is_file(),
         "{lock} poisoned: the run's status was not written"
     );
     server.ingest.flush_due().await;
-    // A run nothing holds is let go of at once: every map is taken.
     assert!(
         server.ingest.evict_run("an_t_held_by_none", Instant::now()),
         "{lock} poisoned"
     );
-    // The end of a stream that named no run.
     server.ingest.stream_closed(
         None,
         Some(&Status::invalid_argument("lane AN-T: a stream that named no run")),
@@ -211,7 +203,6 @@ async fn serves(server: &Server, root: &Path, lock: &str) {
         Duration::ZERO,
         true,
     );
-    // And the next stream, of another run, is taken and stored.
     let next = format!("{run}_next");
     let replies = put(&server.address, &next, 0..2, 20).await;
     assert!(

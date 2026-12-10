@@ -273,7 +273,6 @@ impl Offsets for OffsetStore {
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        // An object that is not one of ours is no saved offset: the file is read from its start.
         Ok(serde_json::from_slice::<Saved>(&bytes)
             .ok()
             .filter(|saved| saved.records_file == records_file))

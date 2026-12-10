@@ -186,10 +186,6 @@ impl Storage {
     /// the row-group statistics in its footer, or from the column itself where they are missing; none
     /// when the file has no such column.
     async fn footer_max(&self, path: &Path, size: u64, name: &str) -> Result<Option<i64>, Error> {
-        // The default PageIndexPolicy::Skip: the row-group statistics in the footer hold
-        // the step range, so the page indexes, stored before the footer, are never fetched.
-        // (Loading them after a suffix read sliced the wrong bytes before parquet 60.0,
-        // arrow-rs#11207, fixed by #11208; the pinned 60.2.0 has the fix.)
         let metadata = ParquetMetaDataReader::new()
             .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
             .load_via_suffix_and_finish(FooterSuffixFetch {
@@ -208,8 +204,6 @@ impl Storage {
                 Some(Statistics::Int64(stats)) if stats.max_opt().is_some() => {
                     max = max.max(stats.max_opt().copied());
                 }
-                // No statistics, or none for this row group (all its values null, which no
-                // writer makes for a step, gives none too): its values are read.
                 _ => complete = complete && row_group.num_rows() == 0,
             }
         }

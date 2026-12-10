@@ -85,7 +85,6 @@ def stopped_stacks_line(found: Mapping[str, Any] | None) -> str | None:
             + (f"; and {more} more" if more > 0 else "") + "); no one group stands clearly apart, so none is named." + tail)
 
 
-# Lines of the text summary given to incidents on only some ranks before the rest are counted.
 SUMMARY_PARTIAL_LINES = 8
 
 
@@ -95,14 +94,13 @@ def run_end_line(evidence: Mapping[str, Any]) -> str | None:
     if not isinstance(end, Mapping):
         return None
     if end.get("state") == "closed":
-        when = end.get("closed_at")  # seconds: a time through `status_time_ms`, or none said
+        when = end.get("closed_at")
         stamp = status_time_ms(when * 1000 if isinstance(when, (int, float)) and not isinstance(when, bool) else None)
         at = " at " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp / 1000.0)) if stamp is not None else ""
         if end.get("outcome") == "raised":
             return f"Run end: the session was closed{at} by an exception ({end.get('exception', 'unknown')})."
         return f"Run end: the session closed the file{at}."
-    if end.get("state") == "capture_stopped":  # the stop notice beside the file (`sink.read_end_marker`)
-        # Worded as every reader words a stop (`_stop_said`): a step the notice does not hold as one is said so.
+    if end.get("state") == "capture_stopped":
         said = _stop_said(_ended_stop(0, end) or {"reason": end.get("reason")})
         return f"Run end: capture stopped while training went on ({said}); the file holds the steps before the stop."
     return f"Run end: not known to have finished: {end.get('detail', end.get('state'))}."
@@ -189,7 +187,7 @@ def expert_load_table(evidence: Mapping[str, Any], step: int, layer: int) -> str
     compared_here = require_table(evidence, step, layer)
     lookup = _TABLE_LOOKUP.get()
     if lookup is None or lookup.evidence is not evidence:
-        lookup = _SampleLookup(evidence)  # for this table alone
+        lookup = _SampleLookup(evidence)
     return _expert_load_text(evidence, lookup.samples, step, layer, lookup.previous(step, layer), compared_here)
 
 
@@ -222,7 +220,6 @@ class _SampleLookup:
         return None
 
 
-# The lookup `export_rerun` made for the evidence it is recording, while it tables its steps.
 _TABLE_LOOKUP: contextvars.ContextVar[_SampleLookup | None] = contextvars.ContextVar("tensorquill_table_lookup", default=None)
 
 
@@ -239,7 +236,7 @@ def _expert_load_text(
     expert_count = int(evidence.get("expert_count", 0))
     sample = samples.get((step, layer)) or _missing_sample(step, layer, expert_count)
     if not compared_here:
-        previous = None  # left out of a compact file: never an earlier window's step instead
+        previous = None
     baseline = samples.get((previous, layer)) if previous is not None else None
 
     tokens = int(sample.get("routed_tokens") or 0)
@@ -325,7 +322,6 @@ def _how_stopped(rank: Mapping[str, Any]) -> str:
     if state == "lost":
         return "its connection dropped and did not return"
     if state == "reconnecting":
-        # Listed as stopped only when it was stopped already when its stream dropped (`rank_is_stopped`).
         was = "frozen or gone, with no heartbeat" if rank.get("stopped_as") == "unresponsive" else "silent"
         return f"it was {was}, and its connection has dropped since it stopped and has not come back yet"
     if state == "unresponsive":
@@ -378,8 +374,6 @@ def _describe_stream(incident: Mapping[str, Any]) -> str:
     tail = _describe_stuck(incident) + _capture_stopped_text(incident) + tail
     started_again = [r.get("rank") for r in incident.get("ranks", ()) if r.get("attempt_without_steps")]
     if started_again:
-        # The server saw a new attempt in the heartbeats (the job was started again) that has stored
-        # no step yet: the step and the quiet time shown are the earlier attempt's.
         tail = (f" Rank{'s' if len(started_again) != 1 else ''} {', '.join(str(r) for r in started_again[:8])}"
                 f" {'were' if len(started_again) != 1 else 'was'} started again (a new attempt) and"
                 " stored no step of it yet; the step shown is the earlier attempt's." + tail)
@@ -389,7 +383,6 @@ def _describe_stream(incident: Mapping[str, Any]) -> str:
         reasons = sorted({_how_stopped(r) for r in ranks})
         count = f"none of {len(ranks)} rank{'s' if len(ranks) != 1 else ''}"
         if ranks and all(r.get("last_step") is None for r in ranks):
-            # Nothing was ever stored: the capture holds `every` steps before it writes any.
             worked = [r["work"] for r in ranks if isinstance(r.get("work"), int) and r["work"] > 0]
             return (
                 f"Job stalled before its first batch was stored: {count} has sent a step in {quiet:.0f} s"
@@ -459,8 +452,6 @@ def _describe_attention(incident: Mapping[str, Any]) -> str:
     )
 
 
-# The words of a `resume_incomplete` finding on a load's tensors (CHECKPOINT_TENSOR_CONTRACT.md,
-# section 4): singular and plural, then the names, at most five.
 _TENSOR_WORDS = {
     "missing_tensors": ("trainable tensor", "trainable tensors", "not in the checkpoint"),
     "shape_differs": ("tensor", "tensors", "with another shape in the checkpoint"),
@@ -573,8 +564,6 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         optimizer = incident.get("optimizer") or {"state": "unknown", "reason": "not recorded by this capture"}
         dtypes = incident.get("weight_dtypes") or {}
         low = sorted(name for name in dtypes if name in ("bfloat16", "float16"))
-        # The dtype is named only where the record gives one for every trainable parameter: with mixed dtypes the
-        # record does not say which the stalled parameters have, and a capture that did not record it gives none.
         if low and len(low) == len(dtypes):
             precision = f"the weights are {' and '.join(low)}, so check for updates too small for that precision"
         elif len(dtypes) == 1:
@@ -633,8 +622,6 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         top = incident["modules"][0]
         more = ""
         if incident["affected"] > 1:
-            # The first module in the model leads; the fault travels down the stack, so the
-            # largest ratio is usually further on and is named too.
             largest = max(incident["modules"], key=lambda m: m["ratio"])
             more = f", and {incident['affected'] - 1} more modules"
             if largest["module"] != top["module"]:
@@ -719,7 +706,7 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         shown = ", ".join(f"{v:.3g}" for v in change["resumed_lr"])
         wanted = ", ".join(f"{v:.3g}" for v in change["expected_lr"])
         how = "at the same step" if change["basis"] == "same_step" else "continuing its recent slope"
-        if change.get("inside"):  # a checkpoint loaded inside an attempt, placed at an earlier step (lane H1)
+        if change.get("inside"):
             placed = change.get("position") if isinstance(change.get("position"), Mapping) else {}
             how = f"at step {placed.get('step')}, where the load resumes"
         where = (f"the checkpoint loaded at step {change['step']}" if change.get("inside") else
@@ -734,7 +721,7 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         )
     if kind == "resume_data_mismatch":
         change = incident["changes"][0]
-        inside = bool(change.get("inside"))  # a checkpoint loaded inside an attempt, placed at an earlier step (lane H1)
+        inside = bool(change.get("inside"))
         if change["finding"] == "differs":
             what = ("draws a different batch than the run drew at the step the load resumes at" if inside else
                     "draws a different batch than the earlier attempt drew at that step") + ", one the run drew nowhere else"
@@ -759,7 +746,7 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         found = "; ".join(f"{f['component']}{' ' + str(f['key']) if f.get('key') else ''}"
                           f" {_finding_words(f) or words.get(f['finding'], f['finding'])}"
                           for f in change["findings"] if f is not moved)
-        if moved is not None:  # a checkpoint kept in memory that training moved on (lane H1, round 3)
+        if moved is not None:
             loaded = moved.get("finding") == "changed_since_loaded"
             then = (f"the one loaded at step {moved.get('first_loaded_at')}" if loaded else
                     f"the one saved after step {moved.get('saved_after_step')}")
@@ -777,7 +764,7 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         source = {"load": " (from the loaded checkpoint's manifest and the first step)",
                   "save": f" (assuming it loaded the save after step {change.get('saved_after_step')})"}.get(change["source"], "")
         what = f"Resume at step {change['step']}"
-        if change.get("inside"):  # a load inside an attempt (lane H1): the step after it, and where it resumes
+        if change.get("inside"):
             placed = change.get("position") if isinstance(change.get("position"), Mapping) else {}
             what = f"Checkpoint loaded at step {change['step']}"
             given = _PLACED_FROM.get(placed.get("from"), "the checkpoint's " + str(placed.get("from")))
@@ -974,9 +961,6 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
     lines: list[str] = []
     incidents = evidence.get("incidents", ())
     moe_incident = next((i for i in incidents if i.get("kind") == "moe_imbalance"), None)
-    # The incident listed, with its sample's counts where the samples hold it; evidence built from
-    # the server's report has the incident but no per-step samples. A compacted file keeps only
-    # windows of samples, so the incident is read first, not worked out again from what was kept.
     if moe_incident is not None:
         sample = next((s for s in evidence.get("samples", ()) if isinstance(s, Mapping)
                        and s.get("step") == moe_incident.get("step") and s.get("layer") == moe_incident.get("layer")), None)
@@ -986,7 +970,7 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
     if moe is not None:
         lines += _moe_lines(evidence, moe)
         source = moe_source_words(evidence).get(str(moe.get("router")))
-        if source is not None:  # what the counts are, only where the capture said (rules contract, part 7)
+        if source is not None:
             lines.append(f"  The counts of router {moe.get('router')} are {source}.")
         if moe_incident is not None:
             lines += _scalar_lines(moe_incident)
@@ -1023,7 +1007,7 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
         if item["check"] != "resume_lr"
     ]
     notes += _source_lines(evidence)
-    applied = thresholds_line(evidence)  # only when a threshold applied is not the default
+    applied = thresholds_line(evidence)
     if applied:
         notes.append(applied)
     ended = run_end_line(evidence)
@@ -1071,7 +1055,7 @@ def incident_line(incident: Mapping[str, Any]) -> str:
     else:
         try:
             text = _describe(incident)
-        except Exception:  # an incident lacking a key its sentence reads (a report made elsewhere): the plain line
+        except Exception:
             text = None
         text = text or f"Incident at step {incident.get('step')}: {kind}"
     return text
@@ -1094,11 +1078,10 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     unknown = evidence.get("unknown_ranks", [])
     groups = evidence.get("incident_groups", [])
     clean = evidence.get("clean_ranks", [])
-    # Ranks whose capture stopped (`capture_stopped_in`): unknown from the stop on, their incidents counted (Dec 4, 2026).
     stopped = evidence.get("capture_stopped") if isinstance(evidence.get("capture_stopped"), Mapping) else {}
-    others = [n for n in unknown if str(n) not in stopped]  # the unknown ranks whose capture did not stop
-    counted = sorted({*judged, *(evidence.get("judged_to_stop_ranks") or ())})  # the ranks whose incidents count
-    not_counted = [n for n in unknown if n not in counted]  # unknown ranks whose incidents nothing here counts
+    others = [n for n in unknown if str(n) not in stopped]
+    counted = sorted({*judged, *(evidence.get("judged_to_stop_ranks") or ())})
+    not_counted = [n for n in unknown if n not in counted]
     span = evidence.get("last_step")
     through = (
         "" if not span else f" through step {span['max']}" if span["min"] == span["max"]
@@ -1109,7 +1092,6 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
         lines.append("No rank has stored anything for this run yet, so nothing is known about incidents.")
     elif not unknown and not stopped:
         if not groups:
-            # A stall or a silent rank belongs to the run, not to a rank's steps: say which is empty.
             none = "No incidents in the ranks' step records" if evidence.get("run_incidents") else "No incidents detected"
             lines.append(
                 f"{none} on any of the {total} rank{'s' if total != 1 else ''}: every rank's report from"
@@ -1136,7 +1118,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
         if judged or not counted:
             lines.append(f"{len(judged)} of {total} ranks are judged from tensorquill-server's current reports{through};"
                          f" {tail}.")
-        else:  # every rank stopped: what each stored before its stop was judged, through the step its report covers
+        else:
             lines.append(f"No rank's report is current: {capture_stopped_words(stopped)}; "
                          f"{judged_to_stop_words(evidence.get('judged_to_stop')) or 'nothing is judged'}"
                          + (f"; nothing is said about incidents on rank{'s' if len(not_counted) != 1 else ''}"
@@ -1181,7 +1163,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
         entries = {entry["rank"]: entry for entry in evidence.get("ranks", ())}
         lines.append("Unknown (their reports are not current, so these ranks are not counted as having no incidents):")
         for state, ranks in by_state.items():
-            if state in ("current", CAPTURE_STOPPED_LOOK) or not any(r in not_counted for r in ranks):  # said above
+            if state in ("current", CAPTURE_STOPPED_LOOK) or not any(r in not_counted for r in ranks):
                 continue
             first = entries.get(ranks[0], {})
             reason = (first.get("detection") or {}).get("reason", "")
@@ -1238,11 +1220,10 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
         for item in evidence.get("not_checked", ())
         if item["check"] != "resume_lr"
     ]
-    # Each judged rank's own (EV-02), once for each entry with the ranks that list it.
     lines += [f"Not checked {_on_ranks(ranks)} ({item.get('check')}): {item.get('reason')}"
               for item, ranks in rank_not_checked(evidence) if item.get("check") != "resume_lr"]
     lines += _source_lines(evidence)
-    applied = thresholds_line(evidence)  # only when a threshold applied is not the default
+    applied = thresholds_line(evidence)
     if applied:
         lines.append(applied)
     return "\n".join(lines)
@@ -1317,7 +1298,7 @@ def _scalar_lines(incident: Mapping[str, Any]) -> list[str]:
         return []
 
     def fmt(value: Any) -> str:
-        if value is None:  # the server's report is strict JSON: a NaN or Inf is null there
+        if value is None:
             return "not finite"
         return f"{value:.4g}" if isinstance(value, (int, float)) else str(value)
 

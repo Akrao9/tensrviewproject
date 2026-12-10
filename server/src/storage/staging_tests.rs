@@ -46,7 +46,6 @@ fn only_the_servers_own_staging_files_are_removed() {
         "runs/r/rank=0/attempt=1/scalars-00000000-00000004.parquet#2",
         "folder/r.rank0.jsonl.json#1",
         "folder/exp%231.rank0.jsonl.gz.json#5",
-        // Runs named as a store's markers are runs, not nested stores.
         "runs/store.json/watchdog.json#1",
         "runs/ingest.lock/rank=0/incidents.json#1",
         "runs/r/rank=10/attempt=0/part-00000000-00000004.parquet#1",
@@ -57,12 +56,10 @@ fn only_the_servers_own_staging_files_are_removed() {
         "docs/sub/notes.txt#1",
         "docs/a#b#3",
         "runs/r/notes.txt#1",
-        // Only store.json is written at the root, and nothing directly in runs/.
         "Invoice#2",
         "part-0-9.parquet#1",
         "runs/watchdog.json#1",
         "runs/r/incidents.json#1",
-        // Ranks and attempts as the server never writes them.
         "runs/r/rank=007/incidents.json#1",
         "runs/r/rank=+0/incidents.json#1",
         "runs/r/rank=0/attempt=-1/part-00000000-00000004.parquet#1",
@@ -76,7 +73,6 @@ fn only_the_servers_own_staging_files_are_removed() {
         "store.json#x",
         "runs/r/notes#abc",
         "runs/r/folder#3/inside",
-        // A store nested in this one: its own server's staging files.
         "runs/nested/store.json",
         "runs/nested/watchdog.json#1",
         "sub/ingest.lock",
@@ -147,7 +143,7 @@ fn a_folder_that_cannot_be_listed_is_said_as_a_folder() {
     let swept = remove_staging(dir.path());
     std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
     if std::fs::read_dir(&run).is_ok() && swept.unlisted.is_empty() && swept.removed.len() == 1 {
-        return; // run as root, which lists any folder: nothing to see here
+        return;
     }
     assert!(swept.removed.is_empty() && swept.failed.is_empty(), "{swept:?}");
     assert_eq!(swept.unlisted.len(), 1, "{swept:?}");
@@ -166,7 +162,7 @@ fn a_root_that_cannot_be_listed_is_said_as_a_dot() {
     let swept = remove_staging(&root);
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
     if swept.unlisted.is_empty() {
-        return; // run as root, which lists any folder: nothing to see here
+        return;
     }
     let line = swept.line().unwrap();
     assert!(line.contains("(.: ") && !line.contains("(: "), "{line}");

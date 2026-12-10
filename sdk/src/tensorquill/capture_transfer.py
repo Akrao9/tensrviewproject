@@ -26,7 +26,6 @@ import torch
 
 
 def _cpu_copy(tensor: torch.Tensor) -> torch.Tensor:
-    # `.cpu()` on a CPU tensor returns a view that aliases the caller's ring buffer.
     return tensor.detach().clone() if tensor.device.type == "cpu" else tensor.detach().cpu()
 
 
@@ -34,7 +33,6 @@ def _checkpoints_to_cpu(rows: list[dict[str, Any] | None]) -> list[dict[str, Any
     """The resumed optimizer's `step` as a number. A tensor on the device is read here, once
     per load (the snapshot is taken at the step after every load), with the rest of the block."""
     for row in rows:
-        # The lead's snapshot and, after a load of a checkpoint holding several optimizers, each one's (lane H1).
         for snapshot in [row.get("optimizer") if row else None, *((row or {}).get("optimizers") or ())]:
             if isinstance(snapshot, dict) and isinstance(snapshot.get("step_after"), torch.Tensor):
                 value = snapshot["step_after"]
@@ -42,20 +40,8 @@ def _checkpoints_to_cpu(rows: list[dict[str, Any] | None]) -> list[dict[str, Any
     return rows
 
 
-# ---- the pinned-memory flush (`init(pinned_flush=True)`, lane AQ-1) ----------------------------------
-#
-# A flush on this path issues device work only, on the training thread: every tensor the block needs is
-# packed into one fresh `uint8` staging tensor on the current stream, and one copy into a pinned host
-# buffer is issued on a copy stream of the session's own, ordered after the pack by an event. The writer
-# thread waits for the copy's event, takes the values out, gives the buffer back, and only then does what
-# needs host values (`Session._settle`). The staging tensor is what keeps the ring free: the copy never
-# reads the ring, which the next step overwrites on the training stream. `PINNED_BUFFERS` host buffers are
-# kept (two: one being read by the writer while the next is filled); while the writer holds both, a flush
-# takes one more from PyTorch's caching host allocator, dropped after use, so what is pinned at once is
-# bounded by the writer queue's bound. Any failure turns the path off for the session, said once: the
-# blocking `.cpu()` of today is used from then on.
 PINNED_BUFFERS = 2
-_PINNED_ALIGN = 16  # bytes: every part of the staging tensor starts here, so it can be viewed as any dtype
+_PINNED_ALIGN = 16
 _PINNED_MIN_BYTES = 4096
 
 
@@ -76,17 +62,13 @@ class _CudaCopies:
         return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
 
     def copy(self, staging: torch.Tensor, host: torch.Tensor) -> Any:
-        # The pack was issued on the current stream, after every write into the ring it reads: the copy
-        # stream waits for an event recorded after it (`cudaStreamWaitEvent`, which does not block the
-        # host). Same dtype, both contiguous: one `cudaMemcpyAsync`, which does not block for pinned memory.
         ready = self.cuda.Event()
         ready.record(self.cuda.current_stream(self.device))
         self.stream.wait_event(ready)
         with self.cuda.stream(self.stream):
             host[: staging.numel()].copy_(staging, non_blocking=True)
-        # Used on a stream other than its own: not reused before the copy is done, even if dropped unread.
         _record_stream(staging, self.stream)
-        done = self.cuda.Event(blocking=True)  # the writer's wait yields the CPU instead of spinning
+        done = self.cuda.Event(blocking=True)
         done.record(self.stream)
         return done
 
@@ -121,7 +103,7 @@ class _PinnedPool:
             for i, buffer in enumerate(self.free):
                 if buffer.numel() >= nbytes:
                     return self.free.pop(i), True
-            if self.free:  # free but too small for this block: made again, larger
+            if self.free:
                 self.free.pop()
                 self.kept -= 1
             keep = self.kept < PINNED_BUFFERS
@@ -194,8 +176,8 @@ class _Pending:
     def __init__(self, kind: str, data: dict[str, Any], transfer: _Transfer, source: "_Pending | None" = None) -> None:
         self.kind, self.data, self.transfer, self.source = kind, data, transfer, source
         self.held: dict[str, Any] | None = None
-        self.queued = False  # handed to the writer (`_enqueue_pending`); a one-step ring's waits for its release
-        self.settled = False  # taken by the writer (`_settle`)
+        self.queued = False
+        self.settled = False
 
 
 def _scalars_gather(rows: list[dict[str, Any]], moves: _Moves) -> tuple[list[dict[str, Any]], list[tuple[int, list[tuple[int, str]]]]]:
@@ -238,8 +220,6 @@ def _checkpoints_gather(rows: list[dict[str, Any] | None], moves: _Moves) -> tup
         each = row.get("optimizers") if row else None
         if isinstance(each, list) and any(isinstance(s, dict) and isinstance(s.get("step_after"), torch.Tensor)
                                           for s in each):
-            # Each optimizer's step counter, after a load of a checkpoint holding several (lane H1): on any device,
-            # moved with the rest of the block, as the lead's is.
             row = {**row, "optimizers": [dict(s) if isinstance(s, dict) else s for s in each]}
             for j, snapshot in enumerate(row["optimizers"]):
                 value = snapshot.get("step_after") if isinstance(snapshot, dict) else None

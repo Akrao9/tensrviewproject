@@ -51,7 +51,6 @@ SYSTEM_KINDS = (
 )
 _MEMORY_KINDS = ["memory_growth", "memory_pressure", "allocator_retries"]
 _NVML_KINDS = ["hardware_errors", "gpu_throttled"]
-# The NVML metrics a kind reads: when one cannot be read, that kind is not checked.
 _METRIC_KINDS = {"ecc_uncorrected": ["hardware_errors"], "xid": ["hardware_errors"], "throttle": ["gpu_throttled"]}
 
 
@@ -173,9 +172,6 @@ def _memory(step: int, cuda: Mapping[str, Any], growth: list[tuple[int, int]], f
         if "memory_growth" not in found and len(growth) == MEMORY_GROWTH_READINGS:
             (first_step, first), rise = growth[0], allocated - growth[0][1]
             if rise >= MEMORY_GROWTH_BYTES and rise >= MEMORY_GROWTH_FRACTION * first:
-                # A rate per step needs the readings to span steps: readings at one repeated step
-                # (itself `repeated_steps`) are growth with no rate (lane U7, Nov 19, 2026: this
-                # divided by zero and took the whole report down).
                 per_step = rise / (step - first_step) if step > first_step else None
                 found["memory_growth"] = {
                     "kind": "memory_growth", "step": step, "first_step": first_step, "allocated_first": first,
@@ -278,7 +274,6 @@ def describe_system(incident: Mapping[str, Any]) -> str | None:
     if kind == "memory_growth":
         rate, left = incident.get("bytes_per_step"), incident.get("steps_to_total")
         if not isinstance(rate, (int, float)) or isinstance(rate, bool):
-            # No rate: every reading at one repeated step (a report gives a null rate there).
             rate = left = None
         return (
             f"GPU memory kept growing up to step {step}: allocated rose at each of {incident['readings']} readings"

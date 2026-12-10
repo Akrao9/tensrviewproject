@@ -35,11 +35,6 @@ from .identity import (
 from .manifest import METADATA_KEY as MANIFEST_KEY, _say, manifest_to_send, thread_scratch_path
 from .sink import _finite, beside_records, is_gzip_records, is_records_path, read_members, records_file_of
 
-# The sender's code is divided by what it holds into the modules below (Dec 6, 2026). They import one another in
-# one direction, rows, the file, the endpoint and the errors first and the sender last, and never this module. Every
-# name they define is imported here, and the imports above are kept as they were, so `from tensorquill.flight import`
-# and `flight.<name>` read every name this module held before. A patch of a module's name reaches only the code of
-# that module: a test patches a name in the module whose code reads it.
 from .flight_rows import (
     SCHEMA_VERSION, ROW_VERSION, _NON_FINITE, _float, _int, _str, _bool, _list, _map, _json, _ordered_json, _FIELDS,
     _KEY_COLUMNS, _ALWAYS, _SCALAR_KEYS, _COLUMNS, LAYER_FIELDS, MOE_FIELDS, _STRUCT_MAPS, _HIST_KEYS, _INT64,
@@ -111,8 +106,6 @@ def send_file(
     ).close(timeout)
 
 
-# --- The hook used by `tensorquill.init` ------------------------------------------------
-
 
 class StreamingSink:
     """A sink that also stops the sender, after the local file is closed and complete."""
@@ -122,13 +115,11 @@ class StreamingSink:
         self.sender = sender
         self.heartbeat = heartbeat
         self.path = sink.path
-        # The step of the last training record written through this sink, or None when none was:
-        # the step a stop at `close()` names (detector rules contract, part 7; wave AO, BUG-24 d).
         self.last_step: int | None = None
 
     def write(self, records: list[dict[str, Any]]) -> None:
         self._sink.write(records)
-        for record in records:  # once the write returned: a record whose write raised is not counted
+        for record in records:
             if isinstance(record, Mapping) and not is_scalar_record(record):
                 step = record.get("step")
                 if isinstance(step, int) and not isinstance(step, bool) and step >= 0:
@@ -156,8 +147,6 @@ class StreamingSink:
             failure = error
             if self.heartbeat is not None:
                 self.heartbeat.stop_capture("sink_error", step=self.last_step)
-            # The end the stream sends says so too (section 9), unless the session set a stop already:
-            # the first stop is the one kept, as the heartbeat keeps it.
             set_end = getattr(self.sender, "rank_end", None)
             if not (isinstance(set_end, Mapping) and set_end.get("state") == "capture_stopped"):
                 try:
@@ -227,10 +216,6 @@ def attach(
              "the server on its own later: tensorquill.flight.send_file would store its rows in the same run and "
              "rank as the first writer's, as another attempt of that rank.", stacklevel=3)
         return sink
-    # The sink's file as the capture reads it (`sink.records_file_of`, wave AS): None also for a `path`
-    # that is no file's (an int, bytes, an `__fspath__` that raises, no file name), which is refused by
-    # name as a sink with no `path` is, where `pathlib` raised a TypeError out of `init` or a sender
-    # was started on a path with no file name.
     path = records_file_of(sink)
     if path is None:
         raise ValueError(
@@ -245,7 +230,6 @@ def attach(
         return sink
     heartbeat = None
     try:
-        # The heartbeat first: the stream's first connection waits for its first beat.
         if heartbeat_seconds:
             heartbeat = Heartbeat(
                 endpoint, run_id, rank, token=token, tls_root_certs=tls_root_certs, interval=heartbeat_seconds,

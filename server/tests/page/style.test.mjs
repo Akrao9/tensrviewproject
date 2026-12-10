@@ -1,7 +1,7 @@
 // The page's style sheet (server/ui/app.css). Its two themes: the dark tokens are written twice, once for a system that
 // prefers dark and once for the theme button's choice, and the two must be alike; dark is black with neutral greys;
-// every text colour is at least 4.5:1 (WCAG 2) on the ground and on the surface in both themes; and the figures in the
-// style sheet's header comment are the ones the tokens give. The colours are read as a browser applies them: every
+// every text colour is at least 4.5:1 (WCAG 2) on the ground and on the surface in both themes (the style sheet's
+// header comment, which gave each figure, went on Dec 10, 2026). The colours are read as a browser applies them: every
 // rule of the sheet, in or out of a media query, by specificity and then order, so a later rule that sets a colour
 // token again is read too (and refused). Also the theme button's and the store label's words, which main.js only
 // renders from what logic.js returns. And the layout: no line of the runs list wider than a phone's screen, and the
@@ -139,7 +139,7 @@ function neutral(hex) {
 const LIGHT = ":root";
 const SYSTEM_DARK = ':root:not([data-theme="light"])';
 const CHOSEN_DARK = ':root[data-theme="dark"]';
-// The text colours, as the header comment names them.
+// The text colours, by the names the failure messages use.
 const TEXT = { ink: "--ink", "ink-soft": "--soft", crimson: "--invariant", amber: "--anomaly", indigo: "--observation", teal: "--clear" };
 
 function theme(selector) {
@@ -188,23 +188,6 @@ export const tests = {
           const ratio = contrast(t[token], t[under]);
           check(ratio >= 4.5, JSON.stringify(state) + " " + name + " on " + under + " is " + ratio.toFixed(2) + ":1");
         }
-      }
-    }
-  },
-
-  "the header comment's contrast figures are the tokens' own"() {
-    const comment = CSS.slice(0, CSS.indexOf("*/")).replace(/\s+/g, " ");
-    for (const [word, selector] of [["light", LIGHT], ["dark", CHOSEN_DARK]]) {
-      const t = theme(selector);
-      const said = comment.slice(comment.indexOf(" " + word + " ink "));
-      for (const [name, token] of Object.entries(TEXT)) {
-        const found = said.match(new RegExp("[ ,;]" + name + " ([0-9.]+) and ([0-9.]+)"));
-        check(found, word + " " + name + " not in the header comment");
-        [found[1], found[2]].forEach((figure, at) => {
-          const digits = (figure.split(".")[1] || "").length;
-          const ratio = contrast(t[token], t[at ? "--surface" : "--ground"]);
-          check(ratio.toFixed(digits) === figure, word + " " + name + ": the comment says " + figure + ", the tokens give " + ratio.toFixed(3));
-        });
       }
     }
   },

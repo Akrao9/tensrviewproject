@@ -122,9 +122,6 @@ impl Says {
 pub fn decide(chosen: Chosen, got: &LockGot) -> (Mode, Option<Says>) {
     match (got, chosen) {
         (LockGot::Taken, _) => (Mode::Ingest, None),
-        // The default store's key holds the machine's name on such a filesystem (D3): no other machine opens it,
-        // and the lock holds on this one. A store given with --store may be shared: not enforced, as page section 4
-        // has it for a store with no locks.
         (LockGot::TakenNetwork(_), Chosen::Default) => (Mode::Ingest, None),
         (LockGot::TakenNetwork(_), Chosen::Flag) => (Mode::Ingest, Some(Says::NotEnforced)),
         (LockGot::Held, _) => (Mode::ReadOnly, Some(Says::ReadOnly)),
@@ -458,7 +455,6 @@ pub fn take_with(location: &str, chosen: Chosen, kind: KindFn) -> Result<Start, 
                 .as_ref()
                 .is_some_and(|lock| matches!(lock.look(), Evidence::Gone | Evidence::Other))
             {
-                // Replaced between the open and the lock: once more, on the file there now.
                 (got, lock) = taken(&path)?;
                 if lock
                     .as_ref()
@@ -507,7 +503,6 @@ fn try_lock(path: &Path) -> Result<(LockGot, Option<File>), String> {
         .truncate(false)
         .open(path)
         .map_err(|error| format!("cannot open the store's lock file {}: {error}", path.display()))?;
-    // A debug build's seam for the tests of a filesystem without locks; a release build reads no variable.
     #[cfg(debug_assertions)]
     if std::env::var_os("TENSORQUILL_TEST_STORE_NO_LOCKS").is_some() {
         return Ok((

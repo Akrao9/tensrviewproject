@@ -42,8 +42,6 @@ from typing import Any
 
 import torch
 
-# Clock-event reasons by bit (NVML's nvmlClocksEventReason*, formerly ClocksThrottleReason*).
-# GPU idle is left out: an idle GPU lowering its clocks is not throttling.
 THROTTLE_REASONS = {
     0x2: "applications_clocks",
     0x4: "sw_power_cap",
@@ -55,13 +53,10 @@ THROTTLE_REASONS = {
     0x100: "display_clocks",
 }
 _IDLE = 0x1
-NVML_SLOW_SECONDS = 2.0  # one NVML reading slower than this turns NVML off for the session
-# How long the first reading, which also opens NVML (nvmlInit, the device, the Xid event set), may
-# stay in the driver before a later flush turns NVML off. The writer never waits for it. Opening gets
-# more room than a reading rather than turning off an NVML that is only slow to start.
+NVML_SLOW_SECONDS = 2.0
 NVML_OPEN_SECONDS = 10.0
-XID_PER_READING = 64  # Xid events drained per reading at most
-_NVML_ERROR_TIMEOUT = 10  # NVML_ERROR_TIMEOUT: no event waiting
+XID_PER_READING = 64
+_NVML_ERROR_TIMEOUT = 10
 
 
 def _reason(error: BaseException) -> str:
@@ -104,7 +99,6 @@ class CudaMemory:
             self.unavailable = _reason(error)
 
     def _stats(self) -> dict[str, Any]:
-        # Returns {} before CUDA is initialised instead of initialising it.
         return torch.cuda.memory_stats_as_nested_dict(self.index)
 
     def read(self) -> dict[str, Any] | None:
@@ -113,7 +107,7 @@ class CudaMemory:
             try:
                 stats = self._stats()
                 if not stats:
-                    return None  # CUDA not initialised yet: nothing allocated to read
+                    return None
                 return {
                     "device": self.index,
                     "allocated": int(stats["allocated_bytes"]["all"]["current"]),
@@ -132,7 +126,7 @@ class CudaMemory:
 
 
 def _import_pynvml() -> Any:
-    import pynvml  # the nvidia-ml-py package
+    import pynvml
 
     return pynvml
 
@@ -149,8 +143,8 @@ class Nvml:
         self._opened = False
         self.unavailable: str | None = None
         self._reported = False
-        self._off: set[str] = set()  # metrics that failed once and are not asked again
-        self._failed: dict[str, str] = {}  # metrics that failed in this reading
+        self._off: set[str] = set()
+        self._failed: dict[str, str] = {}
 
     def _open(self) -> None:
         self._opened = True
@@ -197,7 +191,7 @@ class Nvml:
                 return nvml.nvmlDeviceGetHandleByUUID(text)
             except Exception:  # noqa: BLE001
                 pass
-        nvml_index = torch.cuda._get_nvml_device_index(index)  # honours CUDA_VISIBLE_DEVICES
+        nvml_index = torch.cuda._get_nvml_device_index(index)
         return nvml.nvmlDeviceGetHandleByIndex(nvml_index)
 
     def _fail(self, metric: str, error: BaseException) -> None:
@@ -230,8 +224,6 @@ class Nvml:
         self._metric(out, "sm_clock_mhz", lambda: int(nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_SM)))
         self._metric(out, "power_w", lambda: nvml.nvmlDeviceGetPowerUsage(handle) / 1000.0)
         self._metric(out, "power_limit_w", lambda: nvml.nvmlDeviceGetEnforcedPowerLimit(handle) / 1000.0)
-        # Volatile counters, as wandb reads them: they count since the driver last loaded, while
-        # the aggregate ones stay non-zero for the board's lifetime after rows are remapped.
         self._metric(out, "ecc_uncorrected", lambda: int(nvml.nvmlDeviceGetTotalEccErrors(
             handle, nvml.NVML_MEMORY_ERROR_TYPE_UNCORRECTED, nvml.NVML_VOLATILE_ECC)))
         self._metric(out, "ecc_corrected", lambda: int(nvml.nvmlDeviceGetTotalEccErrors(
@@ -244,13 +236,12 @@ class Nvml:
         if time.monotonic() - started > NVML_SLOW_SECONDS:
             self.unavailable = f"an NVML reading took over {NVML_SLOW_SECONDS:g} s; NVML is off for this session"
             self.close()
-        # Empty once every metric failed in an earlier reading, which said why: nothing to add.
         return out or None
 
     @staticmethod
     def _reasons(nvml: Any, handle: Any) -> int:
         reasons = getattr(nvml, "nvmlDeviceGetCurrentClocksEventReasons", None)
-        if reasons is None:  # nvidia-ml-py before 12.535
+        if reasons is None:
             reasons = nvml.nvmlDeviceGetCurrentClocksThrottleReasons
         return int(reasons(handle))
 
@@ -261,7 +252,7 @@ class Nvml:
                 event = nvml.nvmlEventSetWait_v2(self._events, 0)
             except nvml.NVMLError as error:
                 if getattr(error, "value", None) == _NVML_ERROR_TIMEOUT:
-                    break  # no more events waiting
+                    break
                 raise
             found.append(int(event.eventData))
         return found
@@ -304,9 +295,9 @@ class _Ask:
     def __init__(self, first: bool) -> None:
         self.done = threading.Event()
         self.reading: dict[str, Any] | None = None
-        self.off = False  # NVML is off for the session and its note is written: ask no more
+        self.off = False
         self.asked = time.monotonic()
-        self.first = first  # the first reading, which opens NVML
+        self.first = first
 
 
 class SystemReadings:
@@ -326,11 +317,11 @@ class SystemReadings:
         self.memory = CudaMemory(device)
         self.nvml = Nvml(device)
         self._cuda = _cuda_device_type(device)
-        self._asks: queue.SimpleQueue[_Ask | None] = queue.SimpleQueue()  # None: shut down and exit
+        self._asks: queue.SimpleQueue[_Ask | None] = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
-        self._pending: _Ask | None = None  # the reading asked for and not attached yet
-        self._off = False  # writer side: no more readings are asked for
-        self._stuck = False  # a reading did not come back in time: its thread is never waited for
+        self._pending: _Ask | None = None
+        self._off = False
+        self._stuck = False
         self._closed = False
 
     def flush(self) -> SystemPart:
@@ -342,7 +333,7 @@ class SystemReadings:
         """On the writer thread: add the newest finished NVML part to what `flush` read. Never waits.
         None when empty."""
         reading = self._take()
-        system = dict(system)  # a plain dict in the record
+        system = dict(system)
         if reading is not None:
             system["nvml"] = reading
         return system or None
@@ -353,7 +344,6 @@ class SystemReadings:
         if self._off:
             return None
         if not self._cuda:
-            # No NVML call is needed to know there is no reading: said at the first flush, no thread.
             self._off = True
             return self.nvml.read()
         reading = None
@@ -362,12 +352,10 @@ class SystemReadings:
             if not pending.done.is_set():
                 bound = NVML_OPEN_SECONDS if pending.first else NVML_SLOW_SECONDS
                 if time.monotonic() - pending.asked <= bound:
-                    return None  # still in the driver, within its bound: nothing new to attach
-                # A hung driver call. The thread is left to it: never joined, never asked again,
-                # and what it reads, if it ever returns, is dropped with `pending`.
+                    return None
                 self._off = self._stuck = True
                 self._pending = None
-                self._asks.put(None)  # if the call returns: shut NVML down and exit
+                self._asks.put(None)
                 if pending.first:
                     return {"unavailable": f"the first NVML reading, which opens NVML, took over {bound:g} s; "
                                            "NVML is off for this session"}
@@ -376,7 +364,7 @@ class SystemReadings:
             reading = pending.reading
             if pending.off:
                 self._off = True
-                self._asks.put(None)  # nothing more to read: the thread exits
+                self._asks.put(None)
                 return reading
         first = self._thread is None
         if first:
@@ -401,7 +389,7 @@ class SystemReadings:
                 try:
                     reading = self._read()
                     if reading is not None and set(reading) - {"unavailable"}:
-                        reading["read_at"] = time.time()  # when it finished: it is attached a flush later
+                        reading["read_at"] = time.time()
                     ask.reading = reading
                     ask.off = self.nvml.unavailable is not None and self.nvml._reported
                 finally:
@@ -414,8 +402,6 @@ class SystemReadings:
         try:
             return self.nvml.read()
         except Exception as error:  # noqa: BLE001
-            # A reading that fails in a way the per-metric checks did not catch: NVML goes
-            # off for the session rather than the thread failing.
             self.nvml.unavailable = _reason(error)
             self.nvml.close()
             reading = None if self.nvml._reported else {"unavailable": self.nvml.unavailable}
@@ -430,7 +416,7 @@ class SystemReadings:
             return
         self._closed = True
         if self._thread is None:
-            return  # never opened: NVML is only opened on the NVML thread
+            return
         if not self._off:
             self._asks.put(None)
         if not self._stuck:

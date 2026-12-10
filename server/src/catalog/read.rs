@@ -302,10 +302,6 @@ impl CatalogReader {
             if now >= deadline {
                 return Err(ReadError::Busy);
             }
-            // Not through `lock::locked`: that takes a mutex, and a condvar's wait hands back the guard it
-            // was given, re-taken, as a `LockResult` of its own. Taking it out of a `PoisonError` here is
-            // what `locked` does, for the same reason: a reader that panicked holding this lock left only
-            // counts behind, which the guard's drop keeps right.
             state = pool
                 .ready
                 .wait_timeout(state, deadline - now)
@@ -353,8 +349,6 @@ impl CatalogReader {
                     i64::from(cursor.status_written_ms.is_none()),
                 ),
             };
-            // Newest status first, then run ID, a run with no status last; the page starts just after
-            // the cursor in that order.
             let mut statement = transaction.prepare_cached(
                 "SELECT run_id FROM runs
                  WHERE (?1 IS NULL OR project = ?1) AND (?2 IS NULL OR state = ?2)
@@ -539,8 +533,6 @@ fn run_summary(transaction: &rusqlite::Transaction<'_>, run_id: &str) -> Result<
                                    UNION SELECT rank FROM files WHERE run_id = ?1)",
         )?
         .query_row([run_id], |row| row.get(0))?;
-    // A missing value (NULL) and the empty string are one key, the empty string: their groups' counts are added,
-    // not the one read last kept.
     let counts = |sql: &str| -> rusqlite::Result<BTreeMap<String, u64>> {
         let mut statement = transaction.prepare_cached(sql)?;
         let rows = statement.query_map([run_id], |row| {

@@ -1,20 +1,11 @@
-// What the run's views read: the run, its status, its incidents, its first stored step, and, through one reader a run
-// kept across the view's reads, every rank's report and every rank's stored attempts.
-
 import { apiPath, limited, read } from "./api.js";
 import { firstStepRank, hasCurrentReport, joinRanks, judgedThrough, mergeIncidents } from "./logic.js";
 
-// A page of ranks, read two at a time: the read API runs four reads at once and answers `503 busy` to a read that
-// waits 2 s for one, so the page leaves room for the view's own reads and for other clients.
 export const PAGE_RANKS = 16;
 const WIDTH = 2;
-// How long a view's read waits for the ranks' reads before it draws what it has; the rest are drawn as they come.
 const WAIT_MS = 1500;
-// A rank's read that failed is tried again this long after, at most this many times for the same report or attempt.
 export const RETRY_MS = 10000;
 const RETRIES = 3;
-// Of a page, the ranks kept for attempts while reports are also waiting, so that on a run whose reports change at
-// every read the attempts are still read.
 const ATTEMPTS_KEPT = 4;
 
 export async function loadRun(runId, options) {
@@ -23,10 +14,8 @@ export async function loadRun(runId, options) {
   const [summary, status, listed] = await Promise.all([
     read(apiPath("runs", runId)),
     read(apiPath("runs", runId, "status"), { missing: true }),
-    // Not found only for a run not found, which the summary read just now found: a failed read, never "no incident".
     read(apiPath("runs", runId, "incidents")),
   ]);
-  // Each rank with its status entry, which says which attempt a current report must be of (logic.hasCurrentReport).
   const ranks = joinRanks(Array.isArray(summary.ranks) ? summary.ranks : [], status);
   const lowest = firstStepRank(ranks);
   const firstRow = lowest === null ? null : await read(apiPath("runs", runId, "ranks", lowest, "rows") + "?page_size=1", { missing: true });
@@ -47,7 +36,6 @@ export async function loadRun(runId, options) {
     hasJudge: judgedRanks.length > 0,
     withReports,
     withAttempts,
-    // When these reads were made: a view drawn again from the reader's pages says this time, not the page's.
     readAt: Date.now(),
   };
   if (withReports || withAttempts) {
@@ -57,8 +45,6 @@ export async function loadRun(runId, options) {
   return withReads(base);
 }
 
-// `data` (loadRun's) with what the run's reader holds now: the reports read and how far (reading), and each rank's
-// attempts read and how far (attempts, attemptsReading). Reads nothing.
 export function withReads(data) {
   const reader = readers.get(data.runId);
   const omitted = typeof data.summary.ranks_omitted === "number" && data.summary.ranks_omitted > 0 ? data.summary.ranks_omitted : 0;
@@ -73,7 +59,6 @@ export function withReads(data) {
   });
 }
 
-// Calls `listener` after each page of the run's reads; gives back the function that stops it.
 export function listenReads(runId, listener) {
   return readerFor(runId).listen(listener);
 }
@@ -85,13 +70,11 @@ export function readerFor(runId, reader) {
   return readers.get(runId);
 }
 
-// Forgets every run's reader (for tests).
 export function forgetReaders() {
   for (const reader of readers.values()) reader.stop();
   readers.clear();
 }
 
-// What a rank's report is read again for: the summary's digest of it changed.
 function reportKey(rank) {
   return JSON.stringify(rank.report || null);
 }
@@ -100,16 +83,11 @@ function reportAttempt(rank) {
   return rank.report && typeof rank.report.attempt === "number" ? rank.report.attempt : null;
 }
 
-// What a rank's attempts are read again for: its attempt changed, or its new attempt stored its first step.
 function attemptKey(rank) {
   const entry = rank.entry || {};
   return [rank.attempt, entry.attempt, entry.attempt_without_steps === true, typeof rank.last_step === "number"].join("|");
 }
 
-// One reader a run: it holds each rank's report and attempts as last read, reads those the run's summary says changed,
-// one pass at a time and a page of ranks at a time (no read of a rank overlaps another of it, and a view's reads
-// again never start a second pass), and tells its listeners after each page. With no listener it stops after the page
-// it is reading. A rank's read that fails is tried again after RETRY_MS, RETRIES times, and is said until then.
 class RunReader {
   constructor(runId, readFn) {
     this.runId = runId;
@@ -137,12 +115,9 @@ class RunReader {
     this.timer = null;
   }
 
-  // Asks for the ranks' reports (those with a current report) and attempts, and resolves when the pass this starts
-  // ends or after `wait` ms, whichever is first.
   want(ranks, options) {
     this.wanted.reports = options.reports ? ranks.filter(hasCurrentReport).map((rank) => ({ rank: rank.rank, key: reportKey(rank), attempt: reportAttempt(rank) })) : [];
     this.wanted.attempts = options.attempts ? ranks.map((rank) => ({ rank: rank.rank, key: attemptKey(rank) })) : [];
-    // A view's read counts as a listener while it waits, so its pass is not stopped for want of one.
     this.waiting += 1;
     const pass = this.start();
     let timer = null;
@@ -165,7 +140,6 @@ class RunReader {
     return this.pass;
   }
 
-  // A pass: pages until nothing wanted is left to read.
   async run() {
     for (;;) {
       if (!this.listeners.size && !this.waiting) return;
@@ -176,14 +150,11 @@ class RunReader {
         try {
           listener();
         } catch (error) {
-          // A listener that fails stops nothing of the reads.
         }
       }
     }
   }
 
-  // After a pass, a failed read is tried again RETRY_MS later while a view listens (a finished run is not read again
-  // by its view).
   again() {
     clearTimeout(this.timer);
     this.timer = null;
@@ -193,9 +164,6 @@ class RunReader {
     if (due && this.listeners.size) this.timer = setTimeout(() => this.start(), RETRY_MS);
   }
 
-  // The next page of reads: reports first (the verdict waits on them), with ATTEMPTS_KEPT ranks of the page kept for
-  // attempts while any wait. A read that failed (`tries` counts the reads of the same report or attempt) is due again
-  // RETRY_MS after it, RETRIES times.
   page(now) {
     const pending = (held, want) => !held || held.key !== want.key || (held.failed && held.tries <= RETRIES && now - held.at >= RETRY_MS);
     const reports = [];
@@ -218,7 +186,6 @@ class RunReader {
     const tries = held && held.key === want.key ? held.tries + 1 : 1;
     try {
       const report = await this.read(apiPath("runs", this.runId, "ranks", want.rank, "report"), { missing: true });
-      // A report the summary calls current and the read API does not have is a read that failed, not a rank with nothing.
       if (!report) throw new Error("no report");
       this.reports.set(want.rank, { key: want.key, attempt: want.attempt, report, failed: null, tries, at: Date.now() });
     } catch (error) {
@@ -237,8 +204,6 @@ class RunReader {
     }
   }
 
-  // The reports to show and how far they were read. A rank read before whose report has changed since, of the same
-  // attempt, shows the report read before until its read answers; one of another attempt is not read yet.
   reportsNow(ranks) {
     const reports = [];
     const failed = [];
@@ -268,32 +233,19 @@ class RunReader {
   }
 }
 
-// --- a rank's attempts --------------------------------------------------------------------------------------------
-//
-// The read API serves a rank's rows resolved (each step from the attempt that owns it: an earlier attempt's steps end
-// where a later one begins) or, with attempts=all, every attempt's rows in the order the server keeps the attempts.
-// A page of one row from a step on is a cheap read, so a rank's attempts are found by halving: the resolved rows' attempt
-// can only move on to a later one as the step grows, and an earlier attempt's rows past a later one's start are the
-// steps it replaced. One attempt costs one read; a resume about twenty, and two to four on a rank that resumed where
-// a rank read before did (`hints`).
-
-// The reads of one rank's rows that rankAttempts makes, each a page of one row: {attempt, step} or null.
 export function rowsProbe(readFn, runId, rank) {
   const base = apiPath("runs", runId, "ranks", rank, "rows") + "?page_size=1";
   const row = (page) => (page && Array.isArray(page.rows) && page.rows.length &&
     typeof page.rows[0].step === "number" ? { attempt: page.rows[0].attempt, step: page.rows[0].step } : null);
   return {
-    // The first row of the rank's first attempt with rows, and the newest attempt with rows and its last step.
     async head() {
       const page = await readFn(base + "&attempts=all");
       const stored = page && page.stored_through && typeof page.stored_through.step === "number" ? page.stored_through : null;
       return { first: row(page), stored };
     },
-    // The resolved row at the first step at or after `from`.
     async resolved(from) {
       return row(await readFn(base + (from === null ? "" : "&from_step=" + from)));
     },
-    // The first row in the attempts' order with a step in [from, to).
     async all(from, to) {
       return row(await readFn(base + "&attempts=all&from_step=" + from + "&to_step=" + to));
     },
@@ -302,10 +254,6 @@ export function rowsProbe(readFn, runId, rank) {
 
 const MOST_ATTEMPTS = 64;
 
-// A rank's segments in the attempts' order: each {attempt, first, replaced}, `first` the step from which the attempt's
-// rows are the resolved ones and `replaced` the steps ({first, last}) an earlier attempt had stored from there that it
-// replaced, or null. An empty list for a rank with no stored step. `hints` ({starts, ends}) are steps found on other
-// ranks, tried first, and given the steps found here.
 export async function rankAttempts(probe, hints) {
   const hint = hints || { starts: [], ends: [] };
   const head = await probe.head();
@@ -338,8 +286,6 @@ function remember(list, step) {
   list.length = Math.min(list.length, 4);
 }
 
-// The resolved row where the attempt after `from`'s begins: the first step at or after which the resolved rows'
-// attempt is no longer `from`'s.
 async function firstChange(probe, from, lastStep, hinted) {
   for (const step of hinted) {
     if (!(step > from.step && step <= lastStep)) continue;
@@ -363,7 +309,6 @@ async function firstChange(probe, from, lastStep, hinted) {
   return found;
 }
 
-// The steps in [segment.first, end) an attempt before the segment's had stored, as {first, last}, or null.
 async function replacedIn(probe, segment, end, hinted) {
   const first = await probe.all(segment.first, end);
   if (!first || first.attempt === segment.attempt) return null;

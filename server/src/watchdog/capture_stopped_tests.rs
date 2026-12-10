@@ -55,7 +55,6 @@ fn every_capture_stopped_case_holds_in_the_status_and_over_a_restart() {
         if stopped(&status) != *expected {
             wrong.push(format!("{name}: {} expected {expected}", stopped(&status)));
         }
-        // Restarted from the status file: the same three states.
         let file: Value = serde_json::from_slice(&serde_json::to_vec_pretty(&status).unwrap()).unwrap();
         let again = Watchdog::new(WatchdogConfig::default());
         assert_eq!(again.restore(&key.0, &file, now), Ok(true), "{name}");
@@ -107,7 +106,6 @@ fn a_beats_step_is_read_in_three_states() {
             "{other}"
         );
     }
-    // A beat that says no stop has no step, whatever the key holds.
     let none = crate::ingest::heartbeat_stop(br#"{"run_id": "run", "rank": 0, "capture_stopped_step": 3}"#);
     assert_eq!(none, None);
 }

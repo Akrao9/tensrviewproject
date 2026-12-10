@@ -40,9 +40,6 @@ impl Ingest {
                 }
             };
             buffer.sealed = false;
-            // The proof (lane S2): a part created lists in the attempt's next entry with its rows' receipts; one whose
-            // name holds other rows (`Differs`; until lane S2 a sealed buffer tried it again for ever) makes its rows
-            // conflicts, recorded and acknowledged as such, and the buffer is let go.
             let kept = self
                 .object_created(
                     key,
@@ -71,8 +68,6 @@ impl Ingest {
                     newest: part,
                     behind_since: None,
                 });
-                // The newest part of the owner attempt: a part of another attempt (a backlog, a
-                // late row of an earlier one) does not make the owner's report behind (RS05).
                 if entry.newest.0 == part.0 {
                     entry.newest.1 = entry.newest.1.max(part.1);
                 } else if owner == Some(part.0) {
@@ -82,7 +77,6 @@ impl Ingest {
                     entry.behind_since = Some(Instant::now());
                 }
             }
-            // L30: the steps confirmed late inside the part are counted now that it is stored.
             let late = std::mem::take(&mut buffer.late_steps).len() as u64;
             self.watchdog.late_confirmed(key, late, Instant::now());
             self.used.fetch_sub(buffer.bytes, Ordering::SeqCst);
@@ -92,13 +86,8 @@ impl Ingest {
             buffer.since = None;
             buffer.note_held();
         }
-        // Then the scalar-only rows, in an object of their own (`WAVE_AL_CONTRACT.md` section 4.5),
-        // and only then the acknowledgement: an offset is acknowledged once every row before it is
-        // stored, of both kinds; it waits for the next flush that stores the scalar rows.
         self.flush_scalars(key, buffer).await?;
-        // Then the ledger of each attempt (contract point 8), and only then the acknowledgement.
         self.append_ledgers(key, &mut buffer.proofs, &mut buffer.since).await?;
-        // Each stream owed an offset is told it, with its own batches' counts, the stream that sent last told last.
         let mut owed = std::mem::take(&mut buffer.owed);
         let mut told = false;
         for stream in &mut owed {
@@ -106,8 +95,6 @@ impl Ingest {
             told = true;
             let mut reply = self.acknowledgement(offset);
             buffer.proofs.acknowledged(stream.ack.id, &mut reply);
-            // The rows received that the offset covers are acknowledged only when the answer was sent: a stream whose
-            // sender is gone has them sent again, and they are not counted again.
             if stream.ack.acknowledge(offset, put_result(&reply)) {
                 stream.ack.tally.told.fetch_max(offset, Ordering::SeqCst);
                 buffer
@@ -120,13 +107,9 @@ impl Ingest {
                 *told = (*told).max(offset);
             }
         }
-        // The attempts touched are let go only once an acknowledgement named them, as before: a flush that tells no
-        // stream anything (one that makes room in the middle of a batch) keeps them for the batch's own.
         if told {
             buffer.proofs.acknowledgements_sent();
         }
-        // An idle folder's rows let go of the buffer once nothing they sent waits (round 3 of lane FR-4):
-        // a field cleared under the lock already held, so the acknowledgement path holds it no longer.
         let idle = buffer.batches.is_empty() && buffer.scalars.batches.is_empty();
         owed.retain(|stream| !(stream.ack.idle_release && stream.offset.is_none() && idle));
         buffer.owed = owed;
@@ -169,7 +152,6 @@ impl Ingest {
                 return Err(Status::unavailable(message));
             }
         };
-        // As for a part (`flush`): `Differs` makes the rows conflicts, recorded, and lets them go.
         let range = (buffer.scalars.first_seq, buffer.scalars.last_seq);
         let attempt = buffer.scalars.attempt;
         let RankBuffer { scalars, proofs, .. } = &mut *buffer;
@@ -207,8 +189,6 @@ impl Ingest {
             .for_each_concurrent(FLUSH_CONCURRENCY, |(key, buffer)| async move {
                 let mut buffer = self.hold(&buffer).await;
                 if *self.stopping.borrow() {
-                    // After `stop`, a rank this round has not started on is left to `shutdown`,
-                    // so a stop waits for the writes in progress, not for a whole round.
                     return;
                 }
                 if buffer
@@ -231,7 +211,6 @@ impl Ingest {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(period);
             loop {
-                // The stop is looked for between rounds only, never during one.
                 tokio::select! {
                     biased;
                     _ = stopping.wait_for(|stop| *stop) => return,
@@ -268,13 +247,11 @@ impl Ingest {
     pub async fn stop(&self, tasks: impl IntoIterator<Item = tokio::task::JoinHandle<()>>) -> Result<(), Status> {
         self.closed.store(true, Ordering::SeqCst);
         self.stopping.send_replace(true);
-        // A judge's call in progress ends before the last statuses; those after it are refused.
         drop(self.intake_lock.lock().await);
         for task in tasks {
             let _ = task.await;
         }
         let flushed = self.shutdown().await;
-        // A zero interval turns the status file off, at shutdown too (RS14).
         if !self.config.watchdog_interval.is_zero() {
             self.write_watchdog_stopped().await;
         }

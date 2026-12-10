@@ -47,9 +47,9 @@ def refusal_outcome(ack: Any, refused: Any, batches: Mapping[int, int], acked: i
         return acked, False
     confirm = min(ack, start)
     began = batches.get(end)
-    if began is None:  # the range names no batch of this sender: nothing of any batch is confirmed
+    if began is None:
         confirm = min([confirm, *(b for b in batches.values() if b < confirm)])
-    elif end <= start:  # an empty range at the refused batch's end: nothing of that batch is confirmed
+    elif end <= start:
         confirm = min(confirm, began)
     counts = began is not None and began <= start < end and start == max(acked, confirm)
     return confirm, counts
@@ -87,16 +87,10 @@ class MalformedBatch(ConnectionError):
     confirmed offset, and the local file keeps every line."""
 
 
-# The server's message for a record batch its Arrow IPC reader cannot decode: `MALFORMED_BATCH` in
-# `server/src/ingest.rs`, held equal to it by `test_sender_malformed_batch.py`.
 MALFORMED_BATCH = ("a malformed record batch, which the Arrow IPC reader cannot decode (its header names bytes or a "
                    "layout its body does not hold); nothing of it is stored and the stream ends here")
 
 
-# A server's refusal of a batch metadata version it does not read, in either wording: a protocol 4
-# server's singular "this server reads version 1", or a protocol 5 server's plural "this server reads
-# versions 1 and 2" (both pinned in `tests/fixtures/wave_al/refusal.json`, which the server's own test
-# reads too).
 _REFUSED_VERSION = re.compile(r"schema_version (-?\d+) is not supported; this server reads versions? "
                               r"(\d+(?:(?:, | and )\d+)*)")
 
@@ -112,9 +106,6 @@ def _older_server_reads(text: str, sent: int = SCHEMA_VERSION) -> str | None:
     return None
 
 
-# The start of the server's refusal of a stream's run ID (`parse_descriptor` in `server/src/ingest.rs`, sent as
-# INVALID_ARGUMENT at the stream's first message): an ID that holds a character other than letters, digits, '-', '_'
-# and '.', or more than the server's limit of bytes. Held equal to the server's text by `test_sender_refused_run_id.py`.
 RUN_ID_REFUSED = "run_id may hold only letters, digits, '-', '_' and '.'"
 
 
@@ -148,9 +139,6 @@ class ConnectionClosedAtOnce(ConnectionError):
     at its interval and says it once, and it is their `last_error` while it lasts. Training is not affected and the local file keeps every line."""
 
 
-# How gRPC words a connection the peer closed before HTTP/2 began, when every address failed that way. Seen against a
-# tensorquill-server at its cap with pyarrow 26.0.1 on macOS (Dec 4, 2026): "Socket closed" for the stream's put and
-# "recvmsg:Connection reset by peer" for a heartbeat. Nothing listening at all, a server down, is "Connection refused".
 _CLOSED_AT_ONCE_WORDS = ("Socket closed", "Connection reset by peer", "Broken pipe", "End of TCP stream")
 
 
@@ -170,13 +158,11 @@ def _closed_at_once(endpoint: str, *texts: str) -> ConnectionClosedAtOnce | None
         return None
 
 
-# gRPC's status codes by name (`grpc/status.h`), for the name pyarrow puts in an error's text.
 _GRPC_CODES = {
     "OK": 0, "CANCELLED": 1, "UNKNOWN": 2, "INVALID_ARGUMENT": 3, "DEADLINE_EXCEEDED": 4, "NOT_FOUND": 5,
     "ALREADY_EXISTS": 6, "PERMISSION_DENIED": 7, "RESOURCE_EXHAUSTED": 8, "FAILED_PRECONDITION": 9, "ABORTED": 10,
     "OUT_OF_RANGE": 11, "UNIMPLEMENTED": 12, "INTERNAL": 13, "UNAVAILABLE": 14, "DATA_LOSS": 15, "UNAUTHENTICATED": 16,
 }
-# pyarrow's Flight errors by the status they stand for, when the text names none.
 _FLIGHT_ERRORS = {
     "FlightUnavailableError": "UNAVAILABLE", "FlightInternalError": "INTERNAL", "FlightTimedOutError": "DEADLINE_EXCEEDED",
     "FlightCancelledError": "CANCELLED", "FlightUnauthenticatedError": "UNAUTHENTICATED",

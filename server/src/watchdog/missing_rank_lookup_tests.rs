@@ -37,7 +37,6 @@ fn fleet(world: i32, seen: &[i32], declared: bool, t0: Instant) -> Watchdog {
         }
         dog.batch(&key, 0, Some(49), size, at(t0, 60));
         if rank % 17 != 3 {
-            // Rank 3 of every 17 stops after its first batch: silent at `JUDGED_AT`.
             dog.batch(&key, 0, Some(99), size, at(t0, 120));
             dog.batch(&key, 0, Some(149), size, at(t0, 380));
         }
@@ -147,8 +146,6 @@ fn documents((world, _, seen, declared, judged_at): &Case) -> (String, String) {
     let now = at(t0, *judged_at);
     let mut status = status_of(&dog, now);
     let state = run_state(&status, &reports_for(seen));
-    // Round 7 of lane FR-4 carries what the rank refused (`refused_at` since Dec 6, 2026, in `restart`): the bytes
-    // are taken without it, every other byte as it was.
     for carry in status["restart"].as_array_mut().into_iter().flatten() {
         if let Some(carry) = carry.as_object_mut() {
             carry.remove("refused_at");

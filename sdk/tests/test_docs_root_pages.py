@@ -63,5 +63,8 @@ def test_the_changes_name_the_trees_protocol_kinds_and_flags():
             assert flag not in (SDK / "src" / "tensorquill" / "evidence.py").read_text(encoding="utf-8"), flag
         elif flag == "--below-precision":  # the SDK's command line, not the server's
             assert flag in (SDK / "src" / "tensorquill" / "evidence.py").read_text(encoding="utf-8"), flag
+        elif flag == "--thresholds":
+            assert flag not in source, "named as gone from the server, and the server's source still holds it"
+            assert f'"{flag}"' in (SDK / "src" / "tensorquill" / "judge.py").read_text(encoding="utf-8"), "serve keeps it"
         else:
             assert f'"{flag}' in source or f"{flag}" in source, flag

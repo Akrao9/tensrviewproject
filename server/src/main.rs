@@ -176,8 +176,6 @@ struct Args {
     exit_with_parent: Option<u32>,
 }
 
-// No `detect` subcommand and no `--thresholds` flag: the detectors and their thresholds are the Python judge's
-// (`python -m tensorquill serve --thresholds`), and clap refuses both (server/tests/decode/protocol_number.rs).
 #[derive(Subcommand)]
 enum Command {
     /// Print the protocol number and exit: one whole number on a line of its own. The Python SDK
@@ -396,7 +394,7 @@ fn raise_open_files() -> Option<u64> {
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
             return None;
         }
-        const OPEN_MAX: libc::rlim_t = 10_240; // <sys/syslimits.h>
+        const OPEN_MAX: libc::rlim_t = 10_240;
         let wanted = if cfg!(target_os = "macos") {
             limit.rlim_max.min(OPEN_MAX)
         } else {
@@ -412,7 +410,7 @@ fn raise_open_files() -> Option<u64> {
                 limit.rlim_cur = wanted;
             }
         }
-        #[allow(clippy::useless_conversion)] // `rlim_t` is u64 where this was built, not on every Unix
+        #[allow(clippy::useless_conversion)]
         Some(u64::try_from(limit.rlim_cur).unwrap_or(u64::MAX))
     }
     #[cfg(not(unix))]
@@ -519,7 +517,6 @@ fn store_name(store: &str) -> String {
 }
 
 async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Result<(), Error> {
-    // --ui turns on the read API at its own port when no address is given (D16, D17), and is --http-listen from here.
     if args.ui && args.http_listen.is_none() {
         args.http_listen = Some(
             http::DEFAULT_ADDRESS
@@ -527,19 +524,14 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
                 .map_err(|_| "the read API's default address")?,
         );
     }
-    // The stop signals first of all: a SIGTERM at any moment of the start is then an ordinary stop, never the
-    // default action (exit 143 to a supervisor). Every step of the start below that writes is followed by a look
-    // at them, and a signal seen there ends the start cleanly, with nothing half-written.
     let stop =
         StopSignals::register(args.exit_with_parent).map_err(|error| format!("cannot listen for SIGTERM: {error}"));
-    // Held since the first instruction of main (`hold_stop_signals`): let through now that they are the server's.
     hold_stop_signals(false);
     let mut stop = stop?;
     #[cfg(not(unix))]
     if args.exit_with_parent.is_some() {
         return Err("--exit-with-parent watches the parent process on Unix only".into());
     }
-    // --records (folder route section 1.3, Q3 a): no Flight listener, and --listen with it refused in 0.1.0.
     if args.records.is_some() && listen_given {
         return Err(
             "--records and --listen together: with --records there is no Flight listener in this version \
@@ -547,15 +539,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
                 .into(),
         );
     }
-    // One port given to both --listen and --http-listen, at one address or with a wildcard address for either, is
-    // refused by the flags' names, before the store is looked at (round 12; until then the start retried against its
-    // own socket for the whole wait). At one address the second bind can never succeed. With a wildcard it depends
-    // on the system, and the start is refused on every system so that which listener answers never does: macOS binds
-    // a specific address beside the wildcard on one port and gives that address's connections to the specific
-    // listener (sockets with SO_REUSEADDR, as these are: `[::]` or `0.0.0.0` then `127.0.0.1` or `[::1]`, each
-    // bound, each connection to the loopback address taken by the second; macOS 27, Nov 29, 2026), so a sender given
-    // the loopback address would reach the other listener; Linux was not run. Two different specific addresses on
-    // one port (`127.0.0.1` and `[::1]`) are two sockets and are allowed.
     if let (true, None, Some(http)) = (listen_given, &args.records, args.http_listen) {
         let listen = args.listen;
         if http.port() != 0
@@ -568,8 +551,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             .into());
         }
     }
-    // A viewer is given no flag only an ingest server uses (the coordinator's decision of round 8): refused at start,
-    // before any port is bound or any line written on standard output.
     if args.records.is_none() && !listen_given && args.http_listen.is_some() && !ingest_flags.is_empty() {
         return Err(format!(
             "a viewer (--http-listen without --listen or --records) serves reads only, and {} {} for an ingest \
@@ -583,9 +564,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
         )
         .into());
     }
-    // The judge's intake (one-engine contract I1): on only with a token in the environment, and then only on an
-    // ingest server with --http-listen; refused at start, naming what is missing, before any port is bound. The token
-    // is never printed.
     let judge_token = JudgeToken::from_env(std::env::var_os(judge::TOKEN_ENV))?;
     if judge_token.is_some() {
         if args.records.is_none() && !listen_given && args.http_listen.is_some() {
@@ -604,7 +582,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             .into());
         }
     }
-    // The store: given, or the records folder's default store (section 3).
     let (store, chosen, made, records) = match (&args.records, args.store.clone()) {
         (Some(records), None) => {
             let made = default_store(records)?;
@@ -624,18 +601,14 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
         (None, Some(store)) => (store, Chosen::Flag, None, None),
         (None, None) => return Err("--store is required (or --records)".into()),
     };
-    // A store path that names a file is refused, naming it, before anything is bound or printed.
     if let Some(root) = catalog::place::local_store_root(&store) {
         if std::fs::metadata(&root).is_ok_and(|found| !found.is_dir()) {
             return Err(format!("--store {}: a file is there, not a folder", root.display()).into());
         }
     }
-    // A records folder that cannot be listed is refused now, naming it, rather than after the start lines.
     if let Some(real) = &records {
         std::fs::read_dir(real).map_err(|error| format!("--records {}: cannot be listed: {error}", real.display()))?;
     }
-    // Nothing the server writes may be in the folder of records (section 1.1): the store (above), --catalog PATH, and
-    // the catalog's default places.
     if let Some(real) = &records {
         match args.catalog.as_deref().map(CatalogSetting::parse) {
             Some(CatalogSetting::Path(path)) => not_inside_records(&path, real, "--catalog")?,
@@ -648,8 +621,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             }
         }
     }
-    // The senders' token: TENSORQUILL_TOKEN in the environment, which senders present as `Authorization: Bearer
-    // <token>`; an empty one is none. There is no `--token` flag, so the token never shows in a process listing.
     let token = match std::env::var("TENSORQUILL_TOKEN") {
         Ok(token) => Some(token).filter(|token| !token.is_empty()),
         Err(std::env::VarError::NotPresent) => None,
@@ -658,7 +629,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     if records.is_none() {
         check_bind(&args.listen, token.as_deref(), args.allow_unauthenticated)?;
     }
-    // The read API's address and names are refused before anything is opened (section 2.1, Q26).
     if let Some(address) = &args.http_listen {
         http::check_loopback(address)?;
     }
@@ -716,23 +686,12 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             .map_or(CatalogSetting::Default, CatalogSetting::parse),
         ..CatalogConfig::default()
     };
-    // The store's folder on a local store; none for s3:// and gs://. The read API reads a store on local
-    // disk in this version (D15: cloud reads through it are 0.2.0's).
     let store_root = catalog::place::local_store_root(&store);
     if args.http_listen.is_some() && store_root.is_none() {
         return Err("--http-listen: the read API reads a store on local disk in this version; s3:// and gs:// stores are read through it from 0.2.0".into());
     }
-    // Every refusal that needs no store read comes before the store is opened (a local store's folder is
-    // made at its opening) and before its first put (store.json): --catalog PATH under the store root, on
-    // a network filesystem, or naming a folder or another program's file. The catalog's own refusal at its
-    // start (Catalog::start) is left only for a path that changed between this look and that one.
     Catalog::check_flag(&catalog_config, store_root.as_deref())?;
     let kind = store_kind();
-    // A viewer (the owner's decision of Nov 29): --http-listen without --listen and without --records is asked to
-    // serve reads only. It binds no Flight port, takes no ingest lock and writes nothing to the store (not even its
-    // folder), so an ingest server started beside it, before or after, takes the store at once. Its port in use is the
-    // page's one line (D20), at once.
-    // A Flight listener beyond loopback with a token and no TLS: said once, never refused.
     if records.is_none() && (listen_given || args.http_listen.is_none()) {
         if let Some(line) = cleartext_token(&args.listen, token.is_some(), tls.is_some()) {
             say_err!("{line}");
@@ -747,15 +706,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             return run_read_only(Some(http_listener), allow_hosts, &store, &options, stop, true, args.ui).await;
         }
     }
-    // Every other server is asked to ingest: --listen given, --records given, or neither --listen nor --http-listen
-    // (the bare server, on the default address). No port of it is ever bound and left unserved (the decisions of round
-    // 8). On a store whose lock is free, or with no lock file at all, its ports are bound first, before the store is
-    // made, read or locked, so a port in use stops it at once with the page's one line (D20) and nothing made. On a
-    // store whose lock another server holds, or may hold (`store_lock::Probe`: a lock file there that the filesystem
-    // cannot say of), the ports are only checked by binding and let go at once; the lock is waited for (up to 10 s)
-    // with no listener, so a sender meanwhile is refused its connection; and the ports are bound, tried again while the
-    // wait's time remains (the old server is closing them), only once the lock is got, or read-only the read API's
-    // alone. Only then is a port in use a refusal, which lets the lock go and removes a lock file this start made.
     let flight = records.is_none();
     let mut bound_now = None;
     if !store_lock::probe(&store).contested() {
@@ -771,7 +721,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             refused_by_lock(&lock, &store, http_listener.is_some())?;
             bound_now = Some((lock, listener, http_listener));
         }
-        // Taken by another server between the look and the take: as below, the listeners let go first.
     } else {
         match bind_ports_now(args.listen, flight, args.http_listen) {
             Ok(_) | Err(Bind::InUse(_)) => {}
@@ -825,16 +774,10 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
         .into());
     }
     if read_only {
-        // A read-only server took no Flight listener (`flight` above).
         drop(listener);
         return run_read_only(http_listener, allow_hosts, &store, &options, stop, false, args.ui).await;
     }
-    // The lock is held for the server's life wherever it was taken (dropped when `run` returns); it is watched only
-    // where it is enforced, on a filesystem read as local.
     let watched = lock.watched;
-    // Staging files a write stopped part-way left in the store (a server killed while it wrote): removed by this
-    // server, which holds the store's lock on a filesystem read as local, before its first write, and said in one
-    // line (from Dec 4, 2026; until then they stayed, unlisted and unread, for good).
     if let Some(root) = staging_swept_at(watched, store_root.as_deref()) {
         let root = root.to_path_buf();
         let swept = tokio::task::spawn_blocking(move || remove_staging(&root))
@@ -844,22 +787,14 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             say_err!("{line}");
         }
     }
-    // On a filesystem without locks, the lock file is removed when `run` returns (a clean stop or SIGTERM): this server
-    // took the ingest role.
     let mut _unlocked_file = lock.unlocked_file;
     if let Some(file) = _unlocked_file.as_mut() {
         file.arm();
     }
     let held_lock = lock.lock.map(Arc::new);
-    // The catalog's channel, before the first put: every put of the store offers its event on it
-    // (section 1.4).
     let (events, inbox) = catalog::channel(catalog_config.queue);
     let storage = Storage::open(&store, std::env::vars(), &options)?;
     let ingest = Ingest::new(storage.clone().with_events(events), config);
-    // Take up the runs the last server left unfinished before any stream is served: a rank
-    // that connects first would otherwise be watched from nothing. This is also the first
-    // read of the store, so a wrong bucket or bad credentials stop the server here, with the
-    // store's own message (which does not hold the credentials), not at the first batch.
     let resumed = ingest
         .restore_watchdog()
         .await
@@ -867,16 +802,10 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     if resumed > 0 {
         say_err!("tensorquill-server: watching {resumed} unfinished runs from the last server's status");
     }
-    // Before the first write: every part, scalars object and ledger entry is created only, so a store that cannot
-    // refuse a second create of one name (S3 with conditional puts off, a service that ignores the precondition, a
-    // filesystem without hard links) is refused here, with the probe's one sentence and its way out, and not at the
-    // first batch of a training job.
     storage
         .probe_create_only()
         .await
         .map_err(|error| format!("the store {} cannot be used: {error}", store_name(&store)))?;
-    // The store's ID (L3), read from store.json at the store root or written there now, before any
-    // batch: every acknowledgement carries it.
     let store_id = ingest
         .store_id()
         .await
@@ -885,8 +814,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     if stop.came() {
         return Ok(());
     }
-    // The catalog, named by the store's ID (section 1.2): on, off and said, or --catalog PATH refused,
-    // which stops the server.
     let catalog = match Catalog::start(
         &catalog_config,
         inbox,
@@ -911,10 +838,7 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
         }
         return Ok(());
     }
-    // The folder reader's progress, kept here for the read API to show (`/v1/status`'s `records`, D9).
     let folder_progress = records.as_ref().map(|_| Progress::default());
-    // The read API's start lines, after Flight's (section 2.1): its bound address for scripts that ask
-    // for port 0, its URL, and the SSH tunnel hint when started over SSH.
     let http_server = match http_listener {
         Some(http_listener) => {
             let bound = http_listener.local_addr()?;
@@ -932,7 +856,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
                 None => Arc::new(NoIndex),
             };
             let (read_store, root) = storage.object_store();
-            // The rows each rank's stream holds and has not stored (section 4), from the ingest's counters.
             let held: Arc<dyn tensorquill_server::read::HeldRows> = ingest.clone();
             let mut api = Api::new(config, read_store, root).with_index(index).with_held(held);
             if let Some(progress) = &folder_progress {
@@ -947,9 +870,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             }
             let api = Arc::new(api);
             let started = http::start(http_listener, api)?;
-            // The start lines once the read API serves, so none is printed by a server that then fails to start:
-            // Flight's first (scripts and tests that ask for port 0 read the real address from it), then the read
-            // API's (section 2.1).
             if let Some(listener) = &listener {
                 say_out(&format!("tensorquill-server listening on {}", listener.local_addr()?));
             }
@@ -970,8 +890,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     };
     let flusher = ingest.spawn_flusher();
     let watchdog = ingest.spawn_watchdog();
-    // The folder reader (folder route sections 1 to 8), through FR-4's entries, its offsets beside the store's
-    // parts: folder/<records file name>.json.
     let (folder_stop, mut folder_task) = match &records {
         Some(real) => {
             let (read_store, root) = storage.object_store();
@@ -989,9 +907,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
         }
         None => (None, None),
     };
-    // Open streams never end on their own, so do not wait for them: on a signal, stop
-    // taking batches, let a flush in progress finish, write and judge what is buffered, then
-    // write each status to say the server stopped (not a stale verdict), and exit.
     let mut failure: Option<String> = None;
     {
         let serving = async {
@@ -1034,9 +949,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             result = serving => result?,
             _ = stop.received() => {}
             line = lock_lost => {
-                // Another server may hold the store now: nothing more is written to it, not even the last parts
-                // and statuses. The rows not stored are not acknowledged, so their senders send them again, and a
-                // records folder's lines stay in its files for the server that holds the store.
                 say_err!("{line}");
                 say_err!("tensorquill-server: stopped without a last flush: the rows not stored stay with their senders and in the records' files");
                 std::process::exit(1);
@@ -1047,11 +959,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
             }
         }
     }
-    // The read API stops taking connections at once; the reads in progress have their grace beside the
-    // ingest's stop, not before it, so the last flush is not delayed by a slow reader (a read writes
-    // nothing, so dropping one at its grace loses nothing). Then the folder reader, which returns within
-    // its bound whatever is hung, so no batch of it comes after ingest's stop; then ingest with its last
-    // flush; then the catalog, after the last put, so its clean stop is not ahead of the store.
     let reads_stopped = http_server.map(|http_server| tokio::spawn(http_server.stop()));
     let mut folder_rows = None;
     if let (Some(stop_folder), Some(task)) = (folder_stop, folder_task) {
@@ -1104,10 +1011,6 @@ async fn run_read_only(
                 ui,
                 ..HttpConfig::default()
             };
-            // A local store folder not made yet is read where it will be, and never made here: a read-only server
-            // writes nothing, not even the folder. Until an ingest server makes it, the read API answers its runs as
-            // none and /healthz 503 (store_unavailable, "the store's root holds no store.json: it was moved, deleted
-            // or wiped"), and says a line on standard error for such a request (the read API's own rule).
             let (read_store, root) = match catalog::place::local_store_root(store) {
                 Some(folder) if !folder.exists() => {
                     let absolute = std::path::absolute(&folder)?;
@@ -1123,7 +1026,6 @@ async fn run_read_only(
             };
             let api = Arc::new(Api::new(config, read_store, root).with_index(Arc::new(NoIndex)));
             let started = http::start(http_listener, api)?;
-            // The start lines once the read API serves, so none is printed by a server that then fails to start.
             for line in http::start_lines(bound, |key| std::env::var(key).ok()) {
                 say_out(&line);
             }
@@ -1324,9 +1226,6 @@ async fn bind_ports(
 ) -> Result<(Option<TcpListener>, Option<std::net::TcpListener>), String> {
     let mut said = false;
     loop {
-        // Each port bound without listening first, then both made to listen: no connection is taken on one while the
-        // other is in use (a bound socket that does not listen refuses a connection). bind_ports runs in run(), on the
-        // runtime that TcpSocket::listen needs.
         let tried = (|| {
             let listener = if flight {
                 Some(bind_quiet(listen, "--listen")?)
@@ -1443,8 +1342,6 @@ const INGEST_ONLY: [&str; 19] = [
 ];
 
 async fn start_main() -> ExitCode {
-    // --help and --version print here and exit 0, quietly into a closed standard output; any other error of the
-    // command line is clap's (exit 2).
     let matches = match Args::command().try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -1457,8 +1354,6 @@ async fn start_main() -> ExitCode {
         }
     };
     let listen_given = matches.value_source("listen") == Some(ValueSource::CommandLine);
-    // The flags only an ingest server uses, given on the command line (a viewer refuses them; an environment variable
-    // such as TENSORQUILL_TOKEN is not counted).
     let mut ingest_flags: Vec<String> = INGEST_ONLY
         .iter()
         .filter(|id| matches.value_source(id) == Some(ValueSource::CommandLine))
@@ -1477,7 +1372,6 @@ async fn start_main() -> ExitCode {
         hold_stop_signals(false);
     }
     let outcome = match args.command.take() {
-        // A closed standard output (`protocol | true`) is a quiet exit 0.
         Some(Command::Protocol) => match write_out(&PROTOCOL.to_string()) {
             Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
             written => written.map_err(|error| format!("cannot write to standard output: {error}").into()),
@@ -1509,19 +1403,16 @@ mod tests {
         for bad in ["NaN", "-1", "1e300", "1e16"] {
             assert!(hours(bad).is_err(), "{bad}");
         }
-        // Ten years and no more, for every flag: a longer duration cannot always be added to the clock.
         assert_eq!(seconds("315360000"), Ok(315_360_000.0));
         assert_eq!(hours("87600"), Ok(87_600.0));
         for bad in ["315360000.5", "1e12", "1e19"] {
             assert!(seconds(bad).unwrap_err().contains("at most ten years"), "{bad}");
         }
         assert!(hours("87600.1").is_err());
-        // Valid alone, too long once three times it is taken (the status refresh).
         assert_eq!(seconds("2e8"), Ok(2e8));
         assert!(flag("--watchdog-seconds", 2e8 * 3.0)
             .unwrap_err()
             .starts_with("--watchdog-seconds"));
-        // Each made every Flight connection panic in hyper (its PING deadline overflowed the clock).
         assert!(keepalive(1e19, 20.0).unwrap_err().starts_with("--keepalive-seconds"));
         assert!(keepalive(30.0, 1e19)
             .unwrap_err()
@@ -1535,10 +1426,10 @@ mod tests {
     #[test]
     fn the_connection_cap_follows_the_descriptor_limit() {
         let cap = |given, open| connection_cap(given, open).0;
-        assert_eq!(cap(None, Some(10_240)), 8_192); // macOS, raised to OPEN_MAX: 9,984 of room, the most by default
-        assert_eq!(cap(None, Some(8_448)), 8_192); // the most exactly
+        assert_eq!(cap(None, Some(10_240)), 8_192);
+        assert_eq!(cap(None, Some(8_448)), 8_192);
         assert_eq!(cap(None, Some(8_447)), 8_191);
-        assert_eq!(cap(None, Some(1_048_576)), 8_192); // Linux, raised to a hard limit of 1,048,576
+        assert_eq!(cap(None, Some(1_048_576)), 8_192);
         assert_eq!(cap(None, Some(524_288)), 8_192);
         assert_eq!(cap(None, Some(4_096)), 3_840);
         assert_eq!(cap(None, Some(256)), 16);
@@ -1547,7 +1438,6 @@ mod tests {
         assert_eq!(cap(Some(100), Some(4_096)), 100);
         assert_eq!(cap(Some(5_000), Some(4_096)), 3_840);
         assert_eq!(cap(Some(5_000), None), 5_000);
-        // A number given above the most by default is taken, up to the limit less what is kept back.
         assert_eq!(cap(Some(9_000), Some(10_240)), 9_000);
         assert_eq!(cap(Some(20_000), Some(10_240)), 9_984);
         assert_eq!(cap(Some(65_536), Some(1_048_576)), 65_536);

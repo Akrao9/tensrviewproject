@@ -105,7 +105,6 @@ impl Answer {
                 _budget: self.budget,
                 _request: request,
             });
-            // The length is the compact text's, counted by the first read of the same version.
             return Response::builder()
                 .status(self.status)
                 .header(header::CONTENT_TYPE, self.content_type)
@@ -135,7 +134,6 @@ impl Answer {
         let mut builder = Response::builder()
             .status(self.status)
             .header(header::CONTENT_TYPE, self.content_type);
-        // A 304 has no body, and a length there would name the file's (RFC 9110, section 8.6): none is sent.
         if self.status != 304 {
             builder = builder.header(header::CONTENT_LENGTH, length);
         }

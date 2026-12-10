@@ -22,17 +22,9 @@ TOKEN_ENV = "TENSORQUILL_TOKEN"
 TLS_CA_ENV = "TENSORQUILL_TLS_CA"
 
 
-# The token `python -m tensorquill serve` gives the server it starts and hands to the senders of the same user on
-# the same host (`judge.serve_main`): a file of one line, `<state>/tensorquill/serve/serve-<port>.token`, with
-# <state> `$XDG_STATE_HOME` or `~/.local/state` (where the server keeps its catalog). `serve/` is a folder of serve's
-# own, mode 0700, apart from the catalog's folder, which the server makes with the process's umask. The file is made
-# with mode 0600 from its first byte and put in place by a rename, never through a symlink, and removed when serve
-# ends. A serve stopped by SIGKILL leaves it; the next serve on that port replaces it. Only on a platform with POSIX
-# owners and modes and O_NOFOLLOW (not Windows): elsewhere serve makes no senders' token and no sender reads one.
 SERVE_TOKEN_FOLDER = "serve"
 SERVE_TOKEN_FILE = "serve-{port}.token"
 HANDS_OVER_TOKENS = hasattr(os, "O_NOFOLLOW") and hasattr(os, "getuid") and hasattr(os, "O_DIRECTORY")
-# The token files a sender would not read (not private, not this user's, a symlink), each said once a process.
 _SAID_TOKEN_FILES: set[str] = set()
 
 
@@ -127,7 +119,6 @@ def served_token(location: str) -> str | None:
         return None
 
 
-# The `grpc://` endpoints beyond loopback that a token was said to go to in cleartext (`_say_cleartext_token`).
 _SAID_CLEARTEXT: set[str] = set()
 
 

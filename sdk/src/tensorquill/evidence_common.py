@@ -22,109 +22,44 @@ from .evidence_system import _median, _number as _finite
 
 OVERLOAD_THRESHOLD = 0.35
 DRIFT_TOLERANCE = 1e-6
-# An expert is starved when its share of a router's assignments, summed over the last
-# STARVE_WINDOW samples, stays below STARVE_RATIO of an even share. A single step with no
-# tokens is ordinary noise; hundreds of near-empty steps in a row are not.
 STARVE_WINDOW = 50
 STARVE_RATIO = 0.1
-# Skip the check until an even share would have received this many assignments in the
-# window, so that small routers and short runs are not judged on noise.
 STARVE_MIN_EXPECTED = 100
-# Top-k routers (k >= 3): no expert can take more than 1/k of the assignments, and in
-# trained models some experts are picked by nearly every token, while with small batches
-# single experts often jump to most tokens for one step. So a fixed share threshold either
-# never fires or fires on healthy layers. Instead the router's diversity must fall below
-# DIVERSITY_DROP times its median over the previous OVERLOAD_WINDOW unflagged samples.
-# The overloaded experts are then those whose fraction of tokens rose by at least
-# OVERLOAD_JUMP over their average in that window. On a healthy Granite run the lowest
-# diversity ratio seen was 0.82, and the seeded collapse fell to 0.29.
 DIVERSITY_DROP = 0.6
 OVERLOAD_JUMP = 0.25
 OVERLOAD_MIN_HISTORY = 10
 OVERLOAD_WINDOW = 50
-# A gradient-norm spike is a step whose total norm is at least SPIKE_FACTOR times the
-# median of the previous SPIKE_WINDOW recorded steps (once SPIKE_MIN_HISTORY are known).
 SPIKE_FACTOR = 5.0
 SPIKE_WINDOW = 50
 SPIKE_MIN_HISTORY = 10
-# A single parameter's gradient norm at SPIKE_FACTOR times its own median is ordinary: on healthy
-# Granite 3.0 1B captures recorded on GPUs on Nov 15, 2026 (six of them, the rule chosen on two) it
-# happened 277 to 473 times in 650 steps of 218 parameters, twice in a row 2 to 15 times, and three
-# times in a row never, while every seeded fault held it from its seeded step on. So a
-# parameter is reported on its own only when it stays there this many consecutive training steps.
-# A step with no usable gradient for that parameter ends the run.
 SPIKE_SUSTAIN = 3
-# A jump in the size of the optimizer's update (`update_spike`), by the rule of Altenbernd et
-# al. (arXiv 2604.00726, eqs. 8 to 13). R is the largest RMS update over the parameters on a
-# step (`update_rms`, with `init(..., updates=True)`), taken on both steps over the parameters
-# both name (L13). A step is flagged when R changed from
-# the step before by more than `baseline / (UPDATE_ALPHA * sqrt(rise))`: `rise` is how far the
-# total gradient norm before clipping rose from the step before (a norm that did not rise
-# flags nothing), and `baseline` is the mean of that change over the last UPDATE_WINDOW steps
-# that could be compared and were not flagged (the `update_window` option). The paper takes
-# the mean once, over the run's learning-rate warm-up, which a reader of the records does not
-# know. A mean frozen after a fixed number of steps flagged a clean toy run whose warm-up was
-# longer than it; the mean of the last steps did not (Decisions: "update_spike").
 UPDATE_ALPHA = 0.05
 UPDATE_WINDOW = 100
-# Activation detectors compare each watched module with its own history, because trained
-# LLMs carry large outliers by design: on healthy Granite the largest value in middle
-# blocks was 740-840 times the standard deviation. Healthy Granite (650 steps, 24 blocks)
-# peaked at 2.2x for one-step jumps and 1.27x for drift, so these leave a wide margin.
-ACT_SPIKE_FACTOR = 5.0  # abs_max or std vs the median of the previous ACT_WINDOW records
+ACT_SPIKE_FACTOR = 5.0
 ACT_WINDOW = 50
 ACT_MIN_HISTORY = 10
-ACT_DRIFT_FACTOR = 3.0  # recent median of std or abs_max/std vs the ACT_WINDOW records before them
+ACT_DRIFT_FACTOR = 3.0
 ACT_RECENT = 10
-ACT_DEAD_RISE = 0.25  # zero fraction above its baseline, as a recent median
-# Records a module needs before drift is judged: the ACT_WINDOW of the baseline and the ACT_RECENT
-# after it, with the module's first ACT_WINDOW records before both (rules contract, part 2).
+ACT_DEAD_RISE = 0.25
 ACT_DRIFT_NEEDS = 2 * ACT_WINDOW + ACT_RECENT
-# Attention rules over the probe's per-head statistics (`probe=`, every `probe_every` steps,
-# 1,000 by default). Probes are sparse, so each attention module (a block's attention call) is
-# judged against the median of its own last ATTN_WINDOW earlier probes that showed nothing,
-# from its ATTN_MIN_HISTORY-th probe on, and a change counts only when it holds on ATTN_SUSTAIN
-# probes in a row (dated at the first). With the defaults nothing can be reported before a
-# module's fourth probe: its first two fill the baseline, the third is the first one judged,
-# and the fourth confirms it. The capture probes on every `probe_every`-th step it commits,
-# counting from 1, so with 1,000 that is the 4,000th step of a run's first attempt (the
-# incident is then dated at the third probe, the 3,000th). Until then the attention kinds are
-# `checked` without enough history (`kind_checks`), which does not degrade the run.
-# Calibrated on SmolLM2-360M fine-tunes (seeded and healthy probes)
-# and on tiny Llamas trained from scratch on CPU; see the plan's decision of Nov 16, 2026.
 ATTN_MIN_HISTORY = 2
 ATTN_WINDOW = 5
 ATTN_SUSTAIN = 2
-ATTN_COLLAPSE_RATIO = 0.5  # the layer's mean entropy share at or below this times its baseline
-ATTN_UNIFORM = 0.98  # the layer's mean entropy share at or above this (1.0 is uniform) ...
-ATTN_UNIFORM_RISE = 0.2  # ... having risen at least this much above its baseline
-ATTN_LOGIT_FACTOR = 2.0  # the layer's largest pre-softmax logit at or above this times its baseline
+ATTN_COLLAPSE_RATIO = 0.5
+ATTN_UNIFORM = 0.98
+ATTN_UNIFORM_RISE = 0.2
+ATTN_LOGIT_FACTOR = 2.0
 ATTN_KINDS = ("attention_collapse", "attention_uniform", "attention_logit_growth")
-ATTN_MODULES = 20  # modules listed in one incident; `affected` counts them all
-# A parameter is reported as not updating once its weights are exactly unchanged on this
-# many weight checks in a row while it has a gradient. Checks run every 50 steps by default.
+ATTN_MODULES = 20
 STALL_STEPS = 3
-STALL_ONSETS = 20  # onsets listed in one incident; `onsets_omitted` counts the rest
-# Routing entropy collapse (`routing_entropy_collapse`, from `token_entropy`, `init(token_entropy=True)`): a
-# router's share, its mean token entropy over ln(n_experts) (1.0 is uniform over its experts), at or below
-# ENTROPY_COLLAPSE_RATIO times its baseline on ENTROPY_SUSTAIN of its records in a row. The baseline is the median
-# of its last ENTROPY_WINDOW records that were not flagged, once ENTROPY_MIN_HISTORY of them exist, and starts
-# again at each attempt. First values, not calibrated on this quantity: the ratio is the attention entropy
-# share's (ATTN_COLLAPSE_RATIO), the windows `moe_imbalance`'s (OVERLOAD_WINDOW, OVERLOAD_MIN_HISTORY) and the
-# run the gradient rule's (SPIKE_SUSTAIN). No kept capture holds token entropy: they were tried on a seeded
-# collapse of a CPU toy router and on healthy CPU toys only (tests/test_routing_entropy_rule.py).
+STALL_ONSETS = 20
 ENTROPY_COLLAPSE_RATIO = 0.5
 ENTROPY_WINDOW = 50
 ENTROPY_MIN_HISTORY = 10
 ENTROPY_SUSTAIN = 3
-ENTROPY_ROUTERS = 20  # routers listed in one incident; `routers_total` counts them all
-# A run of flagged records is three of the router's own judged records in a row; more than this many recorded steps
-# on which the router was not judged (absent, read from no token, not a mean entropy) between two of them break it.
+ENTROPY_ROUTERS = 20
 ENTROPY_GAP = 10
-ENTROPY_STEPS_SHOWN = 5  # a router's first steps not judged named in the not_checked entry, with its last
-# Loss scaling (first guesses): GradScaler skips a few steps in a row at the start while it
-# halves its initial 65,536 scale, so only a longer run of skips, or a scale below 1 (the
-# gradients overflow even unscaled), is reported.
+ENTROPY_STEPS_SHOWN = 5
 SCALE_SKIP_RUN = 10
 SCALE_FLOOR = 1.0
 
@@ -140,14 +75,8 @@ def _is_non_finite(value: Any) -> bool:
     return False
 
 
-# What the typed columns of `flight.py` carry (wave AJ, lane AJ-2; OPEN_BUGS.md section 15, A4, A5,
-# A9). A map entry the column cannot hold is not read on its record by either engine: in Rust it
-# never reaches the column (lane AJ-1), and here it is skipped where it is read. The rest of the
-# map is judged as before. The records of `load_records` are JSON, so a tuple is never among them;
-# a tuple given to these readers directly is not a list, as `flight.py` refuses it, so the SDK in
-# either mode reads the same records alike. No reader here ever promised a tuple.
 _INT64 = (-(2**63), 2**63 - 1)
-_WIRE_NON_FINITE = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}  # as JsonlSink writes them
+_WIRE_NON_FINITE = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
 _UNCARRIED = object()
 
 
@@ -172,7 +101,7 @@ def _recorded_diversity(stats: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except OverflowError:  # an integer past a float's range reads as infinite in Rust: not finite
+    except OverflowError:
         return None
     return number if math.isfinite(number) else None
 
@@ -292,14 +221,10 @@ def _held_update_sizes(record: Mapping[str, Any]) -> bool:
     return isinstance(sizes, Mapping) and any(_wire_float(v) is not _UNCARRIED for v in sizes.values())
 
 
-# The score beside a ratio (DETECTOR_RULES_CONTRACT.md, part 1): how far a value is from the
-# median of the earlier values its ratio was taken against, in units of their spread. A
-# description only: no rule reads it.
-SCORE_MIN_HISTORY = 10  # earlier finite values a score needs
-SCORE_SCALE = 1.4826  # the median absolute deviation to a standard deviation, for normal data
+SCORE_MIN_HISTORY = 10
+SCORE_SCALE = 1.4826
 _SCORE_WORDS = {
     "short_history": f"no score: fewer than {SCORE_MIN_HISTORY} earlier values",
-    # Not "the earlier values did not vary": six equal values and four others have a zero MAD.
     "no_dispersion": "no score: the earlier values had zero median absolute deviation",
 }
 
@@ -368,14 +293,14 @@ class _ScalarContext:
                  "kinds", "extras")
 
     def __init__(self) -> None:
-        self.steps: Any = array("q")  # a list instead once a step is not an int
-        self.ordered = True  # every step an int, none below the one before: found by bisection
-        self.layouts: list[tuple[tuple[str, ...], dict[str, int]]] = []  # each set of names, with each name's place
+        self.steps: Any = array("q")
+        self.ordered = True
+        self.layouts: list[tuple[tuple[str, ...], dict[str, int]]] = []
         self.layout_of: dict[tuple[str, ...], int] = {}
-        self.row_layout = array("q")  # -1: nothing a context can name
+        self.row_layout = array("q")
         self.row_start = array("q")
         self.numbers = array("d")
-        self.kinds = bytearray()  # 0: the float itself, 1: an integer, 2: another value (`extras`)
+        self.kinds = bytearray()
         self.extras: dict[int, Any] = {}
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ScalarContext":
@@ -450,7 +375,7 @@ class _ScalarContext:
                 place = self.layouts[layout][1].get(name)
                 if place is not None:
                     number = numbers[self.row_start[row] + place]
-                    if number == number:  # not NaN: a finite number
+                    if number == number:
                         before.append(number)
             context[name] = {"value": self._value(start + offset), "median_before": _median(before) if before else None}
         return context
@@ -504,16 +429,8 @@ def _rank_order(rank: Any) -> tuple[int, int, str]:
     return (0, rank, "") if isinstance(rank, int) and not isinstance(rank, bool) else (1, 0, repr(rank))
 
 
-# What is said of a cross-rank kind when one rank was observed (STEP_AND_EVIDENCE_CONTRACT.md,
-# section 2, and REPLICA_OBSERVATION_CONTRACT.md, section 4a): it was compared with nothing, and is
-# never said to agree.
 NO_PEER_WORDS = "one rank observed, zero peers compared"
 
-# Of a rank's rows whose extra_json was not read and whose typed spread is over the tolerance, how many of its
-# lowest steps the comparison keeps with the parameters they put over (`_ReplicaObservations.unread_over`); the rest
-# are counted, with their first and last step (`not_raised_more`), so that a rank whose every row was not read keeps,
-# and its object lists, a bounded share whatever its steps and parameters. The lowest steps, so that what is kept is
-# the same whatever order and chunks the rows came in.
 UNREAD_SPREAD_STEPS_KEPT = 20
 
 

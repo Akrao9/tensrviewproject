@@ -81,7 +81,6 @@ def load_records(
     if isinstance(source, (str, Path)):
         path = Path(source)
         if path.is_dir():
-            # One rank at a time: a run of many ranks never has to fit in memory at once.
             records = [
                 r for part in _parquet_parts(path, rank, scalars=scalars) for r in _checked_part(part)
                 if rank is None or r.get("rank", 0) == rank
@@ -89,7 +88,7 @@ def load_records(
         elif path.suffix == ".parquet":
             records = _checked_part(path)
         else:
-            records, _ = read_jsonl(path)  # a line that is not a JSON object is left out, as it reads them
+            records, _ = read_jsonl(path)
     else:
         records = []
         for index, item in enumerate(source):
@@ -220,8 +219,6 @@ def read_jsonl(path: str | Path) -> tuple[list[dict[str, Any]], int]:
     left_out = 0
     for number, record in _jsonl_lines(path):
         if record is not None:
-            # A whole record whose identity is not valid refuses the file (section 1): it is not a
-            # torn line, which is left out and counted.
             check_identity(record, in_file(path, number))
             records.append(record)
         else:
@@ -236,8 +233,6 @@ def _jsonl_lines(path: str | Path) -> Iterable[tuple[int, dict[str, Any] | None]
     `\\r`: a piece that does not end in `\\n` is held until one does, so `\\r\\n` is never split in two."""
     number = 0
     for piece in _whole_pieces(records_lines(path)):
-        # The line's own end is taken off, as `splitlines` takes it: `json.loads` reads UTF-16 and UTF-32 from a line's
-        # bytes, and one byte of line end after such a line would make it no JSON at all.
         for line in piece.splitlines() if b"\r" in piece else (piece[:-1] if piece.endswith(b"\n") else piece,):
             number += 1
             if not line.strip():
@@ -347,7 +342,7 @@ def resolve_attempts(
     back nothing. Such an attempt still takes its place in the order of first appearance.
     """
     first_step: dict[tuple[str, Any, int], int] = {}
-    appeared_keys: dict[tuple[str, Any, int], None] = {}  # every attempt, in the order it first appears
+    appeared_keys: dict[tuple[str, Any, int], None] = {}
     for record in records:
         key = (_run_of(record), record.get("rank", 0), record.get("attempt", 0))
         appeared_keys.setdefault(key)
@@ -357,11 +352,10 @@ def resolve_attempts(
         if key not in first_step or step < first_step[key]:
             first_step[key] = step
     if len({(run, rank) for run, rank, _ in appeared_keys}) == len(appeared_keys):
-        return records  # one attempt per rank of each run: nothing was replaced
+        return records
     cutoff: dict[tuple[str, Any, int], float] = {}
     for run, rank in {(run, rank) for run, rank, _ in appeared_keys}:
         cut = math.inf
-        # `appeared_keys` holds a rank's attempts in the order they first appear.
         appeared = [a for n, r, a in appeared_keys if (n, r) == (run, rank)]
         given = [a for a in (order or {}).get((run, rank), ()) if a in appeared]
         for attempt in reversed(given + [a for a in appeared if a not in given]):
@@ -425,7 +419,7 @@ def attempt_order_report(
     listed = [list(records) for records in files]
     labels = list(names) if names is not None else [f"file {n}" for n in range(1, len(listed) + 1)]
     firsts: dict[tuple[str, Any], dict[Any, float | None]] = {}
-    edges: dict[tuple[str, Any], dict[Any, dict[Any, set[str]]]] = {}  # earlier -> later -> files
+    edges: dict[tuple[str, Any], dict[Any, dict[Any, set[str]]]] = {}
     for label, records in zip(labels, listed):
         places: dict[tuple[str, Any], list[Any]] = {}
         for record in records:
@@ -433,12 +427,12 @@ def attempt_order_report(
             here = places.setdefault(key, [])
             if attempt in here:
                 continue
-            here.append(attempt)  # its first record in this file
+            here.append(attempt)
             ts, stamps = _finite(record.get("ts")), firsts.setdefault(key, {})
             if attempt not in stamps:
                 stamps[attempt] = ts
             elif ts is not None and (stamps[attempt] is None or ts < stamps[attempt]):  # type: ignore[operator]
-                stamps[attempt] = ts  # the earliest finite first `ts` among the files
+                stamps[attempt] = ts
         for key, here in places.items():
             later_of = edges.setdefault(key, {})
             for at, earlier in enumerate(here):
@@ -459,7 +453,7 @@ def attempt_order_report(
         by_number: list[dict[str, Any]] = []
         while waiting and not clash:
             ready = [a for a, n in waiting.items() if n == 0]
-            if not ready:  # a disagreement through other attempts
+            if not ready:
                 clash = sorted(((a, b) for a in waiting for b in later_of.get(a, {}) if b in waiting), key=str)
                 break
             if len(ready) == 1:
@@ -549,15 +543,12 @@ def run_of(record: Mapping[str, Any]) -> str:
     return run if isinstance(run, str) else ""
 
 
-# The private name `run_of` had until lane AD1, kept for the modules that import it (`divergence.py`,
-# switched to `run_of` when wave AD is merged).
 _run_of = run_of
 
 
 _PART_NAME = re.compile(r"part-(-?\d+)-(-?\d+)\.parquet$")
-# A scalars object's name, its first and last `seq` (WAVE_AL_CONTRACT.md section 4.5).
 _SCALARS_NAME = re.compile(r"scalars-(-?\d+)-(-?\d+)\.parquet$")
-_WHOLE = re.compile(r"-?[0-9]+")  # ASCII digits only: `int("²")` raises (lane V3's note)
+_WHOLE = re.compile(r"-?[0-9]+")
 ATTEMPT_ORDER_FILE = "attempts.json"
 
 
@@ -645,8 +636,6 @@ def _parquet_parts(directory: Path, rank: int | None = None, *, scalars: bool = 
         family = 1 if path.name.startswith("scalars-") else 0
         match = (_SCALARS_NAME if family else _PART_NAME).search(path.name)
         place = _attempt_place(orders[rank_folder], numbers["attempt"])
-        # A scalars object whose name does not parse (a server reads its footer instead) comes after the named
-        # ones of its attempt; a part's keeps its place as before.
         first = int(match.group(1)) if match else (2**63 if family else 0)
         return numbers["rank"], place, family, first, path.name
 
@@ -679,9 +668,6 @@ def _read_part(path: Path) -> list[dict[str, Any]]:
         raise ImportError('reading Parquet parts needs pyarrow: pip install pyarrow') from error
     from .flight import row_to_record
 
-    # `partitioning=None`: the part's own columns only. Left to itself, pyarrow before 22 also
-    # reads `rank=<n>` and `attempt=<n>` out of the store's folder names, as dictionary
-    # columns that clash with the file's own `rank` and `attempt` (seen with pyarrow 21.0.0).
     return [row_to_record(row) for row in pq.read_table(path, partitioning=None).to_pylist()]
 
 
@@ -727,7 +713,6 @@ def _json_text(value: Any) -> str:
         return json.dumps(json_safe(value), separators=(",", ":"), allow_nan=False)
 
 
-# Stands for the samples in the text of the rest of an evidence file (`_evidence_text`).
 _SAMPLES_HERE = f"\x00tensorquill samples {secrets.token_hex(16)}\x00"
 
 
@@ -823,30 +808,25 @@ class _Tail:
     read before it in that poll are in `records` (Dec 4, 2026; before, they were dropped with it), so
     the watcher can judge them and say that nothing from that line on is judged."""
 
-    CHECKED_BYTES = 4096  # at the start of a `.jsonl` file, and before the end of what was read
+    CHECKED_BYTES = 4096
 
     def __init__(self, source: Path, rank: int | None) -> None:
         self.source = source
         self.rank = rank
         self.records: list[dict[str, Any]] = []
-        self.scalars: list[dict[str, Any]] = []  # the scalar-only records read, in their order
+        self.scalars: list[dict[str, Any]] = []
         self._offset = 0
         self._seen: set[Path] = set()
-        self._stats: dict[Path, tuple[int, int, int]] = {}  # each part read: its size, time and file
-        self._file: tuple[int, int] | None = None  # the `.jsonl` file read: its device and file
-        # Its size and modification time at the last read, from the handle it was read through (EV-07).
+        self._stats: dict[Path, tuple[int, int, int]] = {}
+        self._file: tuple[int, int] | None = None
         self._size_and_time: tuple[int, int] | None = None
-        self._head = b""  # the first bytes read, and the last ones
+        self._head = b""
         self._last = b""
-        self.left_out = 0  # whole lines that were not a JSON object (lane U7, Nov 19, 2026)
-        # A record whose identity is not valid met by this poll: the records before it are taken, and `poll` raises it.
+        self.left_out = 0
         self._refusal: MalformedRecordError | None = None
-        self.restarts = 0  # how often what was read was read again from the start
-        self._lines = 0  # the lines of the `.jsonl` file read so far: a refusal names the next ones by number
-        # A gzip file's bytes read so far, `[0, _offset)`, as one SHA-256 (`_poll_gzip`, `_rewritten_gzip`).
+        self.restarts = 0
+        self._lines = 0
         self._digest: Any = hashlib.sha256()
-        # A gzip file's device, inode, size, modification and change times and offset when nothing complete
-        # followed the offset (`_poll_gzip`).
         self._stalled: tuple[int, ...] | None = None
 
     def _restart(self) -> None:
@@ -884,11 +864,6 @@ class _Tail:
             if self._size_and_time is not None:
                 size, mtime = self._size_and_time
                 if found.st_mtime_ns != mtime and found.st_size <= size:
-                    # Written to since the last read without growing: rewritten in place (EV-07). The
-                    # size compared is the file's at that read, not what was read of it, so a last
-                    # line finished since is an append. A gzip file is only ever appended to, and a
-                    # write the writer's death stopped before its first byte can move the time and
-                    # add nothing (see the class's text): its bytes read are compared whole.
                     if is_gzip_records(self.source):
                         return self._rewritten_gzip()
                     return True
@@ -916,7 +891,7 @@ class _Tail:
                 left -= len(block)
         return digest.digest() != self._digest.digest()
 
-    GZIP_CHUNK = 4 << 20  # the file's bytes read and decoded at a time by `_poll_gzip`
+    GZIP_CHUNK = 4 << 20
 
     def _poll_gzip(self) -> list[dict[str, Any]]:
         """The records of the gzip members written since the last read (`sink.read_members`): the
@@ -956,7 +931,7 @@ class _Tail:
         with self.source.open("rb") as file:
             found = os.fstat(file.fileno())
             at = self._offset
-            stalled = None  # the file and the offset once nothing complete follows the offset
+            stalled = None
             key = (found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns, at)
             if self._stalled != key:
                 while at < found.st_size:
@@ -966,11 +941,7 @@ class _Tail:
                         break
                     got = read_members(io.BytesIO(chunk), 0, len(chunk))
                     if got.end == 0 and at + len(chunk) < found.st_size:
-                        # A member of the sink's longer than the chunk: its header gives its length, so it is
-                        # read whole once and decoded from that read, with no look ahead.
                         length = _sink_member_length(chunk)
-                        # Only for a member whose deflate data is good as far as the chunk holds it: zeros or junk
-                        # after a header (as a crash can leave) fail at once, and are not read whole.
                         if (length is not None and at + length <= found.st_size
                                 and _inflate(io.BytesIO(chunk), 20, len(chunk), MEMBER_MOST_BYTES)[0] == "short"):
                             file.seek(at)
@@ -979,25 +950,20 @@ class _Tail:
                             if whole_got.end:
                                 chunk, got = whole, whole_got
                             elif at + length >= found.st_size:
-                                # Not a member, and nothing past it: remembered as nothing complete, with no look
-                                # ahead over the same bytes; the next change of the file looks again. With bytes
-                                # past it (a new session's member after a cut one), the look ahead below finds them.
                                 stalled = key[:-1] + (at,)
                                 break
                     if got.end == 0:
                         ahead = 0
                         if at + len(chunk) < found.st_size:
-                            # A member, or a cut one and the member after it, longer than the chunk: where
-                            # the first complete member ends, found through the file a block at a time.
                             ahead = read_members(file, at, found.st_size, most_bytes=1).end - at
                         if ahead <= 0:
-                            stalled = key[:-1] + (at,)  # the offset it stopped at, past what this look read
+                            stalled = key[:-1] + (at,)
                             break
                         file.seek(at)
                         chunk = file.read(ahead)
                         got = read_members(io.BytesIO(chunk), 0, len(chunk))
                         if got.end == 0:
-                            break  # the stretch changed since the look ahead: the next look reads it
+                            break
                     used = chunk[: got.end]
                     digest.update(used)
                     if len(head) < self.CHECKED_BYTES and at < self.CHECKED_BYTES:
@@ -1020,11 +986,11 @@ class _Tail:
                     try:
                         check_identity(record, in_file(self.source, number))
                     except MalformedRecordError as error:
-                        self._refusal = error  # the lines before it are taken (`poll`)
+                        self._refusal = error
                         break
                     new.append(record)
                 else:
-                    self.left_out += 1  # a cut member, or a line torn inside one: counted, and said
+                    self.left_out += 1
         self._lines += len(whole)
         if at > self._offset:
             if not self._offset:
@@ -1042,18 +1008,17 @@ class _Tail:
             parts = _parquet_parts(self.source, self.rank)
             if self._seen:
                 listed = set(parts)
-                # A part read without its stat kept (one a caller marked as read) is checked for being there only.
                 if any(part not in listed or (part in self._stats and self._stat(part) != self._stats[part])
                        for part in self._seen):
                     self._restart()
                     restarted = True
             for part in parts:
-                if part not in self._seen:  # a part is written once and never changed
+                if part not in self._seen:
                     stat = self._stat(part)
                     try:
-                        new.extend(_checked_part(part))  # each row's identity (section 1)
+                        new.extend(_checked_part(part))
                     except MalformedRecordError as error:
-                        self._refusal = error  # the parts before it are taken (below)
+                        self._refusal = error
                         break
                     self._seen.add(part)
                     self._stats[part] = stat if stat is not None else (-1, -1, -1)
@@ -1070,9 +1035,8 @@ class _Tail:
                 file.seek(self._offset)
                 data = file.read()
                 found = os.fstat(file.fileno())
-            # What the file was when read, whole lines or none: what a later look compares with (EV-07).
             self._size_and_time = (found.st_size, found.st_mtime_ns)
-            end = data.rfind(b"\n") + 1  # a last line with no newline is still being written
+            end = data.rfind(b"\n") + 1
             whole = data[:end].splitlines()
             for number, line in enumerate(whole, self._lines + 1):
                 if line.strip():
@@ -1081,9 +1045,6 @@ class _Tail:
                     except ValueError:
                         record = None
                     if isinstance(record, dict):
-                        # Checked as it is read, once (section 1): a record not valid refuses the file. The
-                        # lines before it are taken and `poll` raises it, and the watcher says that nothing
-                        # from it on is judged (`watch`).
                         try:
                             check_identity(record, in_file(self.source, number))
                         except MalformedRecordError as error:
@@ -1091,7 +1052,7 @@ class _Tail:
                             break
                         new.append(record)
                     else:
-                        self.left_out += 1  # a line torn by a killed process: counted, and said
+                        self.left_out += 1
             self._lines += len(whole)
             if end:
                 if not self._offset:
@@ -1106,9 +1067,7 @@ class _Tail:
         self.scalars.extend(scalar_only)
         refused, self._refusal = self._refusal, None
         if refused is not None:
-            raise refused  # after the records before it were taken: the watcher judges those (`watch`)
-        # A scalar-only line changes no evidence (the watcher judges the training records), so it
-        # alone is not news to the watcher.
+            raise refused
         return bool(new) or restarted
 
 
@@ -1144,14 +1103,11 @@ def _newest_part(folder: Path) -> tuple[tuple[int, int] | None, Path | None, int
     names alone, with that part's path and how many parts have a name the server did not give.
     The newest attempt is the last in the rank's stored order (`attempts.json`, contract 1), or
     the highest number in a store written before that file."""
-    # A walk of names with `os.scandir`, which builds no `Path` per part: with 200 parts a rank
-    # (10,000 steps) that was 94% of a look at 64 ranks, and it grows with the run. The parts
-    # counted, and the ones left out, are those `folder.rglob("part-*.parquet")` gives.
     newest: tuple[int, int] | None = None
     newest_key: tuple[tuple[int, int], int] | None = None
     newest_path: str | None = None
     unknown = 0
-    order = stored_attempt_order(folder)[0]  # the rank's attempts in their stored order (contract 1)
+    order = stored_attempt_order(folder)[0]
     pending = [(str(folder), 0, "")]
     while pending:
         directory, depth, directory_name = pending.pop()
@@ -1188,7 +1144,7 @@ def default_evidence_path(source: Path, records: list[dict[str, Any]]) -> Path:
     directory of Parquet parts."""
     if source.is_dir():
         run_id = str(records[0]["run_id"]) if records and records[0].get("run_id") else source.name
-        if Path(run_id).name != run_id or run_id == "..":  # an ID that names another folder: this folder's name
+        if Path(run_id).name != run_id or run_id == "..":
             run_id = source.name
         return Path(f"{run_id}.evidence.json")
     if is_records_path(source):

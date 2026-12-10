@@ -46,7 +46,7 @@ class _ColumnsUnread:
     __slots__ = ("columns",)
 
     def __init__(self) -> None:
-        self.columns: dict[str, list[Any]] = {}  # column -> [records, lowest step, highest step, why]
+        self.columns: dict[str, list[Any]] = {}
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ColumnsUnread":
         columns = self.columns
@@ -92,12 +92,6 @@ class _ColumnsUnread:
         return out
 
 
-# The stored columns the cross-rank comparisons read, with the kind each makes from them: a rank's batches travel in
-# data_json (`duplicate_batches`), its replica observations in extra_json (`replica_drift`, the ranks' comparison).
-# The judge counts, for each rank, the records whose column it could not read (`judge.RankCross`), and the
-# cross-rank object carries them under `replica`'s `columns_not_read`, rank to column to `{"records",
-# "first_step", "last_step", "kinds"}` (the intake takes the cross-rank object's three keys only; `replica` may
-# hold more). Readers then call that kind not checked (`_cross_unread_check`).
 CROSS_RANK_COLUMNS: dict[str, str] = {"data_json": "duplicate_batches", "extra_json": "replica_drift"}
 
 
@@ -136,10 +130,6 @@ def _cross_unread_check(kind: str, column: str, check: Mapping[str, Any],
             "not_read_ranks": ranks}
 
 
-# How many of the judge's drifts not raised, and of the steps it left not compared, for a row not read, a view lists,
-# each with at most `NOT_READ_ROWS_LISTED` of its rows: the rest are counted, with their first and last step, and every
-# one stays in the run's status (`replica`'s `not_raised` and `not_compared_unread`), as `REPLICA_NOT_COMPARED_LISTED`
-# bounds the steps not compared.
 NOT_RAISED_LISTED = 5
 NOT_READ_ROWS_LISTED = 3
 _WHOLE_LISTS = "the run's status (watchdog.json), under replica's not_raised and not_compared_unread"
@@ -179,8 +169,6 @@ def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
                     "last_step": max(steps) if steps else None, "listed": listed,
                     **({"spreads": spreads} if spreads else {}),
                     **({"more_first_step": min(rest), "more_last_step": max(rest)} if rest else {})}
-    # A rank's rows with a gathered spread not raised past the lowest steps the object lists (`not_raised_more`):
-    # counted in rows, apart from the entries above (which count steps), with their first and last step.
     extra, first, last, of = 0, [], [], []
     for more in replica.get("not_raised_more") or ():
         if not isinstance(more, Mapping):
@@ -197,7 +185,6 @@ def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
                                    "last_step": max(last) if last else None}
     if not out:
         return None
-    # Where a rank's rows of spreads not raised went past the steps the status lists (`UNREAD_SPREAD_STEPS_KEPT`).
     counted = (f", but for a rank's gathered spreads past its lowest {UNREAD_SPREAD_STEPS_KEPT} steps listed, which it"
                " counts under not_raised_more")
     out["whole_lists"] = _WHOLE_LISTS + (counted if "spread_rows_more" in out else "")
@@ -265,7 +252,6 @@ def _cross_unread_not_checked(checks: Any, not_checked: list[dict[str, Any]]) ->
         check = checks.get(kind)
         if isinstance(check, Mapping) and check.get("check") == COLUMNS_NOT_READ_CHECK and "not_read_ranks" in check:
             withheld = _withheld_words(check["not_raised"]) if isinstance(check.get("not_raised"), Mapping) else ""
-            # The one place the view says, in words, what the judge saw and did not raise: once an output.
             not_checked.append({"check": COLUMNS_NOT_READ_CHECK, "column": column, "kinds": [kind],
                                 "ranks": list(check["not_read_ranks"]),
                                 "reason": f"{check.get('reason')}; {withheld}" if withheld else check.get("reason")})
@@ -277,10 +263,6 @@ class _RowsUnread(_ColumnsUnread):
     __slots__ = ()
 
 
-# The `not_checked` entries that leave the kinds they name `checked`: some of a kind's judgments
-# were not made and every other was. `clip_groups` (WAVE_AE_CONTRACT.md, section 1) names
-# `update_spike`, whose pairs that needed no split were judged; `token_entropy` names
-# `routing_entropy_collapse`, whose routers read were judged (`routers_read`).
 _PARTIAL_CHECKS = frozenset({"clip_groups", ENTROPY_CHECK})
 
 
@@ -292,8 +274,6 @@ def _partial_check(item: Mapping[str, Any]) -> bool:
     if item.get("check") not in _PARTIAL_CHECKS:
         return False
     if item.get("check") == ENTROPY_CHECK:
-        # Some router's share was judged: the kind stays `checked`, the others are named. None, or an entry
-        # without the count: `unavailable`.
         read = item.get("routers_read")
         return type(read) is int and read > 0
     compared = item.get("compared")
@@ -353,33 +333,21 @@ class _InputCounts:
             if isinstance(moe, Mapping) and any(
                     (total := _router_total(value)) is not None and total > 0 for value in moe.values()):
                 counts["moe"] += 1
-            # A total the column carries (`_carried`), as Rust counts it: a `grad_norm` of true is none (BUG-09).
             has_raw_norm = _carried(record.get("grad_norm"))
             has_clip_norm = _carried(record.get("clip_grad_norm"))
             total = has_raw_norm or has_clip_norm
-            # A record holds a layer only through an entry that is an object (section 1.5; row S5, the
-            # owner's approved change, Nov 24): a value that is not an object, or one whose only entries
-            # are not objects, holds none, as Rust reads it.
             norms, layers = bool(_object(record, "grad_norms")), bool(layer_entries(record))
             counts["grad_total"] += has_clip_norm if self.grad_key == "clip_grad_norm" else has_raw_norm
-            # A step the loss scaler skipped is no update history (RUST-12): the update rule skips it.
-            # A map with no entry its column holds is an absent key (WAVE_AJ_CONTRACT.md section 2;
-            # AQ5-D1, the author: "Python brought to Rust"), as `_weight_check` reads `weight_norms`.
             counts["update"] += total and _held_update_sizes(record) and not record.get("step_skipped")
             counts["weight_check"] += _unchanged_names(record) is not None and norms
-            # A skip only the caller reported is not the loss scale's to judge unless the scaler was seen
-            # to apply that update (`_LossScale`).
             counts["loss_scale"] += record.get("step_skipped") is not None and (
                 skipped_by(record) != "caller" or record.get("scaler_applied") is True)
             counts["lr"] += _lr_values(record) is not None
             data = record.get("data")
             counts["data"] += isinstance(data, Mapping)
-            # What the epoch-order and resume rules compare: a drawn batch's hash (an IterableDataset without ids= has none).
             counts["data_hash"] += isinstance(data, Mapping) and _batch_hash(data) is not None and (
                 _data_int(data.get("batches")) or 0) > 0
             counts["data_loss_mask"] += has_loss_mask_stats(data)
-            # `resume_incomplete` judges a resume from a checkpoint manifest or from the loss scale
-            # (E3): either is its input.
             counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None
             counts["layers"] += layers
             probe = record.get("probe")
@@ -394,8 +362,6 @@ class _InputCounts:
                 counts[part] += isinstance(system, dict) and isinstance(system.get(part), dict)
             wait, took = _finite_number(record.get("data_wait")), _finite_number(record.get("step_time"))
             counts["data_wait"] += wait is not None and took is not None and took > 0 and wait >= 0
-            # `token_entropy` is not counted here: a record carries it only where the rule judged a router's share on
-            # it (`_RoutingEntropy.judged`), which needs the run's router sizes (`input_counts`, `RankJudge`).
         return self
 
 def _finite_number(value: Any) -> float | None:
@@ -427,8 +393,6 @@ def records_needed(starve_window: int = STARVE_WINDOW, update_window: int = UPDA
     return {**RECORDS_NEEDED, "starved_experts": int(starve_window), "update_spike": int(update_window) + 2}
 
 
-# What a kind's clean check does not show, said in its `kind_checks` entry as `note` when the
-# kind is `checked`.
 KIND_NOTES: dict[str, str] = {
     "replica_drift": (
         "equal replicas do not rule out silent data corruption: a corrupted gradient is reduced with the others"
@@ -483,8 +447,6 @@ def kind_checks(
     return checks
 
 
-# Said as `note` on a kind's entry that would read `not_configured` beside an incident of that
-# kind (`checked_where_reported`): where the incident came from.
 REPORTED_NOTES: dict[str, str] = {
     "resume_incomplete": (
         "reported from the loss scale (grad_scale), which this kind's records count leaves out: it counts"
@@ -578,7 +540,6 @@ def other_kind_checks(
         checks["replica_activation_mismatch"] = _unavailable(named["replica_activation_mismatch"],
                                                              needs="every rank's report (--rank all)")
     for kind, check in checks.items():
-        # After `value`, before `needs`, where the server's kinds have it.
         checks[kind] = {"value": check["value"], "enough_history": check["value"] == "checked",
                         **{key: value for key, value in check.items() if key != "value"}}
     return checks
@@ -668,13 +629,11 @@ def checked_line(evidence: Mapping[str, Any]) -> str | None:
     if counts["not_enough_history"]:
         checks, reported = evidence["kind_checks"], _reported_kinds(evidence)
         each: list[str] = []
-        unit = False  # " records" after the first count only
+        unit = False
         for kind in counts["not_enough_history_kinds"]:
             seen, needed = checks[kind].get("records"), checks[kind].get("records_needed")
             starting = checks[kind].get("starting_state")
             if isinstance(starting, list) and starting and all(isinstance(r, Mapping) for r in starting):
-                # A router still in the state it started in (rules contract, part 3): the kind's
-                # records may be past its need, so their count would not say why it is short.
                 said = f"{kind}: " + ", ".join(
                     f"router {r.get('router')} flagged since step 0 on {r.get('samples')} of {MOE_START_GRACE} samples"
                     for r in starting)
@@ -692,8 +651,6 @@ def checked_line(evidence: Mapping[str, Any]) -> str | None:
     return line
 
 
-# The kinds a rank whose liveness cannot be judged leaves unchecked, in the order the server's
-# `liveness_not_checked` reason names them (`run_state` in watchdog.rs).
 LIVENESS_KINDS = ("rank_silent", "job_stalled")
 
 
@@ -740,7 +697,6 @@ def checkpoint_tensors_block(entries: list[dict[str, Any]]) -> dict[str, Any] | 
     return {"resumes": len(entries), "entries": sorted(entries, key=lambda e: e["step"])[:CHANGES_LISTED]}
 
 
-# The `not_checked` entry of a watcher's evidence once its source holds a record whose identity is not valid.
 UNREAD_RECORD_CHECK = "records"
 
 

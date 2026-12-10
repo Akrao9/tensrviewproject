@@ -1,15 +1,7 @@
-// The incident kinds and their classes: each kind's class and words, the label of how a kind's rule has been proven,
-// a record field's label, and the words for incidents counted by class. Two pytests read KIND_CLASS and PROVEN_LABELS
-// from this file as text (sdk/tests/test_ui_page.py, sdk/tests/test_kind_support.py).
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js only, and must import no other module under logic/.
-
 import { joinWords, plural } from "./words.js";
 
 export const CLASSES = ["invariant", "anomaly", "observation"];
 
-// Each incident kind's class, as the SDK's evidence.INCIDENT_CLASSES gives it (a pytest holds the two equal). Used
-// only where an incident carries no class of its own: the cross-rank and liveness incidents of a run's status.
 export const KIND_CLASS = {
   moe_imbalance: "anomaly",
   starved_experts: "anomaly",
@@ -55,10 +47,6 @@ export function classOf(incident) {
   return KIND_CLASS[incident && incident.kind] || "unknown";
 }
 
-// How the rule of an incident's kind has been proven, as the judge's report gives it on the incident (`proven`, from
-// the SDK's kind_support.KIND_PROVEN; a pytest holds the values equal), in words for a small label beside its class.
-// Only the incident's own key is read: an incident without it (a report from an older judge, the status's liveness
-// and cross-rank incidents) or with a value this page does not know gets no label, never one guessed from its kind.
 export const PROVEN_LABELS = {
   gpu: "caught on a GPU run",
   cpu: "caught on CPU only",
@@ -70,7 +58,6 @@ export function provenLabel(incident) {
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(PROVEN_LABELS, value) ? PROVEN_LABELS[value] : null;
 }
 
-// Each kind's name in words, acronyms kept (a test holds it to KIND_CLASS, so a new kind cannot go unworded).
 export const KIND_WORDS = {
   moe_imbalance: "MoE imbalance",
   starved_experts: "Starved experts",
@@ -110,7 +97,6 @@ export const KIND_WORDS = {
   replica_activation_mismatch: "Replica activation mismatch",
 };
 
-// Words of a name from the code that keep their capitals.
 const ACRONYMS = { lr: "LR", gpu: "GPU", moe: "MoE", nan: "NaN", rms: "RMS", ecc: "ECC", ooms: "OOMs", oom: "OOM", id: "ID", sm: "SM", mhz: "MHz", cuda: "CUDA", nvml: "NVML" };
 
 function words(name) {
@@ -129,7 +115,6 @@ export function fieldLabel(key) {
   return FIELD_WORDS[key] || words(key);
 }
 
-// Where a record holds one measure twice (the whole model's and each parameter's), the whole model's is named so.
 const RECORD_LABELS = {
   grad_spike: {
     grad_norm: "Gradient norm, whole model",

@@ -38,14 +38,12 @@ def weight_norm_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     given once a run has resumed. Returns None with fewer than two weight checks in that
     attempt. The records are read as resolved (one row a step), as `weight_jumps` reads them.
     """
-    # A weight check as `weight_jumps` counts one (`_weight_check`): a `weight_norms` that is not an
-    # object, or holds no norm the column carries, is none, so the last check is the last that holds one.
     rows = sorted(records, key=lambda r: r["step"])
     return _Measurements(_gradient_key(rows)).feed(rows).weight_trends()
 
 
-TREND_MIN_POINTS = 6  # points a trend needs
-MEASUREMENTS_LISTED = 10  # entries a measurement lists
+TREND_MIN_POINTS = 6
+MEASUREMENTS_LISTED = 10
 MEASUREMENT_BLOCKS = ("gradient_trend", "attention_trends", "update_trends", "weight_jumps")
 
 
@@ -60,7 +58,7 @@ def robust_trend(steps: list[int], values: list[float]) -> dict[str, Any] | None
     if n < TREND_MIN_POINTS:
         return None
     k = max(1, n // 3)
-    try:  # a step is any integer of 0 or more; one past a float's range has no place on a line
+    try:
         left_step, right_step = _median([float(v) for v in steps[:k]]), _median([float(v) for v in steps[-k:]])
     except OverflowError:
         return None
@@ -136,10 +134,10 @@ class _TrendSeries:
     def __init__(self) -> None:
         self.steps: list[int] = []
         self.values: list[float] = []
-        self.low: list[float] = []  # values[:len(low)], sorted: the first third
-        self.high: list[float] = []  # values[start:end], sorted: the last third
+        self.low: list[float] = []
+        self.high: list[float] = []
         self.start = self.end = 0
-        self.made: tuple[int, dict[str, Any] | None] | None = (0, None)  # None: a call was cut short
+        self.made: tuple[int, dict[str, Any] | None] | None = (0, None)
         self.computations = 0
 
     def add(self, step: int, value: float) -> None:
@@ -153,14 +151,7 @@ class _TrendSeries:
         made = self.made
         if made is not None and made[0] == n:
             return copy.copy(made[1])
-        # Nothing below is kept unless this call ends: an error (`KeyboardInterrupt` too) anywhere after
-        # this line leaves `made` None, and the next call sorts the thirds in again from the points.
         self.made = None
-        # A call before was cut short, or more than 400 points, or more than an eighth of the series,
-        # came since the last call: the thirds are sorted again, one sort each. Measured on an M1 Pro,
-        # Nov 30, 2026, random values: taking new points in one at a time costs as much as sorting
-        # again at about 300 new points of 6,500 (0.32 ms), 480 of 65,000 (4.0 ms) and 650 of 650,000
-        # (52 ms); one at a time, 8,125 new points of 65,000 took 81 ms against 4.6 ms sorted again.
         if made is None or n - made[0] > 400 or 8 * (n - made[0]) > n:
             k = max(1, n // 3)
             self.low, self.high, self.start, self.end = (
@@ -181,7 +172,7 @@ class _TrendSeries:
             while self.start > n - k:
                 self.start -= 1
                 bisect.insort(high, values[self.start])
-            try:  # a step is any integer of 0 or more; one past a float's range has no place on a line
+            try:
                 left_step, right_step = _sorted_median(steps, 0, k, float), _sorted_median(steps, n - k, n, float)
             except OverflowError:
                 left_step = right_step = 0.0
@@ -219,17 +210,17 @@ class _Measurements:
         self.past: dict[str, deque[float]] = {}
         self.lowest: dict[str, dict[str, Any]] = {}
         self.checks = 0
-        self.first_check: tuple[int, Mapping[str, Any]] | None = None  # the first of the latest attempt
-        self.attempt_checks = 0  # weight checks of the latest attempt
-        self.last_check: tuple[int, Any, Mapping[str, Any]] | None = None  # step, attempt, norms
+        self.first_check: tuple[int, Mapping[str, Any]] | None = None
+        self.attempt_checks = 0
+        self.last_check: tuple[int, Any, Mapping[str, Any]] | None = None
         self.best: dict[str, dict[str, Any]] = {}
         self.head_probes = 0
         self.head_read = 0
         self.head_module: Any = None
         self.head_first_step = self.head_latest_step = 0
-        self.head_numbers: dict[str, list[Any]] = {}  # name -> [first, latest, lowest, highest, probes]
-        self.head_skipped: list[Any] = [0, 0, None]  # probes, first step, first reason
-        self.head_overflow: list[int] = [0, 0, 0, 0, 0]  # probes, positions, most, first step, latest step
+        self.head_numbers: dict[str, list[Any]] = {}
+        self.head_skipped: list[Any] = [0, 0, None]
+        self.head_overflow: list[int] = [0, 0, 0, 0, 0]
 
     def computations(self) -> int:
         """How many trends were found so far (`_TrendSeries.computations`)."""
@@ -277,12 +268,11 @@ class _Measurements:
     def _weight_check(self, step: int, record: Mapping[str, Any]) -> None:
         norms = record["weight_norms"]
         self.checks += 1
-        norms = dict(norms)  # its numbers, not the caller's map
+        norms = dict(norms)
         before = self.last_check
-        # A record without `attempt` is attempt 0, as everywhere else here (a store's row of attempt 0 carries none).
         attempt = record.get("attempt", 0)
         if self.first_check is None or (before is not None and before[1] != attempt):
-            self.first_check = (step, norms)  # a reload: the trends' baseline starts again here
+            self.first_check = (step, norms)
             self.attempt_checks = 0
         self.attempt_checks += 1
         self.last_check = (step, attempt, norms)
@@ -383,7 +373,6 @@ class _Measurements:
             highest = max(ratios, key=lambda item: item[1])
             summary[kind] = {
                 "parameters": len(ratios),
-                # The middle value, or the mean of the two middle ones (lane U7, Nov 19, 2026: the upper one).
                 "median_ratio": statistics.median(values),
                 "lowest": {"name": lowest[0], "ratio": lowest[1]},
                 "highest": {"name": highest[0], "ratio": highest[1]},

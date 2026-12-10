@@ -157,8 +157,6 @@ impl Shared {
         let mut runs = locked(&self.stale_runs);
         let entry = runs.entry(run_id.to_string()).or_insert((0, 0));
         entry.0 += 1;
-        // The number is taken before the lock, so a drop numbered later may have taken it first: the entry keeps
-        // the highest, and a resync that read before any of them clears none.
         entry.1 = entry.1.max(number);
     }
 
@@ -243,7 +241,6 @@ impl CatalogEvents {
             else {
                 return;
             };
-            // `store.json` holds only the ID the catalog was opened for: nothing to resync.
             if let Some(run_id) = event.run_id() {
                 self.shared.dropped(run_id);
             }

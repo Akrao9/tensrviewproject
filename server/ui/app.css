@@ -1,10 +1,3 @@
-/* The page's one style sheet. Colours are tokens, light by default; dark follows the system's preference unless the
-   theme button chose one (kept in localStorage). Dark is black with neutral greys, its two blocks below alike. Text
-   contrast against the ground and the surface, computed with WCAG 2's relative luminance: light ink 14.7 and 16.0,
-   ink-soft 5.7 and 6.2, crimson 6.0 and 6.5, amber 5.0 and 5.4, indigo 6.0 and 6.5, teal 4.65 and 5.1; dark ink 17.9
-   and 16.1, ink-soft 8.6 and 7.8, crimson 7.6 and 6.8, amber 11.2 and 10.1, indigo 8.8 and 7.9, teal 11.3 and 10.1:
-   every one at least 4.5:1 (server/tests/page/style.test.mjs holds these figures to the tokens). */
-
 @font-face {
   font-family: "Recursive";
   src: url("fonts/recursive.woff2") format("woff2");
@@ -113,7 +106,6 @@ button:hover { border-color: var(--soft); }
 .hatch-ground { fill: var(--ground); }
 .hatch-line { stroke: var(--soft); stroke-width: 1.5; }
 
-/* The top bar: one line. */
 .bar { background: var(--surface); border-bottom: 1px solid var(--rule); }
 .bar-in {
   max-width: 1168px;
@@ -134,7 +126,6 @@ button:hover { border-color: var(--soft); }
 .crumbs ol { list-style: none; margin: 0; padding: 0; display: flex; gap: 8px; min-width: 0; color: var(--soft); }
 .crumbs li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .crumbs li:first-child { flex-shrink: 0; }
-/* The current page's crumb after a run's (Ranks, Incident) keeps its words: the run ID before it takes the ellipsis. */
 .crumbs li:nth-child(n+3):last-child { flex-shrink: 0; }
 .crumbs li + li::before { content: "/"; margin-right: 8px; color: var(--rule); }
 .crumbs a { text-decoration: none; }
@@ -155,7 +146,6 @@ main {
 .loading, .empty-line { color: var(--soft); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* Type. */
 h1, h2, h3 { margin: 0; font-weight: 640; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .verdict { font-size: var(--s-verdict); line-height: 1.15; max-width: 32ch; text-wrap: balance; }
 .headline { font-size: var(--s-head); line-height: 1.25; max-width: 40ch; text-wrap: balance; }
@@ -185,7 +175,6 @@ section.part { margin-top: 48px; border-top: 1px solid var(--rule); padding-top:
 section.part > h2 { margin-bottom: 14px; }
 section.part > h2 .count { color: var(--soft); font-weight: 400; margin-left: 6px; }
 
-/* Shapes: the class of an incident is never told by colour alone. */
 .shape { width: 12px; height: 12px; flex: none; display: inline-block; vertical-align: -1px; overflow: visible; }
 .shape .fill-invariant, .fill-invariant { fill: var(--invariant); }
 .shape .fill-anomaly, .fill-anomaly { fill: var(--anomaly); }
@@ -195,7 +184,6 @@ section.part > h2 .count { color: var(--soft); font-weight: 400; margin-left: 6p
 .shape .fill-hatch, .fill-hatch { fill: url(#hatch); stroke: var(--soft); stroke-width: 1; }
 .shape .fill-none { fill: none; stroke: var(--soft); stroke-width: 1; }
 
-/* The ribbon: the one bold element. */
 .ribbon-wrap { margin-top: 28px; position: relative; }
 .ribbon { display: block; width: 100%; overflow: visible; }
 .ribbon .track { fill: var(--surface); stroke: var(--rule); stroke-width: 1; }
@@ -232,7 +220,6 @@ section.part > h2 .count { color: var(--soft); font-weight: 400; margin-left: 6p
 .mini-ribbon .span-anomaly { fill: var(--anomaly); }
 .mini-ribbon .span-observation { fill: var(--observation); }
 
-/* Incidents as rows. */
 .rows { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--rule); }
 .rows > li { border-bottom: 1px solid var(--rule); }
 .incident-row {
@@ -248,13 +235,11 @@ section.part > h2 .count { color: var(--soft); font-weight: 400; margin-left: 6p
 .incident-row .where { color: var(--soft); overflow-wrap: break-word; font-size: var(--s-small); }
 .incident-row .steps, .incident-row .rank { color: var(--soft); font-size: var(--s-small); white-space: nowrap; }
 .incident-row .rank { text-align: right; }
-/* How an incident's kind's rule has been proven: a small plain label beside its class. */
 .proven-label { display: inline-block; font-size: var(--s-small); color: var(--soft); border: 1px solid var(--rule); border-radius: 3px; padding: 0 6px; line-height: 1.5; }
 .incident-row .proven-label { margin-left: 8px; }
 .kicker { flex-wrap: wrap; }
 .more { margin-top: 12px; }
 
-/* What was checked. */
 .checked-bar { display: block; width: 100%; height: 14px; margin: 4px 0 10px; }
 .checked-legend { display: flex; flex-wrap: wrap; gap: 6px 24px; font-size: var(--s-small); color: var(--soft); margin-bottom: 22px; }
 .checked-legend span { display: inline-flex; align-items: center; gap: 6px; }
@@ -268,12 +253,10 @@ section.part > h2 .count { color: var(--soft); font-weight: 400; margin-left: 6p
 .checked-lists .why-head { display: block; color: var(--ink); }
 .checked-lists .kinds { display: block; color: var(--soft); margin-top: 2px; }
 
-/* Facts: a quiet two-column list. */
 .facts { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: 6px 24px; margin: 0; max-width: 760px; }
 .facts dt { color: var(--soft); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 
-/* Runs. */
 table.runs { width: 100%; border-collapse: collapse; margin-top: 28px; }
 table.runs th { text-align: left; font-weight: 400; color: var(--soft); font-size: var(--s-small); padding: 0 12px 8px 0; border-bottom: 1px solid var(--rule); white-space: nowrap; }
 table.runs td { padding: 12px 12px 12px 0; border-bottom: 1px solid var(--rule); vertical-align: middle; }
@@ -290,7 +273,6 @@ table.runs .moved { color: var(--soft); white-space: nowrap; font-size: var(--s-
 
 .state-word { color: var(--soft); font-size: var(--s-small); }
 
-/* Commands to copy. */
 .commands { display: grid; gap: 14px; margin-top: 22px; max-width: var(--measure); }
 .command { display: grid; gap: 6px; }
 .command pre {
@@ -305,7 +287,6 @@ table.runs .moved { color: var(--soft); white-space: nowrap; font-size: var(--s-
 }
 .command-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; color: var(--soft); }
 
-/* Incident view. */
 .kicker { display: flex; align-items: center; gap: 8px; color: var(--soft); margin-bottom: 10px; }
 .incident-meta { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 4px 28px; color: var(--soft); }
 .incident-meta .code { color: var(--ink); overflow-wrap: anywhere; }
@@ -333,13 +314,11 @@ pre.raw-json { background: var(--surface); border: 1px solid var(--rule); border
 .object-table td, .object-table th { white-space: nowrap; }
 .chart-part { margin-top: 8px; }
 
-/* uPlot, within the page's tokens. */
 .uplot { font-family: var(--font); }
 .u-select { background: var(--ink); opacity: 0.08; }
 .u-hz .u-cursor-x { border-right-color: var(--cursor, #607D8B); }
 .u-legend { display: none; }
 
-/* Ranks. */
 .rank-row {
   display: grid;
   grid-template-columns: 4.5rem 12rem minmax(0, 1fr) 9.5rem minmax(0, 10rem) 7rem;
@@ -374,7 +353,6 @@ table.runs .failed-read { color: var(--anomaly); }
 .rerun-notes { margin-top: 10px; max-width: var(--measure); overflow-wrap: anywhere; }
 .rerun-notes p + p { margin-top: 6px; }
 
-/* A narrow window: the ribbon stays, tables turn into stacked rows. */
 @media (max-width: 760px) {
   :root { --gutter: 56px; }
   .bar-in { padding: 8px 16px 0; gap: 0 12px; flex-wrap: wrap; min-height: 0; }
@@ -410,14 +388,11 @@ table.runs .failed-read { color: var(--anomaly); }
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
-/* A router's tokens per expert (heatmap.js): the canvas at the holder's width, its height from its proportions; the
-   legend and the summary are text beside it. */
 .heatmap { position: relative; width: 100%; }
 .heatmap-canvas { display: block; width: 100%; height: auto; }
 .heatmap-hover { padding-left: var(--gutter); color: var(--soft); font-size: var(--s-small); margin: 6px 0 0; min-height: 1.5em; }
 .heatmap-legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; padding: 0 0 0 var(--gutter);
   color: var(--soft); font-size: var(--s-small); }
-/* A swatch stands beside its label's first line, also where a narrow screen wraps the label onto several. */
 .heatmap-legend li { display: flex; align-items: flex-start; gap: 6px; }
 .heatmap-swatch { width: 14px; height: 14px; flex: none; margin-top: calc((1lh - 14px) / 2); }
 .heatmap-summary { margin: 10px 0 0; padding: 0 0 0 calc(var(--gutter) + 1.1em); max-width: calc(var(--measure) + var(--gutter));

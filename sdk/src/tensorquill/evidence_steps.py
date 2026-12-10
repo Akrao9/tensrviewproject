@@ -95,10 +95,10 @@ class _LossScale:
                 continue
             by = skipped_by(record)
             if by == "caller" and record.get("scaler_applied") is True:
-                self.total += 1  # the scaler applied this update: observed, and the streak ends
+                self.total += 1
                 self.streak = 0
             elif partial_step(record):
-                self.total += 1  # some optimizers' updates were applied: counted apart, and the streak ends
+                self.total += 1
                 self.partial += 1
                 self.streak = 0
             elif by != "caller":
@@ -144,10 +144,10 @@ class _RepeatedSteps:
 
     def __init__(self) -> None:
         self.seen: dict[tuple[Any, Any, int], int] = {}
-        self.twice: set[int] = set()  # steps written more than once by one attempt
-        self.attempts: dict[Any, dict[Any, set[int]]] = {}  # rank -> attempt -> steps, attempts as they appear
-        self.lowest: dict[tuple[Any, Any], int] = {}  # (rank, attempt) -> its first step
-        self.shared: set[int] = set()  # steps a restarted numbering wrote again
+        self.twice: set[int] = set()
+        self.attempts: dict[Any, dict[Any, set[int]]] = {}
+        self.lowest: dict[tuple[Any, Any], int] = {}
+        self.shared: set[int] = set()
         self.stale = False
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_RepeatedSteps":
@@ -184,7 +184,7 @@ class _RepeatedSteps:
     def _work_out(self) -> None:
         shared: set[int] = set()
         for steps in self.attempts.values():
-            order = list(steps)  # in the order they first appear (contract 1)
+            order = list(steps)
             start = min(steps[order[0]])
             earlier = set(steps[order[0]])
             for attempt in order[1:]:
@@ -202,7 +202,7 @@ class _RepeatedSteps:
         return {"kind": "repeated_steps", "step": repeated[0], "repeated": len(repeated),
                 "steps": repeated[:20]}
 
-RESUME_LR_TOLERANCE = 1e-6  # relative; the same scheduler restored gives the same value
+RESUME_LR_TOLERANCE = 1e-6
 
 
 def _lr_values(record: Mapping[str, Any]) -> list[float] | None:
@@ -247,7 +247,7 @@ class _ResumeLr:
         self.attempt: Any = _NO_ATTEMPT
         self.run_start = 0
         self.first_lr: list[float] | None = None
-        self.history: dict[int, tuple[list[float], Any]] = {}  # step -> (learning rate, attempt)
+        self.history: dict[int, tuple[list[float], Any]] = {}
         self.changes: list[dict[str, Any]] = []
         self.skipped: list[dict[str, Any]] = []
 
@@ -269,7 +269,6 @@ class _ResumeLr:
                 self.changes.append({"step": step, "rank": self.rank, "attempt": attempt, "inside": True,
                                      "position": dict(placed), **result})
         elif attempt != self.attempt:
-            # A later attempt: this row is its first step.
             self.attempt, resumed_at = attempt, step
             if resumed_at > self.run_start:
                 result = _compare_resume(self.history, lr, resumed_at, self.first_lr)
@@ -284,7 +283,6 @@ class _ResumeLr:
                     )
                 elif result is not None:
                     self.changes.append({"step": resumed_at, "rank": self.rank, "attempt": attempt, **result})
-            # This attempt rolls back whatever earlier attempts recorded from its first step on.
             self.history = {k: v for k, v in self.history.items() if k < resumed_at}
         if lr is not None:
             self.history[step] = (lr, attempt)
@@ -386,7 +384,7 @@ class _SkippedUpdates:
     __slots__ = ("keyed", "counts", "partial", "kept")
 
     def __init__(self) -> None:
-        self.keyed = False  # whether a record carried `step_skipped_by`
+        self.keyed = False
         self.counts = dict.fromkeys(SKIPPED_BY, 0)
         self.partial = 0
         self.kept: dict[str, Any] | None = None
@@ -441,7 +439,7 @@ class _NonFinite:
         for record in records:
             bad_layers = [
                 name
-                for name, stats in layer_entries(record)  # every field of each layer that is an object
+                for name, stats in layer_entries(record)
                 if any(_is_non_finite(v) for v in stats.values())
             ]
             bad_grads = [] if record.get("step_skipped") else _non_finite_gradients(record)

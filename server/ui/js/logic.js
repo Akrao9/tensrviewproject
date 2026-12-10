@@ -1,10 +1,3 @@
-// The page's logic that can be wrong, as pure functions: no DOM, no fetch, no clock read here (the time is passed in).
-// server/tests/page/logic.test.mjs holds them; the views only draw what these return.
-//
-// It gives every name the page's other modules and the tests import from it. The names of the modules under logic/ are
-// given from here, one module a concern, each listed after every module it imports; the names those modules share
-// among themselves only are not given here.
-
 export { ago, formatNumber, formatStep, joinWords, plural, stepText } from "./logic/words.js";
 export {
   CLASS_HEADINGS, CLASS_WORDS, CLASSES, classOf, classWords, countsByClass, fieldLabel, KIND_CLASS, KIND_WORDS,

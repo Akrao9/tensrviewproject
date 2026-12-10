@@ -52,7 +52,6 @@ pub(super) async fn read(store: Arc<dyn ObjectStore>, location: &Path, size: Opt
     } else {
         return Err(format!("{location} is neither a part nor a scalars object").into());
     };
-    // The object's size, for the footer's place: asked for (HEAD) unless the caller has just asked (round 6).
     let size = match size {
         Some(size) => size,
         None => store.head(location).await?.size,
@@ -83,8 +82,6 @@ pub(super) async fn read(store: Arc<dyn ObjectStore>, location: &Path, size: Opt
     let mask = ProjectionMask::leaves(schema, leaves);
     let batches: Vec<RecordBatch> = builder.with_projection(mask).build()?.try_collect().await?;
     let attempt_here = folder_attempt(location);
-    // An `attempt` column that is absent or not Int64 is reported missing and the folder's attempt taken: the
-    // folder names the attempt the object was written for, so nothing of the proof rests on the column.
     let attempt_typed = batches
         .first()
         .and_then(|batch| batch.column_by_name("attempt"))

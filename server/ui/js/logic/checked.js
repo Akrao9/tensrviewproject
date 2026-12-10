@@ -1,24 +1,11 @@
-// What was checked: the run's kinds as fired, checked and clear, and not checked, the shapes of those parts and the
-// standing of the clear part.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js, kinds.js and reports.js, and must import no module listed after it in logic.js.
-
 import { formatStep, plural, rankList } from "./words.js";
 import { CLASSES, classOf } from "./kinds.js";
 import { hasCurrentReport, judgedThrough, omittedWords, unreportedRanks } from "./reports.js";
 
-// --- what was checked -----------------------------------------------------------------------------------------
-
-// The shapes of "What was checked": fired takes the worst class fired (an outline with none), clear the check, not
-// checked the hatch.
 export function checkedShapes(fired) {
   return { fired: CLASSES.find((cls) => fired.some((entry) => entry.cls === cls)) || "unknown", clear: "clear", off: "not_checked" };
 }
 
-// The "checked and clear" part of the run view: a filled bar part and the check only when every rank has a current
-// report that reaches every stored step, no rank is left out of the summary, every report was read and the view is
-// not last known. Otherwise the part is an outline (fill "fill-none", mark "unknown") and its legend and heading say
-// over which steps, or on how many ranks' reports, the kinds were found clear.
 export function clearStanding(options) {
   const ranks = options.ranks || [];
   const first = typeof options.first === "number" ? options.first : 0;
@@ -64,9 +51,6 @@ function reasonOf(entry) {
   return "";
 }
 
-// The run's kinds in three parts, from each rank's report: fired (a kind with an incident), checked and clear (a kind
-// every report checked and none fired), and not checked (any other kind a report names), each with why in the
-// report's words and the ranks it holds for when not all of them.
 export function checkedParts(reports, incidents) {
   const firedKinds = new Map();
   for (const incident of incidents) if (!firedKinds.has(incident.kind)) firedKinds.set(incident.kind, classOf(incident));
@@ -111,8 +95,6 @@ export function checkedParts(reports, incidents) {
   return { fired: fired.sort(byName), clear: clear.sort(byName), notChecked: notChecked.sort(byName) };
 }
 
-// The kinds not checked, one group a reason, the largest group first (then by reason): each group's reason and its
-// kinds, each kind with the ranks it holds for when not all of them.
 export function groupNotChecked(notChecked) {
   const groups = new Map();
   for (const entry of notChecked) {

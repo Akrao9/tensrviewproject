@@ -57,28 +57,7 @@ def stuck_at(rank: Mapping[str, Any]) -> dict[str, Any] | None:
     return place
 
 
-# Grouping the stopped ranks' stacks (the all-ranks view's `stopped_stacks`).
-#
-# What "the same stack" means: the main thread's frames, every frame the heartbeat kept (at most
-# `flight.STACK_FRAMES`, innermost first), compared frame by frame on
-#   - the function name;
-#   - the file, as the path after the last `site-packages/` or `dist-packages/`, else its base
-#     name: ranks on other hosts may have other install prefixes and checkout folders, and the
-#     heartbeat keeps only a path's last 200 characters;
-#   - the line, for frames of the job's own code and TensorQuill's, and not for a library's or
-#     Python's: in the job's code two lines are two different calls (a `loss.item()` and a
-#     `barrier()`), while a library's line numbers differ between versions, and the hosts of one
-#     job may not all have the same patch release. The cost: two ranks blocked at two lines of
-#     the same library function, reached the same way, are one group. (Measured Nov 18, 2026 on
-#     `thread_stacks` itself, 12 samples each: a main thread in a `queue.get(timeout=...)` loop,
-#     `Event.wait()`, an `Event.wait(timeout)` loop and a `time.sleep` loop each kept one line in
-#     every sample, so the line is not dropped because waits move; they did not.)
-# The whole kept depth, not the innermost few frames: two ranks in the same collective reached
-# from different places in the job (one from the forward, one from the optimizer step) are a
-# mismatch worth seeing, and the outer frames all ranks share never split a group. A stack
-# deeper than the kept depth is compared on what was kept. Other threads are left out: their
-# frames are cut to four and they differ by timing (the NCCL watchdog, pin-memory threads).
-STACK_ODD_SHARE = 0.25  # an odd group: one rank, or at most this share of the ranks with a stack
+STACK_ODD_SHARE = 0.25
 _STOPPED_STATES = ("silent", "lost", "unresponsive")
 
 
@@ -132,7 +111,8 @@ def _main_frames(rank: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
 
 
 def stack_signature(rank: Mapping[str, Any]) -> tuple[Any, ...] | None:
-    """What two stopped ranks must share to be in one group (see above), or None with no stack."""
+    """What two stopped ranks must share to be in one group (docs/adr/sdk-evidence/stopped-stacks-grouping.md),
+    or None with no stack."""
     frames = _main_frames(rank)
     return tuple(_frame_key(f) for f in frames) if frames else None
 
@@ -271,18 +251,14 @@ def _missing_listed(status: Mapping[str, Any] | None) -> list[int]:
 def _progress_incidents(status: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not status or status.get("summary") not in ("stalled", "degraded"):
         return []
-    full = [r for r in status.get("ranks") or () if isinstance(r, Mapping)]  # an entry that is not an object names none
+    full = [r for r in status.get("ranks") or () if isinstance(r, Mapping)]
     if not status.get("missing_ranks") and not any(rank_is_stopped(r) for r in full):
-        # No rank stopped and none is missing: the summary's cause is not progress, as when a rank
-        # whose capture stopped is beside an active one (contract 3). As `progress_incidents` in
-        # watchdog.rs (lane W2).
         return []
     places = [place for place in map(stuck_at, (r for r in full if rank_is_stopped(r)))
               if place is not None]
     ranks = [{k: v for k, v in r.items() if k != "stack"} for r in full]
     stopped = [r for r in ranks if rank_is_stopped(r)]
     lost = [r.get("rank") for r in stopped if r.get("state") == "lost"]
-    # Never "confirmed" from the stream alone: that takes a second source (see build_evidence).
     if stopped and (len(lost) == len(stopped) or (lost and status["summary"] == "stalled")):
         assessment = "lost_connection"
     elif stopped:
@@ -316,8 +292,6 @@ def _progress_incidents(status: Mapping[str, Any] | None) -> list[dict[str, Any]
         }]
     affected = [r for r in stopped]
     behind = [r["last_step"] for r in affected if r.get("last_step") is not None]
-    # The ranks that are not stopped, briefly: what a reader needs to tell that a rank which was
-    # silent has stepped on since (the trigger's stall episodes).
     others = [{"rank": r.get("rank"), "state": r.get("state"), "last_step": r.get("last_step"), "attempt": r.get("attempt")}
               for r in ranks if not rank_is_stopped(r)]
     return [{
@@ -372,7 +346,6 @@ def _capture_stopped_text(incident: Mapping[str, Any]) -> str:
     """The sentence for a silence incident whose rank's capture had stopped (`_capture_stopped_keys`)."""
     if incident.get("capture_stopped") is None:
         return ""
-    # The rank the keys came from: one that stopped after its capture had (`capture_last_step` on its entry).
     named = next((r for r in sorted((r for r in incident.get("ranks") or () if isinstance(r, Mapping)),
                                     key=lambda r: r.get("rank", 0)) if "capture_last_step" in r), {})
     said = incident["capture_stopped"]
@@ -380,8 +353,6 @@ def _capture_stopped_text(incident: Mapping[str, Any]) -> str:
     ago = _finite(said.get("seconds")) if isinstance(said, Mapping) else None
     why = f"{reason}" + (f", {ago:.0f} s ago" if ago is not None else "")
     last = incident.get("capture_last_step")
-    # The step the capture itself said it stopped at, where the status carries it; else the last
-    # step this attempt stored.
     when = capture_stopped_step_words(said) or (
         f"after step {last}" if last is not None else "before this attempt stored a step")
     who = f"Rank {named['rank']}'s capture" if "rank" in named else "Capture"
@@ -438,11 +409,6 @@ def _check_other_sources(
                 if hit["kind"] == "collective_hang" and not analysis["incomplete_dumps"]:
                     newest = newest_ts()
                     if newest is not None and analysis["newest_dump_time"] >= newest:
-                        # A stuck collective in PyTorch's own dump is a second source for a hang the
-                        # stream only suggested, if the dump is complete and was written after the last
-                        # step TensorQuill recorded. An old or partial dump proves nothing about now.
-                        # Only a stall is corroborated: the status also lists `duplicate_batches`,
-                        # which has no assessment (lane U7, Nov 19, 2026: it raised KeyError here).
                         for incident in stream_incidents:
                             if incident.get("kind") in ("job_stalled", "rank_silent") \
                                     and incident.get("assessment") == "suspected_hang":

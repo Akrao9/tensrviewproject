@@ -325,11 +325,7 @@ impl StoreReader {
             .filter(|part| meets(part, from, to) && cut(part.attempt).is_none_or(|cut| part.first < cut))
             .cloned()
             .collect();
-        // In step order, and read in that order: the number of experts is the first counts read, so the answer does
-        // not depend on which part's fetch ends first.
         parts.sort_by_key(|part| (part.first, part.attempt));
-        // The range the columns cover, from the parts' names: the steps they can hold in range and below their
-        // attempt's cutoff.
         let lo = parts
             .iter()
             .map(|part| from.map_or(part.first, |from| part.first.max(from)))

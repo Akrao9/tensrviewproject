@@ -42,8 +42,6 @@ pub fn run_status(
     config: &WatchdogConfig,
     running: bool,
 ) -> Value {
-    // Within the limit (module notes): a world size over it is not taken, and a rank at or over it
-    // names no rank below it as expected, so `expected` is at most `MAX_RANKS` and never overflows.
     let world_size = members
         .iter()
         .filter_map(|(_, p)| p.world_size)
@@ -56,18 +54,9 @@ pub fn run_status(
         .max()
         .unwrap_or(-1);
     let expected = world_size.map_or(highest + 1, |size| size.max(highest + 1));
-    // A set: a search of the ranks seen for every expected rank is quadratic in the world size.
     let seen: std::collections::HashSet<i32> = members.iter().map(|(rank, _)| *rank).collect();
-    // Ranks start a moment apart, so a rank is missing only once the run has been seen for
-    // longer than the silence floor.
     let first_seen = members.iter().map(|(_, p)| p.created).min();
     let settled = first_seen.is_some_and(|first| now.saturating_duration_since(first) > config.silent_floor);
-    // Every expected rank not seen. Inside the grace none is called missing, and no alarm is
-    // raised for it, but a run is not finished while one has not been seen (decided Nov 19, 2026;
-    // until then a rank that finished inside the grace finished a run whose other ranks had not
-    // connected yet, and a restarted server did not take it up).
-    // Counted, and the lowest `LISTED_RANKS` of them listed: the walk stops there, so it takes at most
-    // as many steps as the list's length and the ranks seen.
     let unseen_count = usize::try_from(expected.max(0)).unwrap_or(0)
         - seen.iter().filter(|rank| (0..expected).contains(*rank)).count();
     let missing: Vec<i32> = if settled {
@@ -81,8 +70,6 @@ pub fn run_status(
     let missing_count = if settled { unseen_count } else { 0 };
     let states: Vec<RankState> = members.iter().map(|(_, p)| p.state(now, config)).collect();
     let count = |wanted: &[RankState]| states.iter().filter(|state| wanted.contains(state)).count();
-    // A rank that was stopped when its stream dropped is stopped while it reconnects, not active
-    // (wave AH, P1-1; until Nov 22, 2026 every reconnecting rank was counted active).
     let held = members
         .iter()
         .zip(&states)
@@ -104,15 +91,12 @@ pub fn run_status(
     } else if all_finished && missing_count > 0 {
         "degraded"
     } else if all_finished {
-        "active" // inside the grace, waiting for the ranks not seen yet
+        "active"
     } else if active == 0 && stopped > 0 {
         "stalled"
     } else if stopped > 0 || missing_count > 0 || (capture_stopped > 0 && active > 0) {
         "degraded"
     } else if active == 0 && capture_stopped > 0 {
-        // Every rank's capture stopped or finished, and one at least stopped (contract 3): the
-        // run is not finished, and nothing in it is watched. Until Nov 19, 2026 such a run read a
-        // suspected hang, or `finished` once its sessions closed.
         "capture_stopped"
     } else {
         "active"
@@ -121,8 +105,6 @@ pub fn run_status(
         .iter()
         .zip(&states)
         .map(|((rank, p), state)| {
-            // A rank that was stopped when its stream dropped is judged as what it was then, on
-            // the clock it had (wave AH, P1-1).
             let held = p.held_as(*state);
             let quiet = p.quiet_seconds(*state, now);
             let critical = p.critical_after(held.unwrap_or(*state), config);
@@ -154,9 +136,6 @@ pub fn run_status(
                 entry["stopped_as"] = json!(was.as_str());
             }
             if p.attempt_since.is_some() {
-                // `attempt` is a new one, seen in its heartbeats, that has stored no step: `last_step`
-                // is null (the earlier attempt's steps are not its own), and the time since progress
-                // counts from when it took the rank.
                 entry["attempt_without_steps"] = json!(true);
             }
             if p.superseded_rows > 0 {
@@ -192,13 +171,9 @@ pub fn run_status(
             if let Some(stack) = &p.stack {
                 entry["stack"] = stack.clone();
             }
-            // Section 9 of the folder route's page: only for a rank with an end, so every other entry is
-            // as before.
             if let Some(end) = &p.ended {
                 entry["ended"] = end.to_json();
             }
-            // Sections 5.4 and 2.2: only for a folder's rank, so a stream's entry is as before. A rank the
-            // folder says ended has no liveness left to judge: the key goes with the stall kinds' reason.
             if let (Some(why), None) = (&p.liveness_not_checked, &p.ended) {
                 entry["liveness"] = json!("not_checked");
                 entry["liveness_reason"] = json!(why);
@@ -212,9 +187,6 @@ pub fn run_status(
             entry
         })
         .collect();
-    // Pauses the ranks reported, merged: the longest of each phase, for sizing the threshold; the last, the pause
-    // that ended last of any rank (until Nov 19, 2026, the highest rank's). At most `PHASES_KEPT` phases by name, the
-    // first met in rank order and, within a rank, in the order of their names, so every pass keeps the same ones.
     let mut pauses: BTreeMap<String, Pauses> = BTreeMap::new();
     for (_, p) in members {
         for (phase, stats) in &p.pauses {
@@ -222,7 +194,6 @@ pub fn run_status(
         }
     }
     let longest = pauses.values().map(|stats| stats.max).fold(0.0_f64, f64::max);
-    // Twice the longest pause seen, never below the floor: a measurement, not a guarantee.
     let recommended = (longest > 0.0).then(|| (longest * 2.0).ceil().max(config.silent_floor.as_secs_f64()));
     let mut status = json!({
         "schema_version": 1,
@@ -245,8 +216,6 @@ pub fn run_status(
         "summary": summary,
         "ranks": ranks,
     });
-    // Only when some are left out, so the status of a run with at most `LISTED_RANKS` missing is
-    // written as before.
     if missing_count > missing.len() {
         status["missing_ranks_omitted"] = json!(missing_count - missing.len());
     }

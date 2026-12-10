@@ -25,13 +25,11 @@ MAX_RUNS = 200
 MAX_COMPARED = 8
 
 
-# --- Other runs -----------------------------------------------------------------------------
-
 _ROW_KEYS = ("project", "name", "run_id", "group", "tags", "has_manifest", "source", "started", "run_state", "last_step",
              "incidents", "first_incident", "kinds_checked", "ranks", "evidence", "rank_count", "ranks_with_incidents",
              "kinds_not_stated", "rank_count_not_known", "end", "dropped_rows", "refused_batches", "rows_not_newer",
              "freshness", "refused")
-_BOUNDED_ROW_KEYS = ("dropped_rows", "refused_batches", "rows_not_newer")  # their ranks listed up to PER_RANK_ROWS
+_BOUNDED_ROW_KEYS = ("dropped_rows", "refused_batches", "rows_not_newer")
 
 
 def _text_argument(arguments: Mapping[str, Any], name: str) -> str | None:
@@ -64,8 +62,6 @@ def list_runs(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]:
         "count": len(rows),
         **({"shown": len(shown), "note": f"{len(rows) - len(shown)} more runs: pass project= or a larger limit"}
            if len(shown) < len(rows) else {}),
-        # A row says nothing it did not read: `run_state` null with `evidence.state` "missing"
-        # means no evidence file was written for that run, not that the run is clean.
         "runs": [{key: _dropped_shown(row[key]) if key in _BOUNDED_ROW_KEYS else row[key] for key in _ROW_KEYS if key in row}
                  for row in shown],
     }
@@ -82,13 +78,9 @@ def compare_runs(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]
         result = _compare.compare_runs(*wanted, source=folder, project=project, rank=rank, paths=False,
                                        read_parts=False)
     except MalformedRecordError as error:
-        raise ToolError(str(error)) from None  # the error's own text (section 1)
+        raise ToolError(str(error)) from None
     except (ValueError, OSError, RuntimeError) as error:
-        # A run that is not there, a name that fits several runs (the message lists their IDs),
-        # or records that cannot be read.
         raise ToolError(f"{error} (the runs are looked up at {folder}; list_runs shows them)") from None
-    # L22 (lane AA5): a store run's dropped rows, and its refused batches (RS10, lane AB5), with the
-    # ranks bounded as the other answers bound them.
     result["runs"] = [{**run, **{key: _dropped_shown(run[key]) for key in _BOUNDED_ROW_KEYS if key in run}}
                       for run in result["runs"]]
     return result

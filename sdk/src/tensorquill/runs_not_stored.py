@@ -18,9 +18,6 @@ DROPPED_ROWS_NOTE = (
     "rows the server dropped because a key of theirs was null, so they were never stored; a batch sent again after a "
     "lost acknowledgement is counted again, so this is an upper bound on the rows dropped"
 )
-# Since wave AA the server also drops a row whose `schema_version` it does not support (RS10), under
-# the key `unsupported_schema_version`. Said only where a run has such a row, so a run that dropped
-# rows for null keys alone reads as before.
 UNSUPPORTED_VERSION_KEY = "unsupported_schema_version"
 DROPPED_ROWS_NOTE_WITH_VERSIONS = (
     "rows the server dropped because a key of theirs was null or their schema version is one it does not support, so "
@@ -127,7 +124,6 @@ def rows_not_newer_note(rows: int, late: int) -> str:
                   f" not in it, so the same rows can give another {late} when the parts are cut elsewhere.")
     else:
         middle = " None is confirmed as a step that arrived out of order."
-    # With every discarded row confirmed there are no other rows, and the sentence on them is left out.
     return head + middle + ("" if late >= rows else " The other rows are not told apart from rows sent again.")
 
 

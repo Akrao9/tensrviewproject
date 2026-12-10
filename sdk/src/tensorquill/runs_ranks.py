@@ -28,7 +28,7 @@ from .runs_scan import _first_record, _tail_parts, _scan_file, _last_of, _record
 
 def _attempts_in_file(path: Path, before: int) -> dict[int, list[tuple[str, Any]]]:
     """Each rank's `(run, attempt)` keys among the lines of `path` that start before byte
-    `before`, in the order they first appear (see the notes above `_RECORD_HEAD`). Never raises:
+    `before`, in the order they first appear (see docs/adr/sdk-runs/scan-before-last-megabyte.md). Never raises:
     a file that cannot be read gives what was read of it."""
     return _scan_file(path, before)[0]
 
@@ -74,12 +74,12 @@ def _attempts_by_rank(tail: list[dict[str, Any]]) -> dict[int, set[Any]]:
     found: dict[int, set[Any]] = {}
     for record in tail:
         rank = _record_rank(record)
-        if rank is None or is_scalar_record(record):  # the training records' attempts (section 4.6)
+        if rank is None or is_scalar_record(record):
             continue
         try:
             key = (_run_of(record), record.get("attempt", 0))
             hash(key)
-        except TypeError:  # an attempt that is not a number or a string: no reader orders it
+        except TypeError:
             continue
         found.setdefault(rank, set()).add(key)
     return found
@@ -92,7 +92,7 @@ def _steps_by_rank(tail: list[dict[str, Any]]) -> dict[int, int]:
     attempts are several is read whole (`_local_ranks`, XC4)."""
     steps: dict[int, int] = {}
     for record in reversed(tail):
-        if is_scalar_record(record):  # a series point, never the rank's step (section 4.6)
+        if is_scalar_record(record):
             continue
         rank, step = _record_rank(record), record.get("step")
         if rank is not None and rank not in steps and isinstance(step, int) and not isinstance(step, bool):
@@ -111,7 +111,7 @@ def _file_lines(path: Path) -> Iterable[tuple[bytes, dict[str, Any]]]:
     try:
         for line in records_lines(path):
             if not line.endswith(b"\n"):
-                held = line  # the last line, with no newline
+                held = line
                 break
             record = _record_of(line)
             if record is None:
@@ -143,23 +143,20 @@ def _rank_across_files(paths: list[Path], rank: int, run_id: str | None = None) 
     seen: set[int] = set()
     firsts: list[list[dict[str, Any]]] = []
     steps: dict[tuple[str, Any], array] = {}
-    wide: dict[tuple[str, Any], list[int]] = {}  # the steps no `array("q")` holds
+    wide: dict[tuple[str, Any], list[int]] = {}
     holders: dict[tuple[str, Any], list[Path]] = {}
     for path in paths:
         mine: set[int] = set()
         here: dict[tuple[str, Any], dict[str, Any]] = {}
         for line, record in _file_lines(path):
-            # The training records alone: a scalar-only record is no step and cuts no attempt (section 4.6).
             if _record_rank(record) != rank or is_scalar_record(record):
                 continue
             attempt = record.get("attempt", 0)
             try:
                 found = (_run_of(record), attempt)
                 hash(found)
-            except TypeError:  # an attempt that is not a number or a string: `compare` cannot read it either
+            except TypeError:
                 continue
-            # A file holds the attempt whether or not its lines were read from an earlier file:
-            # a copy sorting first leaves the file the attempt wrote, and its end marker, a holder.
             if path not in holders.setdefault(found, []):
                 holders[found].append(path)
             line_key = hash(line.strip())
@@ -178,7 +175,6 @@ def _rank_across_files(paths: list[Path], rank: int, run_id: str | None = None) 
         seen |= mine
         firsts.append(list(here.values()))
     report = attempt_order_report(firsts, [p.name for p in paths])
-    # The run IDs of the rank's lines in each file, every line read (WAVE_AE_CONTRACT.md, section 5).
     run_ids: dict[Path, set[str]] = {}
     for (run, _), held_by in holders.items():
         for path in held_by:
@@ -188,8 +184,6 @@ def _rank_across_files(paths: list[Path], rank: int, run_id: str | None = None) 
     if picked is None:
         return {"last_step": None, "order": [], "report": None, "holders": [], "run_ids": run_ids}
     order = report[picked]["order"]
-    # The furthest step `resolve_attempts` keeps, from a few of each attempt's steps: its first
-    # and last, and its last below each other attempt's first, where every cut it can make falls.
     chosen: list[dict[str, Any]] = []
     firsts = {key: min(min(held, default=math.inf), min(wide.get(key, ()), default=math.inf))
               for key, held in steps.items() if key[0] == picked[0]}
@@ -287,47 +281,36 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
     misnamed: list[str] = []
     several: list[Path] = []
     middle_not_read: list[str] = []
-    every_line: set[Path] = set()  # files named for a rank, of several ranks, read on every line
+    every_line: set[Path] = set()
     held: dict[Path, list[int]] = {}
-    run_ids: dict[Path, dict[int, set[str]]] = {}  # each file's ranks' run IDs, from every line read
+    run_ids: dict[Path, dict[int, set[str]]] = {}
     tails: dict[Path, list[dict[str, Any]]] = {}
     read: dict[Path, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
     resolved: dict[Path, dict[int, int | None]] = {}
-    suspect: list[tuple[int, int, Path]] = []  # files of which a record read here is one `compare` refuses
+    suspect: list[tuple[int, int, Path]] = []
     split_ranks = {number for number, paths in (more or {}).items() if number in files and paths}
     pairs = [*files.items(), *((number, path) for number, paths in (more or {}).items() for path in paths)]
     for index, (number, path) in enumerate(pairs):
         lines, whole, tail_starts, unfinished = _tail_parts(path)
-        read[path] = first, last = _first_record(path), _last_of(lines)  # kept: the row reads them too
+        read[path] = first, last = _first_record(path), _last_of(lines)
         tail = [r for r in map(_record_of, lines) if r is not None]
-        # A whole last line with no newline is read by `compare` and refused there when it is not valid; one still
-        # being written is not JSON and is left out by both.
         after = _record_of(unfinished) if unfinished.strip() else None
         if not all(_identity_valid(r) for r in (first, *tail, after) if r is not None):
             suspect.append((number, index, path))
         ends = {r for r in (_record_rank(first), _record_rank(last)) if r is not None}
         named = _named_rank(path)
-        # Every record read names its rank for a file named for one (XC5). A file of a name of its
-        # own is counted from its ends as before: the files never settle its count either way.
         in_tail = {r for r in map(_record_rank, tail) if r is not None} if named is not None else set()
-        # The part before the last megabyte, scanned for the attempts (and so the ranks) its lines
-        # name (L21). `complete`: every whole line of the file was read, by the scan or the tail.
-        # A split rank's file of a name of its own is read whole anyway and not counted by its
-        # lines, so it is not scanned: the scan adds no read where it was not made before.
         scan = not whole and (number not in split_ranks or named is not None)
         scanned, complete = _scan_file(path, tail_starts) if scan else ({}, whole)
         run_ids[path] = _run_ids_by_rank(tail, scanned)
-        if number not in split_ranks:  # a rank's several files are read whole anyway (`split`)
+        if number not in split_ranks:
             by_attempt = _attempts_by_rank(tail)
             restarted = [r for r, attempts in by_attempt.items() if len(attempts) > 1]
             if not whole:
-                # L21: an attempt newer than the last megabyte's, in the part before it.
                 restarted += [r for r in _hidden_attempts(path, tail_starts, tail, by_attempt, scanned)
                               if r not in restarted]
             if restarted:
                 resolved[path] = {r: _rank_across_files([path], r, run_id)["last_step"] for r in restarted}
-        # A file named for a rank whose every line was read holds the ranks they name, no more
-        # (lane AA5, L21's "1+": a rank file over a megabyte was counted only by the manifest).
         in_middle = set(scanned) if named is not None and complete else set()
         if named is not None and (ends | in_tail | in_middle) <= {named}:
             seen.add(named)
@@ -335,9 +318,6 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
                 middle_not_read.append(path.name)
             continue
         if named is not None and complete:
-            # It holds other ranks too, and every one of them is named: the count is theirs, and
-            # its evidence file is still one rank's of several (`several`, `shared`).
-            # Its rank is counted though no line names it, as `compare` counts it (unknown there).
             here = ends | in_tail | in_middle | {named}
             seen |= here
             held[path] = sorted(here)
@@ -366,20 +346,13 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
                   f"given, and {reason}")
     missing = {n: reason for n in range(world) if n not in seen} if (
         not unsettled and world is not None and world <= MAX_EXPECTED_RANKS) else {}
-    # Above the cap the ranks without a file are counted, never listed (XC6): as unknown as `missing`.
     beyond = world - len(seen) if not unsettled and world is not None and world > MAX_EXPECTED_RANKS else 0
-    # `shared`: a lone file read as one run of several ranks, for its ends or for the world size.
-    # Not on which rank wrote the last line alone, which changes from one listing to the next.
-    # A file read on every line that holds several ranks is shared with its count settled (AA5).
     shared = len(pairs) == 1 and (bool(several) or (unsettled and (world or 1) > 1))
-    # Each rank's last step is read only where the row uses it: a file of several ranks in a run
-    # of several files, or a lone file read as several ranks. A rank seen in several attempts is
-    # where `resolve_attempts` leaves it (XC4).
     last_steps = {path: {**_steps_by_rank(tail), **{r: s for r, s in resolved.get(path, {}).items() if s is not None}}
                   for path, tail in tails.items() if path in several or shared}
     split = {number: _rank_across_files([files[number], *paths], number, run_id)
              for number, paths in (more or {}).items() if number in files and paths}
-    for number, across in split.items():  # a split rank's files are read whole: every line's run ID
+    for number, across in split.items():
         for path, runs_here in (across.get("run_ids") or {}).items():
             run_ids.setdefault(path, {}).setdefault(number, set()).update(runs_here)
     found: dict[str, Any] = {"ranks": sorted(seen | set(missing)), "ends": read, "held": held, "several": several,
@@ -428,11 +401,8 @@ def _identity_valid(record: Mapping[str, Any]) -> bool:
     return True
 
 
-# Each file's refusal (`evidence.records_refusal`) by its path, kept while the file is the same (device, inode, size,
-# time changed): a refused file is read once in a process, not at every listing (the MCP server lists at each call).
 _REFUSALS: dict[str, tuple[tuple[int, int, int, int], str | None]] = {}
 _REFUSALS_MOST = 4096
-# The most characters of the reason a row carries; `compare` prints it whole.
 REFUSED_REASON_CHARS = 300
 
 

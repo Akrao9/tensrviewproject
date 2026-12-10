@@ -1,11 +1,4 @@
-// A rank's state and its liveness: the words for each state, which states are live, the ranks view's mark, notes,
-// columns and sentence, and the liveness lead of a run's verdict.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js only, and must import no module that reads incidents or reports.
-
 import { capital, formatStep, joinWords, plural } from "./words.js";
-
-// --- runs and ranks -------------------------------------------------------------------------------------------
 
 export const LIVE_STATES = ["active", "starting", "paused"];
 const ATTENTION_STATES = ["silent", "unresponsive", "reconnecting", "lost", "capture_stopped"];
@@ -32,8 +25,6 @@ export function isLive(state) {
   return LIVE_STATES.includes(state) || ["silent", "unresponsive", "reconnecting"].includes(state);
 }
 
-// The mark a rank's state takes in the ranks view: a live dot, a check when finished, a square when lost, a triangle
-// when silent, unresponsive or reconnecting, a hatch when its capture stopped, an outline otherwise.
 export function rankMark(state) {
   if (LIVE_STATES.includes(state)) return "live";
   if (state === "finished") return "clear";
@@ -43,7 +34,6 @@ export function rankMark(state) {
   return "unknown";
 }
 
-// What a rank's row adds to its state, from the status's entry: liveness not judged, an end that was not a clean close.
 export function rankNotes(watched) {
   const notes = [];
   if (watched && watched.liveness === "not_checked") notes.push("liveness not checked");
@@ -51,7 +41,6 @@ export function rankNotes(watched) {
   return notes;
 }
 
-// The ranks view's columns: Host only when at least one rank gives a host.
 export function rankColumns(ranks) {
   const hosts = (ranks || []).some((rank) => rank && typeof rank.host === "string" && rank.host);
   return ["Rank", "State", "Last step", "Attempt", ...(hosts ? ["Host"] : []), "Last heard"];
@@ -59,7 +48,6 @@ export function rankColumns(ranks) {
 
 const STOPPED_STATES = ["lost", "silent", "unresponsive"];
 
-// The ranks a run's liveness names: "rank 3 was lost at step 17", "rank 5 is silent at step 300".
 function troubleWords(ranks, states) {
   const troubled = ranks.filter((rank) => states.includes(rank.state));
   const named = troubled.slice(0, 3).map((rank) => {
@@ -71,7 +59,6 @@ function troubleWords(ranks, states) {
   return named;
 }
 
-// How many ranks are live and how many finished: "7 of 8 ranks finished", "All 2 ranks are live".
 function countWords(ranks) {
   const total = ranks.length;
   const live = ranks.filter((rank) => LIVE_STATES.includes(rank.state)).length;
@@ -86,9 +73,6 @@ function countWords(ranks) {
   return parts.join(", ");
 }
 
-// The verdict's lead when the server's liveness says something went wrong (the job stalled, or a rank is lost, silent
-// or unresponsive), in the ranks view's words: "Stalled at step 29: rank 3 was lost at step 17; 7 of 8 ranks
-// finished." Null when it says nothing is wrong.
 export function livenessLead(status, ranks) {
   const incidents = status && Array.isArray(status.incidents) ? status.incidents : [];
   const stall = incidents.find((incident) => incident && incident.kind === "job_stalled");
@@ -106,7 +90,6 @@ function lowerFirst(text) {
   return /^(All|Its) /.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
 }
 
-// The sentence at the top of the ranks view, from the status's ranks (or the run's, which carry the same states).
 export function ranksSentence(ranks) {
   const total = ranks.length;
   if (total === 0) return "No rank of this run has been seen yet.";

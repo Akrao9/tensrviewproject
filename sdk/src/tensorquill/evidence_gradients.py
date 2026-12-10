@@ -32,9 +32,9 @@ class _Baseline:
     def __init__(self) -> None:
         self.values: deque[float] = deque()
         self.low = math.inf
-        self.count = 0  # consecutive steps at or above factor times the median
-        self.start: dict[str, Any] | None = None  # the first of them
-        self.last_step: int | None = None  # the last step that counts for this run
+        self.count = 0
+        self.start: dict[str, Any] | None = None
+        self.last_step: int | None = None
 
     def keep(self, norm: float, window: int) -> None:
         self.values.append(norm)
@@ -80,8 +80,6 @@ def detect_grad_spikes(
     total is judged. The total is the pre-clipping `clip_grad_norm` whenever the run clips,
     since per-parameter norms are read after clipping, and `grad_norm` otherwise.
     """
-    # One series for the whole run. When the run clips, the pre-clipping norm is used:
-    # the per-parameter norms are read after clipping, so a clipped spike stays flat there.
     key = _gradient_key(records)
     state = _GradSpikes(key, factor=factor, window=window, min_history=min_history, sustain=sustain)
     state.feed(records)
@@ -109,20 +107,18 @@ class _GradSpikes:
                  min_history: int = SPIKE_MIN_HISTORY, sustain: int = SPIKE_SUSTAIN) -> None:
         self.key, self.factor, self.window, self.min_history, self.sustain = key, factor, window, min_history, sustain
         self.totals: Any = deque(maxlen=window + 1) if window > 0 else []
-        self.total_count = 0  # every total kept, for `min_history`
+        self.total_count = 0
         self.per_param: dict[str, Any] = {}
         self.baselines: dict[str, _Baseline] = {}
         self.first: dict[str, Any] | None = None
         self.spike_count = 0
-        self.spike_steps: list[int] = []  # the first 20
+        self.spike_steps: list[int] = []
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> None:
         key, factor, window, min_history, sustain = self.key, self.factor, self.window, self.min_history, self.sustain
         per_param, baselines = self.per_param, self.baselines
         for record in sorted(records, key=lambda r: r["step"]):
             step = int(record["step"])
-            # A scaler skip, or a step with no usable total, is not judged. It does not end an
-            # excursion: the next judged step can still follow it.
             if record.get("step_skipped") or _finite(record.get(key)) is None:
                 self._span_unjudged(step)
                 continue
@@ -139,7 +135,6 @@ class _GradSpikes:
                         "grad_norm": total,
                         "baseline": baseline,
                         "ratio": total / baseline,
-                        # Against the same earlier totals as `baseline` (part 1 of the rules contract).
                         **robust_score(total, totals[-window:]),
                         "parameters": _spiking_parameters(record, per_param, factor, window),
                     }
@@ -150,7 +145,6 @@ class _GradSpikes:
             for name, value in _object(record, "grad_norms").items():
                 norm = _finite(value)
                 if norm is None:
-                    # Present, but not a number the rule reads. It does not end the run either.
                     own = baselines.get(name)
                     if own is not None and own.last_step is not None and step == own.last_step + 1:
                         own.last_step = step
@@ -165,16 +159,12 @@ class _GradSpikes:
                 if len(own.values) >= min_history and norm >= factor * own.low:
                     usual = _median(list(own.values))
                     if usual > 0 and norm >= factor * usual:
-                        # The run is consecutive steps. A gap, or a step that omitted this
-                        # parameter, starts it again.
                         if own.last_step is not None and step != own.last_step + 1:
                             own.count = 0
                         if own.count == 0:
                             own.start = {
                                 "step": step, "total": total, "total_baseline": baseline,
-                                # The totals `baseline` was taken over: those before this one.
                                 "total_window": totals[-(window + 1):-1],
-                                # Scored against the parameter's own window, which its `baseline` is.
                                 "parameter": {"name": name, "grad_norm": norm, "baseline": usual,
                                               "ratio": norm / usual, **robust_score(norm, own.values),
                                               "rising_since": step},
@@ -188,8 +178,6 @@ class _GradSpikes:
                 own.last_step = step
                 own.keep(norm, window)
             if lasted and self.first is None:
-                # Usually every excursion that lasts to this record began on the same step; if
-                # not, the incident is the earliest, with the parameters that began there.
                 began = min(start["step"] for start in lasted)
                 starts = [start for start in lasted if start["step"] == began]
                 parameters = sorted((start["parameter"] for start in starts), key=lambda p: (-p["ratio"], p["name"]))
@@ -199,7 +187,6 @@ class _GradSpikes:
                     "grad_norm": starts[0]["total"],
                     "baseline": usual,
                     "ratio": starts[0]["total"] / usual if usual else None,
-                    # A score only beside a ratio, and over the totals that ratio's baseline was taken over.
                     **(robust_score(starts[0]["total"], starts[0]["total_window"]) if usual else {}),
                     "parameters": parameters[:10],
                     "trigger": "parameter",
@@ -275,8 +262,6 @@ CLIP_GROUPS_REASON = (
     "clipped by more than one clip_grad_norm_ call: the pre-clipping total cannot be split by parameter,"
     " so {n} comparison(s) of update_spike were not made"
 )
-# With no pair compared (WAVE_AE_CONTRACT.md, section 1, the author's second word): "the reader must
-# make clear that zero were judged".
 CLIP_GROUPS_NONE_REASON = (
     "clipped by more than one clip_grad_norm_ call: the pre-clipping total cannot be split by parameter,"
     " so {n} comparison(s) of update_spike were not made; none of the comparisons of update_spike was made, so nothing was judged"
@@ -317,15 +302,13 @@ class _UpdateSpikes:
 
     def __init__(self, key: str, window: int = UPDATE_WINDOW, alpha: float = UPDATE_ALPHA) -> None:
         self.key, self.window, self.alpha = key, window, alpha
-        # attempt, total, each parameter's update size, each parameter's gradient norm (or None), the
-        # learning rates the record carries (or None), its clip calls above 1 (or None)
         self.before: tuple[Any, float, dict[str, float], Mapping[str, Any] | None, list[float] | None,
                            int | None] | None = None
         self.not_compared: dict[str, int] | None = None
-        self.compared = 0  # the pairs compared, judged or among the first `window`
-        self.recent: deque[float] = deque(maxlen=window)  # the last `window` changes that were not flagged
+        self.compared = 0
+        self.recent: deque[float] = deque(maxlen=window)
         self.first: dict[str, Any] | None = None
-        self.spike_count, self.spikes = 0, []  # every flagged record counted; the first 20 kept (lane AD11)
+        self.spike_count, self.spikes = 0, []
 
     def result(self) -> tuple[dict[str, Any] | None, dict[str, int] | None]:
         not_compared = None if self.not_compared is None else {**self.not_compared, "compared": self.compared}
@@ -349,17 +332,10 @@ class _UpdateSpikes:
                 continue
             attempt = record.get("attempt", 0)
             grads = record.get("grad_norms") if isinstance(record.get("grad_norms"), Mapping) else None
-            # R on both sides is the largest update over the parameters both records name (L13, Nov 20,
-            # 2026): a parameter recorded from a later step on (unfrozen after `init`), or one that is
-            # left out of this record, is not a jump. Records that share no parameter are not compared,
-            # and their change joins no baseline. The gradient totals are taken over the parameters
-            # both name too (`_split_totals`).
             shared = [name for name in own if name in before[2]] if before is not None and before[0] == attempt else []
             calls = _clip_calls(record)
             split = _split_totals(total, grads, before[1], before[3]) if shared else None  # type: ignore[index]
             if shared and split is not None and (calls is not None or before[5] is not None):  # type: ignore[index]
-                # The split assumes one clip call scaled every gradient by one factor (WAVE_AE_CONTRACT.md,
-                # section 1): with more than one the pair is not compared, and its change joins no baseline.
                 if self.not_compared is None:
                     self.not_compared = {"comparisons": 0, "step": int(record["step"])}
                 self.not_compared["comparisons"] += 1
@@ -393,15 +369,12 @@ class _UpdateSpikes:
                                 "step": step, "update_rms": largest, "previous": was, "change": change,
                                 "baseline": baseline, "threshold": threshold, "grad_norm": now,
                                 "grad_norm_before": then, "grad_rise": rise, "parameters": moved[:10],
-                                # The learning rates at the flagged record and at the one it was compared
-                                # with, each only where that record carries them (rules contract, part 4).
-                                # The rule does not read them.
                                 **({"lr": lr} if lr is not None else {}),
                                 **({"lr_before": lr_before} if lr_before is not None else {}),
                             }
             before = (attempt, total, own, grads, _lr_list(record), calls)
         if before is not None and before[3] is not None:
-            before = (*before[:3], dict(before[3]), *before[4:])  # the caller's map is not kept between feeds
+            before = (*before[:3], dict(before[3]), *before[4:])
         self.before = before
         return self
 
@@ -462,12 +435,6 @@ def update_not_read_entry(said: "_Said") -> dict[str, Any] | None:
     }
 
 
-# What a gradient that was not read does to each kind is decided by what the kind is judged from
-# (STEP_AND_EVIDENCE_CONTRACT.md, section 2, which replaces lane Z2's call that made all three
-# `unavailable`): `grad_spike` is judged from the total gradient norm, which leaves the unread
-# parameter out, so it is `unavailable`. `non_finite` (layer statistics and each norm that was
-# read) stays `checked`, and `stalled_weights` (each parameter's own history) is `checked` for
-# the parameters read and names the unread ones under `parameters_not_judged`.
 GRADS_NOT_READ_KINDS = ("grad_spike",)
 GRADS_NOT_READ_NAMED = "stalled_weights"
 

@@ -85,9 +85,7 @@ async fn every_put_offers_its_event_once_it_has_returned_and_a_failed_one_none()
         .unwrap();
     let part = storage.write_part("r", 0, 7, &[steps(0..4)], 0, 3).await.unwrap();
     storage.write_scalars("r", 0, 7, &[seqs(0..2)], 0, 1).await.unwrap();
-    // Met under its name with the same range: stored, so offered, with nothing new to count.
     storage.write_scalars("r", 0, 7, &[seqs(0..2)], 0, 1).await.unwrap();
-    // A name that holds something else: the put fails, and nothing is offered.
     let taken = Path::from("root/runs/r/rank=0/attempt=7/scalars-00000009-00000009.parquet");
     store
         .put(&taken, PutPayload::from_static(b"not parquet"))
@@ -199,7 +197,6 @@ async fn a_run_listed_for_a_resync_is_read_again_at_the_next_tick() {
     tokio::task::block_in_place(|| wait("built", &ready));
     fed.write_part("only-a-part", 0, 7, &[steps(0..2)], 0, 1).await.unwrap();
     tokio::task::block_in_place(|| wait("the part's run", &|| reader.run("only-a-part").unwrap().is_some()));
-    // Written with no event, then counted as an offer that found no room.
     plain
         .write_status(
             "r",
@@ -220,8 +217,6 @@ async fn a_run_listed_for_a_resync_is_read_again_at_the_next_tick() {
     });
     catalog.stop().await;
 }
-
-// --- a store that counts its reads and fails the puts it is told to ---------------------------------
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -406,9 +401,6 @@ async fn a_transaction_that_keeps_failing_is_tried_once_a_tick_and_the_store_is_
     catalog.shared.dropped("r");
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let reads = store.reads.load(Ordering::SeqCst);
-    // A resync of one run with one rank is 6 reads (its status, its manifest, its ranks, its attempts,
-    // its report, its rank's listing); in 3 s at a tick of 0.5 s that is at most 7 tries, and 8 leaves
-    // room for a tick at either end.
     assert!(reads <= 8 * 6, "{reads} reads in 3 s");
     assert!(reads >= 6, "it was tried at least once: {reads} reads");
     assert!(catalog.status().stale > 0, "still behind");
@@ -425,8 +417,6 @@ async fn a_stop_takes_what_follows_it_and_a_done_there_ends_the_sweep() {
     let (first, plain, _fed) = start(dir.path(), store.clone(), std::time::Duration::from_secs(60)).await;
     tokio::task::block_in_place(|| wait("built", &|| ready(&first)));
     first.halt().await;
-    // Queued before the next catalog reads its channel, so they arrive in one handful: an event, the
-    // stop, another event, and the end of the sweep the unclean start begins.
     let config = CatalogConfig {
         setting: CatalogSetting::Path(dir.path().join("c.sqlite3")),
         tick: std::time::Duration::from_secs(60),
@@ -546,7 +536,6 @@ async fn catalog_never_ahead_of_store() {
     for key in &committed {
         put(fed.clone(), key.clone()).await.unwrap();
     }
-    // Every other put refused by the store while the catalog runs, then a sentinel status after them.
     for key in puts.iter().filter(|key| !committed.contains(key)) {
         *store.fail_suffix.lock().unwrap() = Some(key.clone());
         assert!(put(fed.clone(), key.clone()).await.is_err());
@@ -634,7 +623,6 @@ async fn the_writer_thread_holds_the_lock_until_it_ends() {
     let (catalog, plain, fed) = start(dir.path(), store, std::time::Duration::from_secs(60)).await;
     tokio::task::block_in_place(|| wait("built", &|| ready(&catalog)));
     let shared = Arc::clone(&catalog.shared);
-    // As `Drop` does, but without its wake-up: the flag alone.
     shared.halt.store(true, Ordering::SeqCst);
     let mut catalog = catalog;
     catalog.ticker.abort();

@@ -25,8 +25,6 @@ MISSING_COLOR = (48, 54, 64)
 DEAD_COLOR = (236, 84, 99)
 OVERLOADED_COLOR = (255, 190, 94)
 STARVED_COLOR = (170, 120, 240)
-# An expert with no tokens in this sample that no detector flagged, for example a
-# transient gap in a healthy layer.
 IDLE_COLOR = (150, 158, 170)
 
 
@@ -94,8 +92,6 @@ def export_rerun(
     run_id = str(evidence.get("run_id") or "tensorquill-run")
 
     rr.init("tensorquill", recording_id=run_id)
-    # Let go of the recording however this ends: a failure part way must not leave the
-    # process's recording open on a half-written file (DET-14, Nov 19, 2026).
     try:
         rr.save(out_path)
         rr.log("/incident/summary", rr.TextDocument(incident_summary(evidence)), static=True)
@@ -127,8 +123,6 @@ def export_rerun(
                     name="MoE routing",
                 )
             )
-            # Every step, the first among them: a one-step recording has its table too (DET-14).
-            # The tables read one lookup of the samples, made here (lane AD11).
             looked_up = _TABLE_LOOKUP.set(_SampleLookup(evidence))
             try:
                 for step in steps:
@@ -196,9 +190,6 @@ def export_rerun(
         probe_series = False
         probe_invalid = [False]
         if records is not None:
-            # Scalar-only records are set apart: none is a training step (WAVE_AL_CONTRACT.md section 4.6).
-            # Each of their points is logged under `/logged/<name>` at its step, after the training
-            # records', and stands over a training record's value at that step (Q6 a).
             records = list(records)
             order = attempt_order if attempt_order is not None else attempts_first_seen(records)
             records, scalar_only = set_apart_scalars(records)
@@ -235,7 +226,7 @@ def export_rerun(
                     training_paths["/training/step_skipped"] = "Update skipped (by the loss scaler or the caller)"
                 for name, val in _object(record, "scalars").items():
                     if int(record["step"]) in overridden.get(name, ()):
-                        continue  # a scalar-only record's point stands at this step (Q6 a)
+                        continue
                     value = _finite(val)
                     if value is not None:
                         entity = _logged_entity(rr, str(name))
@@ -246,7 +237,7 @@ def export_rerun(
                     probe_series |= _log_probe(rr, probe, probe_hist, probe_maps, probe_invalid)
                 for layer_name, stats in layer_entries(record):
                     for key, val in stats.items():
-                        val = _finite(val)  # a bool is no value, as the column refuses one (DET-16)
+                        val = _finite(val)
                         if val is not None:
                             entity = (f"/layers/{rr.escape_entity_path_part(str(layer_name))}"
                                       f"/{rr.escape_entity_path_part(str(key))}")
@@ -309,7 +300,6 @@ def _log_probe(
     logit and entropy series. Returns whether any series was logged."""
     import numpy as np
 
-    # A part of the probe that is not what it should be is not logged, and never raised on (BUG-12).
     for layer, hist in _object(probe, "histograms").items():
         if not isinstance(hist, Mapping):
             continue
@@ -338,7 +328,6 @@ def _log_probe(
             series = True
         shares = [v for v in (_finite(x) for x in _listed(att.get("entropy_share"))) if v is not None]
         if not shares and _finite(att.get("max_entropy")):
-            # Probe records from before `entropy_share`: entropy over the log of all keys.
             top = float(att["max_entropy"])
             shares = [v / top for v in (_finite(x) for x in _listed(att.get("entropy"))) if v is not None]
         if shares:
@@ -346,14 +335,13 @@ def _log_probe(
             series = True
         invalid_rows = _finite(att.get("invalid_rows"))
         if invalid_rows:
-            # NaN or Inf attention scores: a numerical failure, kept apart from entropy.
             rr.log(f"/probe/invalid_rows/{part}", rr.Scalars(invalid_rows))
             invalid_series[0] = True
         if att.get("map"):
             try:
                 values = np.asarray(att["map"], dtype=np.float32)
             except (TypeError, ValueError):
-                continue  # not a table of numbers
+                continue
             if values.ndim != 2:
                 continue
             entity = f"/probe/attention/{part}"

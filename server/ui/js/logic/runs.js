@@ -1,13 +1,8 @@
-// The runs list: its order, what each row shows, its counts, its note of reads and its sentence.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js, reports.js, verdict.js and freshness.js; no module under logic/ imports it.
-
 import { ago, formatStep, joinWords, plural } from "./words.js";
 import { joinRanks } from "./reports.js";
 import { runStanding } from "./verdict.js";
 import { lastKnown } from "./freshness.js";
 
-// The runs in the order the list shows them: those that need a look first, then live ones, then the newest.
 export function sortRuns(rows) {
   return rows
     .map((row, at) => ({ row, at }))
@@ -19,14 +14,9 @@ export function sortRuns(rows) {
     .map((entry) => entry.row);
 }
 
-// What a row of the runs list shows, from what was read of its run (kept: {summary, status, incidents, first, at,
-// failed}) or nothing yet. A row whose latest read failed shows what was last known as last known, with its age, and
-// never the check: it is not judged whole now. A row not read yet shows no judgement.
 export function rowView(options) {
   const { run, now } = options;
   const listed = run && run.incidents && typeof run.incidents === "object" ? Object.values(run.incidents).reduce((a, b) => a + (Number(b) || 0), 0) : 0;
-  // A row kept from an earlier read that does not reach the listing's last step, or that holds no incident where the
-  // listing counts some (a report taken since), is drawn as not read yet.
   const covers = !options.kept || ((typeof options.kept.last !== "number" || !(run && typeof run.last_step === "number") ||
     options.kept.last >= run.last_step) && !(listed > 0 && options.kept.summary && !(options.kept.incidents || []).length));
   const kept = covers ? options.kept : undefined;
@@ -66,8 +56,6 @@ export function rowView(options) {
     live: known.live(Boolean(options.live)) };
 }
 
-// The runs list's counts, each run in one: needs a look, its latest read failed, not read yet, not judged whole, or
-// judged whole with nothing fired. The headline and the read line both take them from here.
 export function runsCounts(rows) {
   const counts = { total: rows.length, look: 0, failed: 0, unread: 0, partial: 0, fine: 0, live: 0 };
   for (const row of rows) {

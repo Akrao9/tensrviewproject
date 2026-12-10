@@ -59,15 +59,10 @@ class TensorQuillCallback(L.Callback):
     def on_fit_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
         kwargs = dict(self.init_kwargs)
         if kwargs.get("run_id") is None and trainer.is_global_zero:
-            # The logger's run is known on rank 0 only. `init` gives every rank rank 0's run ID
-            # through the process group's store, so the other ranks pass what they were given:
-            # every rank takes the same path, and there is no collective here.
             kwargs["run_id"] = _logger_run_id(trainer)
         scaler = getattr(trainer.precision_plugin, "scaler", None)
         if scaler is not None:
             kwargs.setdefault("scaler", scaler)
-        # Lightning restores the loops' progress after this hook: a resumed fit still reads 0
-        # here, and the step comes from the checkpoint `on_load_checkpoint` was given.
         kwargs.setdefault("start_step", max(trainer.global_step, self._loaded_step))
         kwargs.setdefault("data_wait", True)
         target: Any = pl_module
@@ -80,11 +75,9 @@ class TensorQuillCallback(L.Callback):
             matched = _find_registered_module(pl_module)
             if matched is not None:
                 target = matched
-        self._loss = None  # a loss left by a fit that stopped before its optimizer step is not this fit's
+        self._loss = None
         self.session = init(target, **kwargs)
         if isinstance(self.session, DisabledSession):
-            # Capture is off (`enabled=False` or `TENSORQUILL_DISABLED`): the session does nothing, and the
-            # hooks below keep no loss and read nothing of it.
             self._loaded, self._loaded_step = None, 0
             return
         if self._loaded is not None:
@@ -94,14 +87,10 @@ class TensorQuillCallback(L.Callback):
     def on_before_backward(self, trainer: L.Trainer, pl_module: L.LightningModule, loss: Any) -> None:
         if self.session is not None and self.loss_name is not None and not isinstance(self.session, DisabledSession):
             loss = _unscaled(trainer, loss.detach())
-            loss = loss.reshape(()) if loss.numel() == 1 else loss  # 0-dim: added across the CPU and a device (B-10)
+            loss = loss.reshape(()) if loss.numel() == 1 else loss
             self._loss = loss if self._loss is None else self._loss + loss
 
     def on_before_optimizer_step(self, trainer: L.Trainer, pl_module: L.LightningModule, optimizer: Any) -> None:
-        # Runs after the closure's backward and before the optimizer's update, so the loss
-        # belongs to the step TensorQuill is about to record. With several optimizers (manual
-        # optimization), one that steps after the first has ended the TensorQuill step: the loss
-        # back-propagated for it since is added to that step's, which is still the newest.
         if self.session is not None and self._loss is not None:
             if self.session._follows(optimizer):
                 self.session._add_to_newest(self.loss_name, self._loss)
@@ -109,7 +98,6 @@ class TensorQuillCallback(L.Callback):
                 self.session.log({self.loss_name: self._loss})
             self._loss = None
 
-    # Validation is a stretch with no training steps: say so, so the server does not call it a hang.
     def on_validation_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
         if self.session is not None and not isinstance(self.session, DisabledSession):
             self._outer_phase = self.session._phase
@@ -117,7 +105,7 @@ class TensorQuillCallback(L.Callback):
 
     def on_validation_batch_end(self, trainer: L.Trainer, pl_module: L.LightningModule, *args: Any, **kwargs: Any) -> None:
         if self.session is not None:
-            self.session.tick()  # evaluation is working, not stuck
+            self.session.tick()
 
     def on_validation_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
         if self.session is not None:
@@ -131,9 +119,6 @@ class TensorQuillCallback(L.Callback):
             self.session.checkpoint(checkpoint, event="save")
 
     def on_load_checkpoint(self, trainer: L.Trainer, pl_module: L.LightningModule, checkpoint: dict[str, Any]) -> None:
-        # Lightning restores before `on_fit_start`, where the session begins: kept until then.
-        # Compared here with the module `init` is given there, and Lightning loads the checkpoint's
-        # `state_dict` into it, so that is the loader's entry (CHECKPOINT_TENSOR_CONTRACT.md).
         from .data import load_manifest
 
         self._loaded = load_manifest(checkpoint, pl_module, model_state=checkpoint.get("state_dict"))
@@ -144,12 +129,9 @@ class TensorQuillCallback(L.Callback):
         self._close()
 
     def on_exception(self, trainer: L.Trainer, pl_module: L.LightningModule, exception: BaseException) -> None:
-        # Write what was captured and stop the writer thread; the end marker says the fit raised.
         self._close(exception)
 
     def _close(self, exception: BaseException | None = None) -> None:
-        # A fit that raised between a backward and its optimizer step leaves that loss here: it is
-        # the stopped fit's, never the next one's.
         self._loss = None
         if self.session is not None:
             session, self.session = self.session, None
@@ -183,8 +165,6 @@ def _find_registered_module(root: Any) -> Any | None:
 
     walk(root)
     if len(found) > 1:
-        # Filter out any matched submodule that lives inside another matched module (e.g. an
-        # alias to `self.model.model` defined before `self.model`).
         descendants: set[int] = set()
         for candidate in found:
             mods = getattr(candidate, "modules", None)
@@ -234,11 +214,11 @@ def _logger_run_id(trainer: L.Trainer) -> str | None:
         return None
     for logger in loggers:
         try:
-            run_id = getattr(logger, "run_id", None)  # MLFlowLogger
+            run_id = getattr(logger, "run_id", None)
             if run_id:
                 return str(run_id)
             if type(logger).__name__ == "WandbLogger" and logger.version:
-                return str(logger.version)  # the W&B run ID
+                return str(logger.version)
         except Exception as error:  # noqa: BLE001  nothing here may stop the fit
             _say(
                 f"TensorQuillCallback could not read the run ID of the trainer's logger {type(logger).__name__} "

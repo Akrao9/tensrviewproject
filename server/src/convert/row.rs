@@ -162,7 +162,6 @@ fn past_float(value: &Value<'_>) -> bool {
     match value {
         Value::Int(number) => (*number as f64) as i128 != i128::from(*number),
         Value::BigInt(digits) => match digits.parse::<f64>() {
-            // A float this large is a whole number, and `{:.0}` writes it exactly.
             Ok(number) if number.is_finite() => format!("{number:.0}") != digits.as_ref(),
             _ => false,
         },
@@ -212,7 +211,6 @@ fn float32_exact(value: &Value<'_>) -> bool {
         return true;
     }
     let narrow = number as f32;
-    // `struct.pack("f")` refuses a finite value that rounds past float32's range.
     !narrow.is_infinite() && f64::from(narrow) == number
 }
 
@@ -238,7 +236,6 @@ pub(crate) fn make<'v, 'a>(entries: &'v [(Text<'a>, Value<'a>)]) -> Made<'v> {
     };
     let scalar = seq.is_some();
     let mut row = Box::new(Row {
-        // Row version 2 for a record version this package reads (0, 1 or 2), the record's own otherwise.
         schema_version: match version {
             None | Some(0..=2) => 2,
             Some(other) => other,
@@ -267,8 +264,6 @@ pub(crate) fn make<'v, 'a>(entries: &'v [(Text<'a>, Value<'a>)]) -> Made<'v> {
             extra.push((key, Out::Value(value)));
             continue;
         };
-        // Capture always writes ts and grad_norm, as null when it has none: a null column. Any other null
-        // travels in extra_json, and on a scalar-only record so do those two.
         let always = !scalar && matches!(column, Column::Float(0 | 1));
         if matches!(value, Value::Null) && !always {
             extra.push((key, Out::Value(value)));
@@ -375,7 +370,6 @@ impl Column {
                     _ => Err(Type),
                 });
                 match texts {
-                    // Arrow refuses the list when one text holds a surrogate.
                     Ok(texts) => match texts.iter().map(|text| text.as_str()).collect::<Option<Vec<&str>>>() {
                         Some(texts) => row.weights_unchanged = Some(texts),
                         None => return whole(extra, Counted),
@@ -485,7 +479,6 @@ where
                 held.push((text, converted));
                 continue;
             }
-            // A name Arrow cannot hold is refused with the value, by Arrow.
             (None, Ok(_)) | (_, Err(Counted)) => counted = true,
             (_, Err(Type)) => {}
         }
@@ -520,13 +513,13 @@ impl NullValue for Option<f64> {
 
 impl NullValue for i32 {
     fn null() -> Self {
-        0 // never asked: only grad_norms holds a refused entry as null
+        0
     }
 }
 
 impl<T> NullValue for Vec<T> {
     fn null() -> Self {
-        Vec::new() // never asked, as above
+        Vec::new()
     }
 }
 
@@ -556,7 +549,6 @@ fn scalars<'v, 'a>(
                         aside.push((name, Out::Value(entry)));
                     }
                 }
-                // Arrow refuses the name: the entry travels alone, counted.
                 None => {
                     aside.push((name, Out::Value(entry)));
                     refused = true;

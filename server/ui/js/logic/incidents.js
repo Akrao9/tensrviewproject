@@ -1,19 +1,11 @@
-// An incident: its steps, where it is, its sentence, its key, its ranks, the run's incidents merged from the ranks' and
-// the status's, and the Rerun command the incident view shows.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports words.js, kinds.js and ranks.js, and must import no module listed after it in logic.js.
-
 import { formatStep, joinWords, plural, rankList, stepText } from "./words.js";
 import { classOf, kindWords } from "./kinds.js";
 import { stateWords } from "./ranks.js";
-
-// --- incidents ------------------------------------------------------------------------------------------------
 
 function numbers(values) {
   return Array.isArray(values) ? values.filter((value) => typeof value === "number" && Number.isFinite(value)) : [];
 }
 
-// The steps an incident covers: from its step to the latest step any of its own fields names.
 export function incidentSpan(incident) {
   const first = typeof incident.step === "number" ? incident.step : 0;
   let last = first;
@@ -37,7 +29,6 @@ function firstName(value) {
   return null;
 }
 
-// What an incident names (a router, a module, a parameter, a block), and how many more it names beside it.
 export function locate(incident) {
   for (const key of ["router", "module", "parameter"]) {
     if (typeof incident[key] === "string" && incident[key]) return { name: incident[key], more: 0 };
@@ -60,10 +51,6 @@ export function locationText(where) {
   return where.more > 0 ? where.name + " and " + plural(where.more, "more", "more") : where.name;
 }
 
-// The incident's sentence: the report's own when it has one (the same words the command line prints), else the
-// kind's name and the fields that locate it: its steps, what it names and, for one of no single rank (the status's
-// liveness and cross-rank incidents, which carry no sentence), its ranks. No kind's sentence is written here.
-// A report's sentence is cut to this many characters on the page (the intake takes longer ones as they are).
 export const SENTENCE_CAP = 1000;
 
 export function capSentence(text) {
@@ -84,11 +71,8 @@ export function incidentSentence(incident) {
     (ranks ? " on " + ranks : "") + ".";
 }
 
-// The kinds the server's liveness judges (the run's status, not a rank's report).
 export const LIVENESS_KINDS = ["job_stalled", "rank_silent"];
 
-// Where each rank a liveness incident names stopped, from its structured `ranks` (objects with rank, last_step and
-// state): "rank 3 stopped at step 17 (lost)", at most three named.
 export function stoppedRanks(incident) {
   const ranks = Array.isArray(incident.ranks) ? incident.ranks.filter((rank) => rank && typeof rank === "object" && typeof rank.rank === "number") : [];
   if (!ranks.length) return "";
@@ -105,9 +89,6 @@ function rankOf(incident) {
 
 const CLASS_RANK = { invariant: 0, anomaly: 1, observation: 2, unknown: 3 };
 
-// Every incident of a run, earliest first: the ranks' reports' (`/incidents`), and those only the run's status holds:
-// its liveness incidents and the judge's cross-rank ones (`replica.replica_drift`, `replica.probe.incidents`). Each
-// keeps its fields; a cross-rank one gets its kind where the list leaves it out.
 export function mergeIncidents(rankIncidents, status) {
   const all = [];
   for (const incident of rankIncidents || []) if (incident && typeof incident === "object") all.push(incident);
@@ -141,11 +122,6 @@ function rankNumbers(list) {
   return list.map((item) => (item && typeof item === "object" ? item.rank : item)).filter((value) => typeof value === "number" && Number.isFinite(value));
 }
 
-// An incident's identity in its page's address, stable while the run's reports change: where it was raised (its
-// rank, or "run" for the run's own incidents), its kind and what names it, after what the SDK's compare uses as an
-// incident's identity (compare.incident_identity): the first step and everything the record names (parameters,
-// modules with the statistic read, routers, each expert as router#expert, layers, blocks, a layer number, a reason, an
-// epoch); for the run's liveness incidents how it stopped, not the step (which moves while the run stays stalled).
 export function incidentKey(incident) {
   const where = typeof incident.rank === "number" ? "rank" + incident.rank : "run";
   if (LIVENESS_KINDS.includes(incident.kind)) {
@@ -175,9 +151,6 @@ export function incidentKey(incident) {
   return [where, incident.kind, String(incident.step), ...shown].join(":");
 }
 
-// Each incident's key in the run, in the list's order. Two incidents whose records name the same things at the same
-// step get "~2", "~3" after the key in the list's order (earliest first, then class, then rank): that counter can
-// change when an incident with the same key comes earlier in the list.
 export function incidentKeys(incidents) {
   const seen = new Map();
   return incidents.map((incident) => {
@@ -188,7 +161,6 @@ export function incidentKeys(incidents) {
   });
 }
 
-// The index of the incident a key names, or -1 when no incident of the run has it now.
 export function findIncident(incidents, key) {
   return incidentKeys(incidents).indexOf(key);
 }
@@ -200,13 +172,6 @@ export function rankText(incident) {
   return "";
 }
 
-// --- Rerun --------------------------------------------------------------------------------------------------------
-
-// The command that writes a rank's steps of a run to a Rerun recording (python -m tensorquill <run folder> --rank N
-// --rerun FILE; evidence.py's main), shown on an incident. The command has no option for a range of steps, so the
-// recording holds every stored step of the rank and the incident's steps are said in words. The page does not know
-// where the store is: "<store>" stands for its folder. A run ID that a shell would read as more than a word, or as a
-// folder of its own ("." and ".."), gets no command. `ranks` are the incident's own ranks when it names several.
 export function rerunCommand(options) {
   const { run, rank, span } = options;
   if (typeof run !== "string" || !/^[A-Za-z0-9._-]+$/.test(run) || run === "." || run === "..") {

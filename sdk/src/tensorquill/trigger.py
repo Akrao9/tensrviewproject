@@ -183,17 +183,14 @@ from .evidence import (
 
 STATE_VERSION = 1
 PAYLOAD_VERSION = 1
-FIRE_CLASSES = ("invariant",)  # the classes that fire with no option
-# The two stall kinds, read from the server's status. Observations, and still fired with no
-# option once their severity is this: a hung job is what the watcher is left running for.
+FIRE_CLASSES = ("invariant",)
 STALL_KINDS = ("job_stalled", "rank_silent")
 STALL_FIRES_AT = "critical"
-ATTEMPTS = 4  # tries in all for one incident and one target
-RETRY_SECONDS = 5.0  # before the second try; doubled before each one after
+ATTEMPTS = 4
+RETRY_SECONDS = 5.0
 WEBHOOK_TIMEOUT = 10.0
-# How long the next incident's command waits for the one that is running.
 COMMAND_WAIT_SECONDS = 600.0
-_OPEN = ("pending", "failed")  # a target that still has a try to make
+_OPEN = ("pending", "failed")
 
 
 def _proxy_of(webhook: str, host: str) -> tuple[bool, str | None]:
@@ -209,8 +206,6 @@ def _proxy_of(webhook: str, host: str) -> tuple[bool, str | None]:
         if not value:
             return False, None
         try:
-            # As urllib's ProxyHandler does: it reads the URL before it asks proxy_bypass, so a value it cannot read
-            # raises with the whole value in its text even for a webhook no_proxy keeps off the proxy.
             urllib.request._parse_proxy(value)  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             pass
@@ -254,7 +249,7 @@ def _proxy_answer_words(reason: Any) -> str | None:
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None  # urllib then raises the 3xx as an HTTPError
+        return None
 
 
 def state_path_for(evidence_path: str | Path) -> Path:
@@ -378,31 +373,21 @@ def episode_ended_by(episode: Mapping[str, Any], stall: Mapping[str, Any]) -> st
     (`mcp_server`, a stall's lookup id). It changes nothing."""
     members = episode.get("ranks") or {}
     stopped = _stopped(stall)
-    # Every rank the stall says something of: stopped, and (for `rank_silent`) the others, so
-    # a rank of the episode that has recovered is seen stepping on.
     seen = {**_others(stall), **stopped}
-    # A rank of the episode still stopped exactly as it was (its step and attempt): the job
-    # is not started again for it yet, as when ranks of a restarted job start a look apart.
     unchanged = any(rank in members and members[rank].get("last_step") == now["last_step"]
                     and members[rank].get("attempt") == now["attempt"] for rank, now in stopped.items())
     for rank, now in seen.items():
         before = members.get(rank)
         if not unchanged and before is not None and now["attempt"] is not None \
                 and before.get("attempt") is not None and now["attempt"] != before["attempt"]:
-            return "attempt"  # a new attempt: the job was started again
+            return "attempt"
     if episode.get("kind") == "job_stalled":
-        # The run's step: the stall is over once any rank has stored a step beyond the
-        # highest one stored when it fired. Of the ranks the stall lists, or, read from the
-        # stall's own step, of a rank that has since finished and is no longer listed. An
-        # episode from a state file written before `stall_step` was kept has only the first.
         opened_at = _number(episode.get("stall_step"))
         if _beyond(_run_step(stall), episode.get("run_step")) or (
                 stall.get("kind") == "job_stalled" and opened_at is not None
                 and _beyond(_number(stall.get("step")), opened_at)):
             return "progress"
     else:
-        # `rank_silent`: each stopped rank's own step. The ranks that go on stepping beside
-        # it are not in the episode and do not end it.
         for rank, now in seen.items():
             if rank in members and _beyond(now["last_step"], members[rank].get("last_step")):
                 return "progress"
@@ -483,10 +468,8 @@ class Trigger:
             except ValueError:
                 parts, host, port = None, None, None
             if parts is None or parts.scheme not in ("http", "https") or not host:
-                # The URL is not repeated: a webhook's URL is often its secret.
                 raise ValueError("--webhook takes an http:// or https:// URL that names a host")
             if "@" in parts.netloc:
-                # urllib reads a user and password as part of the host, so it never posts there, and its error quotes them.
                 raise ValueError("--webhook takes a URL with no user or password, which urllib does not send")
             self._host = host + (f":{port}" if port else "")
         if attempts < 1 or webhook_timeout <= 0:
@@ -498,20 +481,13 @@ class Trigger:
         self.webhook_timeout, self.command_wait = webhook_timeout, command_wait
         self._log = log or (lambda text: print(text, flush=True))
         self._opener = urllib.request.build_opener(_NoRedirect)
-        # The proxy urllib's opener took for the webhook (its ProxyHandler reads the variables now), refused when its
-        # host is not a plain host:port after a user part (`flight._urllib_proxy_unusable`): nothing is posted then,
-        # and the line names the variable only.
         self._proxied, self._proxy_refused = _proxy_of(webhook, self._host) if webhook is not None else (False, None)
         self._state_path = Path(state_path) if state_path is not None else None
         self._loaded = False
         self._deliveries: list[dict[str, Any]] = []
         self._fired: set[tuple[Any, ...]] = set()
-        # The stall episode that has fired and not ended (see the module's text), for each run, as
-        # the state file keeps them; a run with none may fire a stall. `_episode` is the run's
-        # the watcher looks at now.
         self._episodes: dict[str, dict[str, Any]] = {}
         self._stalls: list[Mapping[str, Any]] = []
-        # Set: the evidence written is the full file, and this writes the compact one beside it.
         self.compact_window = compact_window
         self._compact_failed = False
         self._units: list[dict[str, Any]] = []
@@ -523,11 +499,9 @@ class Trigger:
         self._unknown: set[str] = set()
         self._save_failed = False
         if self._state_path is not None:
-            # Read now (DET-01, Nov 18, 2026): both watchers tick before their first look, and a
-            # file read only at that look was first written over with nothing fired.
             try:
                 self._load()
-            except Exception as error:  # a state file that cannot be read never stops the watcher
+            except Exception as error:
                 self._fired.clear()
                 self._episodes, self._deliveries = {}, []
                 self._log(f"trigger: {self._state_path} could not be read ({type(error).__name__}: {error}):"
@@ -550,8 +524,6 @@ class Trigger:
         return (_fired_key(self._run_id, rank, kind, step) in self._fired
                 or _fired_key(None, rank, kind, step) in self._fired)
 
-    # --- What the watcher calls ------------------------------------------------------------
-
     def look(self, evidence: Mapping[str, Any], path: str | Path, *, rank: int | None = None) -> None:
         """Take the evidence just written to `path`: fire for what is new in it. `rank` is the
         rank a one-rank evidence is of (the all-ranks view names its own). Never raises."""
@@ -559,7 +531,6 @@ class Trigger:
             self._evidence_path = Path(path).resolve()
             if not self._loaded:
                 if self._state_path is None:
-                    # From the file the watcher wrote, so the name is the one it always was.
                     self._state_path = state_path_for(self._evidence_path)
                 self._load()
             if self.compact_window is not None:
@@ -573,7 +544,7 @@ class Trigger:
             self._name_for_lookup(evidence)
             self._enqueue()
             self._work()
-        except Exception as error:  # a trigger never stops the watcher
+        except Exception as error:
             self._log(f"trigger: {type(error).__name__}: {error}; the watcher goes on")
 
     def _write_compact(self, evidence: Mapping[str, Any], path: Path) -> Path:
@@ -633,8 +604,6 @@ class Trigger:
         """What has fired, as the state file holds it: one entry for each firing."""
         return json.loads(json.dumps(self._deliveries))
 
-    # --- From evidence to firings ----------------------------------------------------------
-
     def _fires(self, incident: Mapping[str, Any]) -> bool:
         """Whether the options let this incident fire: its kind was named, its class fires, or
         it is a stall the server calls critical. The severity is the incident's own, which
@@ -655,7 +624,7 @@ class Trigger:
             return None
         try:
             summary = _group_line(group)
-        except Exception:  # an incident shaped as this version does not expect
+        except Exception:
             summary = f"Incident at step {incident.get('step')}: {kind}"
         return {"kind": kind, "class": incident_class(kind), "step": _step_key(incident.get("step")),
                 "ranks": ranks, "incident": incident, "summary": summary,
@@ -674,7 +643,7 @@ class Trigger:
             shared = evidence.get("incidents") or ()
         for incident in shared:
             if isinstance(incident, Mapping) and incident.get("kind") in STALL_KINDS:
-                self._stalls.append(incident)  # listed, whether or not it fires
+                self._stalls.append(incident)
             if isinstance(incident, Mapping):
                 units.append(self._unit(incident, [rank], {
                     "incident": incident, "kind": incident.get("kind"), "step": incident.get("step"),
@@ -692,7 +661,7 @@ class Trigger:
 
             made = lookup_ids(evidence, self._run_id,
                               [(unit["incident"], [r for r in unit["ranks"] if isinstance(r, int)]) for unit in self._units])
-        except Exception as error:  # never the watcher's problem, and never a firing's
+        except Exception as error:
             self._log(f"trigger: no MCP lookup id could be made ({type(error).__name__}: {error}); the firings go on without one")
             made = [None] * len(self._units)
         for unit, name in zip(self._units, made):
@@ -707,7 +676,7 @@ class Trigger:
         for unit in self._units:
             if unit["kind"] in STALL_KINDS:
                 if self._episode is not None:
-                    continue  # the open episode's stall: fired already
+                    continue
                 new = list(unit["ranks"])
             else:
                 new = [r for r in unit["ranks"] if not self._was_fired(r, unit["kind"], unit["step"])]
@@ -715,7 +684,7 @@ class Trigger:
                     continue
             delivery_id = f"{self._run_id}/{_who_key(new)}/{unit['kind']}/{unit['step']}"
             taken = {d["id"] for d in self._deliveries}
-            if delivery_id in taken:  # a later stall episode at the same step: its own id, for receivers that drop repeats
+            if delivery_id in taken:
                 delivery_id = next(f"{delivery_id}/{n}" for n in range(2, len(taken) + 3) if f"{delivery_id}/{n}" not in taken)
             self._deliveries.append({
                 "id": delivery_id, "run_id": self._run_id,
@@ -729,8 +698,6 @@ class Trigger:
             else:
                 self._fired.update(_fired_key(self._run_id, r, unit["kind"], unit["step"]) for r in new)
         self._save()
-
-    # --- Stall episodes ----------------------------------------------------------------------
 
     @staticmethod
     def _open_episode(incident: Mapping[str, Any], delivery_id: str | None) -> dict[str, Any]:
@@ -758,7 +725,7 @@ class Trigger:
             return
         members = episode.setdefault("ranks", {})
         for rank, now in stopped.items():
-            members.setdefault(rank, now)  # a rank that stopped during the episode joins it
+            members.setdefault(rank, now)
 
     def _unit_for(self, delivery: Mapping[str, Any]) -> dict[str, Any] | None:
         """The incident a firing is for, in the evidence last looked at; None once a resumed
@@ -770,7 +737,6 @@ class Trigger:
         if _delivery_run(delivery) not in (self._run_id, None):
             return None
         if delivery["kind"] in STALL_KINDS:
-            # Only the open episode's firing has anything to send: an earlier episode is over.
             if self._episode is None or self._episode.get("delivery") != delivery["id"]:
                 return None
             return next((unit for unit in self._units if unit["kind"] in STALL_KINDS), None)
@@ -779,8 +745,6 @@ class Trigger:
             if unit["kind"] == delivery["kind"] and unit["step"] == delivery["step"] and ranks & set(unit["ranks"]):
                 return unit
         return None
-
-    # --- Making the tries ------------------------------------------------------------------
 
     def _due(self, delivery: Mapping[str, Any], target: str) -> bool:
         entry = delivery.get(target)
@@ -796,13 +760,13 @@ class Trigger:
                     continue
                 unit = self._unit_for(delivery)
                 if unit is not None and not self._post(delivery, unit):
-                    break  # one failed post a look: the rest wait, so a dead host costs one timeout
+                    break
         if self.command and not any(item["holds"] for item in self._commands):
             for delivery in self._deliveries:
                 unit = self._unit_for(delivery) if self._due(delivery, "command") else None
                 if unit is not None:
                     self._start(delivery, unit)
-                    break  # one command at a time
+                    break
         self._save()
 
     def _label(self, delivery: Mapping[str, Any]) -> str:
@@ -815,7 +779,6 @@ class Trigger:
             "event": "incident",
             "version": PAYLOAD_VERSION,
             "id": delivery["id"],
-            # A stall's is of its firing, not of what the stall reads now: one id for one episode.
             "mcp_id": stall_lookup_id(delivery) if delivery.get("kind") in STALL_KINDS else unit.get("mcp_id"),
             "attempt": delivery[target]["attempts"],
             "sent_at_ms": int(time.time() * 1000),
@@ -852,8 +815,6 @@ class Trigger:
         entry = delivery["webhook"]
         entry["attempts"] += 1
         if self._proxy_refused is not None:
-            # Nothing is posted through a proxy the trigger refuses, and no try is made again: the delivery keeps the
-            # sentence alone, and the line says how to post it, as a delivery given up says.
             entry.update(status="gave_up", error=self._proxy_refused)
             self._log(f"{self._label(delivery)}: {self._proxy_refused}; not posted. To post it, correct the variable, "
                       f"stop the watcher and remove this incident from {self._state_path}")
@@ -872,10 +833,10 @@ class Trigger:
         except urllib.error.HTTPError as error:
             redirect = ", a redirect, which is not followed" if 300 <= error.code < 400 else ""
             problem = f"the webhook at {self._host} answered HTTP {error.code}{redirect}"
-        except Exception as error:  # refused, timed out, unresolvable, a broken answer
+        except Exception as error:
             reason = getattr(error, "reason", None) or error
             answer = _proxy_answer_words(reason) if self._proxied else None
-            if answer is None and isinstance(reason, http.client.InvalidURL):  # it quotes the URL, often the secret
+            if answer is None and isinstance(reason, http.client.InvalidURL):
                 answer = f"its URL cannot be used ({type(reason).__name__})"
             problem = f"the webhook at {self._host} could not be reached: {answer or reason}"
         if problem is not None:
@@ -902,11 +863,8 @@ class Trigger:
             "TENSORQUILL_INCIDENT_SUMMARY": str(payload["summary"]),
             "TENSORQUILL_INCIDENT_ASSESSMENT": str(payload["assessment"] or ""),
         }
-        # No environment value can hold a NUL (the command would not start at all): one in a record's run ID,
-        # a kind or a path is left out here. The payload on standard input keeps every value as it is.
         environment = {**os.environ, **{name: str(value).replace("\x00", "") for name, value in given.items()}}
         try:
-            # From a file, not a pipe: a command that never reads its input must not block the watcher.
             with tempfile.TemporaryFile() as stdin:
                 stdin.write(json.dumps(payload, allow_nan=False, default=str).encode("utf-8"))
                 stdin.flush()
@@ -917,7 +875,6 @@ class Trigger:
         except (OSError, ValueError) as error:
             self._failed(delivery, "command", f"the command could not be started: {error}")
             return
-        # Fired from here on: a watcher restarted while it runs does not start it again.
         entry.update(status="started", pid=process.pid, at_ms=int(time.time() * 1000))
         entry.pop("error", None)
         entry.pop("exit_status", None)
@@ -946,8 +903,6 @@ class Trigger:
             else:
                 self._failed(delivery, "command", f"the command exited with status {status}")
         self._commands = still
-
-    # --- The state file --------------------------------------------------------------------
 
     def _load(self) -> None:
         self._loaded = True
@@ -982,8 +937,6 @@ class Trigger:
 
             episodes = document.get("episodes")
             if isinstance(episodes, dict):
-                # Each run's open episode, filed under the run its firing is of. One whose firing was removed from the
-                # file (to try a given-up stall again), or that cannot be read, is no open episode.
                 for found in episodes.values():
                     if readable(found):
                         self._episodes[run_of(found)] = found
@@ -999,12 +952,8 @@ class Trigger:
         self._deliveries = deliveries
 
     def _save(self) -> None:
-        # Nothing is written before the first look: until then nothing has fired, been tried or
-        # ended, and the file read at the start (a `state_path` given) is left as it was.
         if self._state_path is None or self._evidence_path is None:
             return
-        # `episodes`: each run's open episode, by run, which is what is read back. `episode`: the one of the run looked
-        # at now.
         document = {"version": STATE_VERSION, "evidence": str(self._evidence_path), "deliveries": self._deliveries,
                     "episode": self._episode, "episodes": self._episodes}
         text = json.dumps(json_safe(document), indent=1, default=str, allow_nan=False) + "\n"
@@ -1012,9 +961,6 @@ class Trigger:
             return
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            # A temporary file of this writer's own: two watchers given one state path no longer
-            # take each other's `.tmp` (lane U7, Nov 19, 2026). The file still has one writer at
-            # a time in mind: the later save wins.
             replace_atomically(self._state_path, text)
         except OSError as error:
             if not self._save_failed:
@@ -1025,8 +971,6 @@ class Trigger:
         self._saved = text
         self._save_failed = False
 
-
-# --- The command line (`python -m tensorquill`) ----------------------------------------------
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1078,8 +1022,6 @@ def from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Trig
         return None
     if not args.watch:
         parser.error("--on-incident and --webhook fire as incidents appear, so they need --watch")
-    # The agent that is woken reads the compact evidence: with no --compact the watcher writes the
-    # full file as before and the trigger writes the compact one beside it.
     from .compact import DEFAULT_WINDOW
 
     beside = DEFAULT_WINDOW if getattr(args, "compact_window", None) is None else None

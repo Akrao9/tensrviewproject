@@ -61,16 +61,15 @@ from .evidence import NO_PEER_WORDS, _attributed_by_signatures, is_scalar_record
 
 KIND = "replica_activation_mismatch"
 SOURCE = "replica_probe"
-FULL = 5  # differing steps kept in full (the first)
-LISTED = 20  # blocks an entry names, steps not compared listed (the latest), set-aside rows listed (the first)
-INCIDENTS = 20  # incidents kept (the first), the rest counted
-NOT_RAISED = 5  # differences withheld kept in full (the first), the rest counted
-SECTION_BYTES = 1 << 20  # the result's own cap in JSON bytes (`bounded`), far below the intake's 64 MiB
+FULL = 5
+LISTED = 20
+INCIDENTS = 20
+NOT_RAISED = 5
+SECTION_BYTES = 1 << 20
 INPUT_NOT_READ = "input_not_read"
 NOT_MEASURED = "bitwise_not_measured_on_gpu"
 NOT_MEASURED_WORDS = ("bitwise equality of the same computation across GPU ranks has not been measured, so a"
                       " difference there is kept as evidence and raises nothing")
-# The reasons a step is not compared, in the order `_entry` tries them.
 WHYS = ("launch", "missing", "one_rank", "device", "settings", "input", "no_replica_observation", "weights_differ",
         "parameters_not_recorded", "parameters_not_all_observed", "buffers_not_recorded", "buffers_differ", "blocks")
 PARAMETERS_WORDS = ("so a parameter the check did not see may differ between ranks; replica_params= covering the whole"
@@ -124,7 +123,7 @@ def probe_part(record: Mapping[str, Any]) -> dict[str, Any]:
                      if isinstance(value, Mapping) and isinstance(value.get("count"), int)
                      and not isinstance(value.get("count"), bool) else None)
         elif key in ("launch", "device", "device_name", "signature") and isinstance(value, str):
-            value = _text(value)  # the same on every rank and step: one copy
+            value = _text(value)
         probe[key] = value
     if "input" not in probe:
         probe["input"] = None
@@ -190,7 +189,7 @@ def _entry(key: tuple[Any, ...], seen: Mapping[int, Mapping[str, Any]],
     short = {rank: (seen[rank]["observed"], p["parameters"]["count"]) for rank, p in probes.items()
              if seen[rank]["observed"] < p["parameters"]["count"]}
     if short:
-        rank = min(short, key=lambda r: (short[r][0] - short[r][1], r))  # the rank whose observation covers least
+        rank = min(short, key=lambda r: (short[r][0] - short[r][1], r))
         first = probes[rank]["parameters"].get("first_not_observed") or []
         return not_compared("parameters_not_all_observed", observed=short[rank][0], parameters=short[rank][1],
                             **({"not_observed": first} if first else {}))
@@ -275,8 +274,6 @@ def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-# --- the bounded fold -------------------------------------------------------------------------------------------------
-
 
 def _first(kept: list[dict[str, Any]], item: dict[str, Any], limit: int) -> None:
     """Keeps the `limit` items of smallest order (`_order`) in `kept`, whatever order they come in."""
@@ -318,7 +315,7 @@ class _Fold:
         self.can_raise = 0
         self.input_not_read = 0
         self.devices: set[str] = set()
-        self.runs: dict[tuple[Any, ...], dict[str, Any]] = {}  # (launch, group): the incident still open
+        self.runs: dict[tuple[Any, ...], dict[str, Any]] = {}
         self.closed: list[dict[str, Any]] = []
         self.closed_total = 0
         self.held: list[dict[str, Any]] = []
@@ -391,8 +388,6 @@ class _Fold:
         return out
 
 
-# --- the comparison kept between looks --------------------------------------------------------------------------------
-
 
 def _gave(part: Mapping[str, Any] | None, failed: str | None, launch: Any, step: int) -> Mapping[str, Any]:
     """What a rank gave a step, as it is told when the step is final and when the rank gives it again: the part, or
@@ -416,15 +411,13 @@ class ProbeCompare:
         self.cells: dict[tuple[Any, ...], dict[str, Any]] = {}
         self.keeps: dict[tuple[int, str], Any] = {}
         self.not_run: dict[int, str] = {}
-        self.aside: dict[int, list[Any]] = {}  # rank: [count, the first LISTED rows set aside]
+        self.aside: dict[int, list[Any]] = {}
         self.fold = _Fold()
-        self.final_upto: dict[tuple[Any, ...], int] = {}  # (launch, group): its last final step
-        self.given: dict[int, list[int]] = {}  # rank: [parts given to final steps, the sum of their digests]
-        # A rank being given its parts again: the digest of what it gives each final step, the last part for a step
-        # winning as in a cell, summed as `given` is at `settle`.
+        self.final_upto: dict[tuple[Any, ...], int] = {}
+        self.given: dict[int, list[int]] = {}
         self.again: dict[int, dict[tuple[Any, ...], int]] = {}
         self.spoiled = False
-        self.work = 0  # steps made into entries: what a look costs (a test counts it)
+        self.work = 0
 
     def take(self, rank: int, parts: Iterable[Mapping[str, Any]]) -> None:
         for part in parts:
@@ -439,7 +432,6 @@ class ProbeCompare:
             return
         launch = probe.get("launch") if isinstance(probe.get("launch"), str) else None
         group = probe.get("group")
-        # A group that is not a list of ranks (integers, not bools) is none: unhashable or mixed members would raise.
         group = tuple(group) if isinstance(group, (list, tuple)) and all(
             isinstance(r, int) and not isinstance(r, bool) for r in group) else ()
         if launch is not None:
@@ -452,7 +444,6 @@ class ProbeCompare:
                 return
         key = (launch, group, step)
         if step <= self.final_upto.get((launch, group), -1):
-            # A step already folded: its parts come again only when the rank is judged again.
             if rank in self.again:
                 failed = str(probe.get("error")) if "error" in probe else None
                 self.again[rank][key] = int(_digest(_gave(part, failed, launch, step)), 16)
@@ -607,7 +598,6 @@ def bounded(found: dict[str, Any], limit: int = SECTION_BYTES) -> dict[str, Any]
     return out
 
 
-# Why a result was not sent (`not_sent`), in words for a reader.
 NOT_SENT_WORDS = {"over_cap": "even its stub did not fit beside the ranks' replica comparison in the intake's cap"}
 
 
@@ -624,8 +614,6 @@ def not_sent(found: Mapping[str, Any], why: str = "over_cap") -> dict[str, Any]:
         out["incidents_total"] = found.get("incidents_total", 1)
     return out
 
-
-# --- what a reader says of it ---------------------------------------------------------------------------------------
 
 NEEDS = ("replica_probe (replica_probe=True, with probe= and replica_group=) on every judged rank, and at least two"
          " ranks")
@@ -681,7 +669,7 @@ def kind_check(found: Any, needs: str = NEEDS) -> tuple[dict[str, Any], dict[str
     if raising and not not_run:
         return {"value": "checked", "enough_history": True, "needs": needs, "coverage": coverage}, None
     if raising:
-        pass  # compared, but some rank did not run it: the reason above
+        pass
     elif count:
         devices = [str(d) for d in compared.get("devices") or ()]
         if devices:
@@ -691,7 +679,6 @@ def kind_check(found: Any, needs: str = NEEDS) -> tuple[dict[str, Any], dict[str
             reasons.append("the probe batch is a callable (probe=), so the ranks' inputs could not be shown to be the"
                            " same: differences are kept as evidence and raise nothing")
     elif steps and not latest:
-        # The list of the latest steps not compared was cut (`bounded`): their counts by reason are what is left.
         by_why = gaps.get("by_why") if isinstance(gaps.get("by_why"), Mapping) else {}
         counted = ", ".join(f"{why} on {_number(n)}" for why, n in sorted(by_why.items()))
         reasons.append(f"none of the {steps} probe step{'s' if steps != 1 else ''} was compared"
@@ -727,7 +714,7 @@ def first_incident(found: Any) -> dict[str, Any] | None:
 
 def describe(incident: Mapping[str, Any]) -> str:
     """One sentence for a `replica_activation_mismatch` incident."""
-    if "blocks" not in incident:  # the first incident of a result that was not sent (`not_sent`): its kind and step
+    if "blocks" not in incident:
         return (f"At step {incident.get('step')} the ranks' activation compare raised {KIND}; what it found was not"
                 f" sent: {NOT_SENT_WORDS['over_cap']}.")
     blocks = [str(b) for b in incident.get("blocks") or ()]

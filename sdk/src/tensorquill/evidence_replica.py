@@ -64,11 +64,7 @@ class _ReplicaDrift:
     def __init__(self, tolerance: float) -> None:
         self.tolerance = tolerance
         self.found: dict[str, Any] | None = None
-        # The spreads over the tolerance not raised because their record's extra_json was not read (the store's reader
-        # takes a spread from extra_json over the typed column, `flight.row_to_record`, so the one read may not be the
-        # one the record held): the steps of the first five, and the count and last step of every one, past the first
-        # drift raised too.
-        self.not_raised: list[int] = []  # the first `NOT_RAISED_LISTED`
+        self.not_raised: list[int] = []
         self.not_raised_count = 0
         self.not_raised_last: int | None = None
 
@@ -79,19 +75,17 @@ class _ReplicaDrift:
         tolerance = self.tolerance
         for record in records:
             if self.found is not None and not _extra_json_not_read(record):
-                continue  # past the first drift raised, only the spreads not raised are still counted
+                continue
             spreads = _spread_table(record)
             if not spreads:
                 continue
             diverged = {}
             for name, vals in spreads.items():
                 values = _spread_values(vals)
-                if not values:  # refused, or `[]`: nothing to judge (Rust finds no drift in it either)
+                if not values:
                     continue
                 detail = dict(zip(("norm_spread", "sum_spread", "projection_spread"), values))
                 if not all(math.isfinite(v) for v in values):
-                    # A NaN or Inf weight on any replica makes the spread non-finite, which
-                    # compares as no drift; report it instead.
                     diverged[name] = {**detail, "non_finite": True}
                 elif max(values) > tolerance:
                     diverged[name] = detail
@@ -147,8 +141,8 @@ def _extra_json_not_read(record: Mapping[str, Any]) -> bool:
     return isinstance(mark, ColumnsNotRead) and "extra_json" in mark
 
 
-_SPREAD_NAMES = ("norm_spread", "sum_spread", "projection_spread")  # as `detect_replica_drift` names them
-REPLICA_NOT_COMPARED_LISTED = 20  # steps a `kind_checks` coverage entry lists; the rest are counted
+_SPREAD_NAMES = ("norm_spread", "sum_spread", "projection_spread")
+REPLICA_NOT_COMPARED_LISTED = 20
 
 
 def _fingerprint(value: Any) -> float:
@@ -159,7 +153,7 @@ def _fingerprint(value: Any) -> float:
     if isinstance(value, (int, float)):
         try:
             return float(value)
-        except OverflowError:  # Rust reads it as text (`detect/extra_json.rs`), and text as NaN
+        except OverflowError:
             return math.nan
     if isinstance(value, str):
         try:
@@ -246,7 +240,7 @@ def _compare_one_group(seen: Mapping[int, Mapping[str, Any]], tolerance: float) 
     the step entry's facts, and the spreads of each parameter that drifted (`_SPREAD_NAMES`,
     or `non_finite`) for the incident's detail."""
     ranks = sorted(seen)
-    if len(ranks) < 2:  # a group of one has no rank to be compared with
+    if len(ranks) < 2:
         return {"fingerprints": "not_compared", "fingerprints_why": "one_rank",
                 "signatures": "not_compared", "signatures_why": "one_rank"}, {}
     observed = [seen[rank] for rank in ranks]
@@ -287,7 +281,7 @@ def _compare_one_group(seen: Mapping[int, Mapping[str, Any]], tolerance: float) 
             drifted[name] = {"non_finite": True}
             continue
         norms = [prints[0] for prints in table if prints]
-        scale = max(math.fsum(norms) / len(norms), 1e-12) if norms else 1e-12  # `spread_from_fingerprints`
+        scale = max(math.fsum(norms) / len(norms), 1e-12) if norms else 1e-12
         spreads = [(max(column) - min(column)) / scale for column in zip(*table)]
         if any(spread > tolerance for spread in spreads):
             drifted[name] = dict(zip(_SPREAD_NAMES, spreads))
@@ -310,8 +304,6 @@ def _compare_one_group(seen: Mapping[int, Mapping[str, Any]], tolerance: float) 
         facts["not_compared"] = left_out
     if not projection_column and projections != {None}:
         facts["projection_compared"] = False
-    # The ranks' numerical settings, on a step whose fingerprints drift or signatures differ, or whose settings
-    # differ (evidence only: no verdict reads them). Here, so that a judge's kept facts of a final step hold them too.
     tables = [o.get("settings") for o in observed]
     alike = all(isinstance(t, Mapping) for t in tables) and all(t is tables[0] for t in tables)
     if not alike or facts.get("fingerprints") == "drift" or facts.get("signatures") == "differ":
@@ -321,21 +313,17 @@ def _compare_one_group(seen: Mapping[int, Mapping[str, Any]], tolerance: float) 
     return facts, drifted
 
 
-REPLICA_SETTINGS_LISTED = 20  # settings a table entry's `differ` names; the rest are counted
-# The settings `bitwise_expected` reads besides "no setting differs" (`manifest._TORCH_SETTINGS`'s names).
+REPLICA_SETTINGS_LISTED = 20
 _DETERMINISTIC_SETTING = "torch.are_deterministic_algorithms_enabled()"
 _WARN_ONLY_SETTING = "torch.is_deterministic_algorithms_warn_only_enabled()"
 _BENCHMARK_SETTING = "torch.backends.cudnn.benchmark"
-# Each distinct settings mapping an observation carries, kept once (its JSON text, keys sorted, as the key): every
-# observation with the same settings holds the same object, so the comparison of a step's ranks is a test of identity
-# and no observation's settings are copied again. Capped: past the cap a mapping is copied as any value is.
 _SETTINGS_POOL: dict[str, Mapping[str, Any]] = {}
 _SETTINGS_POOL_CAP = 1024
 
 
-_SETTINGS_LAST: list[Any] = []  # the mappings pooled last (at most 8): most observations carry one of them
-_SETTINGS_POOLED: set[int] = set()  # the ids of the pooled mappings, which live as long as the pool
-_SETTINGS_COMPARED: dict[tuple[Any, ...], dict[str, Any]] = {}  # ranks and pooled mappings: `_settings_compared`'s answer
+_SETTINGS_LAST: list[Any] = []
+_SETTINGS_POOLED: set[int] = set()
+_SETTINGS_COMPARED: dict[tuple[Any, ...], dict[str, Any]] = {}
 
 
 def _same_leaves(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
@@ -387,8 +375,6 @@ def _settings_compared(members: Mapping[int, Mapping[str, Any]]) -> dict[str, An
     missing = [rank for rank, table in tables.items() if not isinstance(table, Mapping)]
     if missing:
         return {"not_recorded": missing}
-    # The same ranks holding the same pooled mappings say the same: their answer is made once and kept (it is only
-    # read). A mapping not pooled is compared each time.
     key = (*ranks, *(id(table) for table in tables.values()))
     if all(id(table) in _SETTINGS_POOLED for table in tables.values()):
         if key not in _SETTINGS_COMPARED:
@@ -402,7 +388,7 @@ def _settings_compared(members: Mapping[int, Mapping[str, Any]]) -> dict[str, An
 def _settings_said(ranks: list[int], tables: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
     first = tables[ranks[0]]
     differ: dict[str, dict[str, Any]] = {}
-    if not all(table is first for table in tables.values()):  # the same pooled object: the same settings
+    if not all(table is first for table in tables.values()):
         for name in sorted({str(name) for table in tables.values() for name in table}):
             values = {rank: tables[rank].get(name) for rank in ranks}
             if len({_json_key(value) for value in values.values()}) > 1:
@@ -429,7 +415,7 @@ def _settings_table(steps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
     (`launch`, `group`, the first `step` it holds for, then `_settings_compared`'s keys). A step entry is a new
     object: the kept shares are not changed."""
     table: list[dict[str, Any]] = []
-    said_by: list[Mapping[str, Any]] = []  # what each table entry says, as given
+    said_by: list[Mapping[str, Any]] = []
     last: dict[tuple[Any, tuple[Any, ...]], int] = {}
     out: list[dict[str, Any]] = []
     for entry in steps:
@@ -469,7 +455,7 @@ def _attributed_by_fingerprints(rows: Mapping[int, Mapping[str, Any]], width: in
     values = {rank: [_fingerprint(v) for v in list(rows[rank].get("fp") or ())[:width]] for rank in ranks}
     columns = min(len(v) for v in values.values())
     finite = [rank for rank in ranks if all(math.isfinite(v) for v in values[rank][:columns])]
-    apart = {rank for rank in ranks if rank not in finite}  # a fingerprint that is not finite stands apart
+    apart = {rank for rank in ranks if rank not in finite}
     if finite and columns:
         scale = max(math.fsum(values[rank][0] for rank in finite) / len(finite), 1e-12)
         for column in range(columns):
@@ -504,7 +490,7 @@ def _attribution(members: Mapping[int, Mapping[str, Any]], facts: Mapping[str, A
     differ, by signatures. Each parameter is read on its own."""
     rows_of = {rank: (o.get("params") if isinstance(o.get("params"), Mapping) else {}) for rank, o in members.items()}
     projections = {o.get("projection") for o in members.values()}
-    width = 3 if len(projections) == 1 and None not in projections else 2  # the columns `_compare_one_group` compared
+    width = 3 if len(projections) == 1 and None not in projections else 2
     out = []
     for name in facts.get("drift_parameters") or ():
         rows = {rank: params[name] for rank, params in rows_of.items()}
@@ -545,18 +531,10 @@ class _ReplicaObservations:
     def __init__(self, tolerance: float) -> None:
         self.tolerance = tolerance
         self.legacy: list[dict[str, Any]] = []
-        # Every gathered spread, kept under what it says it covers and its step (contract 5).
         self.covers: dict[tuple[Any, int], dict[str, set[str]]] = {}
-        # Observations by launch and step, each rank's; and the rows of a rank's later attempt.
         self.cells: dict[tuple[Any, int], dict[int, Mapping[str, Any]]] = {}
-        self.keeps: dict[tuple[str, int], Any] = {}  # (launch, rank): the attempt that keeps the launch
+        self.keeps: dict[tuple[str, int], Any] = {}
         self.aside: dict[tuple[str, tuple[int, ...], int], set[int]] = {}
-        # Gathered spreads over the tolerance on rows whose extra_json was not read, rank by rank (`_note_unread_over`):
-        # how many such rows, their lowest and highest step, and the parameters at each of the rank's lowest
-        # `UNREAD_SPREAD_STEPS_KEPT` steps, with the rows there; kept only for such rows. Their scope travels only in
-        # extra_json and their extra_json can replace the typed spread (`flight.row_to_record`), so they raise nothing
-        # here (their `over` is empty, `_over_tolerance`) and are listed as not raised (`not_raised`, and
-        # `not_raised_more` for a rank's rows past the steps kept).
         self.unread_over: dict[int, dict[str, Any]] = {}
         self.made: tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]] | None = None
 
@@ -573,18 +551,13 @@ class _ReplicaObservations:
             if table is not None:
                 over = _over_tolerance(record, tolerance)
                 held = covers.setdefault((_spread_scope(record), step), {"covered": set(), "over": set()})
-                # Only a held entry with values says anything of its parameter: a refused one, or `[]`,
-                # covers nothing, so it cannot set aside the drift the observations show (wave AJ, A4).
                 held["covered"].update(str(name) for name, values in table.items() if _spread_values(values))
                 held["over"].update(over)
                 lost = _over_names(table, tolerance) if _extra_json_not_read(record) else []
                 if lost:
                     _note_unread_over(self.unread_over, rank, {step: set(lost)}, {step: 1}, 1, step, step)
-                if observation is None:  # an old capture: judged as before, on its own (contract 6)
+                if observation is None:
                     if _extra_json_not_read(record):
-                        # This row's own spread, which its extra_json not read may have replaced: not judged (drift
-                        # null), `not_raised` when its typed spread is over the tolerance. Its parameters are listed
-                        # under `not_raised` (bounded: `UNREAD_SPREAD_STEPS_KEPT`), not here.
                         legacy.append({"rank": rank, "step": step, "drift": None,
                                        **({"not_raised": True} if lost else {}),
                                        "not_read": [{"rank": rank, "column": "extra_json", "step": step}]})
@@ -593,8 +566,6 @@ class _ReplicaObservations:
                                        **({"parameters": copy.deepcopy(over)} if over else {})})
             if observation is None:
                 continue
-            # A copy: the caller's record is not kept (its `group`, `params` and the rest are read later). The settings
-            # are pooled, not copied (`_pooled_settings`).
             observation = _observation_read(observation)
             settings = observation.pop("settings", None)
             observation = copy.deepcopy(observation)
@@ -606,8 +577,6 @@ class _ReplicaObservations:
             if launch is not None:
                 attempt = record.get("attempt", 0)
                 if keeps.setdefault((launch, rank), attempt) != attempt:
-                    # This rank's later attempt under one launch read the launch an earlier start left
-                    # in the store (contract 2): set aside, never paired with that start's rows.
                     group = tuple(observation.get("group") or ())
                     aside.setdefault((launch, group, step), set()).add(rank)
                     continue
@@ -653,7 +622,7 @@ class _ReplicaObservations:
             steps.append({**entry, "coverage": "complete", **({"gathered": sorted(decided)} if decided else {}), **facts})
             attribution.extend(_attribution(members, facts, {"step": step, "launch": launch, "group": list(group)}, tolerance))
             mine = [name for name in facts.get("drift_parameters", ()) if name not in decided]
-            if mine:  # a gathered spread of this launch, group and step decides the parameters it holds
+            if mine:
                 raised.append({"step": step, "parameters": mine, "source": "replica", "launch": launch, "group": list(group)})
                 details[(step, launch, group)] = {name: drifted[name] for name in mine}
         return steps, raised, attribution, details
@@ -687,7 +656,7 @@ class _ReplicaObservations:
             for step, names in held["steps"].items():
                 by_step.setdefault(step, {})[rank] = names
             listed = sum(held["rows"].values())
-            if held["count"] > listed:  # rows past the lowest steps kept: counted, with the rank's first and last step
+            if held["count"] > listed:
                 more.append({"rank": rank, "source": "replica_spread", "rows": held["count"], "rows_listed": listed,
                              "first_step": held["first"], "last_step": held["last"]})
         not_raised = [
@@ -742,12 +711,6 @@ def _replica_object(result: Mapping[str, Any], tolerance: float) -> dict[str, An
     return {"v": 1, "tolerance": tolerance, **result}
 
 
-# What a server's `ranks_unknown` reason holds when its reports come from a judge, or would: "--no-detect" (a
-# server of protocol 5 or before started without its own detectors: "this server runs with --no-detect"), and "its
-# reports come from the judge", which each later sentence starts with (protocol 5 with the judge's intake on:
-# "... which has given none current for them"; protocol 6 with no judge attached: "..., and no judge has reported a
-# current one for them: python -m tensorquill serve starts this server with its judge"; protocol 6 with one
-# attached: "..., which has not yet reported a current one for them").
 _NO_JUDGE_WORDS = ("--no-detect", "its reports come from the judge")
 
 
@@ -785,7 +748,6 @@ def _replica_from_status(status: Mapping[str, Any] | None) -> tuple[dict[str, An
                       "detail": f"the server's status has no `replica` result ({why}): the ranks' replica observations"
                                 " are not compared here"}
     if isinstance(found, Mapping) and found.get("not_made"):
-        # A judge that could not hand the comparison over (its object over the intake's cap) says so, and why.
         return None, {"code": "status_replica_not_made",
                       "detail": f"the ranks' replica comparison was not made ({found['not_made']}): the ranks' replica"
                                 " observations are not compared here"}
@@ -847,8 +809,6 @@ def replica_kind_check(
     differ = [{"step": e.get("step"), "launch": e.get("launch"), "group": e.get("group"),
                "parameters": list(e.get("signature_parameters") or ())} for e in steps if e.get("signatures") == "differ"]
     alone = all(gap.get("fingerprints_why") == "one_rank" for gap in gaps)
-    # A record's extra_json not read (a store's `columns_not_read`) left the kind not judged on it, whatever the
-    # observations compared show: it stays `unavailable`, with its own check and reason.
     not_read = check.get("value") == "unavailable" and check.get("check") == COLUMNS_NOT_READ_CHECK
     if not_read:
         value = "unavailable"
@@ -929,16 +889,11 @@ def _replica_incident(
     spreads = (details or {}).get((first.get("step"), first.get("launch"), tuple(group))) or {}
     also = [{key: i[key] for key in ("source", "parameters", "launch", "group") if key in i}
             for i in raised if i is not first and i.get("step") == first.get("step")]
-    # The ranks named, by the fingerprints' reading only (contract 4a): they raised it. The
-    # signatures' reading stays in the result's `attribution`, as evidence.
     names = [str(name) for name in first.get("parameters") or ()]
     attributed = [dict(e) for e in replica.get("attribution") or ()
                   if isinstance(e, Mapping) and e.get("by") == "fingerprints" and e.get("step") == first.get("step")
                   and e.get("launch") == first.get("launch") and list(e.get("group") or ()) == group
                   and str(e.get("parameter")) in names]
-    # The ranks' numerical settings at that step, read through the object's table from its step entry (evidence only:
-    # the verdict is the fingerprints'). An object made before the settings were compared has none, and the incident
-    # says nothing.
     entry = next((e for e in replica.get("steps") or () if isinstance(e, Mapping) and e.get("coverage") == "complete"
                   and e.get("step") == first.get("step") and e.get("launch") == first.get("launch")
                   and list(e.get("group") or ()) == group), None)
@@ -965,11 +920,10 @@ def replica_line(evidence: Mapping[str, Any]) -> str | None:
     check = (evidence.get("kind_checks") or {}).get("replica_drift")
     if not isinstance(evidence.get("replica"), Mapping) or not isinstance(check, Mapping):
         return None
-    # A judge that is making the comparison again shows the last one it made meanwhile (`replica_note`).
     again = (f" {evidence['replica_note']['detail'][0].upper()}{evidence['replica_note']['detail'][1:]}."
              if isinstance(evidence.get("replica_note"), Mapping) and evidence["replica_note"].get("detail") else "")
     coverage = check.get("coverage")
-    if not isinstance(coverage, Mapping):  # a result with no step entry yet
+    if not isinstance(coverage, Mapping):
         return again.strip() or None
     line = f"Replica observations: {coverage.get('compared', 0)} of {coverage.get('steps', 0)} step entries compared"
     gaps = coverage.get("not_compared") or ()
@@ -1022,11 +976,8 @@ def _fold_replica(
         if not_stated is not None:
             evidence["replica_not_stated"] = dict(not_stated)
         return
-    # The view's copy leaves out the judge's whole lists of what a row not read held back: every one stays in the
-    # run's status, and the view says how many with the first few (`_withheld_summary`, under the kind's entry).
     evidence["replica"] = {k: v for k, v in replica.items() if k not in ("not_raised", "not_compared_unread")}
     if replica.get("remake_pending") is True:
-        # The judge is making the comparison again from every rank's parts, and sent the last one it made meanwhile.
         covers = replica.get("covers") if isinstance(replica.get("covers"), Mapping) else {}
         through = ", ".join(f"rank {rank} step {at[1]} of attempt {at[0]}" for rank, at in sorted(
             covers.items(), key=lambda item: str(item[0])) if isinstance(at, list) and len(at) == 2)
@@ -1043,12 +994,9 @@ def _fold_replica(
         unread = _cross_unread({"replica": replica}, "extra_json")
         value = checks["replica_drift"].get("value")
         if unread and (value in ("checked", "unavailable") or (value == "not_configured" and replica.get("steps"))):
-            # A rank whose observations or gathered spreads' scope could not be read on some steps (its extra_json)
-            # was not compared there, whatever the steps that were compared show: not "sent no observation".
             checks["replica_drift"] = _cross_unread_check("replica_drift", "extra_json", checks["replica_drift"], unread)
             withheld = _withheld_summary(replica)
             if withheld is not None:
-                # Bounded (`NOT_RAISED_LISTED`); in words once, in the kind's `not_checked` entry.
                 checks["replica_drift"]["not_raised"] = withheld
         gap = replica_not_checked(checks["replica_drift"])
         if gap is not None:

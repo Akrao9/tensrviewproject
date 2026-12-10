@@ -1,10 +1,3 @@
-// The words and numbers the page writes: a step, a range of steps, a number, a count with its noun, an age, a list
-// of words and a list of ranks.
-// Pure functions and tables, as logic.js says of the whole: no DOM, no fetch, no clock read.
-// It imports nothing: every other module under logic/ may import it, and it must import none of them.
-
-// --- words and numbers ----------------------------------------------------------------------------------------
-
 export function formatStep(step) {
   if (typeof step !== "number" || !Number.isFinite(step)) return "unknown";
   return new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(Math.round(step) || 0);
@@ -15,7 +8,6 @@ export function stepText(first, last) {
   return "steps " + formatStep(first) + " to " + formatStep(last);
 }
 
-// A measured value in at most four significant digits; very large and very small ones in exponent form.
 export function formatNumber(value) {
   if (typeof value !== "number") return String(value);
   if (Number.isNaN(value)) return "NaN";
@@ -39,7 +31,6 @@ export function plural(count, one, many) {
   return formatStep(count) + " " + (count === 1 ? one : many);
 }
 
-// How long ago a time in milliseconds was, from now (both since the epoch).
 export function ago(ms, now) {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
   const seconds = Math.max(0, Math.round((now - ms) / 1000));
@@ -66,12 +57,10 @@ function rankList(ranks) {
   return (ranks.length === 1 ? "rank " : "ranks ") + shown.join(", ") + (ranks.length > 5 ? " and " + plural(ranks.length - 5, "more", "more") : "");
 }
 
-// A sentence's first letter in capital, unless its first word is a name from the code (it holds an underscore or a dot).
 function capital(text) {
   const word = String(text).split(/\s/)[0];
   if (word.includes("_") || word.includes(".")) return text;
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-// Shared with the other modules under logic/ only: logic.js does not give these names.
 export { capital, finite, rankList, trimZeros };

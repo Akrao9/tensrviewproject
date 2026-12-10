@@ -394,7 +394,6 @@ pub fn check_tiling(
                 ));
             };
             cover.seen.sort_unstable();
-            // Each of 0..lines once, compared without building that list: `lines` is the sender's word.
             let whole = cover.seen.len() == lines as usize
                 && cover.seen.iter().enumerate().all(|(index, line)| *line == index as i32);
             if !whole {
@@ -709,7 +708,6 @@ mod tests {
     fn plain_lines_and_skipped_lines_tile_the_batch() {
         let skipped = [Skipped::Unit { start: 10, end: 11 }];
         assert_eq!(check_tiling([plain(0, 10), plain(11, 20)], &skipped, 0, 20), Ok(()));
-        // Rows out of order still tile: the units are put in order first.
         assert_eq!(check_tiling([plain(11, 20), plain(0, 10)], &skipped, 0, 20), Ok(()));
     }
 

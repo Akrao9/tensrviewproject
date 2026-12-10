@@ -60,9 +60,6 @@ def _timed_next(self: Any) -> Any:
     sessions = _counting()
     if not sessions:
         return original(self)
-    # The guard `_counts` reads, as `_TimedIterator` sets it: a loader (or a `time_data` iterator)
-    # fetched inside this fetch, on this thread, is part of this wait and is not counted again.
-    # Only the sessions that count this fetch had it down (`_counts`), so only theirs is raised.
     for session in sessions:
         session._fetching = True
     start = time.perf_counter()
@@ -107,7 +104,6 @@ def watch(session: "Session") -> None:
         _original_next = current
         _BaseDataLoaderIter.__next__ = _timed_next  # type: ignore[method-assign]
     elif current is _original_next:
-        # The other wrapper was removed together with the timer under it: put the timer back.
         _BaseDataLoaderIter.__next__ = _timed_next  # type: ignore[method-assign]
     _watching.append(session)
 
@@ -137,7 +133,6 @@ class TimedData:
         return len(self._iterable)  # type: ignore[arg-type]
 
     def __getattr__(self, name: str) -> Any:
-        # `loader.sampler.set_epoch(...)`, `loader.dataset` and the like reach the loader.
         if name == "_iterable":
             raise AttributeError(name)
         return getattr(self._iterable, name)

@@ -13,8 +13,6 @@ use super::error::ReadError;
 use super::json::Json;
 use super::query::{token_from, token_of, token_query};
 
-// --- the bodies, from the catalog's types --------------------------------------------------------
-
 /// A count's key: the catalog keeps a missing class or `kind_checks` value as the empty string.
 fn count_key(key: &str) -> String {
     if key.is_empty() {
@@ -91,8 +89,6 @@ pub fn rank_json(rank: &RankSummary) -> Json {
 
 /// `GET /v1/runs/{run_id}`: the run as listed, `run.json`, and its lowest ranks.
 pub fn detail_json(detail: &RunDetail) -> Json {
-    // The listing's `ranks` is a count; here `ranks` is the lowest ranks themselves (section 2.2), and
-    // `ranks_omitted` counts the others, so the count is left out: it is the array's length plus that.
     let Json::Obj(mut members) = run_json(&detail.summary) else {
         unreachable!("an object")
     };

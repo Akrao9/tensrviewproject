@@ -1,5 +1,3 @@
-// The views by route.
-
 import * as runs from "./runs.js";
 import * as run from "./run.js";
 import * as incident from "./incident.js";

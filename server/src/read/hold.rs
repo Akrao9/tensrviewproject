@@ -13,8 +13,6 @@ use crate::storage::FOOTER_PREFETCH_BYTES;
 
 use super::{RankView, ReadError};
 
-// --- what a read will hold ----------------------------------------------------------------------
-
 /// The least a read reserves of the budget: a listing's or a status's body and buffers.
 pub(super) const RESERVE_FLOOR_BYTES: usize = 64 * 1024;
 

@@ -23,10 +23,6 @@ from .mcp_status import get_all_ranks_status
 from .mcp_other_runs import DEFAULT_RUNS, MAX_RUNS, MAX_COMPARED, list_runs, compare_runs
 
 
-# --- The tools, as the protocol lists them --------------------------------------------------
-
-# What the two counts of L30 are and are not (WAVE_AE_CONTRACT.md, section 6), in the page's words, said
-# once for the tools that show dropped rows. `{where}` is where the tool puts the block.
 _NOT_NEWER_WORDS = (
     " `{where}`, only when the server received rows of {whose} and did not store them because their step was not"
     " above a step it had already kept for their attempt: `rows` is how many such rows, and a row sent again"
@@ -39,7 +35,6 @@ _NOT_NEWER_WORDS = (
     " this with the numbers. Neither count is added to `dropped_rows`. With no key, the server reported no such row."
 )
 
-# What the L29 blocks mean, and what their absence means, said once for the three tools (lane AD5).
 _SKIPS_WORDS = (
     "`skipped_updates`, only where a step record says who skipped an update: the updates skipped by who"
     " reported them (`caller`, `scaler`, `both`), with `partial`, only when above zero, for the steps on which the scaler skipped some optimizers and applied others (counted there and under no other name; an update occurred on such a step) and, under `non_finite_gradients` (`steps`, `first_step`,"
@@ -79,7 +74,6 @@ _KIND_KEYS_WORDS = (
     " one rank and had no other to compare it with, which is why it reads not_configured. With no `kind_checks`,"
     " no kind's entry has any of these."
 )
-# The keys the detector rules contract adds (DETECTOR_RULES_CONTRACT.md, wave AD), said once (lane AD5).
 _MEASUREMENTS_WORDS = (
     " `gradient_trend`, `attention_trends`, `update_trends` and `weight_jumps`, each only where the records hold"
     " what it reads, are descriptions of the run: numbers with no threshold, which no rule reads and which change"

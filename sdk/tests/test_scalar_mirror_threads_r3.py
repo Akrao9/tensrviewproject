@@ -204,7 +204,7 @@ def test_a_handler_that_logs_under_eval_while_the_ring_is_refilled_raises_nothin
     session, model, opt = _open(every=2)
     _step(model, opt)
     tracer, fired = _at_line(capture.Session._hold_newest,
-                             'self._ring_scalars, self._ring_amp = block["scalars"][-1:], block["amps"][-1:]  # on the CPU now',
+                             'self._ring_scalars, self._ring_amp = block["scalars"][-1:], block["amps"][-1:]',
                              lambda: (session.set_phase("eval"), session.log({"from_handler": 1.0}),
                                       session.set_phase("train")))
     with warnings.catch_warnings(record=True) as caught:

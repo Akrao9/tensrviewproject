@@ -26,22 +26,8 @@ from typing import Any
 #: this a rank writes under an ID of its own, with a warning.
 RUN_ID_WAIT_SECONDS = 300.0
 
-# One key in the process group's store for each exchange. Every rank calls `init` the same
-# number of times (as for a collective), so the n-th call on every rank reads the n-th key, and
-# a second `init` in the same group never reads the first one's ID. `init_process_group` puts the
-# group's own prefix on every key. torchrun keeps one store across a restart of its workers, so
-# a restarted rank could find the earlier start's entry under the same key (bug list, L25): where a
-# generation of the job can be trusted (`_generation`), each later generation has keys of its own.
 _KEY = "tensorquill/run_id/{}"
-# The launch (replica observation contract, section 2): a nonce rank 0 makes at each `init` and
-# sets under a key of its own before the run ID's, so the run ID's entry keeps its two items and a
-# rank on an older SDK still reads it. The same n as the run ID's key.
 _LAUNCH_KEY = "tensorquill/launch/{}"
-# L25: the same two keys for generation g >= 1 of a job (`_generation`). Generation 0, and a job
-# with no trusted generation, use the keys above, as before. Rank 0 also sets the keys above in
-# every generation, for a rank on an older TensorQuill, and first sets `_MARK_KEY`, which says its
-# entries are also under scoped keys: a rank that finds today's entry and no mark knows it is an
-# older rank 0's.
 _SCOPED_KEY = "tensorquill/restart/{}/run_id/{}"
 _SCOPED_LAUNCH_KEY = "tensorquill/restart/{}/launch/{}"
 _MARK_KEY = "tensorquill/scoped/{}"
@@ -85,14 +71,9 @@ LAUNCH_READ_SECONDS = 5.0
 @dataclass(frozen=True)
 class RunInfo:
     run_id: str | None
-    source: str  # "explicit", "env", "mlflow", "wandb", "launcher" or "generated"
+    source: str
     rank: int
-    # Which start of the job this process belongs to: 32 hex digits, or None when it could not be
-    # learned (contract, section 2). On a rank other than 0 it is what `init` read, provisional
-    # until `LaunchRead` reads it a second time. Not part of equality: two RunInfo are
-    # equal when they name the same run, as before the launch was added.
     launch: str | None = field(default=None, compare=False)
-    # (store, key) for that second read, on a rank other than 0 that took rank 0's run ID.
     launch_source: Any = field(default=None, repr=False, compare=False)
 
 
@@ -212,18 +193,11 @@ def read_launch_again(run: RunInfo, timeout: float | None = None) -> str | None:
         return None
 
 
-# Where a launcher names a process's rank, with the variable that names the world size beside it,
-# read in this order when no process group is initialised (OG4). `RANK` comes first: under
-# `torchrun` started by `srun`, `SLURM_PROCID` is the node's task and `RANK` the global rank. The
-# world size is the same launcher's, never another's: `srun -N2 torchrun --nproc-per-node 4` would
-# otherwise read rank 5 of 2. Accelerate reads the same names, in its own order
-# (`utils/environment.py`, `get_cpu_distributed_information`); Lightning reads `SLURM_PROCID`
-# with `SLURM_NTASKS` (`plugins/environments/slurm.py`).
 _LAUNCHERS = (
-    ("RANK", "WORLD_SIZE"),  # torchrun, and anything that sets what it sets
-    ("SLURM_PROCID", "SLURM_STEP_NUM_TASKS"),  # srun: see `_slurm_step_tasks`
-    ("OMPI_COMM_WORLD_RANK", "OMPI_COMM_WORLD_SIZE"),  # Open MPI's mpirun
-    ("PMI_RANK", "PMI_SIZE"),  # PMI: MPICH's Hydra, Intel MPI (not checked against their pages)
+    ("RANK", "WORLD_SIZE"),
+    ("SLURM_PROCID", "SLURM_STEP_NUM_TASKS"),
+    ("OMPI_COMM_WORLD_RANK", "OMPI_COMM_WORLD_SIZE"),
+    ("PMI_RANK", "PMI_SIZE"),
 )
 
 
@@ -278,9 +252,6 @@ def _placement() -> _Placement:
             size = _slurm_step_tasks()
             if size is None:
                 continue
-            # An `mpirun` started from inside a step's task inherits that task's SLURM variables;
-            # an MPI rank that differs from them is the process's own. (srun's own MPI launch sets
-            # the two alike, from recall, not checked.)
             if any(other is not None and other != rank for other in
                    (_count("OMPI_COMM_WORLD_RANK"), _count("PMI_RANK"))):
                 continue
@@ -355,31 +326,25 @@ def resolve_run(run_id: str | None = None) -> RunInfo:
     text, and anything else that is not a string, or a string that could name a file outside the
     output folder, raises `ValueError`. Before, a `Path` came back unchanged as the run ID.
     """
-    from .manifest import check_run_id  # this module imports nothing of the package at its top
+    from .manifest import check_run_id
 
     run_id = check_run_id(run_id)
     rank = _rank()
     dist = sys.modules.get("torch.distributed")
     if dist is not None and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-        # Whether to exchange depends only on what every rank sees alike (the process group and
-        # its size), never on `run_id`, a tracker or the environment, so every rank takes it.
         return _shared_run(dist, rank, run_id)
-    # No process group of several ranks: what the launchers' variables said of the rank, said once.
     if not (dist is not None and dist.is_available() and dist.is_initialized()):
         said = _placement_warning()
         if said is not None:
             _say(said, stacklevel=4)
-    # One process, or several ranks with no process group: the same guarded lookup as rank 0's,
-    # so a tracker that raises is passed over here too.
     found = _resolve_here(rank, run_id, stacklevel=4)
     if _world_size() > 1:
         if found[1] in ("mlflow", "wandb"):
             _warn_tracker_unshared(found)
         elif found[1] == "generated":
             _warn_generated_unshared(found[0])
-        # Several ranks and no process group to share a launch through: not known (contract 2).
         return RunInfo(found[0], found[1], rank, None)
-    return RunInfo(found[0], found[1], rank, new_launch())  # a job of one rank makes its own
+    return RunInfo(found[0], found[1], rank, new_launch())
 
 
 def pass_exchange() -> None:
@@ -425,8 +390,6 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
         found = _resolve_here(rank, run_id)
         launch = new_launch()
         entry = json.dumps(list(found), default=str)
-        # The mark first; then each pair launch before run ID, so a rank that has read a run ID
-        # finds the launch beside it; the generation's pair before today's.
         pairs = [(launch_key, launch), (key, entry)]
         if scoped is not None:
             pairs = [(scoped[1], launch), (scoped[0], entry), *pairs]
@@ -456,7 +419,7 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
                 failed = _call_bounded(_publish, wait)
             except Exception as error:  # noqa: BLE001  said below
                 failed = error
-        if failed is not None:  # nothing here may stop a run
+        if failed is not None:
             _say(
                 f"tensorquill.init on rank 0 of {world} could not share its run ID {found[0]!r} through the process "
                 f"group's store ({_brief(failed)}), so the other ranks each write under an ID of their own once their "
@@ -481,8 +444,6 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
                 elif store.check([scoped[0]]):
                     chosen_key, chosen_launch = scoped
                     break
-                # Today's entry with no mark beside it: an older rank 0, which never sets a scoped key.
-                # The mark is set before today's entry, so one written by this TensorQuill always has it.
                 elif store.check([chosen_key]) and not store.check([mark]):
                     break
                 left = deadline - time.monotonic()
@@ -492,7 +453,6 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
                 pause = min(pause * 2, 1.0)
             else:
                 raise TimeoutError("rank 0 has put nothing in the process group's store")
-            # Only once the key is there: `get` on a missing key waits the group's whole timeout.
             got_id, got_source = json.loads(store.get(chosen_key))
             return got_id, got_source, chosen_key, chosen_launch
 
@@ -512,8 +472,6 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
             stacklevel=4,
         )
         return RunInfo(found[0], found[1], rank, None)
-    # The launch beside it: one look, no wait (contract 2). Provisional: read again after this
-    # rank's first step (`LaunchRead`), under the same key.
     launch = _look_for_launch(store, launch_key)
     if run_id and str(run_id) != str(shared_id):
         _say(
@@ -527,7 +485,7 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
 def _store_wait_seconds(store: Any | None = None) -> float:
     try:
         wait = max(float(RUN_ID_WAIT_SECONDS), 0.0)
-    except (TypeError, ValueError):  # set to something that is not a number
+    except (TypeError, ValueError):
         wait = 300.0
     if store is not None:
         try:
@@ -574,7 +532,7 @@ def _say(message: str, stacklevel: int = 2) -> None:
     saying that something was passed over never becomes the failure it reports. `stacklevel`
     counts from the caller, as `warnings.warn`'s does."""
     try:
-        from .manifest import _pointing  # the caller of `tensorquill.init`, while it runs (lane AR-7)
+        from .manifest import _pointing
 
         warnings.warn(message, RuntimeWarning, stacklevel=_pointing(stacklevel + 1))
     except Exception:  # noqa: BLE001  nothing here may stop a run
@@ -609,8 +567,6 @@ def _resolve_here(rank: int, run_id: str | None = None, *, stacklevel: int = 5) 
 
 
 def _warn_tracker_unshared(found: tuple[str, str]) -> None:
-    # Several ranks and no process group: this rank's tracker run cannot be shared, and a rank
-    # that does not see it (a tracker usually runs on rank 0 only) takes another ID.
     tracker = {"mlflow": "MLflow", "wandb": "W&B"}[found[1]]
     _say(
         f"tensorquill.init on rank {_rank()} of {_world_size()} took the run ID {found[0]!r} from the {tracker} "
@@ -644,8 +600,6 @@ def tracker_run_id() -> tuple[str, str] | None:
     wandb = sys.modules.get("wandb")
     run = getattr(wandb, "run", None)
     if run is not None:
-        # Read the ID once. Never read `wandb.run.step`: it is a round trip to the W&B
-        # background process and raises in shared-mode runs.
         found = run.id
         if _an_id(found):
             return found, "wandb"
@@ -729,10 +683,6 @@ def _world_size() -> int:
 
 
 def _warn_generated_unshared(run_id: str) -> None:
-    # Reached only without a process group of several ranks (`resolve_run` shares rank 0's ID
-    # under one), so nothing here can share the ID. Several ranks, nothing to share an ID
-    # through yet: each rank picks its own, so the job is written as one run per rank, each
-    # missing the others, and this says so.
     _say(
         f"tensorquill.init on rank {_rank()} of {_world_size()} found no run ID the ranks share "
         "(no tracker run, TORCHELASTIC_RUN_ID or SLURM_JOB_ID) and torch.distributed is not "

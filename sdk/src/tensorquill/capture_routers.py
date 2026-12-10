@@ -91,12 +91,6 @@ class Router:
     top_k: int = 1
     indices: Callable[[Any], torch.Tensor] | None = None
     logits: Callable[[Any], torch.Tensor | None] | None = None
-    # `top_k` is also written into every record as `moe_top_k`, because the detectors
-    # need it to judge expert shares: in a top-8 router no expert can exceed 1/8 of the
-    # assignments. Set it when `indices` returns top-k indices.
-    # `logits`, optional when `indices` is given, extracts the router's pre-softmax logits
-    # tensor `[..., n_experts]` from its output so `token_entropy=True` (and router logit
-    # magnitude / z-loss) can read it without recomputing the gate linear projection.
 
 
 def _detached(output: Any) -> Any:
@@ -147,8 +141,6 @@ def _routing_map(output: Any, n_experts: int, tokens: int | None) -> tuple[torch
             break
     if found is None or not any(isinstance(item, torch.Tensor) and item.is_floating_point() for item in candidates):
         return None
-    # A plain loop, not `next(generator, None)`: Dynamo on PyTorch 2.6 cannot trace that call, and
-    # this runs inside the compiled router hook.
     paired = None
     for item in candidates:
         if isinstance(item, torch.Tensor) and item.is_floating_point() and item.shape == found.shape:
@@ -213,7 +205,7 @@ def _refusal(name: str, spec: Router, why: str, fix: str | None = None, device: 
         return f'{why}. routers="auto" chose this router for {auto}. To count it, {hand}'
     inner = "name the module inside it whose output is the router's logits"
     if fix is not None and fix.startswith("top_k=") and int(fix.removeprefix("top_k=")) > spec.n_experts:
-        fix = None  # more ids a token than experts: no top_k would count them, so the usual two fixes
+        fix = None
     if fix == "device":
         fix = (
             f"pass routers={{{name!r}: tensorquill.Router({spec.n_experts}, {spec.top_k}, indices=...)}} with a "
@@ -225,7 +217,6 @@ def _refusal(name: str, spec: Router, why: str, fix: str | None = None, device: 
             f"function that returns the chosen expert indices as a plain torch.Tensor, or {inner}"
         )
     elif fix is not None and fix.startswith("top_k="):
-        # The ids numbered a whole multiple of the tokens, but not `top_k` for each (`_ids_per_token`).
         shown = fix.removeprefix("top_k=")
         if spec.indices is None:
             fix = (
@@ -355,7 +346,6 @@ def _not_indices(idx: Any, device: torch.device) -> str | None:
     return None if wrong is None else wrong[0]
 
 
-# Integer types `==` cannot compare with the int64 expert numbers: it raises, eager and compiled.
 _UNCOMPARABLE = tuple(getattr(torch, name) for name in ("uint16", "uint32", "uint64") if hasattr(torch, name))
 
 
@@ -379,14 +369,9 @@ def _unusable(t: torch.Tensor, device: torch.device, what: str) -> tuple[str, st
     if t.device != device:
         return f"{what} is on {t.device}, not on {device} where the counts are", "device"
     if t.dtype in _UNCOMPARABLE or (t.is_floating_point() and t.dtype.itemsize == 1):
-        # uint16/32/64 cannot be compared with int64; PyTorch has no argmax or topk for float8.
         return f"{what} is {str(t.dtype).removeprefix('torch.')}, which TensorQuill cannot count", None
     return None
 
-
-# The author's decision on C06 and F1: `moe_unassigned` and `moe_left_out` are written with explicit
-# zeros whenever the router was counted and the check applied, and left out when it did not apply.
-# Readers take a missing value, every older record's included, as unknown.
 
 
 def _ids_per_token(chosen: Any, tokens: int | None, spec: Router) -> int | None:
@@ -412,10 +397,6 @@ def _ids_per_token_why(what: str, chosen: int, tokens: int, spec: Router) -> str
     )
 
 
-# A router is refused as one whose output is probabilities only on a step of at least this many tokens, every one of
-# whose rows reads so: ordinary logits read so one row at a time often enough at 2 experts (up to 3,044 rows in a
-# million in bfloat16) or near 1/n_experts that one short step must not end the router for the session. Decided on
-# the host at the flush, from the three numbers it already reads.
 _PROBABILITIES_TOKENS = 32
 
 
@@ -429,8 +410,6 @@ def _probabilities_tolerance(dtype: torch.dtype) -> float:
     return max(1e-3, float(torch.finfo(dtype).eps))
 
 
-# Width of a router's per-step logit-statistics buffer (`_token_entropy`):
-# `[sum_H, tokens, prob_tokens, sum_lse_sq, max_abs_logit, logits_forwards]`.
 _ENTROPY_WIDTH = 6
 
 
@@ -445,18 +424,16 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor) -> None:
     (while keeping `+inf` and `NaN`) and reduces via `maximum` across gradient-accumulation
     microbatches; empty batches (`0` tokens) trace without data-dependent branches.
     Under `torch.compile` the write goes through `_entropy_update_compiled`."""
-    x = logits.float()  # one float32 view/copy shared across all reductions
+    x = logits.float()
     lse = torch.logsumexp(x, dim=-1)
     lp = x - lse.unsqueeze(-1)
     p = lp.exp()
-    # A masked expert's -inf becomes the lowest finite float, so its p * log p is 0 * finite = 0, and a NaN stays NaN.
     h = p.mul_(lp.clamp_min_(torch.finfo(torch.float32).min)).sum(dim=-1).neg_()
     z = lse.square()
     near = _probabilities_tolerance(logits.dtype)
     total = x.sum(dim=-1)
     size = torch.linalg.vector_norm(x, 1, dim=-1)
     probs = ((total - 1).abs() <= near) & ((size - 1).abs() <= near)
-    # Exclude masked -inf entries from max(|logit|) while preserving +inf and NaN; append one 0.0 so empty batches trace.
     row_max = torch.where(torch.isneginf(x), 0.0, x.abs()).amax(dim=-1).reshape(-1)
     max_abs = torch.cat((row_max, x.new_zeros(1))).amax().to(entropy.dtype)
     rows = torch.stack((h, torch.ones_like(h), probs.to(h.dtype), z), dim=-1).reshape(-1, 4)
@@ -521,47 +498,27 @@ def _router_hook(
     traced = _Traced() if traced is None else traced
     traced.problems = problems
     experts = spec.n_experts
-    # What one forward adds to `counts` before its assignments (`_count_width`), made once on the
-    # counts' device: for expert ids, the slot that says they were checked; for the top-k of
-    # logits, nothing. The count goes by index (lane AD3), so no tensor of expert ids is kept: one
-    # per router on the device that nothing read was made at `init` until wave AF.
     ids_start = torch.zeros(_count_width(spec), dtype=counts.dtype, device=counts.device)
-    ids_start[2 * experts + 2] = 1  # the ids were checked; no routing map
+    ids_start[2 * experts + 2] = 1
     scores_start = torch.zeros_like(ids_start)
-    scores_start[2 * experts + 5] = 1  # counted from the top-k of scores
-    # The same two as int32, which is what one forward is counted into (see `count`).
+    scores_start[2 * experts + 5] = 1
     ids_start32, scores_start32 = ids_start.to(torch.int32), scores_start.to(torch.int32)
     no_ids = torch.zeros(2, dtype=counts.dtype, device=counts.device)
     map_checked = torch.tensor([0, 1, 1, 0, 0], dtype=counts.dtype, device=counts.device)
     unchecked_map = torch.zeros(experts + 7, dtype=counts.dtype, device=counts.device)
-    unchecked_map[experts + 4] = 1  # a routing map with no paired float: counted from a map, nothing left out
+    unchecked_map[experts + 4] = 1
 
     def refuse(why: Callable[[], str], fix: str | None = None) -> None:
         if torch.compiler.is_compiling():
-            # Stored, never read, in a traced hook, as `_stats_hook` does: reading `problems` there guarded
-            # the graph on the list's length, so the first refusal recompiled it once. The reason is a constant
-            # of the trace, decided from types and shapes alone; the session takes it on the host
-            # (`Session._take_router_traced`).
             traced.why, traced.fix = why(), fix
             return
-        # Built only the first time: a refused router's hook still runs on every forward, and
-        # the text may format a user's exception or a shape. `fix` picks the fix `_refusal` names.
         found = traced.problems
         if found is not None and not found:
             found.append((why(), fix))
 
     def count(args: Any, output: Any) -> None:
-        logits = None  # set only on the top-k-of-logits path
+        logits = None
         if spec.indices is not None:
-            # The user's function: one that raises, or returns what cannot be expert indices,
-            # refuses this router and never raises into training. Checked from types and
-            # shapes only; its values are counted into fixed slots of `counts` (`_count_width`) and
-            # judged in `flush`, after the copy to the CPU that is made anyway.
-            # Read with grad off, on a detached view of the output, so the function builds no
-            # autograd graph and saves nothing for backward, whether or not it detaches: under
-            # non-reentrant checkpointing the recomputation, where this hook does not run, must
-            # save the same tensors as the forward, or `backward()` raises. The model's own
-            # output keeps its graph.
             try:
                 with torch.no_grad():
                     idx = spec.indices(_detached(output))
@@ -584,16 +541,9 @@ def _router_hook(
                 refuse(lambda: _ids_per_token_why("its indices= function returned", chosen, tokens, spec), f"top_k={each}")
                 return
             if spec.top_k > spec.n_experts:
-                # As on the default integer path (C06): ids that do number `top_k` for each token are
-                # still judged against 1 / top_k by the share detectors, so with more ids a token than
-                # experts they are refused, not counted (L19). From the `Router` alone, after the
-                # count checks above, which name their own reason.
                 refuse(lambda: f"its top_k is {spec.top_k} but it has {spec.n_experts} experts", "top_k")
                 return
             if entropy is not None and spec.logits is not None:
-                # Read the router's pre-softmax logits tensor from its output (no extra gate matmul).
-                # Any problem here leaves expert counting intact; slot 5 of `entropy` stays 0 and
-                # `_entropy_entries` refuses token_entropy cleanly on the flush.
                 if torch.compiler.is_compiling():
                     with torch.no_grad():
                         extracted = spec.logits(_detached(output))
@@ -614,11 +564,6 @@ def _router_hook(
         else:
             idx = _first_tensor(output, integer=True)
             if idx is not None:
-                # An integer tensor in the output is taken as the chosen expert indices, `top_k`
-                # for each token (`_ids_per_token`). One that cannot be that (a router that returns
-                # per-expert token counts first, as nanoMoE's does) would be counted as indices
-                # and give wrong loads with no error. The shapes alone show it, so nothing here
-                # depends on the data; the session warns once and this router is not counted.
                 tokens, chosen = _tokens(args), idx.numel()
                 if tokens and type(chosen) is int and (chosen < tokens or chosen % tokens):
                     refuse(lambda: (
@@ -627,32 +572,19 @@ def _router_hook(
                     ))
                     return
                 if spec.top_k > spec.n_experts:
-                    # No router chooses more distinct experts for a token than it has, and the share
-                    # detectors judge an expert's share against 1 / top_k (`moe_top_k`): counted, these
-                    # ids would be judged against the wrong limit (C06). Before, such a top_k was only
-                    # written down. From the `Router` alone, so the same under `torch.compile`.
                     refuse(lambda: f"its top_k is {spec.top_k} but it has {spec.n_experts} experts", "top_k")
                     return
                 each = _ids_per_token(chosen, tokens, spec)
                 if each is not None:
                     refuse(lambda: _ids_per_token_why("its output's first integer tensor holds", chosen, tokens, spec), f"top_k={each}")
                     return
-                # One the counting below would raise on (another device than the counts, say).
                 wrong = _unusable(idx, counts.device, "its output's first integer tensor")
                 if wrong is not None:
                     refuse(lambda: wrong[0], wrong[1])
                     return
             elif (found := _routing_map(output, spec.n_experts, _tokens(args))) is not None:
-                # A bool routing map (Megatron's `routing_map`): each expert's count is the tokens the
-                # map routes to it, so an assignment dropped at capacity is not counted, and a token
-                # with fewer than top_k assignments adds only what it has. Entries whose paired
-                # float is exactly zero are left out: the padding `pad_to_capacity` adds to the map,
-                # and with it a real assignment whose weight is exactly zero (an underflow, say).
                 routing_map, paired = found
                 if spec.top_k > spec.n_experts:
-                    # A map routes a token to each expert at most once, so it cannot hold `top_k`
-                    # assignments a token, and `moe_top_k` would judge its shares against the wrong
-                    # limit (L19, C06's refusal). From the `Router` alone.
                     refuse(lambda: f"its top_k is {spec.top_k} but it has {spec.n_experts} experts", "top_k")
                     return
                 for tensor, what in ((routing_map, "its routing map"), (paired, "the float tensor paired with its routing map")):
@@ -662,20 +594,14 @@ def _router_hook(
                         return
                 kept = routing_map.detach()
                 if paired is None:
-                    # No float of the map's shape: every true entry is counted, none can be left out,
-                    # so that check did not apply (no `moe_left_out` for this forward).
                     hits = torch.cat([kept.reshape(-1, experts).sum(0), unchecked_map])
                 else:
-                    # The map is tokens x experts already, so its own size is the floor here; the
-                    # routed count is the map's sum less what is left out, with no second mask.
                     left = (kept & (paired.detach() == 0)).reshape(-1, experts).sum(0)
                     routed = kept.reshape(-1, experts).sum(0) - left
                     hits = torch.cat([routed, no_ids, left, map_checked])
             else:
                 logits = _first_tensor(output, integer=False)
                 if logits is None:
-                    # Nothing to read: counting nothing would write zeros that read as a router
-                    # that routed no token. Only the top level is looked in (`_first_tensor`).
                     refuse(lambda: (
                         f"its output is a {str(output.dtype).removeprefix('torch.')} tensor, not expert indices or logits"
                         if isinstance(output, torch.Tensor)
@@ -683,8 +609,6 @@ def _router_hook(
                         f"at its top level"
                     ))
                     return
-                # Logits of another width are not this router's: counting nothing would write
-                # zeros that read as a router that routed no token.
                 if logits.ndim < 1 or logits.shape[-1] != spec.n_experts:
                     refuse(lambda: (
                         f"its output has no integer tensor and its first floating-point tensor has shape "
@@ -692,15 +616,12 @@ def _router_hook(
                     ))
                     return
                 if spec.n_experts < max(spec.top_k, 1):
-                    # `topk` would raise (and `argmax` over no experts).
                     refuse(lambda: f"its top_k is {spec.top_k} but it has {spec.n_experts} experts", "top_k")
                     return
                 wrong = _unusable(logits, counts.device, "its output's first floating-point tensor")
                 if wrong is not None:
                     refuse(lambda: wrong[0], wrong[1])
                     return
-                # Detached, so the hook saves nothing for backward: non-reentrant
-                # checkpointing checks that recomputation saves the same tensors.
                 logits = logits.detach()
                 idx = (
                     logits.argmax(dim=-1)
@@ -709,31 +630,14 @@ def _router_hook(
                 )
                 if entropy is not None:
                     _token_entropy(logits, entropy)
-        # Fixed output shape: `bincount` would make the shape depend on the data. Each assignment
-        # adds one at its slot (`index_add_`), so what is made is in proportion to the assignments
-        # and the counts' width: before lane AD3 every id was compared with every expert, a bool
-        # matrix of assignments by experts (16,384 tokens at top-8 over 256 experts: 33.5 million
-        # entries a forward). Integer adds, so the counts are exact in any order, and PyTorch takes
-        # a deterministic path for `index_add_` on CUDA when deterministic algorithms are on.
-        # One forward is counted into int32 and widened into the int64 `counts` after: on a GPU
-        # Inductor lowers an accumulating index write itself except into int64 or bool, where it
-        # calls PyTorch's `index_put_` (a sort of the indices and a bounds check per router).
-        # Measured on an A100 with PyTorch 2.14.1 at Granite's shape (24 routers, 1,024 tokens,
-        # top-8 of 32): 6.6 ms a step less than into int64, with equal counts. A forward of 2**31
-        # assignments or more (a shape, so no sync and no data-dependent branch) keeps int64.
-        # Accumulate across gradient-accumulation microbatches; `_commit` zeroes `counts`.
         if idx is not None:
             flat = idx.detach().reshape(-1).to(torch.int64)
             narrow = flat.numel() < 2**31
             if spec.indices is not None or logits is None:
-                # Ids the router or its `indices=` function gave: those below 0 are no assignment
-                # (counted at slot E, not refused), those at or above n_experts at slot E + 1, which
-                # refuses the router at the flush (`_judge_index_ranges`). Every slot is in range, so
-                # no device assert. Device work only; no sync here.
                 slot = torch.where(flat < 0, experts, torch.where(flat >= experts, experts + 1, flat))
                 hits = (ids_start32 if narrow else ids_start).clone()
             else:
-                slot = flat  # top-k of logits: always in range, nothing to check
+                slot = flat
                 hits = (scores_start32 if narrow else scores_start).clone()
             hits.index_add_(0, slot, torch.ones_like(slot, dtype=hits.dtype))
             hits = hits.to(counts.dtype)
@@ -744,8 +648,6 @@ def _router_hook(
 
     def hook(module: nn.Module, args: Any, output: Any) -> None:
         if torch.compiler.is_compiling():
-            # No `try` in a traced hook: the checks above are what keep it from raising there.
-            # Nothing is held here: Dynamo runs a reentrant checkpoint as a non-reentrant one.
             if _evaluating(module, phase):
                 return
             count(args, output)
@@ -753,7 +655,7 @@ def _router_hook(
         before = held.n if held is not None else 0
         if _skip_forward(module, phase, held):
             if held is not None and held.n > before:
-                try:  # said in the counts, so the writer can leave the router out (`_count_width`)
+                try:
                     counts.narrow(0, 2 * experts + 6, 1).add_(1)
                 except Exception:  # noqa: BLE001
                     pass
@@ -761,8 +663,6 @@ def _router_hook(
         try:
             count(args, output)
         except Exception as error:  # noqa: BLE001
-            # What the checks above do not foresee (an unusual tensor type, say) refuses the
-            # router as they do, and training goes on.
             refuse(lambda: f"counting its output raised {_short(error)}")
 
     hook.traced = traced  # type: ignore[attr-defined]
@@ -780,8 +680,6 @@ def _check_router(name: Any, spec: Any) -> None:
     else:
         checked = (("its expert count", spec),)
     for what, value in checked:
-        # A bare count is read with `int()` as before (a NumPy integer, 8.0, "8"), a fraction refused; a `Router`'s
-        # numbers are used as given, so they must be integers themselves (a NumPy integer is one). Never a bool.
         try:
             read = operator.index if isinstance(spec, Router) else int
             whole = None if isinstance(value, bool) else read(value)

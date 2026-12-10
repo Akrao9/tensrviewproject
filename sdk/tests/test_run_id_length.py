@@ -3,9 +3,9 @@
 Before Dec 4, 2026 a run ID had no length bound in the SDK: one of 240 bytes started a run whose manifest,
 beat file and end marker could not be written, and one of 250 or more raised `OSError: File name too long`
 out of `init`. The bound is counted in UTF-8 bytes and leaves room for the longest name built from the ID
-(the comment above `RUN_ID_MAX_BYTES`). Over it, a run ID is handled as one holding a forbidden character
-is: an explicit `run_id=` raises `ValueError` at `init` before anything is opened, and one from the
-environment, a tracker or a launcher is made to fit (`conform_run_id`) with a warning.
+(the sum is in `docs/adr/sdk-manifest/run-id-max-bytes.md`). Over it, a run ID is handled as one holding a
+forbidden character is: an explicit `run_id=` raises `ValueError` at `init` before anything is opened, and one
+from the environment, a tracker or a launcher is made to fit (`conform_run_id`) with a warning.
 """
 
 from __future__ import annotations
@@ -95,9 +95,9 @@ _AT_BOUND = pytest.mark.parametrize("run_id", ["a" * BOUND, "é" * (BOUND // 2) 
 @_AT_BOUND
 def test_every_name_made_of_a_run_id_at_the_bound_fits_in_255_bytes(tmp_path, run_id):
     assert len(run_id.encode("utf-8")) == BOUND and manifest.run_id_problem(run_id) is None
-    assert _longest(run_id) == NAME_MAX  # the bound is the sum in its comment, with no byte to spare
+    assert _longest(run_id) == NAME_MAX  # the bound is the sum in its record, with no byte to spare
     assert _longest(run_id + "a") == NAME_MAX + 1
-    # Each term of the sum in the comment above `RUN_ID_MAX_BYTES`, as the writers' scratch names give it.
+    # Each term of the sum in docs/adr/sdk-manifest/run-id-max-bytes.md, as the writers' scratch names give it.
     assert _longest_scratch(run_id, "token") == BOUND + 84
     assert _longest_scratch(run_id, "thread") == BOUND + 73
     assert _longest_scratch(run_id, "process") == BOUND + 56

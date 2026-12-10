@@ -121,7 +121,6 @@ impl CacheFolders {
 
     /// `<cache>/tensorquill/stores`, or why there is none.
     pub fn stores_folder(&self) -> Result<PathBuf, String> {
-        // An absolute XDG_CACHE_HOME is taken on macOS too: the user (or a test) named a cache folder.
         let cache = match (&self.xdg_cache, self.macos) {
             (Some(cache), _) => Some(cache.clone()),
             (None, true) => self.home.as_ref().map(|home| home.join("Library").join("Caches")),
@@ -195,8 +194,6 @@ pub fn default_store_with(
 ) -> Result<DefaultStore, String> {
     let real = records_real_path(records)?;
     let stores = folders.stores_folder().map_err(|why| no_default_store(&why))?;
-    // Nothing is made here: the folder is made by [`make`], once every check of the start is passed. Its real path
-    // is read by its existing part, and its filesystem's type on its nearest existing parent.
     let stores_real = real_path(&stores);
     if stores_real.starts_with(&real) {
         return Err(no_default_store(&format!(
@@ -277,7 +274,6 @@ pub fn write_source(store: &DefaultStore) -> Result<(), String> {
             let _ = std::fs::remove_file(&scratch);
             format!("cannot write {}: {error}", path.display())
         })?;
-    // Best-effort sweep of stale `.source.json.<pid>.tmp` files left by a killed earlier server.
     if let Ok(entries) = std::fs::read_dir(&store.folder) {
         let prefix = format!(".{SOURCE_FILE}.");
         for entry in entries.flatten() {

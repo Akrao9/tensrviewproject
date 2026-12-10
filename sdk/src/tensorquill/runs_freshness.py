@@ -1,6 +1,6 @@
 """Steps newer than the last judgment (CLI-10): whether a row's evidence covers the newest step its records reach
 (`freshness`), the block a row carries when it does not (`_with_freshness`), and its words in the printed listing
-(`freshness_text`). The comment above `FRESHNESS_WHY` says what each reason means.
+(`freshness_text`). docs/adr/sdk-runs/listing-freshness-block.md says what each reason in `FRESHNESS_WHY` means.
 
 Divided out of `runs.py` on Dec 6, 2026, moved without a change: `tensorquill.runs` still gives every name
 defined here.
@@ -13,13 +13,6 @@ from __future__ import annotations
 from typing import Any, Iterable, Mapping
 
 
-# Steps newer than the last judgment (CLI-10, lane AD5, Nov 21, 2026): the names lane AD1 uses in
-# the watchers. A row whose evidence does not cover the newest step its records reach has
-# `"freshness": {"current": false, "judged_to_step", "records_to_step", "why"}`; a row whose
-# evidence covers it has no such key, as before. With `records_newer` the evidence's result is
-# shown as it is, beside the block; with the other two no earlier result is carried over and the
-# state is unknown. The listing reads no threshold, so `thresholds_changed` is never found here:
-# it is named for a reader that gives thresholds, and handled as `nothing_judged` is.
 FRESHNESS_WHY = ("records_newer", "thresholds_changed", "nothing_judged")
 
 
@@ -29,8 +22,6 @@ def _judged_to_step(evidence: Mapping[str, Any] | None) -> int | None:
     (`source` "server") names the report's `report_last_step`. A file the command line writes
     names no step, so its judgment is dated by the file's time alone (`_read_evidence_file`)."""
     whole = lambda step: step if isinstance(step, int) and not isinstance(step, bool) else None
-    # A watcher's own `freshness` block, written exactly when its judgment is not current, names
-    # the step (it may be null: nothing judged). Wave AD's seam with the watchers in `evidence.py`.
     fresh = (evidence or {}).get("freshness")
     if isinstance(fresh, Mapping) and "judged_to_step" in fresh:
         return whole(fresh["judged_to_step"])
@@ -38,11 +29,8 @@ def _judged_to_step(evidence: Mapping[str, Any] | None) -> int | None:
     if not isinstance(detection, Mapping):
         return None
     if detection.get("source") == "server":
-        # Built from the report the watcher judged from: a current one, or inside its wait the
-        # last current one. Either way it is the step judged.
         return whole(detection.get("report_last_step"))
     if detection.get("source") == "python":
-        # The watcher's fallback judged every record it read from the store at that look.
         return whole(detection.get("stored_last_step"))
     return None
 
@@ -77,7 +65,7 @@ def freshness(looked: Iterable[tuple[Mapping[str, Any] | None, Mapping[str, Any]
 
     def covered(at: int) -> bool:
         evidence, look, step = listed[at]
-        if step is None:  # no step read of its records: none to be newer than the judgment
+        if step is None:
             return True
         if nothing[at]:
             return False

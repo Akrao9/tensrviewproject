@@ -1,6 +1,3 @@
-// Building the page's elements. Text from a run (any local process can write one) goes in only as text nodes or
-// attribute values: nothing here parses markup, and no handler or style is ever set from a string.
-
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 function apply(element, props) {
@@ -38,8 +35,6 @@ export function on(element, type, handler) {
   return element;
 }
 
-// A class's shape, so that the class is never told by colour alone: invariant a filled square, anomaly a filled
-// triangle, observation a filled circle, checked and clear a check drawn as a path, not checked a hatched square.
 export function shape(kind, label) {
   const props = { class: "shape", viewBox: "0 0 12 12", width: 12, height: 12, "aria-hidden": label ? null : "true" };
   if (label) {
@@ -65,7 +60,6 @@ export const SHAPE_WORDS = {
   unknown: "No class",
 };
 
-// A command shown as text to copy, with a button that copies it where the browser allows.
 export function command(caption, text) {
   const button = h("button", { type: "button", class: "copy" }, "Copy");
   on(button, "click", () => {

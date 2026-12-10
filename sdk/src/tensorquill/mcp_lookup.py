@@ -1,7 +1,7 @@
 """The lookup id of an incident (`lookup_id`, `lookup_ids`): the id the trigger hands a woken agent as `mcp_id`, which
 names whose incident it is, and how `get_incident` finds the incident such an id names (`_parse_lookup`,
-`_looked_up`), a stall's by its episode in the trigger's state file (`_stall_of_episode`). The comment above
-`_STALL_KINDS` says what the id is.
+`_looked_up`), a stall's by its episode in the trigger's state file (`_stall_of_episode`).
+docs/adr/sdk-mcp/lookup-id-format.md says what the id is.
 
 Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorquill.mcp_server` still gives every name
 defined here. `trigger` imports `lookup_ids`
@@ -21,20 +21,8 @@ from .mcp_source import ToolError, _ranges
 from .mcp_render import _entries
 
 
-# The lookup id (wave AH, P5-1, Nov 22, 2026): what the trigger hands a woken agent as `mcp_id`,
-# beside its delivery id. `<run_id>/<ranks>/<kind>@<step>`, with `#2` onwards for the second
-# incident of that kind and step ON THOSE RANKS, where `<ranks>` is `rank0`, `ranks0-3,7` or `run`.
-# Unlike a list id (`<kind>@<step>`, numbered over the whole view), it says whose incident it is,
-# so it finds the same incident whether the server was started on the run folder, a `rank=<n>`
-# folder, a capture or an evidence file, and whether the watcher looked at one rank or all of
-# them. A list id never holds a `/`, so the two forms cannot be mistaken for each other.
-#
-# A stall's lookup id (`job_stalled`, `rank_silent`) is of its episode instead: the trigger's
-# delivery id in this form, with `~2` onwards for a later episode fired at the same kind and step.
-# It is resolved only against the trigger's state file (`_stall_of_episode`).
 
-
-_STALL_KINDS = ("job_stalled", "rank_silent")  # read from the server's status: one at a time for a run
+_STALL_KINDS = ("job_stalled", "rank_silent")
 
 
 def _base_id(kind: Any, step: Any) -> str:
@@ -42,7 +30,8 @@ def _base_id(kind: Any, step: Any) -> str:
 
 
 def lookup_id(run_id: Any, ranks: Iterable[Any], kind: Any, step: Any, nth: int = 1) -> str:
-    """The lookup id of the `nth` incident of `kind` at `step` on `ranks` of `run_id` (see above)."""
+    """The lookup id of the `nth` incident of `kind` at `step` on `ranks` of `run_id`, in the form
+    docs/adr/sdk-mcp/lookup-id-format.md gives."""
     numbers = sorted({r for r in ranks if isinstance(r, int) and not isinstance(r, bool)})
     who = f"rank{'s' if len(numbers) != 1 else ''}{_ranges(numbers).replace(' ', '')}" if numbers else "run"
     return f"{run_id}/{who}/{_base_id(kind, step)}" + (f"#{nth}" if nth > 1 else "")
@@ -64,7 +53,7 @@ def _parse_lookup(wanted: str) -> dict[str, Any] | None:
             first, dash, end = span.partition("-")
             if not first.isdecimal() or (dash and not end.isdecimal()) or (dash and int(end) < int(first)):
                 return None
-            if len(ranks) + int(end or first) - int(first) > 1_000_000:  # the whole id's ranks, not each span's
+            if len(ranks) + int(end or first) - int(first) > 1_000_000:
                 return None
             ranks.extend(range(int(first), int(end or first) + 1))
     last, tilde, episode = last.partition("~")
@@ -123,7 +112,7 @@ def _looked_up(source: "Source", wanted: str, lookup: Mapping[str, Any], rank: i
     opened = source.open(rank)
     own = opened["source"].get("rank")
     if opened["shape"] == "rank" and rank is None and ranks and isinstance(own, int) and own not in ranks:
-        opened = source.open(ranks[0])  # a capture of several ranks; an evidence file of another rank says so
+        opened = source.open(ranks[0])
         own = opened["source"].get("rank")
     run = opened["source"].get("run_id")
     if run is not None and str(run) != lookup["run"]:
@@ -192,7 +181,7 @@ def _stall_of_episode(source: "Source", opened: Mapping[str, Any], wanted: str, 
         raise no(f"this server was started on {where}, which has no trigger state beside it. Which stall episode is open is"
                  " kept only beside the evidence file the trigger named (`TENSORQUILL_EVIDENCE`, `evidence` in its document):"
                  " start the server on that file to look a stall up by the id the trigger gave")
-    state_path = state_path_handed(where)  # the one the trigger keeps, for any output name (wave AP, AO-06)
+    state_path = state_path_handed(where)
     try:
         state = _json_loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -224,7 +213,7 @@ def _delivery_id_hint(wanted: str) -> str:
     """For an id shaped as the trigger's delivery id (`<run_id>/<ranks>/<kind>/<step>`): what to pass instead."""
     parts = wanted.split("/")
     if len(parts) >= 4 and parts[-1].isdecimal() and len(parts) >= 5 and parts[-2].isdecimal():
-        parts = parts[:-1]  # a later stall episode at the same step: `/<n>` after the step
+        parts = parts[:-1]
     if len(parts) < 4 or not (parts[-3] == "run" or parts[-3].startswith("rank")):
         return ""
     made = "/".join(parts[:-2]) + f"/{parts[-2]}@{parts[-1]}" if parts[-1].isdecimal() else "/".join(parts[:-1])

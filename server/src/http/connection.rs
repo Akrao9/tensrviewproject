@@ -158,9 +158,6 @@ impl Shared {
         #[cfg(unix)]
         if let Some(queued) = send_queue(self.fd) {
             state.queued = queued;
-            // Progress is a whole `PROGRESS_BYTES` more acknowledged: a client that reads nothing still
-            // has its kernel take a few bytes at a time (zero-window probes: 80 bytes in 5 s, measured on
-            // this Mac on Nov 28, 2026), which is not reading.
             let acknowledged = state.written.saturating_sub(queued as u64);
             if acknowledged >= state.acknowledged + PROGRESS_BYTES {
                 state.acknowledged = acknowledged;
@@ -250,7 +247,6 @@ impl Shared {
         if state.in_flight == 0 {
             let now = Instant::now();
             state.idle_since = now;
-            // A pipelined head already read starts its header timeout now.
             state.head_since = state.head_owed().then_some(now);
         }
         let waker = state.read_waker.take();
@@ -285,8 +281,6 @@ impl Shared {
                 let _ = socket.shutdown(std::net::Shutdown::Both);
             }
         }
-        // Both wakers: hyper may be waiting to write (a client that takes nothing), not to read, and is to
-        // find the connection gone at once rather than when the socket next takes a byte.
         let wakers = [state.read_waker.take(), state.write_waker.take()];
         drop(state);
         self.changed.notify_one();
@@ -430,9 +424,6 @@ impl AsyncRead for TimedIo {
                 let read = buf.filled().len() - before;
                 let mut state = this.shared.lock();
                 if read == 0 {
-                    // The client closed its side. With a request in progress, or a head read that the
-                    // service has not begun (pipelined, or in hyper's buffer), hyper is told once every
-                    // answer owed is written (hyper's own rule would drop the answer).
                     this.shared.ended.send_replace(true);
                     if state.in_flight > 0 || state.head_owed() {
                         state.eof_held = true;

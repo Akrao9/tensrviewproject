@@ -179,7 +179,6 @@ impl RankEnd {
                 reason: word(value.get("reason")),
                 step: value.get("step").map(|step| step.as_i64().filter(|step| *step >= 0)),
             }),
-            // Written by this server only: read back from a status it wrote, never from a sender.
             "without_notice" if ours => Some(RankEnd::WithoutNotice),
             _ => None,
         }
@@ -302,24 +301,14 @@ impl Progress {
             self.attempt_since = Some(now);
             self.last_step = None;
             self.stored_only = false;
-            // Its time since progress is its own, from now, as its verdicts are: the earlier
-            // attempt's last batch is not its progress (RS08's open part; until Nov 19, 2026 the
-            // status counted from that batch, over the whole downtime). Only the status shows it
-            // while the attempt has no batch: its first gap is measured from `attempt_since`.
             self.last_progress = now;
             self.restarted = Some(now);
-            // Only a stream that is not open yet waits for this window; one already open is
-            // judged by the rules for an open stream, and a later drop by those for a drop.
             self.fresh = (self.stream == Stream::Dropped).then(|| (later(now, window), RankState::Lost));
             self.stepped = false;
             self.step_seconds.clear();
             self.work = None;
             self.work_moved = now;
             self.stack = None;
-            // The earlier attempt's phase ended with its process: the new one is training from
-            // this beat until it says otherwise, and the time between is not a pause of either
-            // (RS06; until Nov 19, 2026 its first beat closed a dead attempt's evaluation over
-            // the whole downtime, and `recommended_silent_seconds` was twice that).
             self.phase = TRAIN.to_string();
             self.phase_since = now;
         }
@@ -417,8 +406,6 @@ impl Progress {
 
     pub fn state(&self, now: Instant, config: &WatchdogConfig) -> RankState {
         if self.liveness_not_checked.is_some() {
-            // A folder's rank whose liveness cannot be judged (section 5.4): what the folder says of its
-            // end, and otherwise `active`, never a stall nor a dropped stream.
             return if self.capture_stopped.is_some() {
                 RankState::CaptureStopped
             } else if self.stream == Stream::Finished {
@@ -428,10 +415,6 @@ impl Progress {
             };
         }
         if self.capture_stopped.is_some() {
-            // The work counter stands still once capture stops, whatever training does, so a
-            // stopped capture is never read as a hang. What the stream and the beats say of the
-            // process still holds: beats that stop with the stream open are a frozen process, and a
-            // stream that dropped with no beat since is a lost connection.
             let beating = self
                 .heartbeat_age(now)
                 .is_some_and(|age| age <= self.stale_after(config));
@@ -465,12 +448,10 @@ impl Progress {
                     now.saturating_duration_since(self.from(at)).as_secs_f64() > self.stale_after(config)
                 });
                 if self.no_batch() {
-                    // Before the first batch there is no cadence of batches to judge by.
                     if frozen {
                         return RankState::Unresponsive;
                     }
                     if !self.stepped {
-                        // No training step yet (or no counter): bounded, as a pause with no sign of work is.
                         let idle = now.saturating_duration_since(self.from(self.last_sign()));
                         return if idle <= config.start_limit {
                             RankState::Starting
@@ -478,7 +459,6 @@ impl Progress {
                             RankState::Silent
                         };
                     }
-                    // It has stepped: the counter is its progress until a batch is stored.
                     let still = now.saturating_duration_since(self.from(self.work_moved)).as_secs_f64();
                     return if still <= self.threshold(config) {
                         RankState::Starting
@@ -496,7 +476,6 @@ impl Progress {
                     return RankState::Active;
                 }
                 match heartbeat {
-                    // No heartbeat was ever sent: the phase is unknown, so a quiet rank is only suspect.
                     None => RankState::Silent,
                     Some(_) if frozen => RankState::Unresponsive,
                     Some(_) if self.phase != TRAIN && self.pause_is_alive(now, config) => RankState::Paused,
@@ -512,7 +491,7 @@ impl Progress {
         let still = now.saturating_duration_since(self.from(self.work_moved)).as_secs_f64();
         let age = now.saturating_duration_since(self.from(self.phase_since)).as_secs_f64();
         if still <= self.threshold(config) {
-            return true; // work moved recently
+            return true;
         }
         age <= config.pause_limit.as_secs_f64() && self.work_moved <= self.phase_since
     }
@@ -537,7 +516,6 @@ impl Progress {
     /// went from `starting` to `critical` with no warning: RS08.)
     pub(super) fn quiet_seconds(&self, state: RankState, now: Instant) -> f64 {
         let since = match self.stream {
-            // A rank that was stopped when its stream dropped keeps the clock it had (wave AH).
             Stream::Dropped => self.held.map_or(self.last_change, |(_, since)| since),
             Stream::Open if matches!(state, RankState::Silent | RankState::Unresponsive) && self.no_batch() => {
                 if self.stepped {
@@ -592,11 +570,8 @@ impl Progress {
         stack: Option<Value>,
         now: Instant,
     ) {
-        // The first report is the counter's value, not a movement, unless it is already above zero.
         let moved = work.is_some() && work != self.work && (self.work.is_some() || work > Some(0));
         if let (true, Some(count)) = (moved, work) {
-            // A rise while the rank said `train` is a training step (a tick in another phase is
-            // work, and not a step). The phase is the one it was in as the counter rose.
             let rise = count.saturating_sub(self.work.unwrap_or(0));
             let training = self.phase == TRAIN && (self.work.is_some() || phase == TRAIN);
             if rise > 0 && training {
@@ -611,8 +586,6 @@ impl Progress {
             }
             self.work_moved = now;
         }
-        // The newest word wins: a beat with no stack says the rank is working again. None is kept
-        // once capture stopped (contract 3).
         self.stack = if self.capture_stopped.is_some() { None } else { stack };
         if work.is_some() {
             self.work = work;
@@ -692,27 +665,18 @@ impl Progress {
                 "total_seconds": round3(stats.total),
                 "max_seconds": round3(stats.max),
                 "last_seconds": round3(stats.last),
-                // How long ago the last one ended, so the order in which the ranks' pauses ended
-                // survives a restart (RUST-13). Null when none has ended on this server or the one
-                // it took the rank up from.
                 "ended_seconds": stats.ended.map(before),
             }))).collect::<serde_json::Map<String, Value>>(),
         });
-        // L30 (wave AE): only when above zero, so a status that counted none is as it was.
         if self.rows_not_newer > 0 {
             carry["rows_not_newer"] = json!(self.rows_not_newer);
         }
         if self.late_steps_confirmed > 0 {
             carry["late_steps_confirmed"] = json!(self.late_steps_confirmed);
         }
-        // Wave AL, section 4.5: likewise only when above zero.
         if self.scalars_not_newer > 0 {
             carry["scalars_not_newer"] = json!(self.scalars_not_newer);
         }
-        // A folder's rank (sections 5.3 and 5.4 of the folder route's page), so a status a stream's rank
-        // writes is as before: why its liveness is not judged, kept whatever the entry shows (an ended
-        // rank's entry has no `liveness`), and the last `(attempt, beat)` seen in its beat file, which a
-        // server that let the run go, or started again, compares a look against (`Ingest`'s folder entries).
         if let Some(why) = &self.liveness_not_checked {
             carry["liveness_not_checked"] = json!(why);
         }
@@ -741,32 +705,20 @@ impl Progress {
         let state = entry["state"].as_str()?;
         let since_progress = seconds(&entry["seconds_since_progress"])?;
         let since_change = seconds(&carry["since_change_seconds"])?;
-        // Absent from a status written before it was kept: no step seen.
         let stepped = carry["stepped"].as_bool().unwrap_or(false);
         let work_still = seconds(&carry["work_still_seconds"])?;
         let phase_seconds = seconds(&entry["phase_seconds"])?;
-        // When the stream's state last changed, as an age. A stream that had finished or dropped
-        // keeps its age; one that was open is dropped now, by the restart. The age is shown and
-        // gives up a run (`abandon`); the verdicts are counted from the restart (`from`).
         let change_age = if stream == "finished" || stream == "dropped" {
             since_change
         } else {
             0.0
         };
         let phase_since = ago(now, phase_seconds);
-        // A beat that opens a phase and brings a rise of the counter sets both clocks to one
-        // instant, and `pause_is_alive` asks which came first. The status keeps the phase's age to
-        // the tenth and the counter's to the thousandth, so an age that rounded up made the counter
-        // look as if it moved inside the pause, and a pause read `silent` after a restart that
-        // read `paused` without one (RS07). A counter younger than the phase by no more than that
-        // rounding moved with it: two beats are seconds apart, never 51 ms.
         let work_moved = if (0.0..=PHASE_ROUNDING).contains(&(phase_seconds - work_still)) {
             phase_since
         } else {
             ago(now, work_still)
         };
-        // A status written before the phases were bounded may name more than `PHASES_KEPT`: the others are
-        // added under `OTHER_PHASES`, as a sender's are now.
         let mut pauses = BTreeMap::new();
         for (phase, stats) in carry["pauses"].as_object()? {
             pauses_of(&mut pauses, phase).add(&Pauses {
@@ -774,8 +726,6 @@ impl Progress {
                 total: seconds(&stats["total_seconds"])?,
                 max: seconds(&stats["max_seconds"])?,
                 last: seconds(&stats["last_seconds"])?,
-                // Absent or null from a status written before it was carried: the pause ended
-                // before any this server sees end, as it did then.
                 ended: seconds(&stats["ended_seconds"]).map(|age| ago(now, age)),
             });
         }
@@ -822,24 +772,16 @@ impl Progress {
             world_size,
             restarted: None,
             fresh: None,
-            // Absent from a status written before it was kept: the attempt has stored steps.
             attempt_since: carry["attempt_without_steps"].as_bool().unwrap_or(false).then_some(now),
-            // The order is the store's (`attempts.json`), read by `Ingest` for every rank it takes up.
             order: AttemptOrder::default(),
             order_loaded: false,
             superseded_rows: carry["superseded_rows"].as_u64().unwrap_or(0),
-            // Absent from a status written before it was kept: none dropped.
             dropped_rows: counts(&carry["dropped_rows"]),
-            // Absent from a status written before Nov 20, 2026: none refused.
             refused_batches: counts(&carry["refused_batches"]),
-            // Absent from a status written before Dec 6, 2026: no refusal known.
             refused_at: refusals(carry, run_id),
-            // Absent from a status written before wave AE, or that counted none: none.
             rows_not_newer: carry["rows_not_newer"].as_u64().unwrap_or(0),
             late_steps_confirmed: carry["late_steps_confirmed"].as_u64().unwrap_or(0),
-            // Absent from a status written before wave AL's step 2, or that counted none: none.
             scalars_not_newer: carry["scalars_not_newer"].as_u64().unwrap_or(0),
-            // Kept in the entry in every state once seen (contract 3), so a restart keeps it.
             capture_stopped: entry["capture_stopped"].as_object().map(|stopped| {
                 let reason = stopped
                     .get("reason")
@@ -849,39 +791,24 @@ impl Progress {
                     .take(CAPTURE_REASON_CHARS)
                     .collect();
                 let since = stopped.get("seconds").and_then(seconds).unwrap_or(0.0);
-                // The three states of the step as the status held them: no key, null, a step.
                 let step = stopped.get("step").map(Value::as_i64);
                 (reason, ago(now, since), step)
             }),
-            // Not carried: every rank that was not finished gets a fresh window at a restart.
             held: None,
-            // Written in the entry once there is one (section 9): a finished rank of a run that is not
-            // finished keeps its end. Absent from a status written before it, or of a rank with none.
             ended: entry.get("ended").and_then(|end| RankEnd::read(end, true)),
-            // The last `(attempt, beat)` seen, from `restart`, timed from now as every clock of a restored
-            // rank is: the first look after a restart with the same pair is no beat, and the rank's
-            // freshness counts from the restart, as a beat seen then would make it.
             beat_file: carry["beat"].as_array().and_then(|pair| {
                 Some(BeatClock {
                     last: (pair.first()?.as_i64()?, pair.get(1)?.as_i64()?),
                     seen_at: now,
                 })
             }),
-            // Kept in `restart` (a folder's rank whose liveness is not judged is never judged by a dropped
-            // stream's rules, a restart's included).
             liveness_not_checked: carry["liveness_not_checked"].as_str().map(liveness_reason),
-            // Totals the folder reader keeps in its offset object and gives again; until it does, the
-            // entry's.
             lines_skipped: entry["lines_skipped"].as_u64().unwrap_or(0),
             lines_left_out: entry["lines_left_out"].as_u64().unwrap_or(0),
             stream_seen: false,
         })
         .map(|mut progress| {
-            // A fresh window from the restart for every rank that was not finished (decided Nov 17,
-            // 2026): its clocks start again at the restart, so it is not called stopped, nor
-            // critical, before its sender has had the time a new rank gets.
             if progress.liveness_not_checked.is_some() {
-                // Not judged: open, as it reads, unless the folder ended it.
                 if progress.stream != Stream::Finished {
                     progress.stream = Stream::Open;
                 }

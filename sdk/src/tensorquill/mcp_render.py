@@ -24,9 +24,9 @@ from . import runs as _runs
 from .kind_support import PROVEN_WORDS, proven
 from .evidence import (
     NO_PEER_WORDS,
-    capture_stopped_words,  # the one sentence for ranks whose capture stopped
-    _stop_reason,  # a stop's reason, capped
-    judged_to_stop_words,  # what was judged of their stored steps
+    capture_stopped_words,
+    _stop_reason,
+    judged_to_stop_words,
     all_ranks_kinds,
     incident_class,
     incident_summary,
@@ -36,7 +36,7 @@ from .evidence import (
 from .mcp_source import ToolError, _ranges
 
 
-WHERE_NAMES = 12  # names listed in an incident's `where`; the incident itself has them all
+WHERE_NAMES = 12
 
 
 PER_RANK_ROWS = 64
@@ -56,7 +56,7 @@ def _name(item: Any) -> Any:
             return item[key]
     if "expert" in item:
         return {key: item[key] for key in ("layer", "router", "expert") if key in item}
-    if "router" in item:  # a router of a routing entropy collapse: its name, not its numbers
+    if "router" in item:
         return item["router"]
     return dict(item)
 
@@ -83,7 +83,7 @@ def _where(incident: Mapping[str, Any]) -> dict[str, Any]:
     for key in ("overloaded", "dead", "parameters", "modules", "layers", "gradients", "experts", "ranks", "blocks",
                 "routers"):
         if key == "routers" and not (isinstance(incident.get(key), list) and len(incident[key]) > 1):
-            continue  # one router is `router` above
+            continue
         value = incident.get(key)
         if isinstance(value, Mapping):
             names = list(value)
@@ -158,8 +158,6 @@ def _not_checked(opened: Mapping[str, Any]) -> list[dict[str, Any]]:
     if opened["shape"] == "rank":
         return listed
     by_text: dict[str, dict[str, Any]] = {}
-    # A rank's entries are on its entry of `ranks` (a store's reports) or in `not_checked_by_rank`
-    # (the view `combine_rank_evidence` builds, EV-02): both are `{"rank", "not_checked"}`.
     for entry in [*(evidence.get("ranks") or ()), *(evidence.get("not_checked_by_rank") or ())]:
         for item in entry.get("not_checked") or () if isinstance(entry, dict) else ():
             if isinstance(item, dict):
@@ -184,7 +182,7 @@ def _kinds(opened: Mapping[str, Any], answer: dict[str, Any]) -> None:
 def _summary(evidence: Mapping[str, Any]) -> str | None:
     try:
         return incident_summary(evidence)
-    except Exception:  # an evidence file from another version: the incidents are still listed
+    except Exception:
         return None
 
 
@@ -197,7 +195,6 @@ def _rank_counts(evidence: Mapping[str, Any]) -> dict[str, Any]:
         "count": evidence.get("rank_count"), "world_size": evidence.get("world_size"),
         "judged": group("judged_ranks"), "unknown": group("unknown_ranks"), "clean": group("clean_ranks"),
         "with_incidents": group("ranks_with_incidents"),
-        # Ranks whose capture stopped (`evidence.capture_stopped_in`): among the unknown ones, their incidents counted.
         **({"capture_stopped": {**group("capture_stopped_ranks"), "stops": dict(evidence["capture_stopped"]),
                                 "said": capture_stopped_words(evidence["capture_stopped"]),
                                 **({"judged": judged_to_stop_words(evidence["judged_to_stop"])}
@@ -269,7 +266,7 @@ def _capture_stopped(opened: Mapping[str, Any]) -> dict[int, dict[str, Any]]:
             rank = entry.get("rank")
             if isinstance(rank, int) and not isinstance(rank, bool):
                 found[rank] = copy.deepcopy(dict(entry["capture_stopped"]))
-                if "reason" in found[rank]:  # capped as every reader caps a stop's reason (`evidence._stop_reason`)
+                if "reason" in found[rank]:
                     found[rank]["reason"] = _stop_reason(found[rank]["reason"])
     return found
 
@@ -293,33 +290,13 @@ def _rank_dropped(dropped: Mapping[str, Any] | None, rank: int) -> dict[str, Any
     return None
 
 
-# What the evidence says beside its incidents that an agent with only these tools could not see
-# (L29, lane AD5, Nov 21, 2026): each under the evidence's own key and in its shape, only where the
-# evidence has it, and as the evidence caps it. One rank's evidence has `skipped_updates` and
-# `checkpoint_tensors`; the all-ranks view has `skipped_updates_by_rank` and
-# `checkpoint_tensors_by_rank` (STEP_AND_EVIDENCE_CONTRACT.md, section 1;
-# CHECKPOINT_TENSOR_CONTRACT.md, section 4).
-# The four measurements of DETECTOR_RULES_CONTRACT.md, part 6: numbers with no threshold, which no rule
-# reads; and the routing source of part 7 (`moe_source`, a router's `form` and `point`).
 MEASUREMENT_BLOCKS = ("gradient_trend", "attention_trends", "update_trends", "weight_jumps")
 EVIDENCE_BLOCKS = ("skipped_updates", "skipped_updates_by_rank", "checkpoint_tensors", "checkpoint_tensors_by_rank",
                    *MEASUREMENT_BLOCKS,
-                   # The all-ranks view's: each judged rank's measurements and routing source, with its
-                   # rank (WAVE_AF_CONTRACT.md, section 2, EV-04).
                    *(f"{name}_by_rank" for name in MEASUREMENT_BLOCKS), "moe_source_by_rank")
-# Of a kind's entry in `kind_checks`, what `kinds` (names by value) leaves out: the parameters a
-# stall did not judge for want of their gradient, and the replica observations' coverage. And the
-# entry's `note` when it is the words for a rank with no peer (contract, section 2); a kind's other
-# notes are not carried.
-# Since the detector rules contract (wave AD): a router still in the state it started in
-# (`moe_imbalance.starting_state`, part 3), the ranks' lists of parameters not judged
-# (`stalled_weights.parameters_not_judged_by_rank`, part 5) and the modules an activation kind did
-# not judge (`modules_not_judged`, part 7).
 KIND_CHECK_KEYS = ("parameters_not_judged", "parameters_not_judged_by_rank", "modules_not_judged", "coverage",
                    "starting_state",
-                   # A run's entry, where its ranks differ in them (EV-03).
                    "modules_not_judged_by_rank", "starting_state_by_rank")
-# The blocks an incident's own answer carries, by its kind: what bears on reading that incident.
 _SKIPS = ("skipped_updates", "skipped_updates_by_rank")
 INCIDENT_BLOCKS = {
     "resume_incomplete": ("checkpoint_tensors", "checkpoint_tensors_by_rank"),
@@ -328,18 +305,13 @@ INCIDENT_BLOCKS = {
     "update_spike": (*_SKIPS, "update_trends", "weight_jumps", "update_trends_by_rank", "weight_jumps_by_rank"),
     **{kind: ("attention_trends", "attention_trends_by_rank")
        for kind in ("attention_collapse", "attention_uniform", "attention_logit_growth")},
-    # A router's incident in the all-ranks view: the ranks' routing sources (one rank's is `moe_source`).
     **{kind: ("moe_source_by_rank",) for kind in ("moe_imbalance", "starved_experts", "routing_entropy_collapse")},
 }
 
-# What a reader shows for a score (DETECTOR_RULES_CONTRACT.md, part 1): the number to one decimal place,
-# or why there is none. A null score is never shown as 0, and the line is never left out.
 SCORE_WORDS = {
     "short_history": "no score: fewer than 10 earlier values",
     "no_dispersion": "no score: the earlier values had zero median absolute deviation",
 }
-# How a reader names a router's assignments by where they were taken (part 7): "dispatched" only
-# when the capture says `point` is "dispatched".
 ROUTING_WORDS = {
     "dispatched": "the dispatched assignments",
     "requested": "the assignments the router asked for",
@@ -461,7 +433,7 @@ def _strict_number(value: Any) -> Any:
             return "inf" if value > 0 else "-inf"
         return float(f"{value:.6g}")
     if isinstance(value, str) and value not in ("nan", "inf", "-inf"):
-        return None  # text logged as a value is the run's, not a number: never handed on (B-2)
+        return None
     return value
 
 

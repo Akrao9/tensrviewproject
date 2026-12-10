@@ -24,11 +24,6 @@ from .evidence_common import (
 from .evidence_moe import _Said
 
 
-# `layers_not_read` (DETECTOR_RULES_CONTRACT.md, part 7): modules whose output the capture cannot
-# read at all, said once for the run. With some modules read (`coverage` "partial") the activation
-# kinds stay checked for those and name the others under `modules_not_judged`; with none read on any
-# record ("none") they are `unavailable`. A module read on some records and not on others is not
-# named (v1 does not represent an intermittent gap): it is judged on the records that hold it.
 LAYERS_NOT_READ_KINDS = ("activation_spike", "activation_drift", "dead_activations")
 
 
@@ -122,10 +117,7 @@ class _ActivationAnomalies:
 
     def __init__(self) -> None:
         self.history: dict[str, deque[tuple[float, float, float]]] = {}
-        self.rows: dict[str, int] = {}  # rows each module has had
-        # Each module's baseline for dead outputs, from its first ACT_WINDOW records. A module's
-        # history only grows, so those records never change once the check starts; they are
-        # summarized once, not again for every later record.
+        self.rows: dict[str, int] = {}
         self.baselines: dict[str, float] = {}
         self.found: dict[str, dict[str, Any]] = {}
         self.counts: dict[str, int] = {}
@@ -143,7 +135,7 @@ class _ActivationAnomalies:
         for record in sorted(records, key=lambda r: r["step"]):
             step = int(record["step"])
             spikes, drifts, dead = [], [], []
-            for name, stats in layer_entries(record):  # an entry that is not an object is absent (section 1.5)
+            for name, stats in layer_entries(record):
                 std, amax, zfrac = (_finite(stats.get(k)) for k in ("std", "abs_max", "zero_frac"))
                 if std is None or amax is None or zfrac is None:
                     continue
@@ -165,9 +157,6 @@ class _ActivationAnomalies:
                 count = rows[name] = rows.get(name, 0) + 1
                 past = list(kept) if count >= ACT_WINDOW + ACT_RECENT or count >= ACT_DRIFT_NEEDS else None
                 if count >= ACT_DRIFT_NEEDS:
-                    # The trailing baseline (rules contract, part 2): the last ACT_RECENT records against
-                    # the ACT_WINDOW before them, from the record whose baseline holds none of the first
-                    # ACT_WINDOW. The score is over the same ACT_WINDOW values as the baseline.
                     last, trail = past[-ACT_RECENT:], past[-(ACT_WINDOW + ACT_RECENT):-ACT_RECENT]
                     for key, base, now, earlier in (
                         ("std", _median([p[0] for p in trail]), _median([p[0] for p in last]), [p[0] for p in trail]),
@@ -178,8 +167,6 @@ class _ActivationAnomalies:
                                            "recent": now, "ratio": now / base, **robust_score(now, earlier)})
                             break
                 if count >= ACT_WINDOW + ACT_RECENT:
-                    # `dead_activations` keeps the module's first ACT_WINDOW records as its baseline,
-                    # taken at its ACT_WINDOW + ACT_RECENT-th row, while all of them are still kept.
                     last = past[-ACT_RECENT:]
                     if name not in baselines:
                         baselines[name] = _median([p[2] for p in past[:ACT_WINDOW]])
@@ -275,7 +262,7 @@ class _AttentionAnomalies:
         self.probe_steps: list[int] = []
         self.asked, self.failed = 0, 0
         self.first_failure: tuple[int, Any] | None = None
-        self.off: tuple[int, Any] | None = None  # the capture's note that `probe=` was given and is not run
+        self.off: tuple[int, Any] | None = None
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_AttentionAnomalies":
         shares, logits, found, affected, probe_steps = (
@@ -284,8 +271,6 @@ class _AttentionAnomalies:
         for record in records:
             probe = record.get("probe")
             if isinstance(probe, dict) and "not_run" in probe:
-                # Not a probe that was asked for and failed: the capture turned the probe off and says
-                # why, once (a sharded model, where a probe's forward would be a collective).
                 if off is None:
                     off = (int(record["step"]), probe["not_run"])
                 continue
@@ -339,8 +324,6 @@ class _AttentionAnomalies:
                                 hit["rise"] = onset["value"] - onset["baseline"]
                             else:
                                 hit["ratio"] = onset["value"] / onset["baseline"]
-                                # Over the earlier probes of the baseline: at most ATTN_WINDOW, so always
-                                # `short_history` (rules contract, part 1). Said so that no reader leaves it out.
                                 hit.update(robust_score(onset["value"], onset["earlier"]))
                             hit.update(baseline_probes=onset["baseline_probes"], heads=onset["heads"])
                             confirmed.setdefault(kind, []).append(hit)
@@ -366,8 +349,6 @@ class _AttentionAnomalies:
         found = {kind: {**copy.deepcopy(incident), "affected_probes": len(affected[kind]), "probes": len(probe_steps)}
                  for kind, incident in self.found.items()}
         if not_checked is not None and first_failure is not None:
-            # A probe that failed leaves its step unjudged, and a rule that must hold on probes
-            # in a row may have missed a change there.
             step, error = first_failure
             not_checked.append({
                 "check": "probe",

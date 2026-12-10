@@ -1,10 +1,3 @@
-// A router's tokens per expert over steps (the read API's `router` read), drawn on a canvas below the ribbon and on
-// its x extent: one row an expert, or with more experts than rows a band of them beside rows of the experts the report
-// names, expert 1 at the top, one column a run of steps. Every colour, word and position comes
-// from logic.js (heatmapCell, heatmapColour, heatmapGeometry, heatmapSummary and the rest); this file only reads and
-// draws. The text summary, the legend and the line under the pointer are text, so the heatmap is never told by colour
-// alone and a screen reader reads the same facts.
-
 import { apiPath, read } from "./api.js";
 import { h, on } from "./dom.js";
 import {
@@ -26,7 +19,6 @@ function dark() {
   return token("color-scheme").includes("dark");
 }
 
-// A swatch of the legend: a small canvas filled with its colour, or hatched for a column that routed no token.
 function swatch(item) {
   const canvas = h("canvas", { class: "heatmap-swatch", width: 14, height: 14, "aria-hidden": "true" });
   const ctx = canvas.getContext ? canvas.getContext("2d") : null;
@@ -83,8 +75,6 @@ function hatch(ctx, x, y, width, height) {
   ctx.restore();
 }
 
-// Builds the heatmap's part in `part` and gives {draw(zoom), release()}. `options`: run, rank, spec (logic.routerFor's),
-// extent ({first, last}: the run's steps), span (the incident's steps), cls (its class), step (its firing step), ctx.
 export function routerHeatmap(part, options) {
   const { run, rank, spec, extent, span, cls, step, ctx } = options;
   const holder = h("div", { class: "heatmap" });
@@ -100,9 +90,7 @@ export function routerHeatmap(part, options) {
   let range = { first: extent.first, last: extent.last };
   let geometry = null;
   let lastWidth = 0;
-  // The size the canvas is drawn at, in CSS pixels, which the pointer's place is read against.
   let drawn = null;
-  // While the page's latest read failed: the view's logic.lastKnown, through which the summary and the label are said.
   let known = null;
 
   function paint() {
@@ -112,12 +100,9 @@ export function routerHeatmap(part, options) {
     const x0 = gutter();
     const x1 = width - RIGHT;
     const ratio = window.devicePixelRatio || 1;
-    // The rows are laid out even where nothing can be drawn, so that the label, the legend and the summary say them.
     geometry = heatmapGeometry(matrix, range, x0, x1, TALLEST, spec, ratio, TOP);
     if (!canvas.getContext) return;
     const height = TOP + geometry.height + BELOW + AXIS;
-    // The canvas is drawn at the screen's pixels; the style sheet sets its width to the holder's, and its height
-    // follows from its own proportions.
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
     drawn = { width: canvas.width / ratio, height: canvas.height / ratio, ratio };
@@ -125,8 +110,6 @@ export function routerHeatmap(part, options) {
     g.setTransform(ratio, 0, 0, ratio, 0, 0);
     g.clearRect(0, 0, width, height);
     const isDark = dark();
-    // Each cell's edges on whole screen pixels, so that cells side by side leave no seam between them: the columns'
-    // are logic.heatmapPaintColumns', the rows' logic.heatmapPaintRows', which the pointer reads too.
     const snap = (value) => Math.round(value * ratio) / ratio;
     for (const place of geometry.paintedColumns) {
       const column = matrix.columns[place.at];
@@ -157,10 +140,8 @@ export function routerHeatmap(part, options) {
     g.strokeStyle = token("--rule");
     g.lineWidth = 1;
     g.strokeRect(x0 + 0.5, TOP + 0.5, Math.max(0, x1 - x0 - 1), geometry.height);
-    // The experts the report names, then the first and the last, labelled in the gutter.
     g.textAlign = "right";
     g.textBaseline = "middle";
-    // A row that holds an expert the report names with no row of its own: a mark at the left.
     for (const place of geometry.painted) {
       if (!place.row.holds) continue;
       g.fillStyle = ink;
@@ -173,8 +154,6 @@ export function routerHeatmap(part, options) {
       g.fillText(String(label.expert), x0 - 8, y);
       g.fillRect(x0 - 5, Math.round(y) - 0.5, 4, 1);
     }
-    // The incident's steps, outside the cells: a bracket above the rows and one below, in its class's colour, and the
-    // firing step's tip above.
     const colour = token("--" + (cls === "unknown" ? "soft" : cls));
     const marks = heatmapMarks(span, step, range, geometry.x, geometry.height);
     g.fillStyle = colour;
@@ -196,7 +175,6 @@ export function routerHeatmap(part, options) {
       g.closePath();
       g.fill();
     }
-    // The steps along the bottom, as on the chart.
     g.fillStyle = soft;
     g.font = "11px " + font;
     g.textAlign = "center";
@@ -219,8 +197,6 @@ export function routerHeatmap(part, options) {
     canvas.setAttribute("aria-label", known ? known.lead(label) : label);
   }
 
-  // Pointer events, whose client position keeps fractions of a CSS pixel (logic.canvasPoint says why that matters). A
-  // touch reads the cell it lands on, and what it read stays after the finger lifts, which leaves the canvas at once.
   function point(event) {
     if (!geometry || !drawn || !matrix || !Number.isFinite(matrix.experts)) return;
     const place = canvasPoint(event.clientX, event.clientY, canvas.getBoundingClientRect(), drawn);
@@ -272,7 +248,6 @@ export function routerHeatmap(part, options) {
 
   return {
     draw,
-    // Says what is drawn as last known (the view's logic.lastKnown), until the view is drawn again.
     stale(lastKnownOf) {
       known = lastKnownOf;
       if (matrix) words();

@@ -142,7 +142,6 @@ async fn refuse(mut stream: TcpStream, api: Arc<Api>, health: Arc<std::sync::ato
     let _ = tokio::time::timeout(REFUSAL_READ, async {
         let _ = stream.write_all(&answer).await;
         let _ = stream.shutdown().await;
-        // What the client sends before it reads the answer is taken, so the close is not a reset.
         let mut buf = [0u8; 4096];
         while let Ok(read) = stream.read(&mut buf).await {
             if read == 0 {
@@ -159,10 +158,6 @@ impl Limited {
         let mut refusing = self.refusing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         refusing.retain(|refusal| !refusal.task.is_finished());
         if refusing.len() >= REFUSALS_AT_ONCE {
-            // Room is made by the oldest whose request is not health's; else by the oldest that has sent
-            // nothing or whose head only begins as health's (not whole yet): a new connection, a health
-            // check among them, is the newest and is not the one displaced. A whole `/healthz` head being
-            // answered is never displaced, so a health check gets its place and keeps it.
             let state = |refusal: &Refusal| refusal.health.load(std::sync::atomic::Ordering::Relaxed);
             let oldest = |wanted: &dyn Fn(u8) -> bool| {
                 refusing
@@ -198,8 +193,6 @@ impl axum::serve::Listener for Limited {
             let (stream, address) = match self.listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(_) => {
-                    // Out of descriptors, or the peer gone before it was taken: wait a moment, as axum's own
-                    // listener does, so the loop does not spin.
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
