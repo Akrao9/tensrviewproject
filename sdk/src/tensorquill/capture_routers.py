@@ -439,8 +439,12 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = 
     near ln(n_experts). The z-loss slot gets 0. The check for rows that read as probabilities and `max(|logit|)` read
     the logits as given either way.
 
-    One `logsumexp` in float32 gives both `log_softmax` (`x - lse`) and `z_loss` (`lse^2`),
-    avoiding a second reduction over experts. `max(|logit|)` excludes `-inf` masked experts
+    A softmax router's H is taken the same way on its logits shifted by their row's maximum `m`, `u = x - m`:
+    without it every logit at -1e30 (a large finite mask on every expert) read 0, a full collapse, against ln 64 at 64
+    experts, and logits of -1e4 or +1e4 were 1e-3 off; with it H is never negative and a uniform row reads ln(n) in
+    float32, at 4096 experts too. One `logsumexp` of `u` gives both H and `z_loss` (`(lse(u) + m)^2`, `m` itself
+    where it is not finite, as `logsumexp` gives), avoiding a second reduction over experts; on the CPU the z-loss is
+    bit for bit what `logsumexp(x)^2` gave (720 random inputs, PyTorch 2.15.0 and 2.6.0). `max(|logit|)` excludes `-inf` masked experts
     (while keeping `+inf` and `NaN`) and reduces via `maximum` across gradient-accumulation
     microbatches; empty batches (`0` tokens) trace without data-dependent branches.
     Under `torch.compile` the write goes through `_entropy_update_compiled`."""
@@ -454,11 +458,13 @@ def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor, sigmoid: bool = 
         h = lse - p.mul_(shifted.clamp_min_(floor)).sum(dim=-1)
         z = torch.zeros_like(lse)
     else:
-        lse = torch.logsumexp(x, dim=-1)
-        lp = x - lse.unsqueeze(-1)
-        p = lp.exp()
-        h = p.mul_(lp.clamp_min_(floor)).sum(dim=-1).neg_()
-        z = lse.square()
+        top = x.amax(dim=-1, keepdim=True)
+        shifted = x - top
+        lse = torch.logsumexp(shifted, dim=-1)
+        p = (shifted - lse.unsqueeze(-1)).exp()
+        h = lse - p.mul_(shifted.clamp_min_(floor)).sum(dim=-1)
+        top = top.squeeze(-1)
+        z = torch.where(torch.isfinite(top), lse + top, top).square()
     near = _probabilities_tolerance(logits.dtype)
     total = x.sum(dim=-1)
     size = torch.linalg.vector_norm(x, 1, dim=-1)

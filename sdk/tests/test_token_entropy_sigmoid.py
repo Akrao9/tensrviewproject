@@ -7,6 +7,8 @@ Held here: the formula against a float64 computation from the definition (sigmoi
 float32, eager and compiled; no `z_loss` for such a router, whose scores are no softmax, and `scoring` written in its
 entry, while a softmax router's entry is as it was; a scoring other than the two refused at `init`; the rule and the
 MCP series reading such a router; and a tiny DeepSeek-V3 read with `routers="auto"` (needs transformers 5.13 or later).
+Also, for a sigmoid and a softmax router alike, logits far from 0 (-1e3 to -1e30, +1e4) against a float64 reference,
+each row's H within [0, ln n], and a router whose logits drift there raising no collapse.
 """
 
 from __future__ import annotations
@@ -277,9 +279,10 @@ FAR = {
 }
 
 
+@pytest.mark.parametrize("sigmoid", [True, False], ids=["sigmoid", "softmax"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("case", sorted(FAR))
-def test_the_sigmoid_mean_of_large_logits_is_within_1e_6_of_float64(case, dtype):
+def test_the_mean_of_large_logits_is_within_1e_6_of_float64(case, dtype, sigmoid):
     """64 experts, 8 tokens, the reviewer's table (Dec 10, 2026) and three more rows, against `_entropy64` of the
     logits as rounded to `dtype`. 1e-6 is the bound the near-uniform test holds at 256 experts; the worst seen here
     is 1.9e-7 (-1e5 +- 1, float32, CPU, PyTorch 2.6.0; 6.9e-8 on 2.15.0, Dec 10, 2026). float16 holds nothing below
@@ -287,8 +290,8 @@ def test_the_sigmoid_mean_of_large_logits_is_within_1e_6_of_float64(case, dtype)
     a step not judged. bfloat16 rounds -1e5 +- 1 to -1e5 (its spacing there is 512), so that row is uniform."""
     logits = FAR[case]().to(dtype)
     buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
-    capture._token_entropy(logits, buffer, sigmoid=True)
-    want = float(_entropy64(logits).mean())
+    capture._token_entropy(logits, buffer, sigmoid=sigmoid)
+    want = float(_entropy64(logits, sigmoid).mean())
     got = float(buffer[0]) / float(buffer[1])
     if want != want:
         assert got != got, got
@@ -296,8 +299,9 @@ def test_the_sigmoid_mean_of_large_logits_is_within_1e_6_of_float64(case, dtype)
         assert abs(got - want) <= 1e-6, (got, want)
 
 
+@pytest.mark.parametrize("sigmoid", [True, False], ids=["sigmoid", "softmax"])
 @pytest.mark.parametrize("experts", [2, 8, 64, 256, 4096])
-def test_the_sigmoid_entropy_of_a_row_is_never_negative_nor_above_ln_n_by_more_than_the_rules_slack(experts):
+def test_the_entropy_of_a_row_is_never_negative_nor_above_ln_n_by_more_than_the_rules_slack(experts, sigmoid):
     """One token at a time, over offsets from 0 to -1e30 and spreads from 1e-3 to 1e30, and exactly uniform rows at
     every offset: each row's H in [0, ln(n) + ENTROPY_ABOVE], so the rule judges every finite row, and a uniform row
     within 1e-6 of ln(n)."""
@@ -307,27 +311,42 @@ def test_the_sigmoid_entropy_of_a_row_is_never_negative_nor_above_ln_n_by_more_t
     top = math.log(experts) + ENTROPY_ABOVE
     for offset in (0.0, -1e2, -1e3, -1e4, -1e5, -1e8, -1e15, -1e30, 1e4):
         uniform = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
-        capture._token_entropy(torch.full((1, experts), offset), uniform, sigmoid=True)
+        capture._token_entropy(torch.full((1, experts), offset), uniform, sigmoid=sigmoid)
         assert abs(float(uniform[0]) - math.log(experts)) <= 1e-6, (offset, float(uniform[0]))
         assert float(uniform[0]) <= top
         for spread in (1e-3, 1.0, 1e2, 1e5, 1e30):
             for _ in range(4):
                 buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
                 capture._token_entropy((offset + torch.randn(1, experts, dtype=torch.float64) * spread).float(),
-                                       buffer, sigmoid=True)
+                                       buffer, sigmoid=sigmoid)
                 assert 0.0 <= float(buffer[0]) <= top, (offset, spread, float(buffer[0]))
 
 
+@pytest.mark.parametrize("scoring, flat", [("sigmoid", -1e4), ("softmax", -1e30)])
 @pytest.mark.parametrize("backend", [None, "aot_eager", "inductor"])
-def test_a_sigmoid_router_whose_logits_drift_to_minus_1e4_reads_uniform_and_raises_no_collapse(tmp_path, backend,
-                                                                                                monkeypatch):
+def test_a_router_whose_logits_drift_far_below_0_reads_uniform_and_raises_no_collapse(tmp_path, backend, scoring,
+                                                                                       flat, monkeypatch):
     """The reviewer's false incident (Dec 10, 2026), through the hook: 64 experts, every logit -1e4 from step 12 on,
     which are exactly uniform scores (share 1). Before the row's maximum was taken out ahead of the logsumexp, each
-    such step read a mean of 1.194 (share 0.287), and the collapse was raised at step 12."""
+    such step read a mean of 1.194 (share 0.287), and the collapse was raised at step 12, confirmed at 14. A softmax
+    router whose every logit is -1e30 (a large finite mask on every expert) read 0, also raised at 12."""
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     torch._dynamo.reset()
-    records, _, _ = _run(tmp_path, {"gate": tensorquill.Router(64, 2, scoring="sigmoid")}, steps=16, every=4,
-                         backend=backend, experts=64, flat_from=(12, -1e4))
+    records, _, _ = _run(tmp_path, {"gate": tensorquill.Router(64, 2, scoring=scoring)}, steps=16, every=4,
+                         backend=backend, experts=64, flat_from=(12, flat))
     flat = [r["token_entropy"]["gate"]["mean"] for r in records if r["step"] >= 12]
     assert len(flat) == 4 and all(abs(mean - math.log(64)) <= 1e-6 for mean in flat), flat
     assert _collapses(records) == []
+
+
+@pytest.mark.parametrize("row", [[float("-inf")] * 4, [1.0, float("inf"), 0.0, 2.0], [1.0, float("nan"), 0.0, 2.0]],
+                         ids=["all -inf", "+inf", "nan"])
+def test_a_softmax_rows_z_loss_and_mean_where_its_maximum_is_not_finite_are_what_logsumexp_gave(row):
+    """The z-loss of a row with no finite maximum is `logsumexp(x)^2` as it was before the shift (inf for a row of
+    -inf or one holding +inf, NaN for one holding NaN), and its H NaN: no softmax of it exists."""
+    logits = torch.tensor([row])
+    buffer = torch.zeros(capture._ENTROPY_WIDTH, dtype=torch.float64)
+    capture._token_entropy(logits, buffer)
+    want = float(torch.logsumexp(logits, dim=-1).square())
+    assert torch.isnan(buffer[0])
+    assert float(buffer[3]) == want or (want != want and float(buffer[3]) != float(buffer[3])), float(buffer[3])
