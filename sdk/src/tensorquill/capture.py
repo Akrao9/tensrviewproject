@@ -740,6 +740,7 @@ class Session:
         self._stat_idx = torch.arange(_SEEN + 1, dtype=torch.int64, device=self.device)
         self._grad = torch.zeros(n_params, 4 if weight_every > 0 else 2, **f32)
         self._exact_weights = self.device.type != "mps"
+        self._rows_by_put = self.device.type == "mps"
         self._prev_weight: torch.Tensor | None = None
         self._weight_dtypes: dict[str, int] = {}
         self._weight_16bit: frozenset[int] = frozenset()
@@ -1900,9 +1901,8 @@ class Session:
             else:
                 every = at is not None and indices is not None and len(items) == len(indices)
                 idx = at if every else self._index(tuple(index for index, _ in items))
-                into[:, :2].index_copy_(
-                    0, idx, torch.stack((stacked, torch.ones_like(stacked)), dim=1)
-                )
+                _copy_rows(into[:, :2], idx, torch.stack((stacked, torch.ones_like(stacked)), dim=1),
+                           self._rows_by_put)
         if main_read:
             self.__dict__.setdefault("_main_read", set()).update(main_read)
         if from_main and not self.__dict__.get("_main_grad_said"):
@@ -2035,7 +2035,7 @@ class Session:
         take = new[:, 1:2] > 0
         if fill_only:
             take = take & (old[:, 1:2] == 0)
-        row[:, :2].index_copy_(0, index, torch.where(take, new, old))
+        _copy_rows(row[:, :2], index, torch.where(take, new, old), self._rows_by_put)
         if clear:
             scratch.index_fill_(0, index, 0.0)
 
@@ -2490,7 +2490,7 @@ class Session:
             if len(items) == n_params:
                 current.copy_(norms)
             else:
-                current.index_copy_(0, self._index(indices), norms)
+                _copy_rows(current, self._index(indices), norms, self._rows_by_put)
         if unread:
             current.index_fill_(0, self._index(tuple(sorted(unread))), math.nan)
         self._grad[:, 2].copy_(current)
@@ -2596,10 +2596,8 @@ class Session:
                 by_device.setdefault(rms.device, []).append((index, rms))
             for items in by_device.values():
                 stacked = torch.stack([rms for _, rms in items]).to(self._update).abs_()
-                self._update.index_copy_(
-                    0, self._index(tuple(index for index, _ in items)),
-                    torch.stack((stacked, torch.ones_like(stacked)), dim=1),
-                )
+                _copy_rows(self._update, self._index(tuple(index for index, _ in items)),
+                           torch.stack((stacked, torch.ones_like(stacked)), dim=1), self._rows_by_put)
             self._update_recorded = True
         except Exception as error:  # noqa: BLE001
             self._update_why.setdefault(name, f"reading its state failed ({_short(error)})")
@@ -6043,6 +6041,18 @@ def _grad_unread(grad: torch.Tensor) -> str | None:
     if grad.is_nested:
         return "its gradient is a nested tensor"
     return None
+
+
+def _copy_rows(target: torch.Tensor, index: torch.Tensor, source: torch.Tensor, put: bool) -> None:
+    """`target[index] = source` along the first dimension, for positions that are each named once. With `put` (a
+    session whose device is Apple MPS, `Session._rows_by_put`, decided once at `init`) by `index_put_`, else by
+    `index_copy_`. PyTorch 2.6.0 has no MPS kernel for `index_copy_` (`native_functions.yaml` at v2.6.0 line 3102
+    dispatches `index_copy.out` to CPU and CUDA only; v2.15.0 adds `index_copy_out_mps`), while `_index_put_impl_`
+    has one at both tags. The CPU and CUDA paths keep `index_copy_`, the operation `examples/gpu_check.py` ran."""
+    if put:
+        target.index_put_((index,), source)
+    else:
+        target.index_copy_(0, index, source)
 
 
 def _buffers_device(params: Sequence[torch.Tensor]) -> torch.device:
