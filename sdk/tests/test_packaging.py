@@ -12,10 +12,7 @@ from pathlib import Path
 
 import pytest
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10, which `requires-python` still allows
-    tomllib = pytest.importorskip("tomli")
+import tomllib
 
 SDK = Path(__file__).resolve().parents[1]
 ROOT = SDK.parent
@@ -93,10 +90,12 @@ def test_sdk_has_no_license_classifier():
 
 
 def test_sdk_names_every_python_version_from_its_floor_in_its_classifiers():
-    """Each minor version from `requires-python`'s floor to the newest one named is a classifier: 3.10 is the floor
-    CI runs, and it was left out."""
+    """Each minor version from `requires-python`'s floor to the newest one named is a classifier: 3.10, the floor CI
+    ran until Dec 11, 2026, was once left out. The floor is 3.11 since then (3.10 reached its end of life on Oct 1,
+    2026; ARCHITECTURE.md, v0.1 item 2)."""
     project = _project()
     low = int(re.fullmatch(r">=3\.(\d+)", project["requires-python"]).group(1))
+    assert low == 11, project["requires-python"]
     named = {int(m.group(1)) for c in project["classifiers"]
              if (m := re.fullmatch(r"Programming Language :: Python :: 3\.(\d+)", c))}
     assert named and min(named) == low and named == set(range(low, max(named) + 1)), sorted(named)
@@ -327,8 +326,6 @@ def test_the_installed_pair_check_needs_the_standard_library_only():
     import ast
     import sys
 
-    if sys.version_info < (3, 10):
-        pytest.skip("sys.stdlib_module_names is from Python 3.10")
     tree = ast.parse((SDK / "packaging" / "installed_pair.py").read_text(encoding="utf-8"))
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level == 0}
@@ -341,7 +338,7 @@ def test_the_linux_install_script_runs_the_pair_check_on_the_floor_and_the_newes
     Python, each run by the digest it names (a tag moved later cannot change what was checked), offering pip the
     folder of server wheels so that it must choose the platform's own."""
     text = (SDK / "packaging" / "linux_pair.sh").read_text(encoding="utf-8")
-    assert 'IMAGES="${IMAGES:-python:3.10-slim python:3.14-slim}"' in text
+    assert 'IMAGES="${IMAGES:-python:3.11-slim python:3.14-slim}"' in text
     assert "{{index .RepoDigests 0}}" in text and '"$digest" bash -ec' in text
     assert 'python /in/installed_pair.py --server-wheel /in/server --sdk-wheel "/in/$SDK_WHEEL"' in text
     assert 'cp "$HERE/installed_pair.py" "$STAGE/"' in text

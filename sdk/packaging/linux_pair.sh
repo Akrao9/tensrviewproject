@@ -5,7 +5,7 @@
 #
 # The folder holds the server wheels as the server-wheels workflow makes them (gh run download puts each in a folder
 # of its own; any depth is read): pip in the container chooses among them as it would on an index, and the check fails
-# if it took the fallback wheel, which has no program. Each image (IMAGES, default python:3.10-slim and
+# if it took the fallback wheel, which has no program. Each image (IMAGES, default python:3.11-slim and
 # python:3.14-slim, the SDK's floor and its newest Python) is pulled and run by its digest, which is printed. The
 # container has the machine's architecture unless PLATFORM is set (linux/amd64 or linux/arm64; the other one runs
 # under emulation, which is slow: linux/amd64 under colima on an Apple M1 Pro spent over 10 minutes in pip alone on
@@ -18,7 +18,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 SERVER_DIR="$(cd "$1" && pwd)"
 SDK_WHEEL="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 CONTAINER="${CONTAINER:-docker}"
-IMAGES="${IMAGES:-python:3.10-slim python:3.14-slim}"
+IMAGES="${IMAGES:-python:3.11-slim python:3.14-slim}"
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}"
 PLATFORM_ARGS=()
 if [ -n "${PLATFORM:-}" ]; then PLATFORM_ARGS=(--platform "$PLATFORM"); fi

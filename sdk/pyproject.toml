@@ -7,7 +7,7 @@ name = "tensorquill"
 version = "0.1.0"
 description = "See inside a PyTorch training run: cheap per-layer capture that survives torch.compile."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0 OR MIT"
 license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 keywords = ["pytorch", "training", "observability", "debugging", "mixture-of-experts", "torch-compile", "profiling"]
@@ -18,7 +18,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -39,8 +38,6 @@ huggingface = ["transformers>=4.46", "accelerate>=1.0"]
 flight = ["pyarrow>=17"]
 # NVML readings for `init(..., system=True)`: temperature, clocks, power, ECC, throttling, Xid.
 nvml = ["nvidia-ml-py"]
-# The MCP server (`tensorquill-mcp`) runs on the MCP Python SDK. The 2.3 line is the last that allows Python 3.10;
-# read the next release before raising the bound.
 mcp = ["mcp>=2.3.0,<2.4"]
 
 [project.scripts]

@@ -9,7 +9,7 @@ Optional: --python <interpreter that makes the virtual environment> (default: th
 --torch-index-url <url> (torch is installed from there first, such as PyTorch's CPU index), --work <folder>
 (default: a new temporary folder) and --keep (leave the folder; it is deleted otherwise).
 
-Standard library only, Python 3.10 or later. In a fresh virtual environment in a folder outside any checkout, with
+Standard library only, Python 3.11 or later. In a fresh virtual environment in a folder outside any checkout, with
 no TENSORQUILL_* variable, PYTHONPATH or PYTHONHOME passed on, it installs the server wheel and the SDK wheel with
 the torch, server, flight and mcp extras and no --no-deps, so that pip itself must find the SDK's server extra's
 tensorquill-server range met by the server wheel given (from a folder, by the one pip chose there, with no index for it). Then, from a folder of its own:

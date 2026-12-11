@@ -142,20 +142,16 @@ def test_each_install_block_asks_requirements_py_for_the_torch_extra(block):
     assert lines and all(" torch " in f" {line.split('>', 1)[0]} " for line in lines), f"ci.yml line {start}: {lines}"
 
 
-TOMLI = 'python -c "import tomllib" 2>/dev/null || pip install tomli'
-
-
-@pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
-@pytest.mark.parametrize("block", [1, 4], ids=["cpu", "gpu"])
-def test_an_install_block_on_a_python_it_does_not_choose_installs_tomli_before_requirements_py(block):
-    """The cpu matrix runs Python 3.10 and the GPU job runs the self-hosted runner's own Python, which may
-    be 3.10: there packaging/requirements.py needs tomli to read pyproject.toml. The GPU job lacked the
-    line the cpu job has."""
-    start, script = install_blocks(WORKFLOW.read_text(encoding="utf-8"))[block]
-    lines = [line.strip() for line in script.splitlines()]
-    assert TOMLI in lines, f"ci.yml line {start}"
-    assert lines.index(TOMLI) < next(i for i, line in enumerate(lines) if "requirements.py" in line and
-                                     not line.startswith("#")), f"ci.yml line {start}"
+@pytest.mark.parametrize("workflow", ["ci.yml", "server-wheels.yml"])
+def test_no_job_installs_tomli_since_every_python_it_runs_has_tomllib(workflow):
+    """Python 3.10 had no tomllib, so the cpu matrix's floor cell and the GPU job installed tomli before
+    packaging/requirements.py read pyproject.toml. The floor is Python 3.11 since Dec 11, 2026, where tomllib is in the
+    standard library, and requirements.py imports it alone."""
+    path = WORKFLOW.parent / workflow
+    if not path.is_file():
+        pytest.skip("no workflow in this checkout")
+    assert "tomli" not in path.read_text(encoding="utf-8").replace("tomllib", "")
+    assert "tomli" not in (SDK / "packaging" / "requirements.py").read_text(encoding="utf-8").replace("tomllib", "")
 
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
@@ -322,15 +318,17 @@ def ci() -> str:
     return (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
 
-def test_x11_ci_runs_python_310_at_the_torch_floor_and_torch_29(tmp_path):
-    """The floor runs on every change that is not documents only; PyTorch 2.9 in the full matrix."""
+def test_x11_ci_runs_python_311_at_the_torch_floor_and_torch_29(tmp_path):
+    """The floor runs on every change that is not documents only; PyTorch 2.9 in the full matrix. The floor was Python
+    3.10 until Dec 11, 2026."""
     short = cells_of(decided(tmp_path / "short", "pull_request", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"])
     full = cells_of(decided(tmp_path / "full", "schedule", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"])
-    assert {"python": "3.10", "torch": "2.6"} in short and {"python": "3.10", "torch": "2.6"} in full
+    assert {"python": "3.11", "torch": "2.6"} in short and {"python": "3.11", "torch": "2.6"} in full
+    assert not any(cell["python"] == "3.10" for cell in full)
     assert any(cell["torch"] == "2.9" for cell in full)
     pyproject = (SDK / "pyproject.toml").read_text(encoding="utf-8")
-    # The jobs test what `requires-python` already declares, and its classifiers name 3.10 (test_packaging.py).
-    assert 'requires-python = ">=3.10"' in pyproject
+    # The jobs test what `requires-python` already declares, and its classifiers name 3.11 (test_packaging.py).
+    assert 'requires-python = ">=3.11"' in pyproject
 
 
 def test_cli17_clippy_runs_with_the_default_features_too():
@@ -386,8 +384,7 @@ needs_git = pytest.mark.skipif(GIT is None, reason="git is not installed here")
 
 # Every cell the matrix held before the short run was made the default: the full run keeps them all.
 EVERY_CELL = [{"python": p, "torch": t} for p in ("3.11", "3.12") for t in ("2.6", "2.10", "2.14", "2.15")] + [
-    {"python": "3.13", "torch": "2.15"}, {"python": "3.14", "torch": "2.15"}, {"python": "3.10", "torch": "2.6"},
-    {"python": "3.12", "torch": "2.9"}]
+    {"python": "3.13", "torch": "2.15"}, {"python": "3.14", "torch": "2.15"}, {"python": "3.12", "torch": "2.9"}]
 
 
 def job(name: str) -> str:
@@ -523,7 +520,7 @@ def test_where_the_base_cannot_be_told_the_change_counts_as_code(tmp_path):
 def test_the_short_run_is_the_floor_and_the_newest_pair_and_the_full_run_is_every_cell(tmp_path):
     short = decided(tmp_path / "short", "pull_request", CODE)
     assert short["full"] == "false"
-    assert cells_of(short["cpu_matrix"]) == [{"python": "3.10", "torch": "2.6"}, {"python": "3.14", "torch": "2.15"}]
+    assert cells_of(short["cpu_matrix"]) == [{"python": "3.11", "torch": "2.6"}, {"python": "3.14", "torch": "2.15"}]
     for name, event, full in (("nightly", "schedule", ""), ("asked", "workflow_dispatch", "true")):
         found = decided(tmp_path / name, event, CODE, full=full)
         assert found["full"] == "true"
@@ -809,15 +806,15 @@ def test_shards_check_holds_every_cpu_cell_to_every_test_exactly_once(tmp_path):
 
     done = _shards_check(made("whole"), matrix)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "cpu-3.10-2.6: 12 test ids collected; by shard [4, 4, 4]" in done.stdout
+    assert "cpu-3.11-2.6: 12 test ids collected; by shard [4, 4, 4]" in done.stdout
     assert "cpu-3.14-2.15: 12 test ids collected; by shard [4, 4, 4]" in done.stdout
 
     lost = made("lost")
-    shard = lost / "ids" / "ids-cpu-3.10-2.6-2" / "shard.txt"
+    shard = lost / "ids" / "ids-cpu-3.11-2.6-2" / "shard.txt"
     kept = [line for line in ids[1::3] if line != ids[1]]
     shard.write_text("\n".join(kept) + f"\n\n{len(kept)} tests collected in 0.10s\n")
     done = _shards_check(lost, matrix)
-    assert done.returncode == 1 and f"cpu-3.10-2.6: in no shard: {ids[1]}" in done.stdout, done.stdout
+    assert done.returncode == 1 and f"cpu-3.11-2.6: in no shard: {ids[1]}" in done.stdout, done.stdout
 
     missing = made("missing")
     shutil.rmtree(missing / "ids" / "ids-cpu-3.14-2.15-3")
@@ -857,9 +854,9 @@ def test_shards_check_counts_two_modules_skipped_at_one_place_in_two_shards(tmp_
 
     done = _shards_check(made("two", (1, 2)), matrix)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "cpu-3.10-2.6: 2 module-level skips collected; by shard [1, 1, 0]" in done.stdout, done.stdout
+    assert "cpu-3.11-2.6: 2 module-level skips collected; by shard [1, 1, 0]" in done.stdout, done.stdout
     done = _shards_check(made("one", (1,)), matrix)
-    assert done.returncode == 1 and "cpu-3.10-2.6: in no shard: SKIPPED " + place in done.stdout, done.stdout
+    assert done.returncode == 1 and "cpu-3.11-2.6: in no shard: SKIPPED " + place in done.stdout, done.stdout
 
 # --------------------------------------------------------------------------------------------------
 # The server wheels' workflow (Dec 3, 2026): each Linux wheel's tag is checked against what auditwheel reads in its
@@ -888,7 +885,7 @@ def test_the_wheels_workflow_installs_the_sdk_and_server_wheels_together_before_
     whose protocol the SDK of the same commit refuses could be built, checked and uploaded."""
     job = wheels_job("pair")
     assert re.search(r"\n    needs: \[build, fallback\]\n", job), job
-    for python in ('"3.10"', '"3.14"'):
+    for python in ('"3.11"', '"3.14"'):
         assert f"            python: {python}\n" in job, python
     assert "runner: macos-15" in job and "runner: ubuntu-latest" in job
     assert "pattern: wheel-*" in job and "path: server-wheels" in job

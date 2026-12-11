@@ -215,7 +215,7 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-latest
-            python: "3.10"
+            python: "3.11"
             torch-index: https://download.pytorch.org/whl/cpu
           - runner: ubuntu-latest
             python: "3.14"

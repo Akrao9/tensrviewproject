@@ -15,6 +15,7 @@ requirement names it, so the two-step install cannot hide that it was dropped or
 """
 import re
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -49,10 +50,6 @@ def listed(required: list[str], extras: dict[str, list[str]], chosen: list[str],
 
 
 def from_pyproject(chosen: list[str]) -> list[str]:
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # Python 3.10
-        import tomli as tomllib
     path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     with path.open("rb") as fh:
         project = tomllib.load(fh)["project"]

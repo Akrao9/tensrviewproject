@@ -44,7 +44,7 @@ defaults:
 #   the pages, on one Python. The tip is compared with the pull request's base or, for a run started by hand, with
 #   where the branch left origin/main. Where that cannot be told (a run on main itself, a base not in the clone)
 #   the change counts as code.
-# - Any other change: the short SDK matrix (cpu: the floor, Python 3.10 with PyTorch 2.6, and the newest pair,
+# - Any other change: the short SDK matrix (cpu: the floor, Python 3.11 with PyTorch 2.6, and the newest pair,
 #   Python 3.14 with PyTorch 2.15; each cell in three shards since Dec 4, 2026), the extras shards, the server
 #   binary, the Rust tests and lints, the four server shards, shards-check and the packaging smoke.
 # - The nightly schedule, and a run started by hand with full=true: the same with the whole matrix (every cell in
@@ -138,13 +138,14 @@ jobs:
           # cells and their shards from this job's cpu_matrix.
           CPU_SHARDS = 3
           SHORT_CELLS = [
-              # The declared floor on both axes (`requires-python = ">=3.10"`, `torch>=2.6`).
-              {"python": "3.10", "torch": "2.6"},
+              # The declared floor on both axes (`requires-python = ">=3.11"`, `torch>=2.6`).
+              {"python": "3.11", "torch": "2.6"},
               # The newest pair: the newest PyTorch on the newest Python it ships wheels for.
               {"python": "3.14", "torch": "2.15"},
           ]
           FULL_CELLS = SHORT_CELLS + [
               {"python": python, "torch": torch} for python in ("3.11", "3.12") for torch in ("2.6", "2.10", "2.14", "2.15")
+              if (python, torch) != ("3.11", "2.6")
           ] + [
               # The newest PyTorch on Python 3.13 (2.15 has wheels for 3.11 to 3.15).
               {"python": "3.13", "torch": "2.15"},
@@ -259,8 +260,6 @@ jobs:
       - name: Install
         run: |
           pip install "torch==${{ matrix.torch }}.*" --index-url https://download.pytorch.org/whl/cpu
-          # Python 3.10 has no tomllib: packaging/requirements.py then reads pyproject.toml with tomli.
-          python -c "import tomllib" 2>/dev/null || pip install tomli
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
           python packaging/requirements.py dev torch > "$RUNNER_TEMP/requirements.txt"
@@ -745,8 +744,6 @@ jobs:
       - name: Install
         run: |
           python -c "import torch; assert torch.cuda.is_available(), 'this runner has no CUDA'; print(torch.__version__)"
-          # Python 3.10 has no tomllib: packaging/requirements.py then reads pyproject.toml with tomli.
-          python -c "import tomllib" 2>/dev/null || pip install tomli
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
           python packaging/requirements.py dev torch > "$RUNNER_TEMP/requirements.txt"
