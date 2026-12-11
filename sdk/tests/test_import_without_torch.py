@@ -1,0 +1,173 @@
+"""The package imports and its readers run without PyTorch (ARCHITECTURE.md, v0.1 item 2, the packaging fix).
+
+`import tensorquill` used to import `capture`, `data` and `distributed` and through them torch, about 1.45 s of
+the package's 1.73 s import on Dec 10, 2026. The names that need torch now come from a module-level `__getattr__`
+(PEP 562), so the readers (`build_evidence`, the command line, the MCP server) run where torch is not installed, and
+asking for a name that needs it without torch raises one ImportError naming `pip install 'tensorquill[torch]'`.
+
+Each test runs a fresh interpreter, because the package's own import is what is under test. A blocked torch is
+`sys.modules["torch"] = None`, set before anything else, which makes every `import torch` raise.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+BLOCK = 'import sys\nsys.modules["torch"] = None\n'
+TORCH_NAMES = {"Router", "Session", "init", "batch_hash", "checkpoint_manifest", "parameter_fingerprints",
+               "replica_spread", "spread_from_fingerprints"}
+FORMERLY_BOUND = ["beatfile", "capture", "capture_files", "capture_options", "capture_routers", "capture_stats",
+                  "capture_transfer", "data", "datawait", "distributed", "environment", "probe", "router_registry",
+                  "system"]
+
+
+def _run(tmp_path: Path, code: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TENSORQUILL")}
+    env["PYTHONPATH"] = str(SRC)
+    return subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, input=stdin, capture_output=True,
+                          text=True, timeout=300)
+
+
+def _records(tmp_path: Path) -> Path:
+    """Forty steps of a small run, with a gradient spike at step 30 for the detectors to find."""
+    path = tmp_path / "light.rank0.jsonl"
+    lines = []
+    for step in range(40):
+        grad = 1000.0 if step == 30 else 1.0 + 0.01 * (step % 5)
+        lines.append(json.dumps({
+            "schema_version": 1, "run_id": "light", "rank": 0, "attempt": 1, "step": step, "ts": 1700000000.0 + step,
+            "layers": {f"blocks.{i}": {"mean": 0.1, "std": 1.0, "abs_max": 3.0, "zero_frac": 0.0} for i in range(2)},
+            "grad_norm": grad, "grad_norms": {"blocks.0.weight": grad * 0.6, "blocks.1.weight": grad * 0.8},
+            "lr": [0.001], "scalars": {"loss": 2.0 - 0.01 * step}}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_the_readers_and_the_command_line_run_with_torch_blocked(tmp_path):
+    records = _records(tmp_path)
+    code = BLOCK + f"""
+import json
+import tensorquill
+from tensorquill import evidence
+evidence_doc = tensorquill.build_evidence({str(records)!r})
+sys.argv = ["tensorquill", {str(records)!r}]
+evidence.main()
+print(json.dumps({{"run_id": evidence_doc.get("run_id"), "kinds": sorted({{i.get("kind") for i in evidence_doc.get("incidents", [])}}),
+                  "torch": sys.modules.get("torch", "absent")}}))
+"""
+    done = _run(tmp_path, code)
+    assert done.returncode == 0, done.stdout + done.stderr
+    found = json.loads(done.stdout.strip().splitlines()[-1])
+    assert found["run_id"] == "light" and found["torch"] is None, found
+    assert "grad_spike" in found["kinds"], found
+    written = tmp_path / "light.rank0.evidence.json"
+    assert json.loads(written.read_text(encoding="utf-8"))["run_id"] == "light"
+
+
+def test_the_mcp_server_answers_with_torch_blocked(tmp_path):
+    if importlib.util.find_spec("mcp") is None:
+        pytest.skip("the mcp package is not installed")
+    records = _records(tmp_path)
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "light", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_incidents", "arguments": {}}},
+    ]
+    code = BLOCK + f"""
+from tensorquill import mcp_server
+mcp_server.main([{str(records)!r}])
+assert sys.modules["torch"] is None
+"""
+    done = _run(tmp_path, code, stdin="".join(json.dumps(m) + "\n" for m in messages))
+    assert done.returncode == 0, done.stdout + done.stderr
+    replies = {reply.get("id"): reply for reply in map(json.loads, done.stdout.splitlines())}
+    tools = [tool["name"] for tool in replies[2]["result"]["tools"]]
+    assert "get_series" in tools and "list_incidents" in tools, tools
+    assert replies[3]["result"]["isError"] is False, replies[3]
+    assert "grad_spike" in replies[3]["result"]["content"][0]["text"]
+
+
+def test_a_plain_import_leaves_torch_unimported(tmp_path):
+    done = _run(tmp_path, "import sys, tensorquill\nprint(sorted(m for m in sys.modules if m == 'torch' or m.startswith('torch.')))")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]", done.stdout
+
+
+def test_a_name_that_needs_torch_without_it_raises_one_import_error_naming_the_extra(tmp_path):
+    code = BLOCK + """
+import json
+import tensorquill
+said = {}
+for name in tensorquill.__all__:
+    try:
+        getattr(tensorquill, name)
+    except ImportError as error:
+        said[name] = [type(error).__name__, str(error), error.name, error.__cause__ is None, error.__suppress_context__]
+try:
+    from tensorquill import init
+except ImportError as error:
+    said["from-import"] = [type(error).__name__, str(error), error.name, error.__cause__ is None, error.__suppress_context__]
+print(json.dumps(said))
+"""
+    done = _run(tmp_path, code)
+    assert done.returncode == 0, done.stdout + done.stderr
+    said = json.loads(done.stdout.strip().splitlines()[-1])
+    assert set(said) == TORCH_NAMES | {"from-import"}, sorted(said)
+    for name, (kind, text, module, no_cause, suppressed) in said.items():
+        assert kind == "ImportError" and module == "torch" and no_cause and suppressed, (name, said[name])
+        assert "\n" not in text and "pip install 'tensorquill[torch]'" in text, text
+    assert said["from-import"][1] == said["init"][1]
+    assert "tensorquill.init needs PyTorch" in said["init"][1], said["init"][1]
+
+
+def test_every_public_name_and_the_old_submodules_resolve_with_torch(tmp_path):
+    pytest.importorskip("torch")
+    code = f"""
+import sys
+import tensorquill
+assert "torch" not in sys.modules
+assert set(tensorquill.__all__) <= set(dir(tensorquill)), set(tensorquill.__all__) - set(dir(tensorquill))
+missing = [name for name in tensorquill.__all__ if getattr(tensorquill, name, None) is None]
+assert not missing, missing
+import tensorquill.capture
+from tensorquill import init, Session
+assert init is tensorquill.capture.init and Session is tensorquill.capture.Session
+assert tensorquill.batch_hash is tensorquill.data.batch_hash
+assert tensorquill.replica_spread is tensorquill.distributed.replica_spread
+import torch
+session = tensorquill.init(torch.nn.Linear(2, 2), run_id="light", sink=tensorquill.MemorySink(), heartbeat_seconds=None,
+                           stack_seconds=None)
+try:
+    assert isinstance(session, tensorquill.Session), type(session)
+finally:
+    session.close()
+print("ok")
+"""
+    done = _run(tmp_path, code)
+    assert done.returncode == 0 and done.stdout.strip().endswith("ok"), done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("name", FORMERLY_BOUND)
+def test_a_submodule_the_eager_import_bound_is_still_an_attribute_after_a_bare_import(tmp_path, name):
+    """Examples call `tensorquill.capture._select_layers` after a bare `import tensorquill`: every submodule that
+    import used to bind is still found as an attribute, imported on first use."""
+    pytest.importorskip("torch")
+    done = _run(tmp_path, f"import tensorquill, types\nassert isinstance(tensorquill.{name}, types.ModuleType)\n"
+                          f"assert tensorquill.{name}.__name__ == 'tensorquill.{name}'\nprint('ok')")
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stdout + done.stderr
+
+
+def test_an_unknown_name_is_still_an_attribute_error(tmp_path):
+    done = _run(tmp_path, "import tensorquill\nprint(hasattr(tensorquill, 'no_such_name'), 'lightning' in dir(tensorquill))")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "False False", done.stdout

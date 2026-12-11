@@ -5,13 +5,21 @@
     model = torch.compile(model)
     ...train as usual...
     session.close()
+
+The readers (`build_evidence` and the other detectors, `compare_runs`, `list_runs`, the sinks) are imported
+with the package and need no PyTorch. The names that capture inside a training job (`init`, `Session`, `Router`,
+`batch_hash`, `checkpoint_manifest`, `parameter_fingerprints`, `replica_spread`, `spread_from_fingerprints`) are
+imported on first use (PEP 562), which imports torch then; so are the submodules that importing them used to bind
+(`tensorquill.capture` and the others in `_SUBMODULES`). Without torch, asking for one of those names raises one
+ImportError that names `pip install 'tensorquill[torch]'`. Measured on Dec 11, 2026 on an Apple M1 Pro (Python 3.12,
+torch 2.15.0), three runs each, the cumulative time `python -X importtime` gives the package: 1.23 to 1.68 s when it
+imported torch, 0.050 to 0.053 s since.
 """
 
-from .capture import Router, Session, init
+import importlib as _importlib
+
 from .disabled import DisabledSession
-from .data import batch_hash, checkpoint_manifest
 from .data_checks import detect_duplicate_batches
-from .distributed import parameter_fingerprints, replica_spread, spread_from_fingerprints
 from .evidence import (
     DEAD_COLOR,
     IDLE_COLOR,
@@ -84,3 +92,50 @@ __all__ = [
     "spread_from_fingerprints",
 ]
 __version__ = "0.1.0"
+
+TORCH_EXTRA = "pip install 'tensorquill[torch]'"
+
+_LAZY = {
+    "Router": ".capture",
+    "Session": ".capture",
+    "init": ".capture",
+    "batch_hash": ".data",
+    "checkpoint_manifest": ".data",
+    "parameter_fingerprints": ".distributed",
+    "replica_spread": ".distributed",
+    "spread_from_fingerprints": ".distributed",
+}
+
+_SUBMODULES = frozenset({
+    "beatfile", "capture", "capture_files", "capture_options", "capture_routers", "capture_stats", "capture_transfer",
+    "data", "datawait", "distributed", "environment", "probe", "router_registry", "system",
+})
+
+
+def _import(module: str, name: str):
+    """Import `module` of this package for `name`. A torch that is not installed becomes one ImportError naming the
+    extra to install; any other failure, a torch that is installed and fails to load among them, is raised as it is."""
+    try:
+        return _importlib.import_module(module, __name__)
+    except ImportError as error:
+        missing = error.name or ""
+        if missing != "torch" and not missing.startswith("torch."):
+            raise
+        raise ImportError(f"tensorquill.{name} needs PyTorch, which is not installed: {TORCH_EXTRA}",
+                          name="torch") from None
+
+
+def __getattr__(name: str):
+    """The torch-backed names of `__all__` and the submodules in `_SUBMODULES`, imported on first use and kept."""
+    if name in _LAZY:
+        value = getattr(_import(_LAZY[name], name), name)
+    elif name in _SUBMODULES:
+        value = _import("." + name, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY) | _SUBMODULES)
