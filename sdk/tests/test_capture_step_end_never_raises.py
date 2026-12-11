@@ -2,8 +2,8 @@
 (Dec 11, 2026).
 
 Since Dec 6, 2026 (6e7b2d77) the optimizer hooks stop capture with one warning when a callee raises. The other
-places a step ends still raised the capture's own error out of the training loop: `session.step()` and
-`session.record_step()` (`auto_step=False`), and `scaler.update()` with `scaler=`, both before the scaler's own
+places a step ends still raised the capture's own error out of the training loop: `session.step()` (and so
+`session.record_step()`, which ends the step through it) with `auto_step=False`, and `scaler.update()` with `scaler=`, both before the scaler's own
 update (`_scaler_before_update`, which reads the gradients no optimizer's step read) and after it
 (`_scaler_after_update`, which ends the step). Found while reproducing the MPS `index_copy_` raise
 (`test_capture_mps_rows.py`): its weight check, made where the step ends, raised out of `session.step()` when a

@@ -1,4 +1,4 @@
-"""`role` and `hardware` in the run manifest (ARCHITECTURE.md v0.1 item 4, Dec 11, 2026).
+"""`role` and `hardware` in the run manifest (Dec 11, 2026).
 
 `init(role=...)` (`"trainer"` by default) and the hardware read once at `init` (`manifest.hardware_block`) go into
 `<run_id>.run.json`. Both keys are additive: PROTOCOL stays 8, and a server of this protocol stores the manifest

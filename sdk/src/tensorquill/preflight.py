@@ -1,7 +1,7 @@
 """`scan()` (`tensorquill.preflight.scan`): a pre-flight report over checks the SDK already makes, before any training step.
 
 `scan(model, optimizers=None, *, routers=None)` asks, of a model and its optimizers as they are now, the questions
-`init` and a session's first step ask without a step's data (ARCHITECTURE.md section 5, "Pre-flight checks"), and
+`init` and a session's first step ask without a step's data (the rule for pre-flight checks: only what is wrong in every setup is an invariant), and
 says each answer as a finding:
 
     {"check": str, "class": "invariant" | "observation", "status": "ok" | "found" | "not_checked",

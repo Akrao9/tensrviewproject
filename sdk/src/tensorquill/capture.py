@@ -3703,8 +3703,8 @@ class Session:
         `grad_norm`, `lr`, `step`, `update_successful` or `skipped` raises without leaving a
         norm, scalar or learning rate behind and without disturbing values already logged before
         this call. An exception raised while the step is being recorded takes the step back
-        (`_take_back_step`) and stops capture with one warning, as `step()` does; one that is not an `Exception`, or
-        is raised from a signal handler, comes out.
+        (`_take_back_step`) and comes out. The step's end itself is `step()`, which stops capture with one warning
+        instead of raising the capture's own error.
         """
         if self._closed_call("record_step()"):
             if self._stopped and not self._closed and not self.auto_step:
@@ -3746,11 +3746,9 @@ class Session:
                 else:
                     self._write_scalars(converted)
             self.step(step=step, lr=rates, skipped=skipped_val)
-        except BaseException as error:
+        except BaseException:
             self._take_back_step()
-            if not isinstance(error, Exception) or _from_signal_handler(error):
-                raise
-            self._stop(error, f"session.record_step() raised {_short(error)}")
+            raise
 
     def _router_refusals(self) -> dict[str, str]:
         """Each refused router's reason: why, and the fixes for how it was named (`_refusal`). On the

@@ -1,5 +1,4 @@
-"""`tensorquill.preflight.scan`: the pre-flight report over checks the SDK already makes (ARCHITECTURE.md v0.1 item 3,
-Dec 11, 2026).
+"""`tensorquill.preflight.scan`: the pre-flight report over checks the SDK already makes (Dec 11, 2026).
 
 Each finding is `{"check", "class", "status", "why", "names"}`. Only a trainable parameter no optimizer holds is an
 invariant; the rest are observations with their context. What cannot be told before a step reads not_checked, never
@@ -162,12 +161,13 @@ def test_no_routers_given_adds_no_router_finding():
 
 
 def test_numerical_settings_are_reported_with_what_they_promise():
-    found = _one(scan(_model()), "numerical_settings")
-    assert found["class"] == "observation" and found["status"] == "found"
-    assert any(name.startswith("torch.are_deterministic_algorithms_enabled()=") for name in found["names"])
     before = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
               torch.backends.cudnn.benchmark)
     try:
+        torch.use_deterministic_algorithms(False)
+        found = _one(scan(_model()), "numerical_settings")
+        assert found["class"] == "observation" and found["status"] == "found"
+        assert "torch.are_deterministic_algorithms_enabled()=False" in found["names"]
         torch.use_deterministic_algorithms(True)
         torch.backends.cudnn.benchmark = False
         assert _one(scan(_model()), "numerical_settings")["status"] == "ok"
@@ -204,15 +204,17 @@ def test_scan_changes_nothing_and_raises_nothing_under_warnings_as_errors(tmp_pa
     model(torch.randn(2, 4)).sum().backward()
     optimizer.step()
     given = torch.compile(model) if wrap == "compiled" else model
+    threads = {thread.ident for thread in threading.enumerate()}
     before = (_hooks(model, [optimizer]), _digest(model, [optimizer]), torch.get_rng_state().clone(),
-              threading.active_count(), torch.get_num_threads())
+              torch.get_num_threads())
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         findings = scan(given, [optimizer], routers={"0": 4})
     after = (_hooks(model, [optimizer]), _digest(model, [optimizer]), torch.get_rng_state(),
-             threading.active_count(), torch.get_num_threads())
+             torch.get_num_threads())
     assert before[0] == after[0] and before[1] == after[1] and torch.equal(before[2], after[2])
-    assert before[3:] == after[3:]
+    assert before[3] == after[3]
+    assert {thread.ident for thread in threading.enumerate()} <= threads
     assert os.listdir(tmp_path) == []
     assert _one(findings, "optimizer_ownership")["names"] == ["2.weight", "2.bias"]
     assert _one(findings, "init_before_compile")["status"] == ("found" if wrap == "compiled" else "ok")
