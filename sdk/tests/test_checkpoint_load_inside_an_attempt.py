@@ -327,11 +327,24 @@ WORDS = {"scheduler": "the scheduler's last_epoch", "optimizer": "the optimizer'
          "scale": "the loss scale"}
 
 
+def _findings_of(evidence):
+    hit = _incident(evidence)
+    return [(f["component"], f["finding"]) for c in (hit or {}).get("changes", ()) for f in c["findings"]]
+
+
 def test_a_schedulers_last_epoch_is_compared_at_a_start_and_inside_an_attempt_only_at_a_save():
-    """Round 4: at an attempt's start the rule of 2fb75ebc (`last_epoch` against the resumed step); inside an attempt
-    only with the same scheduler's at the save the load repeats, and with no save that places it, listed."""
+    """Round 4: inside an attempt only with the same scheduler's at the save the load repeats, and with no save that
+    places it, listed. At an attempt's start (lane evidence, Dec 11, 2026) a `last_epoch` far from the resumed step is
+    compared with that step only where a save of the run shows the scheduler stepped once an optimizer step (here one
+    after step 4 holding `last_epoch` 5); with no save it is listed, as a scheduler stepped once an epoch counts epochs."""
     start = ev.build_evidence(_position_case("start", "scheduler"))
-    assert ("scheduler", "position") in [(f["component"], f["finding"]) for f in _incident(start)["changes"][0]["findings"]]
+    assert ("scheduler", "position") not in _findings_of(start)
+    assert "resume_state" in [e["check"] for e in start["not_checked"]]
+    shown = _position_case("start", "scheduler")
+    for record in shown:
+        if record["step"] == 4:
+            record["checkpoint"] = {"save": {"after_step": 4, "components": {"scheduler": {"last_epoch": 5}}}}
+    assert ("scheduler", "position") in _findings_of(ev.build_evidence(shown))
     inside = ev.build_evidence(_position_case("inside", "scheduler"))
     assert _incident(inside) is None
     assert sorted(e["check"] for e in inside["not_checked"]) == ["resume_lr", "resume_state"]

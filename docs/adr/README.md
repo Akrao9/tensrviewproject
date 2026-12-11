@@ -240,6 +240,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 ## sdk-data-checks
 
 - [A loss_mask_empty incident's microbatch entries are copies and name their dataset only where it is unambiguous](sdk-data-checks/loss-mask-empty-microbatch-entries.md)
+- [A scheduler at an attempt's start is compared with the save after the step before, and with the step only where a save shows it stepped once an optimizer step](sdk-data-checks/scheduler-position-at-a-start-against-its-save.md)
 - [Batch hashes of two encodings are never compared: a pair of two kinds is neither a match nor a difference](sdk-data-checks/batch-hash-kinds-never-compared.md)
 - [The resume and in-attempt load checks judge only what the records show, in the order a resume is judged](sdk-data-checks/resume-checks-judge-only-what-records-show.md)
 

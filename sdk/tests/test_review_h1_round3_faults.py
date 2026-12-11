@@ -344,19 +344,20 @@ def test_two_schedulers_on_one_optimizer_resumed_honestly_read_no_stale_schedule
     assert _findings(records, 10) == []
 
 
-def test_a_warmup_set_by_hand_beside_an_epoch_scheduler_resumed_honestly_reads_the_scheduler_position_of_2fb75ebc():
+def test_a_warmup_set_by_hand_beside_an_epoch_scheduler_resumed_honestly_reads_nothing():
     """Saved during the warmup (after step 6): the optimizer holds the loop's rate, the scheduler the one of its last
     step, both honest.
 
-    Round 4 of lane H1: the rate rule is gone, and at an attempt's start the rule is 2fb75ebc's, by the coordinator's
-    word: a scheduler stepped once an epoch has a last_epoch far from the resumed step, which that rule names. This
-    honest resume therefore reads a scheduler position, as it did at 2fb75ebc.
+    Round 4 of lane H1 left the rule at an attempt's start as 2fb75ebc's (`last_epoch` against the resumed step), which
+    named a scheduler stepped once an epoch out of place. Since Dec 11, 2026 (lane evidence) the scheduler is compared
+    with the save recorded after the step before the resume (after step 6, `last_epoch` 0): it is that save's, so
+    nothing is named.
     """
     kept: dict = {}
     first = _two_rates("by_hand", steps=14, kept=kept)
     time.sleep(0.01)
     records = _two_rates("by_hand", start=7, steps=10, loads=(7,), given=kept[6], records_before=first)
-    assert _findings(records, 7) == [("scheduler", "position")]
+    assert _findings(records, 7) == []
 
 
 def test_a_full_load_then_a_rate_set_by_hand_is_not_an_optimizer_never_loaded():

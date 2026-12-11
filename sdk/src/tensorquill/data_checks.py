@@ -18,7 +18,7 @@ first step) is never dated again.
   history (the same step when an earlier attempt reached it, else the step where that batch
   was drawn before: repeated or skipped). The second says what the resume did not bring
   back: components the checkpoint did not hold, an optimizer that starts empty or with its
-  step counter at 1, a scheduler whose `last_epoch` is far from the step, a loss scale back
+  step counter at 1, a scheduler out of place (`_scheduler_position`), a loss scale back
   at its initial value, and, where the load compared the checkpoint's tensors with the model
   (`tensors`, CHECKPOINT_TENSOR_CONTRACT.md), trainable tensors not in it or held with another
   shape. Both are observations: some resumes do these things on purpose.
@@ -812,6 +812,55 @@ def _optimizer_findings(manifest: Mapping[str, Any], record: Mapping[str, Any], 
     return findings
 
 
+def _last_epoch(components: Mapping[str, Any]) -> int | None:
+    """The `last_epoch` of a manifest's scheduler, as a whole number, or None."""
+    scheduler = components.get("scheduler")
+    return _int(scheduler.get("last_epoch")) if isinstance(scheduler, Mapping) else None
+
+
+def _scheduler_position(last_epoch: int, resumed_at: int, saves: Iterable[tuple[int, Mapping[str, Any]]],
+                        ) -> tuple[dict[str, Any] | None, str | None]:
+    """Whether the scheduler a resume at an attempt's start brought back is out of place: a `position` finding, or
+    the reason it is compared with nothing (lane evidence, Dec 11, 2026).
+
+    A scheduler's `last_epoch` counts the calls of its `step()` (torch's `LRScheduler.step`, read at v2.6.0 and
+    v2.15.0; `ReduceLROnPlateau.step` sets it the same way), which is a count of optimizer steps only for a scheduler
+    stepped once an optimizer step. One stepped once an epoch (Lightning's default `interval`), on a plateau, every few
+    steps, or several times a step (Accelerate's `AcceleratedScheduler` steps it once a process) counts something else.
+    So, in this order:
+
+    - a save recorded in this run after the step before the resume (`after_step + 1` is the step resumed at), holding a
+      scheduler `last_epoch`, is where the scheduler should be: a `last_epoch` other than that save's is `position`
+      with `saved_last_epoch`, whatever the scheduler counts;
+    - else a `last_epoch` within `SCHEDULER_SLACK` of the step resumed at is where a scheduler stepped once an optimizer
+      step is, and is taken as in place (a scheduler stepped otherwise would be ahead of its place to agree);
+    - else it is compared with the step only where the newest save of this run that holds a scheduler `last_epoch`, past
+      the first `2 * SCHEDULER_SLACK` steps, shows it stepped once an optimizer step (its `last_epoch` within
+      `SCHEDULER_SLACK` of `after_step + 1`; a scheduler stepped every k >= 2 steps is more than `SCHEDULER_SLACK`
+      behind there): then it is `position` as before; where that save shows it stepped otherwise, or no save holds
+      one, the reason is returned and nothing is raised."""
+    at_resume = [epoch for after, save in saves
+                 if after + 1 == resumed_at and (epoch := _last_epoch(_components(save))) is not None]
+    if at_resume:
+        if last_epoch == at_resume[-1]:
+            return None, None
+        return {"component": "scheduler", "finding": "position", "last_epoch": last_epoch,
+                "saved_last_epoch": at_resume[-1]}, None
+    if abs(last_epoch - resumed_at) <= SCHEDULER_SLACK:
+        return None, None
+    shown = [(after, epoch) for after, save in saves
+             if after + 1 > 2 * SCHEDULER_SLACK and (epoch := _last_epoch(_components(save))) is not None]
+    if not shown:
+        return None, ("no save of this run holds a scheduler last_epoch, so how often the scheduler is stepped is not"
+                      " known; record saves with session.checkpoint(state, event=\"save\")")
+    after, epoch = shown[-1]
+    if abs(epoch - (after + 1)) <= SCHEDULER_SLACK:
+        return {"component": "scheduler", "finding": "position", "last_epoch": last_epoch}, None
+    return None, (f"the save after step {after} holds last_epoch {epoch}, so the scheduler is stepped other than once"
+                  " an optimizer step (once an epoch, on a plateau, every few steps or several times a step), and"
+                  " no save is recorded after the step before the resume")
+
+
 def _state_findings(
     first: Mapping[str, Any],
     resumed_at: int,
@@ -820,12 +869,16 @@ def _state_findings(
     lr_varies: bool,
     first_scale: float | None,
     previous_scale: float | None,
+    saves: Iterable[tuple[int, Mapping[str, Any]]] = (),
+    unjudged: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, bool]:
     """What a resume at an attempt's start did not bring back, where the list came from, and whether anything was
     checked: the rule as it stood at 2fb75ebc, with three changes that each remove a false incident and lose no fault
     (lane H1, round 4): an optimizer saved empty whose snapshot shows it keeps no state after the step either (SGD
     without momentum) is no `empty_in_checkpoint`; a Lightning checkpoint lacks no RNG state; an Accelerate folder lacks
-    no data position."""
+    no data position. Since Dec 11, 2026 (lane evidence) the scheduler's `last_epoch` is judged by
+    `_scheduler_position` against `saves` (the run's recorded saves before the resume, oldest first), and a reason it
+    could not be compared is added to `unjudged`."""
     checkpoint = first.get("checkpoint") if isinstance(first.get("checkpoint"), Mapping) else {}
     findings: list[dict[str, Any]] = []
     checked = False
@@ -838,10 +891,13 @@ def _state_findings(
         checked = True
         components = _components(manifest)
         findings += _presence(components, lr_varies, first_scale is not None, True, snapshot, not _lightning(manifest))
-        scheduler = components.get("scheduler")
-        last_epoch = _int(scheduler.get("last_epoch")) if isinstance(scheduler, Mapping) else None
-        if last_epoch is not None and abs(last_epoch - resumed_at) > SCHEDULER_SLACK:
-            findings.append({"component": "scheduler", "finding": "position", "last_epoch": last_epoch})
+        last_epoch = _last_epoch(components)
+        if last_epoch is not None:
+            placed, why = _scheduler_position(last_epoch, resumed_at, saves)
+            if placed is not None:
+                findings.append(placed)
+            elif why is not None and unjudged is not None:
+                unjudged.append(f"the scheduler's last_epoch {last_epoch} not compared: {why}")
     if snapshot is not None:
         checked = True
         before, after = _int(snapshot.get("entries_before")), _int(snapshot.get("entries_after"))
@@ -1264,10 +1320,16 @@ class ResumeState:
             saved = max((s for s in saves if s[0] < resumed_at), key=lambda s: s[0], default=None)
             if saved is not None:
                 saved = [s for s in saves if s[0] == saved[0]][-1]
+            unjudged: list[str] = []
             findings, source, checked = _state_findings(
                 first, resumed_at, self.run_start, saved, len(set(self.lrs.values())) > 1, self.first_scale,
-                previous_scale,
+                previous_scale, [s for s in saves if s[0] < resumed_at], unjudged,
             )
+            for why in unjudged:
+                self.state_skipped.append({
+                    "check": "resume_state", "step": resumed_at, "rank": rank,
+                    "reason": f"the checkpoint attempt {attempt} resumed from at step {resumed_at}: {why}",
+                })
             loaded = load_tensors(first["checkpoint"].get("load")) if source == "load" else None
             if loaded is not None and (found := tensor_entry(resumed_at, rank, attempt, loaded)) is not None:
                 self.tensors.append(found)

@@ -220,15 +220,32 @@ def test_a_complete_resume_finds_nothing():
     assert state(first + resumed) == (None, [])
 
 
-def test_a_resume_that_restores_too_little():
+def _restores_too_little(saved: bool) -> list:
+    """Resumed at step 10 from a checkpoint without scaler, RNG or data, its scheduler at `last_epoch` 0 and its optimizer
+    empty; with `saved`, a save after step 4 of the first attempt shows the scheduler stepped once an optimizer step."""
     first = scaled(1, range(20), lambda s: 65536.0 if s < 5 else 1024.0)
+    if saved:
+        first[4]["checkpoint"] = {"save": {"after_step": 4, "components": {"scheduler": {"last_epoch": 5}}}}
     resumed = scaled(2, range(10, 20), 65536.0)
     partial = {k: v for k, v in FULL.items() if k in ("model", "optimizer", "scheduler")}
     resumed[0]["checkpoint"] = {
         "load": {"components": {**partial, "scheduler": {"last_epoch": 0}}},
         "optimizer": {"entries_before": 0, "entries_after": 4, "step_after": 1},
     }
-    hit, _ = state(first + resumed)
+    return first + resumed
+
+
+def test_a_scheduler_far_from_the_step_with_no_save_to_show_how_it_is_stepped_is_listed():
+    """Lane evidence, Dec 11, 2026: a `last_epoch` of 0 at step 10 is a scheduler stepped once an epoch as well as one
+    left at its start, so with no save of the run to tell the two apart it is listed and not raised."""
+    hit, listed = state(_restores_too_little(saved=False))
+    assert ("scheduler", "position") not in [(f["component"], f["finding"]) for f in hit["changes"][0]["findings"]]
+    assert [n["step"] for n in listed] == [10]
+    assert "the scheduler's last_epoch 0 not compared: no save of this run holds a scheduler last_epoch" in listed[0]["reason"]
+
+
+def test_a_resume_that_restores_too_little():
+    hit, _ = state(_restores_too_little(saved=True))
     assert hit["kind"] == "resume_incomplete" and hit["step"] == 10
     assert hit["changes"][0]["source"] == "load"
     assert [(f["component"], f["finding"]) for f in hit["changes"][0]["findings"]] == [

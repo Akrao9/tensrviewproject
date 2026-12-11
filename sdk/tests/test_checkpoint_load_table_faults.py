@@ -60,6 +60,21 @@ def _resumed(optimizer, fault=None):
                session_kwargs={"start_step": 10}, records_before=first)
 
 
+def _scheduler_of_an_earlier_save(scheduler, record):
+    """A first attempt of 12 steps keeps its state after steps 3 and 9, `record` naming those recorded as saves; a second
+    starts at step 10 from the state of step 9 with the scheduler of step 3 put in its place (a stale scheduler)."""
+    kept: dict = {}
+    first = run("adam", scheduler, loads=(), steps=12, saves=(3,), kept_out=kept)
+    for found in first:
+        save = (found.get("checkpoint") or {}).get("save")
+        if isinstance(save, dict) and save.get("after_step") not in record:
+            del found["checkpoint"]
+    time.sleep(0.01)
+    given = {**kept[9], "scheduler": copy.deepcopy(kept[3]["scheduler"])}
+    return run("adam", scheduler, loads=(10,), steps=10, given=given, record_save=False,
+               session_kwargs={"start_step": 10}, records_before=first)
+
+
 def _gan_twins(where):
     kept: dict = {}
     if where == "inside":
@@ -122,6 +137,14 @@ EXPECTED = {
     "a loader moved back too far, SGD, StepLR, no save": "not_checked: resume_data, resume_lr, resume_state",
     "a second optimizer of other shapes never loaded (GAN)": "incident: resume_incomplete optimizer/not_loaded",
     "another run's checkpoint of the same shapes": "not_checked: resume_lr, resume_state",
+    "a scheduler stepped every step left at an earlier save, at a start, its save recorded":
+        "incident: resume_incomplete scheduler/position",
+    "a scheduler stepped every step left at an earlier save, at a start, an earlier save recorded":
+        "incident: resume_incomplete scheduler/position",
+    "an epoch scheduler left at an earlier save, at a start, its save recorded":
+        "incident: resume_incomplete scheduler/position",
+    "an epoch scheduler left at an earlier save, at a start, an earlier save recorded": "not_checked: resume_state",
+    "an epoch scheduler left at an earlier save, at a start, no save recorded": "not_checked: resume_state",
 }
 _PLACE = "a load inside an attempt no recorded save or global_step places: the comparisons that need a place are listed"
 UNNAMED = {
@@ -138,6 +161,12 @@ UNNAMED = {
     "another run's checkpoint of the same shapes":
         "a checkpoint from a wrong source with the right shapes is a complete load (README: what the kind does not"
         " judge); no save of this run places it, so the comparisons that need a place are listed",
+    "an epoch scheduler left at an earlier save, at a start, an earlier save recorded":
+        "no save of this run is at the step the attempt resumes at, and the save recorded shows a scheduler stepped"
+        " other than once an optimizer step, so its last_epoch is compared with nothing (resume_state)",
+    "an epoch scheduler left at an earlier save, at a start, no save recorded":
+        "no save of this run shows how the scheduler is stepped, so its last_epoch, far from the step, is compared with"
+        " nothing (resume_state)",
 }
 
 ROWS: list[tuple[str, object, str]] = []
@@ -176,6 +205,16 @@ ROWS += [
                                                                        loader="moved_too_far"), None),
     ("a second optimizer of other shapes never loaded (GAN)", lambda: _review_gan(), None),
     ("another run's checkpoint of the same shapes", _another_runs_checkpoint, None),
+    ("a scheduler stepped every step left at an earlier save, at a start, its save recorded",
+     lambda: _scheduler_of_an_earlier_save("step", (3, 9)), None),
+    ("a scheduler stepped every step left at an earlier save, at a start, an earlier save recorded",
+     lambda: _scheduler_of_an_earlier_save("step", (3,)), None),
+    ("an epoch scheduler left at an earlier save, at a start, its save recorded",
+     lambda: _scheduler_of_an_earlier_save("every_4", (3, 9)), None),
+    ("an epoch scheduler left at an earlier save, at a start, an earlier save recorded",
+     lambda: _scheduler_of_an_earlier_save("every_4", (3,)), None),
+    ("an epoch scheduler left at an earlier save, at a start, no save recorded",
+     lambda: _scheduler_of_an_earlier_save("every_4", ()), None),
     ("SGD with momentum never loaded, at a start", lambda: _resumed("sgdm", "not_loaded"), None),
     ("LBFGS never loaded, at a start", lambda: _resumed("lbfgs", "not_loaded"), None),
     ("a fresh SGD with momentum built at the load and never loaded, inside", lambda: run("sgdm", "none",
@@ -214,6 +253,15 @@ def test_a_row_that_names_nothing_says_why():
 @pytest.mark.parametrize("name,make,expected", ROWS, ids=[r[0] for r in ROWS])
 def test_a_faulty_load_reads_as_its_row_says(name, make, expected):
     assert reading(ev.build_evidence(make())) == expected, name
+
+
+def test_an_epoch_scheduler_left_at_an_earlier_save_is_named_against_the_save_it_should_be():
+    """The finding names the save's `last_epoch` beside the checkpoint's: every 4 steps, the save after step 9 holds 2,
+    the scheduler of step 3 loaded holds 1."""
+    evidence = ev.build_evidence(_scheduler_of_an_earlier_save("every_4", (3, 9)))
+    [hit] = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
+    assert hit["changes"][0]["findings"] == [{"component": "scheduler", "finding": "position", "last_epoch": 1,
+                                              "saved_last_epoch": 2}]
 
 
 def _fused_device() -> str | None:

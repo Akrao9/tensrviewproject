@@ -125,7 +125,7 @@
 "sdk/tests/test_checkpoint_load_position.py": 16,
 "sdk/tests/test_checkpoint_load_recorded_at_every_load.py": 5,
 "sdk/tests/test_checkpoint_load_table_faults.py": 8,
-"sdk/tests/test_checkpoint_load_table_healthy.py": 6,
+"sdk/tests/test_checkpoint_load_table_healthy.py": 4,
 "sdk/tests/test_checkpoint_model_state_rule.py": 40,
 "sdk/tests/test_checkpoint_records_no_case_states.py": 3,
 "sdk/tests/test_checkpoint_safetensors.py": 12,

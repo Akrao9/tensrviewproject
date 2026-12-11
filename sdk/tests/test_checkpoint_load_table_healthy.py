@@ -4,6 +4,13 @@ the records cannot place a load inside an attempt (no recorded save it repeats, 
 need a place are `not_checked` (`resume_lr`, `resume_state`, `resume_data`), never passed and never raised. So a row
 reads `clean` or `not_checked: ...`, never `incident`. Each row's reading is asserted exactly, and every row's
 record set holds the prefix rule (`RankJudge` fed in two pieces at every cut gives `build_evidence` on what it was fed).
+
+One row reads an incident that predates lane H1 (`PREDATES`): a rate halved on purpose at an attempt's start reads as
+`resume_lr_change`, an observation, left as it is. Until Dec 11, 2026 (lane evidence) two more did: a warmup set by hand
+beside a scheduler stepped once an epoch, and Lightning's fit from its last checkpoint, each a scheduler whose
+`last_epoch` was compared with the step it resumed at; the rows `<optimizer> <scheduler> at a start` hold that a
+scheduler stepped once an epoch, on a plateau or every 4 steps now reads clean against its save, or `not_checked` with
+no save, at an attempt's start.
 """
 
 from __future__ import annotations
@@ -96,6 +103,16 @@ def _gan_both_loaded(where):
     return r3._gan(start=10, steps=20, loads=(10,), given=kept[9], records_before=first)
 
 
+def _at_start(optimizer, scheduler, save):
+    """A first attempt of 12 steps keeps its state after step 9 (recorded as a save with `save`); a second starts at step
+    10 from it, with the same optimizer and scheduler stepped as before."""
+    kept: dict = {}
+    first = run(optimizer, scheduler, loads=(), steps=12, kept_out=kept, record_save=save)
+    time.sleep(0.01)
+    return run(optimizer, scheduler, loads=(10,), steps=10, given=kept[9], record_save=False,
+               session_kwargs={"start_step": 10}, records_before=first)
+
+
 def _two_rates_resumed(kind):
     kept: dict = {}
     first = r3._two_rates(kind, steps=14, kept=kept)
@@ -105,15 +122,9 @@ def _two_rates_resumed(kind):
                          records_before=first)
 
 
-# Each row's reading, written out. Three rows at an attempt's start read an incident that predates this lane (the rule
-# at an attempt's start is as it stood at 2fb75ebc, by the coordinator's word; each is an item of its own):
 PREDATES = {
     "a rate halved on purpose at an attempt's start":
         "resume_lr_change at a start: a rate changed on purpose reads as a change (an observation), as at 2fb75ebc",
-    "a warmup set by hand beside an epoch scheduler, resumed":
-        "a scheduler stepped once an epoch: last_epoch against the resumed step, as at 2fb75ebc",
-    "Lightning's fit from its last checkpoint":
-        "Lightning's epoch-interval scheduler: last_epoch against the resumed step, as at 2fb75ebc",
 }
 EXPECTED = {
     "SGD without momentum resumed at a start": "clean",  # at 2fb75ebc: optimizer/empty_in_checkpoint
@@ -275,7 +286,7 @@ EXPECTED = {
     "a scheduler stepped before its optimizer": "not_checked: resume_lr, resume_state",
     "a rate halved on purpose at an attempt's start": "incident: resume_lr_change",
     "two schedulers on one optimizer, resumed": "clean",
-    "a warmup set by hand beside an epoch scheduler, resumed": "incident: resume_incomplete scheduler/position",
+    "a warmup set by hand beside an epoch scheduler, resumed": "clean",
     "a full load then the rate times 0.8 (PBT)": "not_checked: resume_lr, resume_state",
     "an EMA swap in and out before one step": "clean",
     "pretrained weights at step 0 (a fine-tune)": "clean",
@@ -285,7 +296,10 @@ EXPECTED = {
     "the Trainer's load_best_model_at_end": "clean",
     "the Trainer's load_best_model_at_end, save_only_model": "clean",
     "the Trainer's load_best_model_at_end, a peft model": "clean",
-    "Lightning's fit from its last checkpoint": "incident: resume_incomplete scheduler/position | not_checked: resume_lr",
+    "Lightning's fit from its last checkpoint": "not_checked: resume_lr",
+    **{f"{o} {s} at a start {'save' if save else 'no save'}":
+       "not_checked: resume_state" if s in ("epoch", "plateau", "every_4") and not save else "clean"
+       for o in ("adam", "sgdm") for s in SCHEDULERS for save in (True, False)},
     "Accelerate's load_state at a start": "clean",
     "Accelerate's load_state inside an attempt": "not_checked: resume_lr, resume_state",
 }
@@ -296,6 +310,12 @@ for _o in OPTIMIZERS:
         for _save in (True, False):
             ROWS.append((f"rollback {_o} {_s} {'save' if _save else 'no save'}",
                          lambda o=_o, s=_s, save=_save: run(o, s, record_save=save), None))
+
+for _o in ("adam", "sgdm"):
+    for _s in SCHEDULERS:
+        for _save in (True, False):
+            ROWS.append((f"{_o} {_s} at a start {'save' if _save else 'no save'}",
+                         lambda o=_o, s=_s, save=_save: _at_start(o, s, save), None))
 
 ROWS += [
     ("load at step 1", lambda: run(load_from=0, loads=(1,)), None),
@@ -376,6 +396,19 @@ def test_an_honest_load_reads_as_its_row_says(name, make, expected):
 @pytest.mark.parametrize("name,make,expected", FRAMEWORKS, ids=[r[0] for r in FRAMEWORKS])
 def test_an_honest_framework_load_reads_as_its_row_says(tmp_path, name, make, expected):
     assert reading(ev.build_evidence(make(tmp_path))) == expected, name
+
+
+def test_a_scheduler_stepped_once_an_epoch_at_a_start_is_checked_against_its_save_and_listed_without_one():
+    """The kind's value and the run's state beside the reading: against the save after the step before the resume the
+    kind is `checked` and the run healthy; with no save it is `unavailable`, the run `degraded`, and the reason says
+    why the scheduler was compared with nothing."""
+    saved = ev.build_evidence(_at_start("adam", "epoch", True))
+    assert (saved["kind_checks"]["resume_incomplete"]["value"], saved["run_state"]["state"]) == ("checked", "healthy")
+    unsaved = ev.build_evidence(_at_start("adam", "epoch", False))
+    assert (unsaved["kind_checks"]["resume_incomplete"]["value"], unsaved["run_state"]["state"]) == (
+        "unavailable", "degraded")
+    [listed] = [n for n in unsaved["not_checked"] if n["check"] == "resume_state"]
+    assert listed["step"] == 10 and "the scheduler's last_epoch 1 not compared: no save of this run holds" in listed["reason"]
 
 
 PREFIX_ROWS = [r for r in ROWS if r[0].startswith("rollback adam") or not r[0].startswith("rollback")]
