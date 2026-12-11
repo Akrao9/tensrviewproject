@@ -985,6 +985,10 @@ def run_compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
     without = [n for n in found.get("ranks_without_incident") or () if isinstance(n, int)]
     rest = (f"; rank{'s' if len(without) != 1 else ''} {_rank_ranges(without, 8)} had no incident and"
             f" {'is' if len(without) == 1 else 'are'} not counted") if without else ""
+    unknown = [n for n in found.get("ranks_unknown") or () if isinstance(n, int)]
+    if unknown:
+        rest += (f"; rank{'s' if len(unknown) != 1 else ''} {_rank_ranges(unknown, 8)}"
+                 f" {'is' if len(unknown) == 1 else 'are'} unknown and not counted")
     head = f"Compute at risk since the run's first incident (step {found.get('since_step')}, rank {found.get('since_rank')})"
     total = found.get("rank_hours")
     if isinstance(total, (int, float)) and not isinstance(total, bool):

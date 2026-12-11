@@ -557,13 +557,14 @@ def compute_at_risk(incidents: Iterable[Any], stamps: _Stamps) -> dict[str, Any]
     return found
 
 
-def run_compute_at_risk(per_rank: Mapping[int, Mapping[str, Any]]) -> dict[str, Any] | None:
+def run_compute_at_risk(per_rank: Mapping[int, Mapping[str, Any]], unknown: Iterable[int] = ()) -> dict[str, Any] | None:
     """The run's `compute_at_risk` from one evidence per rank: the ranks' hours summed as rank-hours, one device a
     rank, with the run's first incident (`since_step`, `since_rank`: the smallest `since_step` of the ranks, the lowest
     rank on a tie). Each rank counts from its own first incident: its `ts` are its own host's clock, and two hosts'
     clocks are not compared. A rank whose evidence holds no incident is listed as `ranks_without_incident` and not
     counted. It does not read the run's hardware from the manifest, so a rank is one device. None when no rank has an
-    incident.
+    incident. `unknown` are the run's ranks with no evidence (`combine_rank_evidence`'s unknown ranks): listed as
+    `ranks_unknown`, since nothing is known of their incidents or their hours, and not counted.
 
     `rank_hours` is None, with `reason` naming each rank, where a rank with an incident has no number: its `hours` is
     None, or its evidence has no `compute_at_risk` (read from a store's report, `detection.source` `server`, which
@@ -604,6 +605,9 @@ def run_compute_at_risk(per_rank: Mapping[int, Mapping[str, Any]]) -> dict[str, 
                            "since_step": first[0] if first is not None else None,
                            "since_rank": first[1] if first is not None else None,
                            "ranks": counted, "ranks_without_incident": without}
+    unknown = sorted(n for n in unknown if isinstance(n, int) and not isinstance(n, bool))
+    if unknown:
+        out["ranks_unknown"] = unknown
     if reasons:
         out["reason"] = "; ".join(reasons)
     return out

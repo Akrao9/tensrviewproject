@@ -104,10 +104,22 @@ def test_the_summary_gives_one_line_beside_the_first_incident():
     evidence = ev.build_evidence(_stalled())
     lines = ev.incident_summary(evidence).splitlines()
     at = next(i for i, line in enumerate(lines) if line.startswith("Compute at risk"))
-    assert "step 5" in lines[at - 1] or "step 5" in lines[at]
     assert lines[at] == ("Compute at risk since the first incident (data_stalled at step 5): 0.10 hours of this rank's"
                          " device, to its last record at step 11.")
     assert not any("wasted" in line.lower() for line in lines)
+
+
+def test_the_line_follows_the_lines_of_the_first_incident_not_the_first_listed():
+    records = _stalled(steps=30, stall_at=20)
+    for made in records:
+        if made["step"] == 3:
+            made["grad_norm"] = float("nan")
+    lines = ev.incident_summary(ev.build_evidence(records)).splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith("NaN or Inf at step 3"))
+    after = next(i for i in range(first + 1, len(lines)) if not lines[i].startswith(" "))
+    assert lines[after].startswith("Compute at risk since the first incident (non_finite at step 3)")
+    stall = next(i for i, line in enumerate(lines) if line.startswith("No data progress from step 20"))
+    assert stall < first and sum(line.startswith("Compute at risk") for line in lines) == 1
 
 
 def test_the_summary_says_why_there_is_no_number():
@@ -156,6 +168,18 @@ def test_a_rank_without_a_number_makes_the_sum_null_with_the_rank_named():
     assert found["rank_hours"] is None and found["reason"] == "rank 1: the record at step 5 has no ts"
     found = ev.combine_rank_evidence({0: ev.build_evidence(_rank(_stalled(), 0)), 2: from_store})["compute_at_risk"]
     assert found["rank_hours"] is None and found["reason"] == "rank 2: not available from a store's report"
+
+
+def test_the_run_line_gives_the_rank_hours_and_names_the_ranks_not_counted():
+    per_rank = {0: ev.build_evidence(_rank(_stalled(), 0)), 1: ev.build_evidence(_rank(_stalled(stall_at=2), 1)),
+                2: ev.build_evidence(_rank([record(s, data={"batches": 1, "batch_hash": f"v2:{s:016x}"})
+                                            for s in range(10)], 2))}
+    combined = ev.combine_rank_evidence(per_rank, unknown_ranks={3: "no records"})
+    assert combined["compute_at_risk"]["ranks_unknown"] == [3]
+    assert ev.run_compute_at_risk_line(combined) == (
+        "Compute at risk since the run's first incident (step 2, rank 1): 0.25 rank-hours, one device a rank, each"
+        " rank from its own first incident; rank 2 had no incident and is not counted; rank 3 is unknown and not"
+        " counted.")
 
 
 def test_no_rank_with_an_incident_reads_null():

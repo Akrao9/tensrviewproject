@@ -99,6 +99,7 @@ from .evidence_common import (
     _held_spread_table, _held_update_sizes, _is_non_finite, _lr_list, _object, _rank_key, _rank_order, _rank_ranges,
     _recorded_diversity, _router_counts, _router_total, _spread_table, _spread_values, _unchanged_names, _weight_check,
     _wire_float, _with_score, layer_entries, robust_score, scalar_context, score_words,
+    AT_RISK, AT_RISK_UNIT, FROM_A_STORES_REPORT, _Stamps, compute_at_risk, first_of_incidents, run_compute_at_risk,
 )
 from .evidence_kinds import (
     COLUMN_KINDS, INCIDENT_CLASSES, INCIDENT_CLASS_NAMES, INPUT_NEEDS, KIND_CHECK_VALUES, KIND_INPUTS, RECORDS_NEEDED,
@@ -219,7 +220,7 @@ from .evidence_summary import (
     _legend, _lost_text, _missing_sample, _moe_lines, _moe_when, _num, _percent, _proven_lines, _routed_by_router,
     _scalar_lines, _settings_words, _source_lines, _starved_line, _tensor_words, _where, below_precision_line,
     expert_load_table, first_incident, incident_line, incident_summary, optimizer_words, rank_not_checked, run_end_line,
-    stopped_stacks_line,
+    stopped_stacks_line, compute_at_risk_line, run_compute_at_risk_line,
 )
 from .evidence_rerun import (
     DEAD_COLOR, IDLE_COLOR, MISSING_COLOR, OVERLOADED_COLOR, STARVED_COLOR, _listed, _log_probe, _logged_entity,

@@ -790,7 +790,7 @@ def combine_rank_evidence(
         **({"thresholds_by_rank": by_thresholds} if differing else {}),
         "incident_groups": groups,
         "run_incidents": run_incidents,
-        "compute_at_risk": run_compute_at_risk({n: per_rank[n] for n in counted}),
+        "compute_at_risk": run_compute_at_risk({n: per_rank[n] for n in counted}, unknown),
         **({"stopped_stacks": stacks} if (stacks := group_stopped_stacks(status)) else {}),
         **({"head_trends_by_rank": heads} if (heads := _head_trends_by_rank(
             {n: per_rank[n].get("head_trends") for n in judged})) else {}),

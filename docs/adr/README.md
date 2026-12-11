@@ -270,7 +270,6 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 ## sdk-evidence
 
-- [Compute at risk is a rank's hours from its first incident to its last record, kept out of the judge's report, and summed per rank from each rank's own first incident](sdk-evidence/compute-at-risk.md)
 - [A cross-rank kind with one rank observed is compared with nothing and is never said to agree](sdk-evidence/one-rank-cross-kind-never-agrees.md)
 - [A failed probe puts the attention kinds under not_checked](sdk-evidence/failed-probe-unchecks-attention.md)
 - [A gathered spread on a row whose extra_json was not read is not raised and the kind stays unavailable there](sdk-evidence/replica-spread-not-raised-unread-extra-json.md)
@@ -308,6 +307,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [An unread gradient makes only grad_spike unavailable; each kind's input decides](sdk-evidence/grads-not-read-per-kind.md)
 - [Attention rules judge each module against its own sparse probe history, confirmed on ATTN_SUSTAIN probes](sdk-evidence/attention-rule-calibration.md)
 - [COLUMN_KINDS: which kinds a stored JSON-text column feeds, so an unread column makes exactly those kinds unavailable](sdk-evidence/column-kinds-table.md)
+- [Compute at risk is a rank's hours from its first incident to its last record, kept out of the judge's report, and summed per rank from each rank's own first incident](sdk-evidence/compute-at-risk.md)
 - [Each judged rank's thresholds are listed only when they matter, and a rank judged under thresholds not in force is not carried over](sdk-evidence/thresholds-by-rank.md)
 - [Every incident kind has one class: invariant, anomaly or observation, the same table in Python and the server](sdk-evidence/incident-classes.md)
 - [How a replica spread is judged: non-finite is drift, the scale is the capture's, and a gathered spread decides its own parameters](sdk-evidence/replica-spread-judging.md)
