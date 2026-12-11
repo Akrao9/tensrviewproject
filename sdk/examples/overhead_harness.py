@@ -28,6 +28,10 @@ whose capture reads no token entropy is an error, not a figure), `none`. More ar
 `--arm NAME=JSON` (repeatable) or `--arms-file` (a JSON list of objects with a `name`), so a switch
 not yet built (a pinned flush, a new detector) needs no change here.
 
+**LoRA.** `--lora R` puts a `peft` adapter of rank R on a Hugging Face model (peft's default target modules for
+the model's family), so only the adapter trains; every arm, capture off included, has the same adapter, and each arm's
+result gives `parameters` and `trainable`. Not run on a GPU.
+
 **A round** runs every arm once, each in a new Python process (arms differ in environment, and one
 arm's writer thread must never run while another is timed), never two at once. Rounds come in
 blocks of k (k arms): each block is a cyclic Latin square of a fresh permutation drawn from
@@ -585,7 +589,12 @@ def build_model(spec: dict, device):
     from transformers import AutoModelForCausalLM
 
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(spec["model"], dtype=dtype).to(device).train()
+    model = AutoModelForCausalLM.from_pretrained(spec["model"], dtype=dtype)
+    if spec.get("lora"):
+        from peft import LoraConfig, get_peft_model
+
+        model = get_peft_model(model, LoraConfig(r=int(spec["lora"]), task_type="CAUSAL_LM"))
+    model = model.to(device).train()
     routers: dict = {}
     try:
         from moe_dogfood import granite_routers
@@ -709,7 +718,9 @@ def run_arm(spec: dict) -> dict[str, Any]:
         if arm["init"].get("routers") == LOGITS_ROUTERS:
             routers = logits_routers(model, routers)
             arm = {**arm, "init": {key: value for key, value in arm["init"].items() if key != "routers"}}
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5, fused=device.type == "cuda")
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    result.update(parameters=sum(p.numel() for p in model.parameters()), trainable=sum(p.numel() for p in trainable))
+    optimizer = torch.optim.AdamW(trainable, lr=1e-5, fused=device.type == "cuda")
     session = None
     sink_path = out.parent / "capture" / f"{arm['name']}-r{spec['round']}.jsonl"  # TensorQuill's own files
     sink_path.parent.mkdir(exist_ok=True)
@@ -885,7 +896,7 @@ def _settings(args, arms: list[dict]) -> dict[str, Any]:
     return {"model": args.model, "device": args.device, "compile": args.compile, "backend": args.backend,
             "warmup": args.warmup, "steps": args.steps, "window": args.window, "batch_size": args.batch_size,
             "seq_len": args.seq_len, "seed": args.seed, "data_seed": args.data_seed, "confidence": args.confidence,
-            "limit": args.limit, "arms": arms}
+            "limit": args.limit, "lora": args.lora, "arms": arms}
 
 
 def _pct(x: float | None, signed: bool = True) -> str:
@@ -959,6 +970,10 @@ def driver_main(args) -> int:
         check_alignment(arms, warmup=args.warmup, steps=args.steps, window=args.window)
         if args.model in ("toy", "granite"):
             check_routers(arms, model_has_routers=True)
+            if args.lora:
+                raise ArmError(f"--lora goes with a Hugging Face model, not --model {args.model}")
+        if args.lora < 0:
+            raise ArmError(f"--lora ({args.lora}) is an adapter's rank: 0 for none, or a positive number")
     except (ArmError, OSError, ValueError) as error:
         print(f"overhead_harness: {error}", file=sys.stderr)
         return EXIT_USAGE
@@ -1037,7 +1052,7 @@ def driver_main(args) -> int:
                     continue
             spec_path = out / "arms" / f"{name}-r{r}.spec.json"
             spec = {**{k: settings[k] for k in ("model", "compile", "backend", "warmup", "steps", "window",
-                                                 "batch_size", "seq_len", "data_seed")},
+                                                 "batch_size", "seq_len", "data_seed", "lora")},
                     "device": device_type, "arm": arm, "round": r, "result": str(path), "gpu_uuid": facts.get("uuid"),
                     "fail_baseline_for_test": args.fail_baseline_for_test}
             spec_path.write_text(json.dumps(spec, indent=1))
@@ -1151,6 +1166,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--window", type=int, default=FLUSH_EVERY, help="steps between device waits and timestamps")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--lora", type=int, default=0,
+                        help="rank of a peft LoRA adapter put on a Hugging Face model, whose own weights then do not train (0: none)")
     parser.add_argument("--arm-set", default="routers", help=f"one of {', '.join(ARM_SETS)}")
     parser.add_argument("--arm", action="append", default=[],
                         help="NAME=JSON, an arm of its own (repeatable); a detector or switch such as token_entropy is judged "

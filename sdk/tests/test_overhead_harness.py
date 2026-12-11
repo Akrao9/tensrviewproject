@@ -630,6 +630,17 @@ def test_an_arm_the_harness_refuses_exits_2_before_any_process_starts(tmp_path):
     assert not (out / "arms").exists()
 
 
+def test_a_lora_rank_is_refused_for_a_model_that_is_not_from_hugging_face_and_below_zero(tmp_path):
+    """`--lora` puts a peft adapter on a Hugging Face model; the toy and Granite are built by the harness itself, so
+    the option would be dropped in silence there. Refused before any process starts (the overhead benchmark, Dec 10,
+    2026)."""
+    proc = run_harness("--out", str(tmp_path / "run"), "--model", "toy", "--device", "cpu", "--lora", "4")
+    assert proc.returncode == 2 and "--lora goes with a Hugging Face model" in proc.stderr
+    proc = run_harness("--out", str(tmp_path / "run"), "--model", "some/model", "--device", "cpu", "--lora", "-1")
+    assert proc.returncode == 2 and "an adapter's rank" in proc.stderr
+    assert not (tmp_path / "run").exists()
+
+
 def test_a_baseline_that_cannot_run_stops_the_run_as_not_proven(tmp_path):
     """Capture off failing in the first round says this model cannot be measured in this mode; the
     harness stops there instead of running every other arm into the same failure."""
