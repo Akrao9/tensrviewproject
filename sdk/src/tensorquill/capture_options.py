@@ -6,6 +6,8 @@ so `tensorquill.capture.<name>` still resolves.
   how the model is sharded (`_sharded`), the routers given (`_check_router`, from `capture_routers.py`), the
   watched blocks (`_select_layers`, from `capture_stats.py`), the optimizers given
   (`_check_given_optimizers`) and the replica probe's parameters (`_select_replica_params`).
+- Rules a session applies to its optimizers and modules, as functions `preflight.py` calls too: `_ownership`
+  (`optimizer_ownership`), `_holds_shard_view` and `_ddp_config_verdict` (Megatron-LM's distributed optimizer).
 - The settings it checks against: `CAPTURE_MODES` and `WEIGHT_EVERY`.
 - One argument each: a step given to `session.log` or `session.step` (`_explicit_step`, `_counted_step`),
   `heartbeat_seconds` (`_beat_interval`), `compress` (`_compress_form`) and `min_free_bytes`
@@ -14,7 +16,7 @@ so `tensorquill.capture.<name>` still resolves.
 `_plan_session` looks `_sharded` up here, where its test replaces it.
 
 Imports torch, the standard library, `capture_stats.py`, `capture_routers.py` and the package's
-`probe.py`, `sink.py`, `manifest.py`, `router_registry.py` and `identity.py` only. It must not import
+`probe.py`, `sink.py`, `manifest.py`, `router_registry.py`, `identity.py` and `distributed.py` only. It must not import
 `capture.py`: `capture.py` imports it.
 """
 
@@ -35,6 +37,7 @@ from .sink import COMPRESS_ENV, COMPRESS_FORMS
 from . import manifest as _manifest
 from . import router_registry as _router_registry
 from .identity import BOUNDS as _BOUNDS
+from .distributed import unwrap_local
 from .capture_stats import LayerFilter, _DTensor, _select_layers
 from .capture_routers import Router, _AutoIndices, _AutoLogits, _check_router, _entropy_refusal
 
@@ -305,6 +308,66 @@ def _check_given_optimizers(optimizers: Any, model: nn.Module, auto_step: bool) 
         if not any(id(p) in model_ids for group in groups for p in group["params"]):
             raise ValueError(f"each of optimizers= must hold one of the model's parameters; a "
                              f"{type(optimizer).__name__} given holds none")
+
+
+def _ownership(holding: Sequence[Any], model_param_ids: set[int], param_names: Sequence[str],
+               params: Sequence[torch.Tensor], auto_step: bool, raw: bool = False) -> dict[str, Any]:
+    """`optimizer_ownership`: whether the optimizers in `holding` (each known to hold one of the model's parameters)
+    hold each of `params`, the parameters trainable at `init`, named `param_names`. `{"state": "unknown",
+    "reason": ...}` when no optimizer holds one (with `auto_step` False the reason names that the hooks are off), or,
+    unless `raw`, when one holds tensors that are not the model's parameters (master copies, another module's
+    weights), through which a weight it does not hold may be stepped; else `{"state": "known", "unheld": [...],
+    "unheld_count": n}`. `Session._optimizer_ownership` reads it with the optimizers seen stepping or given, and
+    `preflight.scan` with the optimizers given to it. Host reads only."""
+    if not holding:
+        if not auto_step:
+            return {"state": "unknown", "reason": "auto_step=False, and no optimizer that holds this model's "
+                                                  "parameters was seen stepping or given as optimizers="}
+        return {"state": "unknown", "reason": "no optimizer that has stepped holds this model's parameters"}
+    held = {id(p) for optimizer in holding for group in optimizer.param_groups for p in group["params"]}
+    if not raw and held - model_param_ids:
+        return {"state": "unknown", "reason": "an optimizer that stepped holds tensors that are not this model's "
+                                              "parameters, master copies or another module's weights, through "
+                                              "which a weight it does not hold may be stepped"}
+    unheld = [name for name, p in zip(param_names, params) if id(p) not in held]
+    return {"state": "known", "unheld": unheld, "unheld_count": len(unheld)}
+
+
+def _holds_shard_view(optimizer: Any, params: Sequence[torch.Tensor], model_param_ids: set[int]) -> bool:
+    """Whether `optimizer` holds, beside none of the model's parameters, a view of part of a parameter's own storage,
+    as Megatron-LM's distributed optimizer holds its float32 shards (`Session._note_shards`, which calls it once for
+    each optimizer and group sizes, and `preflight.scan`). A mixed-precision optimizer's float32 copies share no storage
+    and are no such view. One pass over its tensors and `params`' storages, on the host. Raises what reading a
+    storage raises; its callers catch it."""
+    storages = set()
+    for p in params:
+        local = unwrap_local(p)
+        if local.device.type != "meta" and local.numel() > 0:
+            storages.add(local.untyped_storage().data_ptr())
+    storages.discard(0)
+    for group in optimizer.param_groups:
+        for t in group["params"]:
+            if (isinstance(t, torch.Tensor) and id(t) not in model_param_ids
+                    and t.device.type != "meta" and t.numel() > 0
+                    and t.untyped_storage().data_ptr() in storages):
+                return True
+    return False
+
+
+def _ddp_config_verdict(modules: Sequence[Any]) -> bool | None:
+    """What the `ddp_config` of `modules` (Megatron-LM's DistributedDataParallel) says: True when one has
+    `use_distributed_optimizer` True, False when every one present says otherwise, None when none has one
+    (`Session._ddp_verdict`, which passes the modules it keeps weak references to, and `preflight.scan`). Host reads.
+    Raises what reading an attribute raises; its callers catch it."""
+    seen = False
+    for module in modules:
+        config = getattr(module, "ddp_config", None) if module is not None else None
+        if config is None:
+            continue
+        seen = True
+        if getattr(config, "use_distributed_optimizer", False) is True:
+            return True
+    return False if seen else None
 
 
 def _select_replica_params(

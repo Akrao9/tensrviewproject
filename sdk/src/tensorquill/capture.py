@@ -139,6 +139,7 @@ from .capture_files import (
 from .capture_options import (
     WEIGHT_EVERY, CAPTURE_MODES, _sharded, _explicit_step, _counted_step, _Plan, _plan_session,
     _check_given_optimizers, _select_replica_params, _beat_interval, _compress_form, _min_free_bytes,
+    _ownership, _holds_shard_view, _ddp_config_verdict,
 )
 
 SCHEMA_VERSION = 1
@@ -1143,19 +1144,7 @@ class Session:
         parameters). A parameter left out on purpose also shows as not held; the detector
         only uses this to explain a stalled norm, never as an alarm of its own.
         """
-        holding = self._holding()
-        if not holding:
-            if not self.auto_step:
-                return {"state": "unknown", "reason": "auto_step=False, and no optimizer that holds this model's "
-                                                      "parameters was seen stepping or given as optimizers="}
-            return {"state": "unknown", "reason": "no optimizer that has stepped holds this model's parameters"}
-        held = {id(p) for optimizer in holding for group in optimizer.param_groups for p in group["params"]}
-        if not raw and held - self._model_param_ids:
-            return {"state": "unknown", "reason": "an optimizer that stepped holds tensors that are not this model's "
-                                                  "parameters, master copies or another module's weights, through "
-                                                  "which a weight it does not hold may be stepped"}
-        unheld = [name for name, p in zip(self.param_names, self._params) if id(p) not in held]
-        return {"state": "known", "unheld": unheld, "unheld_count": len(unheld)}
+        return _ownership(self._holding(), self._model_param_ids, self.param_names, self._params, self.auto_step, raw)
 
     def _weight_seen_now(self) -> dict[str, Any]:
         """What a weight check keeps for the writer (`_decode`): the ownership and dtypes the record says, the
@@ -2170,19 +2159,10 @@ class Session:
         rather than an all-reduce (`param_and_grad_buffer.py` line 772 at `4b11b8168`), and the `main_param_sharded`
         mark is set by other optimizers too (`LayerWiseDistributedOptimizer` marks 16-bit weights while DDP all-reduces
         every gradient), so a mark or a shard decides only where no ddp_config is visible. Host reads, a few modules."""
-        seen = False
         try:
-            for ref in self._ddp_configs:
-                module = ref()
-                config = getattr(module, "ddp_config", None) if module is not None else None
-                if config is None:
-                    continue
-                seen = True
-                if getattr(config, "use_distributed_optimizer", False) is True:
-                    return True
+            return _ddp_config_verdict([ref() for ref in self._ddp_configs])
         except Exception:  # noqa: BLE001
             return None
-        return False if seen else None
 
     def _learn_owner(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """The global step pre-hook of a session with `auto_step=False`: what `optimizer` holds, kept for
@@ -2213,19 +2193,8 @@ class Session:
                 self._shards_judged[optimizer] = sizes
             except TypeError:
                 pass
-            storages = set()
-            for p in self._params:
-                local = unwrap_local(p)
-                if local.device.type != "meta" and local.numel() > 0:
-                    storages.add(local.untyped_storage().data_ptr())
-            storages.discard(0)
-            for group in optimizer.param_groups:
-                for t in group["params"]:
-                    if (isinstance(t, torch.Tensor) and id(t) not in self._model_param_ids
-                            and t.device.type != "meta" and t.numel() > 0
-                            and t.untyped_storage().data_ptr() in storages):
-                        self._dist_opt_seen = True
-                        return
+            if _holds_shard_view(optimizer, self._params, self._model_param_ids):
+                self._dist_opt_seen = True
         except Exception:  # noqa: BLE001
             pass
 
