@@ -511,6 +511,10 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [The mirror's install lock guards install and removal only, and wrappers are put back newest first](sdk-mirror/mirror-wrapper-lifecycle.md)
 - [When a step ends, the mirror's marks for it carry over to it as the newest step](sdk-mirror/mirror-marks-carry-over.md)
 
+## sdk-packaging
+
+- [The package requires nothing, imports torch only for the names that capture, and runs on Python 3.11 or later](sdk-packaging/lazy-torch-extras-and-python-311.md)
+
 ## sdk-probe
 
 - [A block output the probe cannot read is named with its reason, never kept as sums or zeros](sdk-probe/probe-unread-outputs-named.md)
