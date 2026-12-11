@@ -1701,17 +1701,24 @@ class Session:
                 del scaler.update
 
     def _scaler_before_update(self, scaler: Any) -> bool:
-        """Before the scaler's own `update()`: whether it ends this session's step."""
+        """Before the scaler's own `update()`: whether it ends this session's step. An `Exception` raised here stops
+        capture with one warning (and the step then ends as a stopped session's does), so the scaler's update still
+        runs; one that is not an `Exception`, or raised from a signal handler, comes out."""
         if self._closed:
             return False
-        if self._stopped:
-            return self._stepped or any(
-                state.get("found_inf_per_device") for state in getattr(scaler, "_per_optimizer_states", {}).values()
-            )
-        ends = self._record_scaler(scaler) or self._stepped
-        if ends and self._commit_on_update and (self._grads_wanted() or self._grads_partial):
-            self._read_rest()
-        return ends
+        if not self._stopped:
+            try:
+                ends = self._record_scaler(scaler) or self._stepped
+                if ends and self._commit_on_update and (self._grads_wanted() or self._grads_partial):
+                    self._read_rest()
+                return ends
+            except BaseException as error:
+                if not isinstance(error, Exception) or _from_signal_handler(error):
+                    raise
+                self._stop(error, f"its hook before the scaler's update raised {_short(error)}")
+        return self._stepped or any(
+            state.get("found_inf_per_device") for state in getattr(scaler, "_per_optimizer_states", {}).values()
+        )
 
     def _scaler_after_update(self, ends: bool) -> None:
         try:
@@ -1722,9 +1729,11 @@ class Session:
                 if self._pending_lr is None and self._lead is not None and self._lead() is not None:
                     self._pending_lr = _learning_rates(self._lead())
                 self._commit(None)
-        except BaseException:
+        except BaseException as error:
             self._take_back_step()
-            raise
+            if not isinstance(error, Exception) or _from_signal_handler(error):
+                raise
+            self._stop(error, f"its hook after the scaler's update raised {_short(error)}")
 
     def _record_scaler(self, scaler: Any) -> bool:
         scale = getattr(scaler, "_scale", None)
@@ -3664,6 +3673,11 @@ class Session:
         takes only `True`, `False` or `None`; anything else raises `TypeError` here, before
         anything of the step is recorded, on the sessions a wrong `lr` raises on: a closed session,
         or one whose capture has stopped, returns without raising for either.
+
+        Past those checks nothing of the capture's own is raised: an `Exception` while the step is recorded (a weight
+        check whose operator the device lacks, say) takes the step back and stops capture with one warning, as the
+        optimizer hooks do; one that is not an `Exception` (KeyboardInterrupt), or that is raised from a signal handler,
+        comes out after the step is taken back.
         """
         if self._closed_call("step()"):
             if self._stopped and not self._closed and not self.auto_step:
@@ -3690,9 +3704,11 @@ class Session:
                     for state in getattr(self._scaler, "_per_optimizer_states", {}).values()
                 )
             self._commit(step, caller_skipped=skipped)
-        except BaseException:
+        except BaseException as error:
             self._take_back_step()
-            raise
+            if not isinstance(error, Exception) or _from_signal_handler(error):
+                raise
+            self._stop(error, f"session.step() raised {_short(error)}")
 
     def record_step(
         self,
@@ -3718,7 +3734,8 @@ class Session:
         `grad_norm`, `lr`, `step`, `update_successful` or `skipped` raises without leaving a
         norm, scalar or learning rate behind and without disturbing values already logged before
         this call. An exception raised while the step is being recorded takes the step back
-        (`_take_back_step`).
+        (`_take_back_step`) and stops capture with one warning, as `step()` does; one that is not an `Exception`, or
+        is raised from a signal handler, comes out.
         """
         if self._closed_call("record_step()"):
             if self._stopped and not self._closed and not self.auto_step:
@@ -3760,9 +3777,11 @@ class Session:
                 else:
                     self._write_scalars(converted)
             self.step(step=step, lr=rates, skipped=skipped_val)
-        except BaseException:
+        except BaseException as error:
             self._take_back_step()
-            raise
+            if not isinstance(error, Exception) or _from_signal_handler(error):
+                raise
+            self._stop(error, f"session.record_step() raised {_short(error)}")
 
     def _router_refusals(self) -> dict[str, str]:
         """Each refused router's reason: why, and the fixes for how it was named (`_refusal`). On the
