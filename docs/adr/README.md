@@ -73,6 +73,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [A CPU tensor is cloned, not `.cpu()`-ed, when a block moves to the host](sdk-capture/cpu-copy-clones-on-cpu.md)
 - [A Session makes every check before it changes anything, and undoes what it changed if a later part fails](sdk-capture/session-init-undoable.md)
 - [A bad TENSORQUILL_COMPRESS is warned about and ignored, not raised](sdk-capture/environment-values-never-stop-start.md)
+- [Pre-flight checks report only the SDK's existing checks, with their class; role and hardware are read so as never to initialise CUDA; MPS rows are written with index_put_](sdk-capture/pre-flight-role-hardware-mps-rows.md)
 - [A bare expert count is read with int(), a Router's numbers with operator.index, never a bool](sdk-capture/router-count-checks-at-init.md)
 - [A block is decoded with the parameter list and column width it was made with; a parameter added mid-run starts with "not known"](sdk-capture/new-parameters-and-block-layout.md)
 - [A block's notes are decided on the training thread as it is queued; on the pinned path the transfer is launched before the ring changes](sdk-capture/block-decided-on-training-thread.md)
