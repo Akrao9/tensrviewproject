@@ -160,7 +160,7 @@ def test_scalar_future_step_keeps_training_rows(tmp_path):
     try:
         assert put(server, run_id, batch(records[:5]), 5)["end_byte_offset"] == 5
         assert put(server, run_id, batch(records[5:8]), 8)["end_byte_offset"] == 8
-        entry = rank_status(store, run_id, lambda entry: entry.get("last_step") is not None)
+        entry = rank_status(store, run_id, lambda entry: entry.get("last_step") == 6)
         assert entry["last_step"] == 6, entry
     finally:
         server.close()
