@@ -8,7 +8,8 @@
 
 The readers (`build_evidence` and the other detectors, `compare_runs`, `list_runs`, the sinks) are imported
 with the package and need no PyTorch. The names that capture inside a training job (`init`, `Session`, `Router`,
-`batch_hash`, `checkpoint_manifest`, `parameter_fingerprints`, `replica_spread`, `spread_from_fingerprints`) are
+`batch_hash`, `checkpoint_manifest`, `parameter_fingerprints`, `replica_spread`, `spread_from_fingerprints`, and
+the pre-flight report `scan`, which lives in `preflight.py`) are
 imported on first use (PEP 562), which imports torch then; so are the submodules that importing them used to bind
 (`tensorquill.capture` and the others in `_SUBMODULES`); a type checker or an editor sees them through the
 imports under `TYPE_CHECKING`, which never run. Without torch, asking for one of those names raises one
@@ -55,6 +56,7 @@ if _TYPE_CHECKING:
     from .capture import Router, Session, init
     from .data import batch_hash, checkpoint_manifest
     from .distributed import parameter_fingerprints, replica_spread, spread_from_fingerprints
+    from .preflight import scan
 
 __all__ = [
     "DEAD_COLOR",
@@ -96,6 +98,7 @@ __all__ = [
     "replica_spread",
     "resolve_run",
     "routing_colors",
+    "scan",
     "spread_from_fingerprints",
 ]
 __version__ = "0.1.0"
@@ -111,6 +114,7 @@ _LAZY = {
     "parameter_fingerprints": ".distributed",
     "replica_spread": ".distributed",
     "spread_from_fingerprints": ".distributed",
+    "scan": ".preflight",
 }
 
 _SUBMODULES = frozenset({
