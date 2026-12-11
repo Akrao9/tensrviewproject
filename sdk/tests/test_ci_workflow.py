@@ -133,7 +133,7 @@ def test_pip_is_handed_what_requirements_py_printed(tmp_path, block):
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
 @pytest.mark.parametrize("block", range(5), ids=BLOCKS)
 def test_each_install_block_asks_requirements_py_for_the_torch_extra(block):
-    """torch is the `torch` extra since the packaging fix (ARCHITECTURE.md, v0.1 item 2), no longer a requirement of
+    """torch is the `torch` extra since the packaging fix of Dec 10, 2026, no longer a requirement of
     every install: each job that installs the SDK names it, so the torch its first line installed from PyTorch's
     index is held to the package's floor and kept, as before."""
     start, script = install_blocks(WORKFLOW.read_text(encoding="utf-8"))[block]
@@ -145,7 +145,7 @@ def test_each_install_block_asks_requirements_py_for_the_torch_extra(block):
 @pytest.mark.parametrize("workflow", ["ci.yml", "server-wheels.yml"])
 def test_no_job_installs_tomli_since_every_python_it_runs_has_tomllib(workflow):
     """Python 3.10 had no tomllib, so the cpu matrix's floor cell and the GPU job installed tomli before
-    packaging/requirements.py read pyproject.toml. The floor is Python 3.11 since Dec 11, 2026, where tomllib is in the
+    packaging/requirements.py read pyproject.toml. The floor is Python 3.11 since Dec 10, 2026, where tomllib is in the
     standard library, and requirements.py imports it alone."""
     path = WORKFLOW.parent / workflow
     if not path.is_file():
@@ -320,7 +320,7 @@ def ci() -> str:
 
 def test_x11_ci_runs_python_311_at_the_torch_floor_and_torch_29(tmp_path):
     """The floor runs on every change that is not documents only; PyTorch 2.9 in the full matrix. The floor was Python
-    3.10 until Dec 11, 2026."""
+    3.10 until Dec 10, 2026."""
     short = cells_of(decided(tmp_path / "short", "pull_request", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"])
     full = cells_of(decided(tmp_path / "full", "schedule", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"])
     assert {"python": "3.11", "torch": "2.6"} in short and {"python": "3.11", "torch": "2.6"} in full

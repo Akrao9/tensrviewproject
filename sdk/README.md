@@ -258,7 +258,7 @@ Sources: [Composer ActivationMonitor](https://mosaicml-composer.readthedocs-host
 
 ```sh
 cd sdk
-python -m pip install -r <(python packaging/requirements.py rerun) transformers huggingface_hub pyarrow
+python -m pip install -r <(python packaging/requirements.py torch rerun) transformers huggingface_hub pyarrow
 python -m pip install --no-deps -e .
 python examples/profile_overhead.py --out runs/profile-a100
 ```
@@ -305,7 +305,7 @@ In Colab, from the repository root:
 
 ```sh
 cd sdk
-python -m pip install -r <(python packaging/requirements.py rerun) transformers huggingface_hub pyarrow matplotlib
+python -m pip install -r <(python packaging/requirements.py torch rerun) transformers huggingface_hub pyarrow matplotlib
 python -m pip install --no-deps -e .
 python examples/dense_outlier_check.py --out runs/dense-outlier
 ```
@@ -332,7 +332,7 @@ To run it again, use a single machine with two visible NVIDIA GPUs and a CUDA-en
 set -e
 cd sdk
 python -c 'import torch; assert torch.cuda.device_count() >= 2, "Two visible CUDA GPUs are required"'
-python -m pip install -r <(python packaging/requirements.py)
+python -m pip install -r <(python packaging/requirements.py torch)
 python -m pip install --no-deps -e .
 python -m torch.distributed.run --standalone --nproc-per-node=2 examples/replica_check.py
 ```
@@ -429,7 +429,7 @@ Nothing is compared on the rank and no collective is added. The judge (`python -
 The local `.jsonl` file is always written and stays the source of truth. Streaming is off unless you set an endpoint, and then needs `pyarrow`:
 
 ```sh
-pip install -r <(python sdk/packaging/requirements.py flight)
+pip install -r <(python sdk/packaging/requirements.py torch flight)
 pip install --no-deps -e sdk
 cargo build --release --manifest-path server/Cargo.toml
 server/target/release/tensorquill-server --listen 127.0.0.1:50051 --store file:///var/lib/tensorquill
@@ -695,7 +695,7 @@ Since Nov 30, 2026 (protocol 6) the detectors run in Python only, and `tensorqui
 - **A local file** is judged in the reading process: one read with `build_evidence`, and `--watch` (or `watch()`) with a `RankJudge` kept between looks, fed only the new records as long as they can be judged forward, and fed every record again otherwise (late rows of an attempt a later one replaced, a file cut short or replaced, other thresholds).
 - **A server's store** is judged by the judge `python -m tensorquill serve` runs (see [Serving a store with the detectors](#serving-a-store-with-the-detectors)); a reader takes each rank's report, and `--recompute` judges the parts here.
 - **`duplicate_batches` across ranks** is the judge's, in the run's `watchdog.json`; on records in hand `tensorquill.detect_duplicate_batches(records)` gives it.
-- **The binary `serve` starts** is looked for in `TENSORQUILL_SERVER_BIN`, then beside the Python that is running (where `pip install tensorquill-server` puts it), then on `PATH` (`judge.find_binary`). It is started only when `tensorquill-server protocol` prints the number this package was built for (`judge.PROTOCOL`). The SDK and `tensorquill-server` must be built from the same version: both speak protocol 8 since Dec 5, 2026, when the server began to prove uploads (7 from Nov 30, 2026, when the server's table of incident classes grew to 35 kinds; 6 earlier that day, when the Rust detectors were retired; 5 before, from Nov 24, 2026, when protocol 5's row layout was added). With a binary of another protocol `serve` stops before it starts anything, with exit status 2 and one line: `python -m tensorquill serve: <binary> speaks protocol 7 and this tensorquill needs protocol 8: install a tensorquill and a tensorquill-server that match (pip install --upgrade tensorquill tensorquill-server), or rebuild the binary from this source`. A binary you built with `cargo build` must be built again after you upgrade the SDK.
+- **The binary `serve` starts** is looked for in `TENSORQUILL_SERVER_BIN`, then beside the Python that is running (where `pip install 'tensorquill[server]'` or `pip install tensorquill-server` puts it), then on `PATH` (`judge.find_binary`). It is started only when `tensorquill-server protocol` prints the number this package was built for (`judge.PROTOCOL`). The SDK and `tensorquill-server` must be built from the same version: both speak protocol 8 since Dec 5, 2026, when the server began to prove uploads (7 from Nov 30, 2026, when the server's table of incident classes grew to 35 kinds; 6 earlier that day, when the Rust detectors were retired; 5 before, from Nov 24, 2026, when protocol 5's row layout was added). With a binary of another protocol `serve` stops before it starts anything, with exit status 2 and one line: `python -m tensorquill serve: <binary> speaks protocol 7 and this tensorquill needs protocol 8: install a tensorquill and a tensorquill-server that match (pip install --upgrade tensorquill tensorquill-server), or rebuild the binary from this source`. A binary you built with `cargo build` must be built again after you upgrade the SDK.
 - **What a one-read of a file shows differently.** Before Nov 30, 2026 one read of a file used the Rust detectors when the binary was installed, and a logged value that is not finite in an incident's context printed as `not finite` (`null` in the evidence). It now reads as the Python detectors always gave it: `train/loss nan` in the summary and `"nan"` in the evidence.
 - **Checked** in `tests/test_golden.py` (the Python detectors against the golden files of 70 record sets and the seven Gate 1 fixtures, numbers to 1e-12), `tests/test_golden_options.py` (under each of 13 threshold values, frozen from the tree where the two engines were last held equal; the routing entropy set, added with its rule on Dec 1, 2026, from the Python detectors alone) and `tests/test_rank_judge.py` (the judge fed in pieces gives what a whole-run judgment gives).
 
@@ -1088,7 +1088,7 @@ Nov 24, 2026, protocol 5 (`WAVE_AL_CONTRACT.md` section 4). A record written by 
 
 ## For a coding agent: a read-only MCP server
 
-Built Nov 16, 2026. `python -m tensorquill.mcp_server PATH` serves one run's evidence to a coding agent over MCP (stdio). Installed, it is also the `tensorquill-mcp` command, so an agent's MCP configuration can start it with no install step once the package is on PyPI: `uvx --from 'tensorquill[mcp]' tensorquill-mcp PATH` (not run yet: nothing is published). `PATH` is an `evidence.json`, a `.jsonl` capture, or a run folder in a server's store (`runs/<run_id>`). Since Dec 5, 2026 it runs on the MCP Python SDK and needs the `mcp` extra (`pip install 'tensorquill[mcp]'`, `mcp>=2.3.0,<2.4`, the last line of that package that allows Python 3.10): without the package, or with one outside that range, it prints one line naming the extra and exits with code 2. It serves the protocol's revisions up to 2025-11-25 and the 2026-07-28 revision; a client that offers a revision it does not know is answered with 2025-11-25. The six tools and their answers are as the hand-written server gave them (`tests/test_mcp_wire_fixture.py` holds them to answers recorded from it). When the client closes its input, requests already read are answered first, for at most 60 seconds; a call still running then is not answered, and the server says which in one line and exits with code 1, so a dropped SSH connection leaves no server behind. Measured on an Apple M1 Pro on Dec 5, 2026: 1.73 s from start to the answer to `tools/list` (1.37 s for the hand-written server; importing PyTorch is most of both).
+Built Nov 16, 2026. `python -m tensorquill.mcp_server PATH` serves one run's evidence to a coding agent over MCP (stdio). Installed, it is also the `tensorquill-mcp` command, so an agent's MCP configuration can start it with no install step once the package is on PyPI: `uvx --from 'tensorquill[mcp]' tensorquill-mcp PATH` (not run yet: nothing is published). `PATH` is an `evidence.json`, a `.jsonl` capture, or a run folder in a server's store (`runs/<run_id>`). Since Dec 5, 2026 it runs on the MCP Python SDK and needs the `mcp` extra (`pip install 'tensorquill[mcp]'`, `mcp>=2.3.0,<2.4`, the newest release on Dec 10, 2026): without the package, or with one outside that range, it prints one line naming the extra and exits with code 2. It serves the protocol's revisions up to 2025-11-25 and the 2026-07-28 revision; a client that offers a revision it does not know is answered with 2025-11-25. The six tools and their answers are as the hand-written server gave them (`tests/test_mcp_wire_fixture.py` holds them to answers recorded from it). When the client closes its input, requests already read are answered first, for at most 60 seconds; a call still running then is not answered, and the server says which in one line and exits with code 1, so a dropped SSH connection leaves no server behind. Measured on an Apple M1 Pro on Dec 5, 2026: 1.73 s from start to the answer to `tools/list` (1.37 s for the hand-written server; importing PyTorch is most of both).
 
 It has six tools, and all six only read. Four answer about the run at `PATH`; `list_runs` and `compare_runs` (Nov 17, 2026) read the folder that run is kept in, or the one named with `--runs FOLDER`, and take run IDs and names found there, never a path:
 
@@ -1347,9 +1347,9 @@ python3 -m venv .venv
 
 The `rerun` extra installs Rerun 0.43.2, whose `rerun` command and viewer send anonymous usage analytics unless you run `rerun analytics disable` once, as each user on each machine that opens a recording; TensorQuill sends none (see [No telemetry](#no-telemetry)).
 
-Two steps are needed until `tensorquill-server` is on PyPI, because pip cannot resolve the SDK's dependency on it from `pip install -e './sdk[...]'`: `requirements.py` prints every other requirement (on Python 3.10 it needs `tomli`), and `--no-deps -e sdk` installs the SDK itself, as CI does.
+The package itself requires nothing since Dec 10, 2026: PyTorch is the `torch` extra and the server program the `server` extra, so the readers install without either. The two steps are CI's: `requirements.py` prints the requirements of the extras named (never `tensorquill-server`, which pip cannot find until it is on PyPI, so `pip install -e './sdk[server]'` fails until then), and `--no-deps -e sdk` installs the SDK itself. The explicit `torch==2.14.1` above stands in for the `torch` extra.
 
-That environment skips the Lightning, Hugging Face, Accelerate and streaming tests. Before committing a change to an adapter or to streaming, run the tests with the extras installed and the server built, as CI does: `pip install -r <(python sdk/packaging/requirements.py dev lightning huggingface rerun flight)`, `pip install --no-deps -e sdk`, and `cargo build --manifest-path server/Cargo.toml` (CI's extras job runs from `sdk/` and also includes `nvml` and `mcp`). A change once passed locally and failed there because only the project environment was used.
+That environment skips the Lightning, Hugging Face, Accelerate and streaming tests. Before committing a change to an adapter or to streaming, run the tests with the extras installed and the server built, as CI does: `pip install -r <(python sdk/packaging/requirements.py dev torch lightning huggingface rerun flight)`, `pip install --no-deps -e sdk`, and `cargo build --manifest-path server/Cargo.toml` (CI's extras job runs from `sdk/` and also includes `nvml` and `mcp`). A change once passed locally and failed there because only the project environment was used.
 
 For CUDA dogfooding, use the training job's PyTorch build and CUDA environment.
 
@@ -1373,7 +1373,7 @@ The `Trainer` callback has its own acceptance check, a dense model fine-tuned th
 
 ```sh
 cd sdk
-pip install -r <(python packaging/requirements.py huggingface flight)
+pip install -r <(python packaging/requirements.py torch huggingface flight)
 pip install --no-deps -e .
 python examples/trainer_check.py --out runs/trainer-check
 ```

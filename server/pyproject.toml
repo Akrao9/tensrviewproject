@@ -15,7 +15,7 @@ dynamic = ["version"]
 description = "Self-hosted ingest server for TensorQuill: Arrow Flight DoPut in, partitioned Parquet out."
 readme = "README.md"
 # The wheel holds no Python. The floor is only there so it is never tighter than the SDK's (3.11).
-requires-python = ">=3.11"
+requires-python = ">=3.8"
 license = "Apache-2.0 OR MIT"
 license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 keywords = ["pytorch", "observability", "arrow-flight", "parquet", "training"]

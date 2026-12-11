@@ -80,7 +80,7 @@ FLIGHT_EXTRA = "pip install 'tensorquill[flight]'"
 
 BINARY_ENV = "TENSORQUILL_SERVER_BIN"
 BINARY_NAME = "tensorquill-server"
-INSTALL_HINT = "pip install tensorquill-server"
+INSTALL_HINT = "pip install 'tensorquill[server]'"
 PROTOCOL = 8
 _PROTOCOL_TIMEOUT = 10.0
 _protocols: dict[tuple[str, int, int], int | str] = {}
@@ -2145,7 +2145,7 @@ def serve_main(argv: list[str]) -> int:
     binary = find_binary()
     if not binary or not os.path.isfile(binary):
         _say(f"tensorquill-server was not found ({binary or 'not on PATH, and TENSORQUILL_SERVER_BIN is not set'}):"
-             " pip install tensorquill-server, or build it (cargo build in server/) and set TENSORQUILL_SERVER_BIN")
+             f" {INSTALL_HINT}, or build it (cargo build in server/) and set TENSORQUILL_SERVER_BIN")
         return 2
     problem = protocol_problem(binary)
     if problem is not None:

@@ -10,13 +10,15 @@ The readers (`build_evidence` and the other detectors, `compare_runs`, `list_run
 with the package and need no PyTorch. The names that capture inside a training job (`init`, `Session`, `Router`,
 `batch_hash`, `checkpoint_manifest`, `parameter_fingerprints`, `replica_spread`, `spread_from_fingerprints`) are
 imported on first use (PEP 562), which imports torch then; so are the submodules that importing them used to bind
-(`tensorquill.capture` and the others in `_SUBMODULES`). Without torch, asking for one of those names raises one
-ImportError that names `pip install 'tensorquill[torch]'`. Measured on Dec 11, 2026 on an Apple M1 Pro (Python 3.12,
+(`tensorquill.capture` and the others in `_SUBMODULES`); a type checker or an editor sees them through the
+imports under `TYPE_CHECKING`, which never run. Without torch, asking for one of those names raises one
+ImportError that names `pip install 'tensorquill[torch]'`. Measured on Dec 10, 2026 on an Apple M1 Pro (Python 3.12,
 torch 2.15.0), three runs each, the cumulative time `python -X importtime` gives the package: 1.23 to 1.68 s when it
 imported torch, 0.050 to 0.053 s since.
 """
 
 import importlib as _importlib
+from typing import TYPE_CHECKING as _TYPE_CHECKING
 
 from .disabled import DisabledSession
 from .data_checks import detect_duplicate_batches
@@ -48,6 +50,11 @@ from .evidence_system import detect_memory_imbalance, latest_memory
 from .runs import list_runs
 from .sink import JsonlSink, MemorySink, Sink
 from .tracker import RunInfo, resolve_run
+
+if _TYPE_CHECKING:
+    from .capture import Router, Session, init
+    from .data import batch_hash, checkpoint_manifest
+    from .distributed import parameter_fingerprints, replica_spread, spread_from_fingerprints
 
 __all__ = [
     "DEAD_COLOR",

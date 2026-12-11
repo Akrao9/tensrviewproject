@@ -81,4 +81,4 @@ def test_values_are_compared_as_the_judges_tests_compare_them():
 
 def test_the_image_is_built_on_the_declared_floors():
     text = DOCKERFILE.read_text(encoding="utf-8")
-    assert "FROM python:3.10-" in text and "torch==2.6.0" in text and "pyarrow==17.0.0" in text
+    assert "FROM python:3.11-" in text and "torch==2.6.0" in text and "pyarrow==17.0.0" in text

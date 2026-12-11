@@ -1,8 +1,8 @@
-# The image every host of sdk/examples/multi_host_check.py runs: Python 3.10 and PyTorch 2.6 (the
+# The image every host of sdk/examples/multi_host_check.py runs: Python 3.11 and PyTorch 2.6 (the
 # SDK's floors, CPU build), pyarrow 17 (the flight extra's floor), the SDK from this checkout, and a
 # tensorquill-server built for Linux by the script (a release build without the S3 and GCS features).
 # iproute2 gives tc netem; faketime gives libfaketime, which moves one host's wall clock.
-FROM python:3.10-slim-bookworm
+FROM python:3.11-slim-bookworm
 RUN apt-get update \
     && apt-get install -y --no-install-recommends iproute2 faketime procps \
     && rm -rf /var/lib/apt/lists/*

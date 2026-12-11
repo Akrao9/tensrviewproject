@@ -388,7 +388,7 @@ jobs:
           overwrite: true
       - name: Gate 1 fixtures through the SDK pipeline
         if: matrix.shard == 1
-        run: pytest -ra ../experiments/moe-bakeoff/test_fixtures.py ../experiments/gate1/test_gate1.py
+        run: pytest -ra ../experiments/moe-bakeoff/test_fixtures.py ../experiments/gate1/test_gate1.py ../experiments/overhead/test_overhead.py
       - name: TrainCheck's silent errors against TensorQuill, the catalog and one short run
         if: matrix.shard == 1
         run: pytest -ra ../experiments/traincheck-bugs/test_traincheck_bugs.py

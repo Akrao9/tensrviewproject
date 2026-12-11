@@ -91,8 +91,8 @@ def test_sdk_has_no_license_classifier():
 
 def test_sdk_names_every_python_version_from_its_floor_in_its_classifiers():
     """Each minor version from `requires-python`'s floor to the newest one named is a classifier: 3.10, the floor CI
-    ran until Dec 11, 2026, was once left out. The floor is 3.11 since then (3.10 reached its end of life on Oct 1,
-    2026; ARCHITECTURE.md, v0.1 item 2)."""
+    ran until Dec 10, 2026, was once left out. The floor is 3.11 since then (3.10 reached its end of life on Oct 1,
+    2026)."""
     project = _project()
     low = int(re.fullmatch(r">=3\.(\d+)", project["requires-python"]).group(1))
     assert low == 11, project["requires-python"]
@@ -188,7 +188,7 @@ def test_no_contact_metadata_the_owner_has_not_chosen():
 # and "Document `uvx --from tensorquill tensorquill-mcp`."
 
 def test_sdk_requires_nothing_and_offers_torch_and_the_server_as_extras():
-    """ARCHITECTURE.md, v0.1 item 2: a plain `pip install tensorquill` brings the readers alone. torch is the `torch`
+    """The packaging fix made before 0.1.0: a plain `pip install tensorquill` brings the readers alone. torch is the `torch`
     extra and the server program the `server` extra, by a version range with no platform marker, and no other
     extra repeats either."""
     project = _project()

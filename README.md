@@ -14,15 +14,14 @@ The two speak one protocol number (8): `serve` refuses a server binary that repo
 
 ## Install
 
-Both packages declare version 0.1.0 (`sdk/pyproject.toml`, `server/Cargo.toml`), which is not yet published: there is no release and neither package is on PyPI. From a clone, in the training job's environment (Python 3.10 or later, PyTorch 2.6 or later), as CI installs it:
+Both packages declare version 0.1.0 (`sdk/pyproject.toml`, `server/Cargo.toml`), which is not yet published: there is no release and neither package is on PyPI. From a clone, in the training job's environment (Python 3.11 or later, PyTorch 2.6 or later), as CI installs it:
 
 ```bash
-python -c "import tomllib" 2>/dev/null || python -m pip install tomli   # Python 3.10 only
-python -m pip install -r <(python sdk/packaging/requirements.py flight)
+python -m pip install -r <(python sdk/packaging/requirements.py torch flight)
 python -m pip install --no-deps -e sdk
 ```
 
-The first line needs bash or zsh. Name other extras beside `flight` (`rerun`, `lightning`, `huggingface`, `nvml`, `dev`). The server, needed only to stream or to serve a store, is built with a Rust toolchain:
+The first line needs bash or zsh. `torch` is an extra too: without it the package installs the readers alone, and `tensorquill.init` says in one line what to install. Name other extras beside `torch` and `flight` (`rerun`, `lightning`, `huggingface`, `nvml`, `dev`). The server, needed only to stream or to serve a store, is built with a Rust toolchain:
 
 ```bash
 cargo build --release --manifest-path server/Cargo.toml

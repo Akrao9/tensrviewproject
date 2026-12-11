@@ -1,4 +1,4 @@
-"""The package imports and its readers run without PyTorch (ARCHITECTURE.md, v0.1 item 2, the packaging fix).
+"""The package imports and its readers run without PyTorch (the packaging fix made before 0.1.0).
 
 `import tensorquill` used to import `capture`, `data` and `distributed` and through them torch, about 1.45 s of
 the package's 1.73 s import on Dec 10, 2026. The names that need torch now come from a module-level `__getattr__`
@@ -171,3 +171,18 @@ def test_an_unknown_name_is_still_an_attribute_error(tmp_path):
     done = _run(tmp_path, "import tensorquill\nprint(hasattr(tensorquill, 'no_such_name'), 'lightning' in dir(tensorquill))")
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "False False", done.stdout
+
+
+def test_the_imports_a_type_checker_reads_name_exactly_the_lazy_names():
+    """The names of `_LAZY` are bound at run time by `__getattr__`, which a type checker or an editor cannot follow:
+    they read the imports under `TYPE_CHECKING` in `__init__.py`. A name added to one and not the other would be
+    missing for one of the two readers (added at the join of the packaging lane, Dec 10, 2026)."""
+    import ast
+
+    import tensorquill
+
+    tree = ast.parse(Path(tensorquill.__file__).read_text())
+    blocks = [node for node in tree.body if isinstance(node, ast.If) and getattr(node.test, "id", "") == "_TYPE_CHECKING"]
+    assert len(blocks) == 1
+    seen = {alias.name: "." + node.module for node in blocks[0].body for alias in node.names}
+    assert seen == tensorquill._LAZY
