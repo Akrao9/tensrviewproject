@@ -1,6 +1,6 @@
 # A scheduler at an attempt's start is compared with the save after the step before, and with the step only where a save shows it stepped once an optimizer step
 
-Status: accepted. Dec 11, 2026 (lane evidence).
+Status: accepted. Dec 10, 2026.
 
 ## Context
 

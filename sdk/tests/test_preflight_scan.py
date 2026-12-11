@@ -1,4 +1,4 @@
-"""`tensorquill.preflight.scan`: the pre-flight report over checks the SDK already makes (Dec 11, 2026).
+"""`tensorquill.preflight.scan`: the pre-flight report over checks the SDK already makes (Dec 10, 2026).
 
 Each finding is `{"check", "class", "status", "why", "names"}`. Only a trainable parameter no optimizer holds is an
 invariant; the rest are observations with their context. What cannot be told before a step reads not_checked, never

@@ -517,7 +517,7 @@ def first_of_incidents(incidents: Iterable[Any]) -> Mapping[str, Any] | None:
 
 
 def compute_at_risk(incidents: Iterable[Any], stamps: _Stamps) -> dict[str, Any] | None:
-    """The evidence's `compute_at_risk` for one rank (lane evidence, Dec 11, 2026): the
+    """The evidence's `compute_at_risk` for one rank (Dec 10, 2026): the
     hours from the `ts` of the record at the first incident's step (`first_of_incidents`, over the evidence's final
     incidents) to the `ts` of the rank's last record (the one at its greatest step, not the greatest `ts`, so that a
     clock gone backwards is seen), as one device's hours, labelled `at risk`. Compute since an incident is at risk:

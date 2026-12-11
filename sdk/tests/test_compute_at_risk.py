@@ -1,4 +1,4 @@
-"""Compute at risk (lane evidence, Dec 11, 2026): the hours of a rank's device from the
+"""Compute at risk (Dec 10, 2026): the hours of a rank's device from the
 record at its first incident's step to its last record, read from each record's `ts` and labelled "at risk", never
 "wasted" (a run abandoned or rolled back, which nothing here can tell).
 

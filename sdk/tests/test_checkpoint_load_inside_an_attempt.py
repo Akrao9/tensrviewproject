@@ -334,7 +334,7 @@ def _findings_of(evidence):
 
 def test_a_schedulers_last_epoch_is_compared_at_a_start_and_inside_an_attempt_only_at_a_save():
     """Round 4: inside an attempt only with the same scheduler's at the save the load repeats, and with no save that
-    places it, listed. At an attempt's start (lane evidence, Dec 11, 2026) a `last_epoch` far from the resumed step is
+    places it, listed. At an attempt's start (Dec 10, 2026) a `last_epoch` far from the resumed step is
     compared with that step only where a save of the run shows the scheduler stepped once an optimizer step (here one
     after step 4 holding `last_epoch` 5); with no save it is listed, as a scheduler stepped once an epoch counts epochs."""
     start = ev.build_evidence(_position_case("start", "scheduler"))

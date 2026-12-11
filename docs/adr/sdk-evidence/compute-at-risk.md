@@ -1,6 +1,6 @@
 # Compute at risk is a rank's hours from its first incident to its last record, kept out of the judge's report, and summed per rank from each rank's own first incident
 
-Status: accepted. Dec 11, 2026 (lane evidence).
+Status: accepted. Dec 10, 2026.
 
 ## Context
 

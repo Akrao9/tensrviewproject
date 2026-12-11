@@ -1,4 +1,4 @@
-"""Rows written into the session's device buffers on Apple MPS (Dec 11, 2026).
+"""Rows written into the session's device buffers on Apple MPS (Dec 10, 2026).
 
 PyTorch 2.6.0 has no MPS kernel for `index_copy_` (`aten/src/ATen/native/native_functions.yaml` at v2.6.0 line 3102
 dispatches `index_copy.out` for CPU and CUDA only; v2.15.0 adds `index_copy_out_mps`). A session on MPS that read

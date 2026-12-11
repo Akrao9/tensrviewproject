@@ -821,7 +821,7 @@ def _last_epoch(components: Mapping[str, Any]) -> int | None:
 def _scheduler_position(last_epoch: int, resumed_at: int, saves: Iterable[tuple[int, Mapping[str, Any]]],
                         ) -> tuple[dict[str, Any] | None, str | None]:
     """Whether the scheduler a resume at an attempt's start brought back is out of place: a `position` finding, or
-    the reason it is compared with nothing (lane evidence, Dec 11, 2026).
+    the reason it is compared with nothing (Dec 10, 2026).
 
     A scheduler's `last_epoch` counts the calls of its `step()` (torch's `LRScheduler.step`, read at v2.6.0 and
     v2.15.0; `ReduceLROnPlateau.step` sets it the same way), which is a count of optimizer steps only for a scheduler
@@ -876,7 +876,7 @@ def _state_findings(
     checked: the rule as it stood at 2fb75ebc, with three changes that each remove a false incident and lose no fault
     (lane H1, round 4): an optimizer saved empty whose snapshot shows it keeps no state after the step either (SGD
     without momentum) is no `empty_in_checkpoint`; a Lightning checkpoint lacks no RNG state; an Accelerate folder lacks
-    no data position. Since Dec 11, 2026 (lane evidence) the scheduler's `last_epoch` is judged by
+    no data position. Since Dec 10, 2026 the scheduler's `last_epoch` is judged by
     `_scheduler_position` against `saves` (the run's recorded saves before the resume, oldest first), and a reason it
     could not be compared is added to `unjudged`."""
     checkpoint = first.get("checkpoint") if isinstance(first.get("checkpoint"), Mapping) else {}

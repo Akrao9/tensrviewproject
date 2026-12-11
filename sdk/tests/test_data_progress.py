@@ -236,7 +236,7 @@ def _restores_too_little(saved: bool) -> list:
 
 
 def test_a_scheduler_far_from_the_step_with_no_save_to_show_how_it_is_stepped_is_listed():
-    """Lane evidence, Dec 11, 2026: a `last_epoch` of 0 at step 10 is a scheduler stepped once an epoch as well as one
+    """Dec 10, 2026: a `last_epoch` of 0 at step 10 is a scheduler stepped once an epoch as well as one
     left at its start, so with no save of the run to tell the two apart it is listed and not raised."""
     hit, listed = state(_restores_too_little(saved=False))
     assert ("scheduler", "position") not in [(f["component"], f["finding"]) for f in hit["changes"][0]["findings"]]

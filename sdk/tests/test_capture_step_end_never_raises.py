@@ -1,5 +1,5 @@
 """A failure inside the capture while a step ends outside the optimizer hooks stops capture, never training
-(Dec 11, 2026).
+(Dec 10, 2026).
 
 Since Dec 6, 2026 (6e7b2d77) the optimizer hooks stop capture with one warning when a callee raises. The other
 places a step ends still raised the capture's own error out of the training loop: `session.step()` (and so

@@ -6,7 +6,7 @@ reads `clean` or `not_checked: ...`, never `incident`. Each row's reading is ass
 record set holds the prefix rule (`RankJudge` fed in two pieces at every cut gives `build_evidence` on what it was fed).
 
 One row reads an incident that predates lane H1 (`PREDATES`): a rate halved on purpose at an attempt's start reads as
-`resume_lr_change`, an observation, left as it is. Until Dec 11, 2026 (lane evidence) two more did: a warmup set by hand
+`resume_lr_change`, an observation, left as it is. Until Dec 10, 2026 two more did: a warmup set by hand
 beside a scheduler stepped once an epoch, and Lightning's fit from its last checkpoint, each a scheduler whose
 `last_epoch` was compared with the step it resumed at; the rows `<optimizer> <scheduler> at a start` hold that a
 scheduler stepped once an epoch, on a plateau or every 4 steps now reads clean against its save, or `not_checked` with

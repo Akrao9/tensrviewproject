@@ -349,7 +349,7 @@ def test_a_warmup_set_by_hand_beside_an_epoch_scheduler_resumed_honestly_reads_n
     step, both honest.
 
     Round 4 of lane H1 left the rule at an attempt's start as 2fb75ebc's (`last_epoch` against the resumed step), which
-    named a scheduler stepped once an epoch out of place. Since Dec 11, 2026 (lane evidence) the scheduler is compared
+    named a scheduler stepped once an epoch out of place. Since Dec 10, 2026 the scheduler is compared
     with the save recorded after the step before the resume (after step 6, `last_epoch` 0): it is that save's, so
     nothing is named.
     """

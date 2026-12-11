@@ -1,6 +1,6 @@
-# Pre-flight checks, role and hardware, and rows on MPS: what the capture lane of Dec 11, 2026 decided
+# Pre-flight checks, role and hardware, and rows on MPS: what was decided on Dec 10, 2026
 
-Status: accepted. Recorded Dec 11, 2026.
+Status: accepted. Recorded Dec 10, 2026.
 
 ## Context
 
@@ -32,11 +32,11 @@ The 0.1.0 plan of Dec 10, 2026 asks for `scan()`, a pre-flight report over check
 
 **One rule, two callers.** `Session._optimizer_ownership`, `_note_shards` and `_ddp_verdict` call the functions `_ownership`, `_holds_shard_view` and `_ddp_config_verdict` in `capture_options.py`, with the same texts, so `scan` (`preflight.py`) reads the same rule and does not import `capture.py`. The golden files did not change.
 
-**Role.** Taken from the argument only: an environment variable would need a line in `environment.KNOWN`, outside this lane. A manifest without `role` or `hardware` was written before them; `manifest.role_of` returns None and `manifest.hardware_of` `{"recorded": False}`, never `"trainer"` or no accelerator.
+**Role.** Taken from the argument only: an environment variable would need a line in `environment.KNOWN`, which this change leaves as it is. A manifest without `role` or `hardware` was written before them; `manifest.role_of` returns None and `manifest.hardware_of` `{"recorded": False}`, never `"trainer"` or no accelerator.
 
 **Hardware.** Read once in `init`, which runs eagerly (`torch.compiler.disable`), on the host. At PyTorch v2.6.0 and v2.15.0 `torch.cuda.is_available()` calls `cudaGetDeviceCount` (which runs `cuInit`), `device_count()` falls back to it when NVML cannot answer, and `get_device_properties()` runs `_lazy_init()`; `collect_env.py` at both tags calls the first and the last, and Accelerate's `commands/env.py` (at 0aca80e5) calls `torch.cuda.is_available()`, `get_device_name()` and `sysctl` in a subprocess. Once CUDA is initialised, `device_count()` is cached and `getDeviceProperties` (`aten/src/ATen/cuda/CUDAContext.cpp` at both tags) calls `cudaGetDeviceProperties` once a device and keeps the result on the host, a query that waits on no stream. So CUDA is read only when `torch.cuda.is_initialized()`, and only for a model on CUDA; MPS only for a model on MPS (`torch.backends.mps.get_name` exists at v2.15.0, not v2.6.0); the rest is `os.cpu_count()` and `platform.system()`, `release()`, `machine()`, which read `os.uname()` on POSIX. Nothing starts a thread or a process, so the read is safe before a fork.
 
-**Rows on MPS.** `native_functions.yaml` at v2.6.0 dispatches `index_copy.out` to CPU and CUDA only; v2.15.0 adds `index_copy_out_mps`; `_index_put_impl_` has an MPS kernel at both. A session whose device is MPS (`Session._rows_by_put`, decided once at `init`) writes partial rows with `index_put_` (`capture._copy_rows`); CPU and CUDA keep `index_copy_`, the operation the GPU check ran. On MPS under PyTorch 2.6.0 all four switched sites (`_read_grads`, `_merge_read`, `_record_weights`, `_read_updates`) were run, Dec 11, 2026, on an Apple M1 Pro. The replica observation's ring is on the CPU for an MPS session, so its two `index_copy_` calls stay. The Dec 5 raise into training had been closed on Dec 6 (6e7b2d77, the optimizer hooks' guard); `session.step()` (and `record_step()` through it) and the scaler's update still raised the capture's own errors, and now stop capture with one warning as the hooks do; `record_step()` still takes its step back and lets out an error of its own (a test holds that).
+**Rows on MPS.** `native_functions.yaml` at v2.6.0 dispatches `index_copy.out` to CPU and CUDA only; v2.15.0 adds `index_copy_out_mps`; `_index_put_impl_` has an MPS kernel at both. A session whose device is MPS (`Session._rows_by_put`, decided once at `init`) writes partial rows with `index_put_` (`capture._copy_rows`); CPU and CUDA keep `index_copy_`, the operation the GPU check ran. On MPS under PyTorch 2.6.0 all four switched sites (`_read_grads`, `_merge_read`, `_record_weights`, `_read_updates`) were run, Dec 10, 2026, on an Apple M1 Pro. The replica observation's ring is on the CPU for an MPS session, so its two `index_copy_` calls stay. The Dec 5 raise into training had been closed on Dec 6 (6e7b2d77, the optimizer hooks' guard); `session.step()` (and `record_step()` through it) and the scaler's update still raised the capture's own errors, and now stop capture with one warning as the hooks do; `record_step()` still takes its step back and lets out an error of its own (a test holds that).
 
 ## Consequences
 

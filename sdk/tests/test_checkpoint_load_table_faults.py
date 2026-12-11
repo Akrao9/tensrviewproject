@@ -269,8 +269,8 @@ def _fused_device() -> str | None:
     and the capture's hooks have the kernels they use."""
     for device, available in (("cuda", torch.cuda.is_available()), ("mps", torch.backends.mps.is_available())):
         if available:
-            # Two fused Adams over two parts of a model under a session: with torch 2.6.0 on MPS the capture's hook
-            # raises there (`index_copy` has no MPS kernel), at 2fb75ebc as now.
+            # Two fused Adams over two parts of a model under a session, stepped as the test below steps them: until
+            # Dec 10, 2026 the capture stopped there with torch 2.6.0 on MPS (`index_copy` has no MPS kernel).
             try:
                 parts = nn.ModuleDict({"a": nn.Linear(2, 2), "b": nn.Linear(2, 1)}).to(device)
                 session = tensorquill.init(parts, run_id="h1-probe", sink=MemorySink(), heartbeat_seconds=None)

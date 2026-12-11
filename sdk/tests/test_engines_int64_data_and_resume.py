@@ -9,7 +9,7 @@ in `i64`, and these records were written to show it:
   drew the batch is step 10.
 - A scheduler `last_epoch` more than `2**63 - 1` from the resume step: the position finding stands where a save of
   the run shows the scheduler stepped once an optimizer step (`*_each_step`); with no save that shows how it is
-  stepped, it is listed as not checked and raises nothing (lane evidence, Dec 11, 2026: a scheduler stepped once an
+  stepped, it is listed as not checked and raises nothing (Dec 10, 2026: a scheduler stepped once an
   epoch counts epochs, not steps).
 
 Each record is judged by `build_evidence` and its answer asserted outright. Until Nov 30, 2026 the Rust

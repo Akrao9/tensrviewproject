@@ -15,7 +15,8 @@ What a report holds (`report_from_evidence`) is what the retired Rust detectors'
 `RankJudge.evidence()`, with `"engine": "python"` more, and each incident's `sentence` and `proven`, which readers
 of the evidence leave out. Read back through `read_server_report` and `_report_evidence` it gives the evidence `build_evidence` gives on the same
 records, but for the keys a report never carried (the per-step samples, the weight trends, the router names
-and sizes and `top_k`, `superseded_rows`, one rank's own `replica`, `memory` in one rank's view) and three
+and sizes and `top_k`, `superseded_rows`, one rank's own `replica`, `memory` in one rank's view,
+`compute_at_risk`) and three
 values a report cannot carry as they are: a NaN or an infinity is `null` (as in the Rust report), a string
 with a lone surrogate has U+FFFD in its place, and an integer too large for a double is `null`.
 
