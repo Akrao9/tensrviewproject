@@ -47,20 +47,20 @@ def _load(name: str, path: Path):
 
 SDK_METADATA = (
     "Metadata-Version: 2.4\nName: tensorquill\nVersion: 0.0.1\nLicense-Expression: Apache-2.0 OR MIT\n"
-    "License-File: LICENSE-APACHE\nLicense-File: LICENSE-MIT\nRequires-Dist: torch>=2.6\n"
-    "Requires-Dist: tensorquill-server>=0.0.1,<0.1\n\nThe description.\n"
+    "License-File: LICENSE-APACHE\nLicense-File: LICENSE-MIT\nProvides-Extra: torch\nRequires-Dist: torch>=2.6; extra == \"torch\"\n"
+    "Provides-Extra: server\nRequires-Dist: tensorquill-server<0.1,>=0.0.1; extra == \"server\"\n\nThe description.\n"
 )
 SDK_INFO = "tensorquill-0.0.1.dist-info"
 
 
-def sdk_archives(folder: Path, metadata: list[str] | None = None) -> Path:
+def sdk_archives(folder: Path, metadata: list[str] | None = None, text: str = SDK_METADATA) -> Path:
     """A wheel and an sdist shaped as `python -m build` writes them; `metadata` lists the paths
     the wheel holds the metadata record at (default: the one right place)."""
     folder.mkdir(parents=True)
     with zipfile.ZipFile(folder / "tensorquill-0.0.1-py3-none-any.whl", "w") as wheel:
         wheel.writestr("tensorquill/__init__.py", "")
         for path in [f"{SDK_INFO}/METADATA"] if metadata is None else metadata:
-            wheel.writestr(path, SDK_METADATA)
+            wheel.writestr(path, text)
         wheel.writestr(f"{SDK_INFO}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
         wheel.writestr(f"{SDK_INFO}/entry_points.txt", "[console_scripts]\ntensorquill = tensorquill.evidence:main\n"
                                                        "tensorquill-mcp = tensorquill.mcp_server:main\n")
@@ -98,6 +98,22 @@ def test_a_wheel_without_exactly_one_metadata_record_fails(tmp_path, metadata, f
     assert result.returncode == 1, result.stdout
     assert f"FAIL: wheel: expected exactly one {SDK_INFO}/METADATA, found {found}" in result.stdout
     assert "archive contents OK" not in result.stdout
+
+
+@pytest.mark.parametrize("requires,said", [
+    ('Requires-Dist: torch>=2.6; extra == "torch"\n', "found []"),
+    ('Requires-Dist: torch>=2.6\nRequires-Dist: tensorquill-server<0.1,>=0.0.1; extra == "server"\n',
+     "requirements of every install: ['torch>=2.6']"),
+    ('Requires-Dist: tensorquill-server<0.1,>=0.0.1\n', "found ['tensorquill-server<0.1,>=0.0.1']"),
+    ('Requires-Dist: tensorquill-server<0.1,>=0.0.1; extra == "server" and sys_platform == "linux"\n', "found ["),
+    ('Requires-Dist: tensorquill-server; extra == "server"\n', "found ['tensorquill-server; extra == \"server\"']"),
+])
+def test_a_wheel_that_requires_more_than_nothing_or_moves_the_server_out_of_its_extra_fails(tmp_path, requires, said):
+    """ARCHITECTURE.md, v0.1 item 2: the SDK wheel requires nothing of every install, and the server package is its
+    `server` extra's alone, by a version range with no other marker."""
+    text = SDK_METADATA.split("Provides-Extra: torch", 1)[0] + requires + "\nThe description.\n"
+    result = check_archives(sdk_archives(tmp_path / "dist", text=text))
+    assert result.returncode == 1 and said in result.stdout, result.stdout
 
 
 def test_the_package_job_blocks_the_workflow():

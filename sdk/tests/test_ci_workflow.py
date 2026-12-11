@@ -130,6 +130,18 @@ def test_pip_is_handed_what_requirements_py_printed(tmp_path, block):
     assert not any(work.iterdir()), "the requirements were written into the checkout"
 
 
+@pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
+@pytest.mark.parametrize("block", range(5), ids=BLOCKS)
+def test_each_install_block_asks_requirements_py_for_the_torch_extra(block):
+    """torch is the `torch` extra since the packaging fix (ARCHITECTURE.md, v0.1 item 2), no longer a requirement of
+    every install: each job that installs the SDK names it, so the torch its first line installed from PyTorch's
+    index is held to the package's floor and kept, as before."""
+    start, script = install_blocks(WORKFLOW.read_text(encoding="utf-8"))[block]
+    lines = [line.strip() for line in script.splitlines() if "packaging/requirements.py" in line and
+             not line.strip().startswith("#")]
+    assert lines and all(" torch " in f" {line.split('>', 1)[0]} " for line in lines), f"ci.yml line {start}: {lines}"
+
+
 TOMLI = 'python -c "import tomllib" 2>/dev/null || pip install tomli'
 
 
@@ -487,7 +499,7 @@ def test_a_file_renamed_to_a_page_name_counts_as_code(tmp_path):
 
 def test_the_docs_job_installs_pyarrow_so_no_page_test_is_skipped_there():
     docs = WORKFLOW.read_text(encoding="utf-8").split("\n  docs:\n", 1)[1].split("\n  cpu:\n", 1)[0]
-    assert "python packaging/requirements.py dev flight >" in docs
+    assert "python packaging/requirements.py dev torch flight >" in docs
 
 
 @needs_git

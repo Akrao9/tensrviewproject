@@ -27,14 +27,11 @@ classifiers = [
     "Topic :: Software Development :: Debuggers",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-# `tensorquill-server` is the Rust server as a wheel: it puts the `tensorquill-server` binary beside
-# the interpreter, where `judge.find_binary` looks for `python -m tensorquill serve`. No platform
-# marker: a platform without a binary wheel gets the near-empty one, and reads local files with the
-# detectors, which run in Python everywhere. The range is the 0.1 series, which reports the protocol
-# number `serve` checks (`judge.PROTOCOL`).
-dependencies = ["torch>=2.6", "tensorquill-server>=0.1.0,<0.2"]
+dependencies = []
 
 [project.optional-dependencies]
+torch = ["torch>=2.6"]
+server = ["tensorquill-server>=0.1.0,<0.2"]
 dev = ["pytest"]
 rerun = ["numpy", "rerun-sdk==0.43.2"]
 lightning = ["lightning>=2.4"]

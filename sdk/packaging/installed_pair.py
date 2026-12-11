@@ -11,8 +11,8 @@ Optional: --python <interpreter that makes the virtual environment> (default: th
 
 Standard library only, Python 3.10 or later. In a fresh virtual environment in a folder outside any checkout, with
 no TENSORQUILL_* variable, PYTHONPATH or PYTHONHOME passed on, it installs the server wheel and the SDK wheel with
-the flight extra and no --no-deps, so that pip itself must find the SDK's tensorquill-server range met by the server
-wheel given (from a folder, by the one pip chose there, with no index for it). Then, from a folder of its own:
+the torch, server, flight and mcp extras and no --no-deps, so that pip itself must find the SDK's server extra's
+tensorquill-server range met by the server wheel given (from a folder, by the one pip chose there, with no index for it). Then, from a folder of its own:
 
 1. the package imported is the installed one, and the binary it would start (judge.find_binary) is the one the
    server wheel put beside the interpreter;
@@ -50,6 +50,7 @@ HERE = Path(__file__).resolve()
 # The checkout this file is in, when it is in one (sdk/packaging/); copied alone into a container it is in none.
 CHECKOUT = HERE.parents[2] if len(HERE.parents) > 2 and (HERE.parents[1] / "pyproject.toml").is_file() else None
 RUN = "installed-pair"
+EXTRAS = "torch,server,flight,mcp"
 STEPS = 30
 
 CAPTURE = """
@@ -233,10 +234,10 @@ def check(args: argparse.Namespace, work: Path) -> None:
         # is then resolved against the one installed.
         run([*pip, "--no-index", "--find-links", server_wheel, "tensorquill-server"], env, work,
             "pip install of tensorquill-server from the folder")
-        run([*pip, "--find-links", server_wheel, f"{sdk_wheel}[flight,mcp]"], env, work, "pip install of the SDK wheel")
+        run([*pip, "--find-links", server_wheel, f"{sdk_wheel}[{EXTRAS}]"], env, work, "pip install of the SDK wheel")
     else:
-        run([*pip, server_wheel, f"{sdk_wheel}[flight,mcp]"], env, work, "pip install of the two wheels")
-    say(f"installed {server_wheel.name} and {sdk_wheel.name}[flight,mcp] into {work / 'venv'}")
+        run([*pip, server_wheel, f"{sdk_wheel}[{EXTRAS}]"], env, work, "pip install of the two wheels")
+    say(f"installed {server_wheel.name} and {sdk_wheel.name}[{EXTRAS}] into {work / 'venv'}")
 
     proj = work / "proj"
     proj.mkdir()

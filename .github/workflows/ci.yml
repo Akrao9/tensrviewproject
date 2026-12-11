@@ -224,7 +224,7 @@ jobs:
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
           # The flight extra too: a page test that needs pyarrow would otherwise be skipped here and run nowhere.
-          python packaging/requirements.py dev flight > "$RUNNER_TEMP/requirements.txt"
+          python packaging/requirements.py dev torch flight > "$RUNNER_TEMP/requirements.txt"
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
       - name: The tests that read the pages
@@ -263,7 +263,7 @@ jobs:
           python -c "import tomllib" 2>/dev/null || pip install tomli
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev > "$RUNNER_TEMP/requirements.txt"
+          python packaging/requirements.py dev torch > "$RUNNER_TEMP/requirements.txt"
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
           python -c "import torch; print(torch.__version__)"
@@ -339,7 +339,7 @@ jobs:
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev lightning huggingface rerun flight nvml mcp > "$RUNNER_TEMP/requirements.txt"
+          python packaging/requirements.py dev torch lightning huggingface rerun flight nvml mcp > "$RUNNER_TEMP/requirements.txt"
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
           # peft, for tests/test_peft_lora.py only, so not an extra of the package. Its requirements are lower bounds
@@ -526,7 +526,7 @@ jobs:
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
           # The mcp extra too: without it every test that starts the MCP server skips, and no job would run the server.
-          python packaging/requirements.py dev flight mcp > "$RUNNER_TEMP/requirements.txt"
+          python packaging/requirements.py dev torch flight mcp > "$RUNNER_TEMP/requirements.txt"
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
           pip install 'moto[server]' boto3  # the S3 emulator for test_object_store_e2e.py
@@ -749,7 +749,7 @@ jobs:
           python -c "import tomllib" 2>/dev/null || pip install tomli
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev > "$RUNNER_TEMP/requirements.txt"
+          python packaging/requirements.py dev torch > "$RUNNER_TEMP/requirements.txt"
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
       - name: Tests

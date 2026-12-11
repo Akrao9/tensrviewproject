@@ -182,28 +182,33 @@ def test_no_contact_metadata_the_owner_has_not_chosen():
         assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text), f"{name} contains an email address"
 
 
-# --- the server package as a dependency, and the two console scripts ---------------------------
+# --- torch and the server package as extras, and the two console scripts -----------------------
 #
 # The author's rules (v3 plan, Decisions: "Packaging and the release plan"): "Keep `tensorquill`
 # pure Python. It depends on the server package by version range, with no platform markers."
 # and "Document `uvx --from tensorquill tensorquill-mcp`."
 
-def test_sdk_depends_on_the_server_package_by_a_version_range_with_no_marker():
-    servers = [d for d in _project()["dependencies"] if re.match(r"tensorquill[-_]server\b", d)]
-    assert len(servers) == 1, f"expected one tensorquill-server requirement, found {servers}"
-    [requirement] = servers
-    assert ";" not in requirement, "no platform marker: the dependency holds on every platform"
+def test_sdk_requires_nothing_and_offers_torch_and_the_server_as_extras():
+    """ARCHITECTURE.md, v0.1 item 2: a plain `pip install tensorquill` brings the readers alone. torch is the `torch`
+    extra and the server program the `server` extra, by a version range with no platform marker, and no other
+    extra repeats either."""
+    project = _project()
+    assert project["dependencies"] == []
+    extras = project["optional-dependencies"]
+    assert extras["torch"] == ["torch>=2.6"]
+    [requirement] = extras["server"]
+    assert ";" not in requirement, "no platform marker: the extra holds on every platform"
     assert re.fullmatch(r"tensorquill-server>=\d+(\.\d+)*,<\d+(\.\d+)*", requirement), requirement
-    # Not an extra either: a plain `pip install tensorquill` brings it.
-    for name, extra in _project().get("optional-dependencies", {}).items():
-        assert not [d for d in extra if "tensorquill-server" in d], f"the [{name}] extra repeats the server package"
+    for name, extra in extras.items():
+        if name not in ("torch", "server"):
+            assert not [d for d in extra if re.match(r"(torch|tensorquill[-_]server)\b", d)], (name, extra)
 
 
 def test_sdk_range_holds_the_server_version_in_this_checkout():
     """The range must take the server this checkout builds, or a release of the two would not install together."""
     if not (SERVER / "Cargo.toml").exists():
         pytest.skip("server/ not in this checkout")
-    [requirement] = [d for d in _project()["dependencies"] if d.startswith("tensorquill-server")]
+    [requirement] = _project()["optional-dependencies"]["server"]
     low, high = re.fullmatch(r"tensorquill-server>=([\d.]+),<([\d.]+)", requirement).groups()
     number = lambda text: tuple(int(part) for part in text.split("."))  # noqa: E731
     server = _toml(SERVER / "Cargo.toml")["package"]["version"]
@@ -232,23 +237,49 @@ def test_sdk_console_scripts_are_the_reader_and_the_mcp_server():
         assert re.search(rf"^def {function}\(", source, re.M), f"{target} is not a function"
 
 
-def test_the_install_helper_lists_everything_but_the_server_package():
-    """`packaging/requirements.py` stands in for `pip install -e .[extras]` until the server
-    package is on PyPI. It must drop that one requirement and nothing else."""
+def _helper(*args: str) -> "subprocess.CompletedProcess":
     import subprocess
     import sys
 
+    return subprocess.run([sys.executable, str(SDK / "packaging" / "requirements.py"), *args], capture_output=True,
+                          text=True, timeout=60)
+
+
+def test_the_install_helper_lists_the_extras_named_but_the_server_package():
+    """`packaging/requirements.py` stands in for `pip install -e .[extras]` until the server
+    package is on PyPI. It must drop that one requirement and nothing else, and list torch only when its extra is
+    named, as pip would."""
     project = _project()
     extras = sorted(project["optional-dependencies"])
-    done = subprocess.run([sys.executable, str(SDK / "packaging" / "requirements.py"), *extras],
-                          capture_output=True, text=True, timeout=60)
+    done = _helper(*extras)
     assert done.returncode == 0, done.stderr
-    expected = [d for d in project["dependencies"] if not d.startswith("tensorquill-server")]
-    for extra in extras:
-        expected += project["optional-dependencies"][extra]
+    expected = [d for extra in extras for d in project["optional-dependencies"][extra]
+                if not d.startswith("tensorquill-server")]
     assert done.stdout.splitlines() == expected and "torch>=2.6" in expected
-    assert subprocess.run([sys.executable, str(SDK / "packaging" / "requirements.py"), "no-such-extra"],
-                          capture_output=True, text=True, timeout=60).returncode != 0
+    assert _helper().stdout.splitlines() == [] and _helper("server").stdout.splitlines() == []
+    assert _helper("dev", "torch").stdout.splitlines() == ["pytest", "torch>=2.6"]
+    assert _helper("no-such-extra").returncode != 0
+
+
+def test_the_install_helper_refuses_a_server_requirement_out_of_its_extra():
+    """The two-step install must not hide a server requirement dropped, given a marker, or made a requirement of
+    every install."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("requirements_helper", SDK / "packaging" / "requirements.py")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    good = {"torch": ["torch>=2.6"], "server": ["tensorquill-server>=0.1.0,<0.2"]}
+    assert helper.listed([], good, ["torch", "server"], "here") == ["torch>=2.6"]
+    for required, extras in (
+        ([], {"torch": ["torch>=2.6"]}),
+        ([], {"server": ['tensorquill-server>=0.1.0,<0.2; sys_platform == "linux"']}),
+        ([], {"server": ["tensorquill-server"]}),
+        (["tensorquill-server>=0.1.0,<0.2"], good),
+        ([], {**good, "all": ["tensorquill-server>=0.1.0,<0.2"]}),
+    ):
+        with pytest.raises(SystemExit):
+            helper.listed(required, extras, [], "here")
 
 
 def test_ci_installs_the_sdk_through_the_helper_and_nowhere_resolves_the_unpublished_server():
@@ -265,26 +296,29 @@ def test_ci_installs_the_sdk_through_the_helper_and_nowhere_resolves_the_unpubli
 
 def test_the_install_helper_reads_a_built_wheels_requirements(tmp_path):
     """The `--wheel` mode `packaging/smoke.sh` uses, on metadata written as setuptools writes it."""
-    import subprocess
-    import sys
     import zipfile
 
-    def listed(name: str, *requires: str) -> subprocess.CompletedProcess:
+    def listed(name: str, *requires: str, extras: tuple = ()) -> "subprocess.CompletedProcess":
         wheel = tmp_path / name
         metadata = "Metadata-Version: 2.4\nName: tensorquill\nVersion: 0.0.1\n" + "".join(
+            f"Provides-Extra: {extra}\n" for extra in ("dev", "torch", "server", "flight")) + "".join(
             f"Requires-Dist: {line}\n" for line in requires) + "\nThe long description, which may say Requires-Dist: x\n"
         with zipfile.ZipFile(wheel, "w") as z:
             z.writestr("tensorquill-0.0.1.dist-info/METADATA", metadata)
-        return subprocess.run([sys.executable, str(SDK / "packaging" / "requirements.py"), "--wheel", str(wheel)],
-                              capture_output=True, text=True, timeout=60)
+        return _helper("--wheel", str(wheel), *extras)
 
-    done = listed("good.whl", "torch>=2.6", "tensorquill-server<0.1,>=0.0.1", 'pytest; extra == "dev"',
-                  'pyarrow>=17; extra == "flight"')
+    good = ('pytest; extra == "dev"', 'torch>=2.6; extra == "torch"', 'tensorquill-server<0.2,>=0.1.0; extra == "server"',
+            'pyarrow>=17; extra == "flight"')
+    done = listed("good.whl", *good)
+    assert (done.returncode, done.stdout.splitlines()) == (0, []), done.stderr
+    done = listed("good.whl", *good, extras=("torch", "server"))
     assert (done.returncode, done.stdout.splitlines()) == (0, ["torch>=2.6"]), done.stderr
-    # A wheel that lost the requirement, or put a platform marker on it, is refused: the two-step install cannot hide it.
-    assert listed("dropped.whl", "torch>=2.6").returncode != 0
-    assert listed("marked.whl", "torch>=2.6", 'tensorquill-server<0.1,>=0.0.1; sys_platform == "linux"').returncode != 0
-
+    assert listed("good.whl", *good, extras=("nope",)).returncode != 0
+    # A wheel that lost the requirement, put a platform marker on it, or requires it of every install is refused.
+    assert listed("dropped.whl", *good[:2]).returncode != 0
+    assert listed("marked.whl", *good[:2], 'tensorquill-server<0.2,>=0.1.0; extra == "server" and sys_platform == "linux"'
+                  ).returncode != 0
+    assert listed("required.whl", *good[:2], "tensorquill-server<0.2,>=0.1.0").returncode != 0
 
 
 def test_the_installed_pair_check_needs_the_standard_library_only():

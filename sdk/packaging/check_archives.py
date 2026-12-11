@@ -5,7 +5,8 @@
 Fails (exit 1) if tests, examples, experiments or bytecode ship, if either license file is missing
 or differs between the two archives, if the wheel's dist-info lacks exactly one METADATA (or the
 sdist exactly one PKG-INFO), if the metadata lacks the dual license expression, or if it carries
-author, maintainer or URL fields the project owner has not chosen yet.
+author, maintainer or URL fields the project owner has not chosen yet, or if the wheel requires anything of every
+install or holds the `tensorquill-server` requirement anywhere but its `server` extra, by a version range.
 """
 import re
 import sys
@@ -59,9 +60,14 @@ if wheels:
         if meta:
             check_metadata(z.read(meta[0]).decode(), "wheel METADATA")
             # The server package by a version range, on every platform: no marker after it.
-            required = re.findall(r"^Requires-Dist: (tensorquill-server\b.*)$", z.read(meta[0]).decode().split("\n\n", 1)[0], re.M)
-            check(len(required) == 1 and ";" not in required[0] and ">=" in required[0] and "<" in required[0],
-                  f"wheel METADATA: expected one tensorquill-server requirement with a version range and no marker, found {required}")
+            header = z.read(meta[0]).decode().split("\n\n", 1)[0]
+            required = re.findall(r"^Requires-Dist: (tensorquill-server\b.*)$", header, re.M)
+            server = re.fullmatch(r"(tensorquill-server[^;]*); extra == \"server\"", required[0]) if len(required) == 1 else None
+            check(server is not None and ">=" in server.group(1) and "<" in server.group(1),
+                  f"wheel METADATA: expected one tensorquill-server requirement with a version range and no marker but "
+                  f"extra == \"server\", found {required}")
+            every = [r for r in re.findall(r"^Requires-Dist: (.+)$", header, re.M) if not re.search(r";\s*extra ==", r)]
+            check(not every, f"wheel METADATA: the package must require nothing; requirements of every install: {every}")
         scripts = [n for n in names if n == f"{info}/entry_points.txt"]
         entry_points = z.read(scripts[0]).decode() if scripts else ""
         for script in ("tensorquill = tensorquill.evidence:main", "tensorquill-mcp = tensorquill.mcp_server:main"):
