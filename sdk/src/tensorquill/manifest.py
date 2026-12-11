@@ -26,6 +26,7 @@ import json
 from .jsontext import loads as _json_loads
 import math
 import os
+import platform
 import re
 import secrets
 import sys
@@ -652,11 +653,17 @@ def build_manifest(
     world_size: int | None = None,
     created_at: str | None = None,
     pinned_flush: bool | None = None,
+    role: str | None = None,
+    hardware: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The run manifest. `pinned_flush` is `init`'s switch as it was given (lane AR-6): the path the
     flush then took may still have fallen back to the blocking copy (no CUDA, a failed copy), which
     the session says once. Left out (None), as by a caller that is not `init`, the manifest has no
-    `pinned_flush` key, so it never claims the switch was off (`PINNED_FLUSH_KEY`)."""
+    `pinned_flush` key, so it never claims the switch was off (`PINNED_FLUSH_KEY`).
+
+    `role` (`init(role=...)`, `"trainer"` by default) and `hardware` (`hardware_block`, read at `init`) are
+    left out the same way when None, so a manifest that has neither was not written by an `init` that recorded
+    them, and `role_of` and `hardware_of` read it as not recorded."""
     sdk_version, torch_version = _versions()
     created_at = created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     document = {
@@ -676,6 +683,10 @@ def build_manifest(
     }
     if pinned_flush is not None:
         document[PINNED_FLUSH_KEY] = bool(pinned_flush)
+    if role is not None:
+        document[ROLE_KEY] = role
+    if hardware is not None:
+        document[HARDWARE_KEY] = dict(hardware)
     try:
         text = json.dumps(document, ensure_ascii=False, default=str)
     except Exception:  # noqa: BLE001  nothing here may stop a run (a config integer past Python's digit limit)
@@ -689,6 +700,167 @@ def pinned_flush_of(manifest: Mapping[str, Any] | None) -> bool | None:
     it (one written before lane AR-6, or not by `init`): never read as off."""
     found = manifest.get(PINNED_FLUSH_KEY) if isinstance(manifest, Mapping) else None
     return found if isinstance(found, bool) else None
+
+
+ROLE_KEY = "role"
+DEFAULT_ROLE = "trainer"
+ROLE_MAX_LENGTH = 64
+ROLE_NOT_RECORDED = "the run manifest was written before TensorQuill recorded the run's role"
+HARDWARE_KEY = "hardware"
+HARDWARE_NOT_RECORDED = "the run manifest was written before TensorQuill recorded the run's hardware"
+HARDWARE_DEVICES_MAX = 64
+
+
+def role_problem(role: str) -> str | None:
+    """Why `role` cannot be a run's role, or None. A short label (v0.2 scopes cross-rank checks by it: `"actor"`,
+    `"critic"`, `"rollout"`): 1 to `ROLE_MAX_LENGTH` characters, none of them a control character or a lone
+    surrogate, and not only white space."""
+    if not role.strip():
+        return "it is empty"
+    if len(role) > ROLE_MAX_LENGTH:
+        return f"it has {len(role)} characters, more than {ROLE_MAX_LENGTH}"
+    if any(unicodedata.category(c) in ("Cc", "Cs") for c in role):
+        return "it holds a control character or a lone surrogate"
+    return None
+
+
+def resolve_role(argument: Any) -> str:
+    """`init(role=...)` checked: None is `DEFAULT_ROLE`; a string that `role_problem` passes is itself. Anything
+    else raises `ValueError` at `init`, before anything is made, as a bad `project` or `group` does. The role
+    is read from the argument only: no environment variable sets it."""
+    if argument is None:
+        return DEFAULT_ROLE
+    if not isinstance(argument, str):
+        raise ValueError(f"role must be a string, not {type(argument).__name__}")
+    problem = role_problem(argument)
+    if problem:
+        raise ValueError(f"role {argument!r} cannot be used: {problem}")
+    return argument
+
+
+def role_of(manifest: Mapping[str, Any] | None) -> str | None:
+    """The role a run manifest records, or None for a manifest that records none (one written before the role was
+    recorded, or not by `init`), or no manifest: never read as `"trainer"`."""
+    found = manifest.get(ROLE_KEY) if isinstance(manifest, Mapping) else None
+    return found if isinstance(found, str) and found else None
+
+
+def hardware_of(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
+    """What a run manifest says of the run's hardware, as `numerical_settings` says of its settings: the block with
+    `recorded: True`, or `{"recorded": False, "why": ...}` for a run without a manifest or one written before the
+    hardware was recorded. A run whose hardware was not recorded is never read as having no accelerator."""
+    if not isinstance(manifest, Mapping):
+        return {"recorded": False, "why": "the run has no manifest"}
+    block = manifest.get(HARDWARE_KEY)
+    if not isinstance(block, Mapping):
+        return {"recorded": False, "why": HARDWARE_NOT_RECORDED}
+    return {"recorded": True, **block}
+
+
+def _read_entry(read: Any, source: str) -> dict[str, Any]:
+    """`read()` as a hardware entry: `{"value": ..., "source": source}`, a list of whole numbers kept as it is and
+    anything else as `_setting_value` keeps it, or `{"not_read": why}` when it raises (a warning under `-W error`
+    included). Never raises."""
+    try:
+        value = read()
+    except Exception as error:  # noqa: BLE001
+        return {"not_read": _cut(f"reading it raised {type(error).__name__}: {error}", _ERROR_TEXT_MAX)}
+    if isinstance(value, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+        entry: dict[str, Any] = {"value": value}
+    else:
+        entry = _setting_value(value)
+    entry["source"] = source
+    return entry
+
+
+def _device_reads(torch: Any, device: Any) -> dict[str, Any]:
+    """The accelerator, the device count, each device's memory and the runtime's version, read for the device type the
+    model is on only. CUDA's are read only when CUDA is already initialised in this process: at PyTorch v2.6.0 and
+    v2.15.0 `torch.cuda.is_available()` calls `cudaGetDeviceCount` (which runs `cuInit`), `device_count()` falls
+    back to it when NVML cannot answer, and `get_device_properties()` runs `_lazy_init()`, so asking any of them
+    in a process that had not touched CUDA would initialise it there, and a fork after `init` would then find CUDA
+    unusable. Once it is initialised, `device_count()` is cached and `get_device_properties(i)` reads properties
+    kept on the host: neither waits on a GPU. MPS's are read only for a model on MPS: `torch.backends.mps.get_name()`
+    where this PyTorch has it (v2.15.0 does, v2.6.0 does not), `torch.mps.recommended_max_memory()` (the working
+    set Metal recommends, not the machine's whole memory) and macOS's version (`platform.mac_ver()`, a file read).
+    No subprocess is started (Accelerate's `env` command runs `sysctl` for the chip's name)."""
+    kind = getattr(device, "type", None) or str(device)
+    reads: dict[str, Any] = {}
+    names = ("accelerator", "device_count", "memory_per_device_bytes", "runtime_version")
+    if kind == "cuda":
+        cuda = torch.cuda
+        if not cuda.is_initialized():
+            why = ("CUDA is not initialised in this process, and reading its devices would initialise it "
+                   "(a fork after init would then find CUDA unusable)")
+            return {name: {"not_read": why} for name in names}
+        index = getattr(device, "index", None)
+        index = cuda.current_device() if index is None else index
+        count = cuda.device_count()
+        shown = range(min(count, HARDWARE_DEVICES_MAX))
+        reads["accelerator"] = _read_entry(lambda: cuda.get_device_properties(index).name,
+                                           f"torch.cuda.get_device_properties({index}).name")
+        reads["device_count"] = {"value": count, "source": "torch.cuda.device_count()"}
+        memory = _read_entry(lambda: [int(cuda.get_device_properties(i).total_memory) for i in shown],
+                             "torch.cuda.get_device_properties(i).total_memory")
+        if count > HARDWARE_DEVICES_MAX and "value" in memory:
+            memory["devices_left_out"] = count - HARDWARE_DEVICES_MAX
+        reads["memory_per_device_bytes"] = memory
+        hip = getattr(torch.version, "hip", None)
+        reads["runtime_version"] = (_read_entry(lambda: f"HIP {hip}", "torch.version.hip") if hip else
+                                    _read_entry(lambda: f"CUDA {torch.version.cuda}", "torch.version.cuda"))
+        if "value" in reads["runtime_version"]:
+            reads["runtime_version"]["note"] = "the version this PyTorch was built with, not the driver's"
+        return reads
+    if kind == "mps":
+        get_name = getattr(torch.backends.mps, "get_name", None)
+        version = getattr(torch, "__version__", None)
+        reads["accelerator"] = (_read_entry(get_name, "torch.backends.mps.get_name()") if callable(get_name) else
+                                {"not_read": f"this PyTorch ({version}) has no torch.backends.mps.get_name"})
+        reads["device_count"] = _read_entry(torch.mps.device_count, "torch.mps.device_count()")
+        reads["memory_per_device_bytes"] = _read_entry(lambda: [int(torch.mps.recommended_max_memory())],
+                                                       "torch.mps.recommended_max_memory()")
+        reads["runtime_version"] = _read_entry(lambda: f"macOS {platform.mac_ver()[0]}", "platform.mac_ver()")
+        return reads
+    why = (f"the model is on {kind}, and accelerators are read only for the device the model is on" if kind == "cpu"
+           else f"TensorQuill reads no facts of a {kind} device")
+    return {name: {"not_read": why} for name in names}
+
+
+def hardware_block(device: Any) -> dict[str, Any]:
+    """The manifest's `hardware`, read once at `init` on the host: the device type the model is on (`device`, the
+    session's buffers' device), the accelerator's name, the device count, each device's total memory and the
+    runtime's version (`_device_reads`), and the CPU count (`os.cpu_count()`), the operating system and its release
+    (`platform.system()`, `platform.release()`) and the machine (`platform.machine()`). Each entry is
+    `{"value": ..., "source": ...}` or `{"not_read": why}`, as the numerical settings are.
+
+    Safe before a fork and under `torch.compile`: no thread, no subprocess (on POSIX `platform` reads
+    `os.uname()` and keeps it), no CUDA initialised and nothing that waits on a device (`_device_reads`); `init`
+    runs eagerly (`torch.compiler.disable`), so nothing here is traced. The warning filters are left alone. Never
+    raises: `{"read_at": "init", "not_read": why}` when reading fails as a whole."""
+    try:
+        torch = sys.modules.get("torch")
+        kind = getattr(device, "type", None) or (str(device) if device is not None else None)
+        block: dict[str, Any] = {"read_at": "init"}
+        block["device_type"] = ({"value": kind} if kind else {"not_read": "the model's device was not given"})
+        if torch is None or not kind:
+            why = "torch is not imported" if torch is None else "the model's device was not given"
+            block.update({name: {"not_read": why}
+                          for name in ("accelerator", "device_count", "memory_per_device_bytes", "runtime_version")})
+        else:
+            try:
+                block.update(_device_reads(torch, device))
+            except Exception as error:  # noqa: BLE001
+                why = _cut(f"reading them raised {type(error).__name__}: {error}", _ERROR_TEXT_MAX)
+                block.update({name: {"not_read": why}
+                              for name in ("accelerator", "device_count", "memory_per_device_bytes", "runtime_version")})
+        block["cpu_count"] = _read_entry(os.cpu_count, "os.cpu_count()")
+        block["platform"] = _read_entry(lambda: f"{platform.system()} {platform.release()}".strip(),
+                                        "platform.system(), platform.release()")
+        block["machine"] = _read_entry(platform.machine, "platform.machine()")
+        return block
+    except Exception as error:  # noqa: BLE001
+        return {"read_at": "init", "not_read": _cut(f"reading it raised {type(error).__name__}: {error}",
+                                                     _ERROR_TEXT_MAX)}
 
 
 def manifest_to_send(manifest: Mapping[str, Any] | None) -> tuple[dict[str, Any] | None, str | None]:

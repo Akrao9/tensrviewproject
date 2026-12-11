@@ -6074,6 +6074,15 @@ def _copy_rows(target: torch.Tensor, index: torch.Tensor, source: torch.Tensor, 
         target.index_copy_(0, index, source)
 
 
+def _model_device(model: nn.Module, plan: _Plan) -> torch.device | None:
+    """The device a session of `model` keeps its buffers on (`Session.device`), from the plan's trainable parameters
+    or else every parameter, for the manifest's `hardware`. None when it cannot be read. Never raises."""
+    try:
+        return _buffers_device([p for _, p in plan.params] or list(model.parameters()))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _buffers_device(params: Sequence[torch.Tensor]) -> torch.device:
     """Where a session keeps its buffers: the device of the first trainable parameter that holds
     values, never `meta` (a parameter registered on the root module comes first in
@@ -6374,6 +6383,7 @@ def init(
     token_entropy: bool = False,
     enabled: bool | None = None,
     quiet: bool | None = None,
+    role: str | None = None,
 ) -> Session | DisabledSession:
     """Start capturing `model`. Call after `model.to(device)` and before `torch.compile`.
 
@@ -6420,6 +6430,15 @@ def init(
             These five go into the run manifest, `<run_id>.run.json` beside the `.jsonl`
             file, which rank 0 writes here (see `manifest.py`); each other rank writes its
             numerical settings beside its records instead, `<run_id>.rank<N>.settings.json`.
+            The manifest also holds the hardware, read here once on the host (`manifest.hardware_block`: the
+            device type the model is on, and for a model on CUDA or MPS its accelerator's name, the device count,
+            each device's memory and the runtime's version; the CPU count, the operating system and the machine),
+            reading nothing that initialises CUDA or waits on a device, and the run's `role`.
+        role: what this run's processes do, a short label: `"trainer"` by default; v0.2 is to scope its cross-rank
+            checks by it (`"actor"`, `"critic"`, `"rollout"`). 1 to 64 characters, no control character and
+            not only white space; another value raises `ValueError` here. Written to the run manifest as
+            `role`; no environment variable sets it. A manifest written before it has no `role` key, which
+            `manifest.role_of` reads as not recorded.
         every: steps kept on the device between transfers to the CPU, an integer of 1 or
             more: a bool, a float or a string raises `TypeError`, a number below 1 `ValueError`.
         capture: `"routers"` records MoE router load only: cheap enough to leave on
@@ -6746,6 +6765,7 @@ def init(
     if group is not None and not isinstance(group, str):
         raise ValueError(f"group must be a string, not {type(group).__name__}")
     _manifest.resolve_name(name, None)
+    role = _manifest.resolve_role(role)
     run_id = _manifest.check_run_id(run_id)
     tags, config = _manifest.clean_tags(tags), _manifest.clean_config(config)
     plan = _plan_session(
@@ -6781,7 +6801,7 @@ def init(
                 project=_manifest.resolve_project(project, labels.get("project")),
                 name=_manifest.resolve_name(name, run.run_id, labels.get("name")),
                 group=group or labels.get("group"), tags=tags, config=config, world_size=_world_size(),
-                pinned_flush=pinned_flush,
+                pinned_flush=pinned_flush, role=role, hardware=_manifest.hardware_block(_model_device(model, plan)),
             )
             if records_file is not None and run.run_id:
                 manifest_file = _manifest.local_manifest_path(records_file, run.run_id)
