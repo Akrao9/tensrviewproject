@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "gate/**"]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -37,8 +37,8 @@ defaults:
 # What runs when (Dec 3, 2026). The changes job decides, for every trigger alike: a push, a pull request, a run
 # started by hand (`gh workflow run ci.yml --ref <branch>`, where a `paths:` filter would not apply) and the nightly
 # schedule.
-# - A push to main always counts as code: the commit before it may never have been tested (its run cancelled by
-#   this one, or failed).
+# - A push to main or to a gate/ branch always counts as code: on main the commit before it may never have been
+#   tested, and a gate/ branch is pushed so that the required check is made by a push, not a run started by hand.
 # - A change of documents only, in a pull request or a run started by hand (every file the tip changes ends in .md,
 #   and none is under experiments/ or is server/README.md, which other jobs' tests read): only the docs job runs, the tests that read
 #   the pages, on one Python. The tip is compared with the pull request's base or, for a run started by hand, with

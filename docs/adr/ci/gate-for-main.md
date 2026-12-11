@@ -16,6 +16,8 @@ The job `gate`, named "Gate for main", needs every job of ci.yml but the GPU job
 
 A run cancelled by a newer run of its concurrency group (the workflow, the ref, and the nightly run apart) still runs the gate, which fails, on the cancelled run's commit. That is read from the documentation of always() and of cancellation, which speaks of jobs already running, and had not been seen on a run when this was written; were the gate skipped instead, a skipped required check would read as a pass, so the first cancelled run is the one to look at. A newer run on the same commit supersedes it: required status checks evaluate only the latest check suite of each workflow (Troubleshooting required status checks). On another commit the failed gate stays on the old commit until it is run again, which matters only if that exact commit is to be pushed to main. A job added to ci.yml must be added to the gate's `needs`, or sdk/tests/test_ci_workflow.py fails.
 
+The check must come from a run that a push started. Seen on Dec 11, 2026: the gate passed on a commit in a run started by hand (`workflow_dispatch`) on its `gate/` branch, twice, and the push of that commit to main was refused with "Required status check "Gate for main" is expected"; GitHub's page says a check from a workflow counts only when the run was triggered by an event such as push or pull_request (Troubleshooting required status checks). So ci.yml runs on a push to `gate/**` as well as to main, such a push always counts as code, and a commit meant for main is pushed to `gate/<sha>` and waited for. Whether the check of that pushed run is accepted had not been seen when this was written.
+
 ## Where
 
 - .github/workflows/ci.yml

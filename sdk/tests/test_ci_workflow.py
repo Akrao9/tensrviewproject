@@ -297,7 +297,7 @@ def test_xc10_the_triggers_and_every_job_of_the_workflow_are_as_written_here():
     if not WORKFLOW.exists():
         pytest.skip("no workflow in this checkout")
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert text.split("\njobs:\n", 1)[0].startswith("name: CI\n\non:\n  push:\n    branches: [main]\n  pull_request:\n")
+    assert text.split("\njobs:\n", 1)[0].startswith('name: CI\n\non:\n  push:\n    branches: [main, "gate/**"]\n  pull_request:\n')
     jobs = text.split("\njobs:\n", 1)[1]
     expected = ["changes", "docs", "cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package",
                 "gpu", "gate"]
