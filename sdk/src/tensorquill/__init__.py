@@ -19,6 +19,7 @@ imported torch, 0.050 to 0.053 s since.
 """
 
 import importlib as _importlib
+import sys as _sys
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 
 from .disabled import DisabledSession
@@ -148,5 +149,30 @@ def __getattr__(name: str):
     return value
 
 
+def _bind_where_torch_is_loaded() -> None:
+    """Binds the torch-backed names at `import tensorquill` in a process that has already imported torch, which is
+    the order of a training script (`import torch`, then `import tensorquill`). The capture modules, and the parts of
+    torch they load (`torch._dynamo`, through `torch.compiler.allow_in_graph`), are then imported where they were
+    before the names became lazy, and not inside `tensorquill.init`: torch's compiler settings read the working folder
+    when imported (`os.getcwd()` in `torch/_dynamo/config.py` at v2.6.0, and `os.path.realpath("")` in
+    `torch/_inductor/config.py` at v2.15.0), so with the folder deleted or unreadable by then, that import raised
+    FileNotFoundError or PermissionError out of `init` into training (three CI jobs, Dec 10, 2026). A process without
+    torch loaded (a reader, the command line, the MCP server) imports none of it here. A failure here is not raised:
+    the names stay unbound and the first use raises it.
+
+    Not covered: `import tensorquill` before torch, then the working folder deleted, then `init`. torch's own import
+    fails there, as `torch.compile` would."""
+    if _sys.modules.get("torch") is None:
+        return
+    try:
+        for name in _LAZY:
+            __getattr__(name)
+    except Exception:
+        return
+
+
 def __dir__():
     return sorted(set(globals()) | set(_LAZY) | _SUBMODULES)
+
+
+_bind_where_torch_is_loaded()

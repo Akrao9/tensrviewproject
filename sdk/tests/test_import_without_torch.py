@@ -167,6 +167,45 @@ def test_a_submodule_the_eager_import_bound_is_still_an_attribute_after_a_bare_i
     assert done.returncode == 0 and done.stdout.strip() == "ok", done.stdout + done.stderr
 
 
+def test_with_torch_already_imported_the_capture_modules_load_at_the_import_and_not_at_init(tmp_path):
+    """A training script imports torch first: the capture modules and torch's compiler are then loaded by
+    `import tensorquill`, as before the names became lazy, so nothing of torch's is imported inside `init`. torch's
+    compiler settings read the working folder when imported, and with the folder deleted before `init` that import
+    raised out of `init` in three CI jobs on Dec 10, 2026 (`test_output_folder_fallback.py` holds the run itself)."""
+    code = """
+import sys
+import torch
+assert "torch._dynamo" not in sys.modules
+import tensorquill
+loaded = set(sys.modules)
+assert {"tensorquill.capture", "tensorquill.data", "tensorquill.distributed", "tensorquill.preflight"} <= loaded
+assert "torch._dynamo" in loaded
+assert all(name in vars(tensorquill) for name in %r)
+tensorquill.init(torch.nn.Linear(2, 1), run_id="bound", endpoint=None).close()
+assert not [name for name in set(sys.modules) - loaded if name.startswith("torch._dynamo")]
+print("ok")
+""" % (sorted(TORCH_NAMES),)
+    done = _run(tmp_path, code)
+    assert done.returncode == 0 and done.stdout.strip().endswith("ok"), done.stderr[-2000:]
+
+
+def test_a_torch_that_fails_under_the_capture_modules_fails_at_first_use_not_at_the_import(tmp_path):
+    """A torch in `sys.modules` that the capture modules cannot load from (here an empty module of that name): the
+    binding at the import is given up without raising, the readers work, and the first use raises the failure."""
+    code = """
+import sys, types
+sys.modules["torch"] = types.ModuleType("torch")
+import tensorquill
+assert "init" not in vars(tensorquill) and callable(tensorquill.build_evidence)
+try:
+    tensorquill.init
+except Exception as error:
+    print("raised", type(error).__name__)
+"""
+    done = _run(tmp_path, code)
+    assert done.returncode == 0 and done.stdout.startswith("raised "), done.stderr[-2000:]
+
+
 def test_an_unknown_name_is_still_an_attribute_error(tmp_path):
     done = _run(tmp_path, "import tensorquill\nprint(hasattr(tensorquill, 'no_such_name'), 'lightning' in dir(tensorquill))")
     assert done.returncode == 0, done.stderr
