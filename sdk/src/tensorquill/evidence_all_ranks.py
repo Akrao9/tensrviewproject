@@ -23,7 +23,9 @@ from . import manifest as _manifest
 from .data_checks import empty_step_fields
 from .identity import MAX_EXPECTED_RANKS
 from .evidence_system import detect_memory_imbalance
-from .evidence_common import ALL_RANKS_VIEW, ATTN_KINDS, DRIFT_TOLERANCE, NO_PEER_WORDS, _rank_key, _rank_ranges
+from .evidence_common import (
+    ALL_RANKS_VIEW, ATTN_KINDS, DRIFT_TOLERANCE, NO_PEER_WORDS, _rank_key, _rank_ranges, run_compute_at_risk,
+)
 from .evidence_kinds import (
     INCIDENT_CLASSES, INPUT_NEEDS, KIND_CHECK_VALUES, KIND_INPUTS, SERVER_KINDS, _class_key, with_classes,
 )
@@ -726,7 +728,8 @@ def combine_rank_evidence(
     `_incident_identity` (`incident_groups`), the run's own incidents apart (`run_incidents`:
     the server's status, read once, and `memory_imbalance` across ranks), what was checked by
     `run_kind_checks` (`kind_checks`, or `kind_checks_not_stated`), and `run_state` over all of
-    it. `unknown_ranks` are the ranks with no evidence, with why: they are in no value.
+    it. `unknown_ranks` are the ranks with no evidence, with why: they are in no value. `compute_at_risk` sums the
+    counted ranks' hours since their first incidents (`run_compute_at_risk`).
 
     `status` is the server's status for a store (`status_expected=True`); a local run has none,
     and then `duplicate_batches`, which only the judge beside a server compares, is `not_configured`.
@@ -787,6 +790,7 @@ def combine_rank_evidence(
         **({"thresholds_by_rank": by_thresholds} if differing else {}),
         "incident_groups": groups,
         "run_incidents": run_incidents,
+        "compute_at_risk": run_compute_at_risk({n: per_rank[n] for n in counted}),
         **({"stopped_stacks": stacks} if (stacks := group_stopped_stacks(status)) else {}),
         **({"head_trends_by_rank": heads} if (heads := _head_trends_by_rank(
             {n: per_rank[n].get("head_trends") for n in judged})) else {}),

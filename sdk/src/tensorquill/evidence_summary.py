@@ -20,8 +20,8 @@ from typing import Any, Iterable, Mapping
 from .evidence_system import describe_system
 from .kind_support import proven_words
 from .evidence_common import (
-    ACT_RECENT, ACT_WINDOW, ALL_RANKS_VIEW, ATTN_KINDS, SPIKE_FACTOR, STALL_STEPS, STARVE_WINDOW, _rank_ranges,
-    _with_score, score_words,
+    ACT_RECENT, ACT_WINDOW, ALL_RANKS_VIEW, AT_RISK_UNIT, ATTN_KINDS, FROM_A_STORES_REPORT, SPIKE_FACTOR, STALL_STEPS,
+    STARVE_WINDOW, _rank_ranges, _with_score, first_of_incidents, score_words,
 )
 from .evidence_kinds import INCIDENT_CLASS_NAMES, incident_class
 from .evidence_records import lines_left_out_line
@@ -952,14 +952,57 @@ def optimizer_words(optimizer: Any) -> str:
     return "an optimizer that stepped holds them"
 
 
+def compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
+    """The summary's line for one rank's `compute_at_risk`: its hours since the first incident, or why there are none.
+    Evidence with incidents and no such key read from a store's report (`detection.source` `server`), which carries
+    none, says it is not available there, never a number; other evidence without the key (written before it) gets no
+    line. Never says "wasted". None with no incident."""
+    if "compute_at_risk" not in evidence:
+        if not evidence.get("incidents"):
+            return None
+        if (evidence.get("detection") or {}).get("source") == "server":
+            return f"Compute at risk: {FROM_A_STORES_REPORT}."
+        return None
+    found = evidence["compute_at_risk"]
+    if not isinstance(found, Mapping):
+        return None
+    head = f"Compute at risk since the first incident ({found.get('incident')} at step {found.get('since_step')})"
+    hours = found.get("hours")
+    if isinstance(hours, (int, float)) and not isinstance(hours, bool):
+        return f"{head}: {hours:.2f} hours of this rank's device, to its last record at step {found.get('until_step')}."
+    return f"{head}: not known, as {found.get('reason') or 'its time could not be read'}."
+
+
+def run_compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
+    """The cross-rank summary's line for a run's `compute_at_risk` (`run_compute_at_risk`); for a view with incidents
+    and no such key (the all-ranks view reads the ranks' reports, which carry none), that it is not available."""
+    found = evidence.get("compute_at_risk")
+    if "compute_at_risk" not in evidence:
+        has = evidence.get("incident_groups") or evidence.get("run_incidents")
+        return f"Compute at risk: {FROM_A_STORES_REPORT}." if has else None
+    if not isinstance(found, Mapping):
+        return None
+    without = [n for n in found.get("ranks_without_incident") or () if isinstance(n, int)]
+    rest = (f"; rank{'s' if len(without) != 1 else ''} {_rank_ranges(without, 8)} had no incident and"
+            f" {'is' if len(without) == 1 else 'are'} not counted") if without else ""
+    head = f"Compute at risk since the run's first incident (step {found.get('since_step')}, rank {found.get('since_rank')})"
+    total = found.get("rank_hours")
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        return f"{head}: {total:.2f} {AT_RISK_UNIT}, each rank from its own first incident{rest}."
+    return f"{head}: not known, as {found.get('reason') or 'a rank has no number'}{rest}."
+
+
 def incident_summary(evidence: Mapping[str, Any]) -> str:
     """Human- and agent-readable summary matching the bake-off's text document format.
 
-    Evidence from the all-ranks view (`"view": "all_ranks"`) gets the cross-rank summary."""
+    Evidence from the all-ranks view (`"view": "all_ranks"`) gets the cross-rank summary. The line of
+    `compute_at_risk_line` follows the lines of the first incident (`first_of_incidents`)."""
     if evidence.get("view") == ALL_RANKS_VIEW:
         return _all_ranks_summary(evidence)
     lines: list[str] = []
     incidents = evidence.get("incidents", ())
+    first = first_of_incidents(incidents)
+    at_risk = compute_at_risk_line(evidence)
     moe_incident = next((i for i in incidents if i.get("kind") == "moe_imbalance"), None)
     if moe_incident is not None:
         sample = next((s for s in evidence.get("samples", ()) if isinstance(s, Mapping)
@@ -975,15 +1018,26 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
         if moe_incident is not None:
             lines += _scalar_lines(moe_incident)
         lines += _proven_lines("moe_imbalance", "  ")
+        if at_risk is not None and first is not None and first is moe_incident:
+            lines.append(at_risk)
+            at_risk = None
     starved = _starved_line(evidence)
     if starved is not None:
         lines.append(starved)
         lines += _proven_lines("starved_experts", "  ")
+        if at_risk is not None and first is not None and first.get("kind") == "starved_experts":
+            lines.append(at_risk)
+            at_risk = None
     for incident in incidents:
         if incident.get("kind") not in ("moe_imbalance", "starved_experts"):
             lines.append(incident_line(incident))
             lines += _scalar_lines(incident)
             lines += _proven_lines(incident.get("kind"), "  ")
+            if at_risk is not None and incident is first:
+                lines.append(at_risk)
+                at_risk = None
+    if at_risk is not None:
+        lines.append(at_risk)
     below = below_precision_line(evidence)
     if below:
         lines.append(below)
@@ -1189,6 +1243,9 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     for incident in evidence.get("run_incidents", ()):
         lines.append(incident_line(incident))
         lines += _proven_lines(incident.get("kind"), "  ")
+    at_risk = run_compute_at_risk_line(evidence)
+    if at_risk is not None:
+        lines.append(at_risk)
     stacks = stopped_stacks_line(evidence.get("stopped_stacks"))
     if stacks:
         lines.append(stacks)

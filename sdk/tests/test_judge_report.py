@@ -42,7 +42,7 @@ SHOWN = ("incidents", "kind_checks", "not_checked", "run_state", "skipped_update
 # What `build_evidence` gives and a report does not carry (the Rust report did not either): per-step data, which
 # stays in the parts, and what one rank's view of a report never showed. `thresholds` moves under `detection`.
 NOT_CARRIED = {"samples", "layer_count", "expert_count", "router_names", "top_k", "weight_trends", "superseded_rows",
-               "replica", "memory", "thresholds", "ranks_in_source", "lines_left_out"}
+               "replica", "memory", "thresholds", "ranks_in_source", "lines_left_out", "compute_at_risk"}
 
 
 def _record_lists() -> dict[str, list[dict]]:

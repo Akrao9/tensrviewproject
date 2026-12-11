@@ -1,0 +1,163 @@
+"""Compute at risk (lane evidence, Dec 11, 2026): the hours of a rank's device from the
+record at its first incident's step to its last record, read from each record's `ts` and labelled "at risk", never
+"wasted" (a run abandoned or rolled back, which nothing here can tell).
+
+Held here: the number and its fields; null with no incident; null with the reason for a `ts` missing, not a number or
+going backwards at either end; the first incident as the runs list picks it (the smallest whole `step`); the prefix
+rule (`RankJudge` fed in pieces gives what `build_evidence` gives); the summary's line beside the first incident and
+its words for evidence read from a store's report; the key left out of the judge's report; and the sum over the ranks
+of `combine_rank_evidence`.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from tensorquill import evidence as ev
+from tensorquill import judge as jd
+
+from _records import record
+from test_rank_judge import _hold_the_prefix_rule
+
+HOUR = 3600.0
+
+
+def _stalled(steps: int = 12, stall_at: int = 5, ts=lambda s: 1000.0 + 60.0 * s, **more) -> list[dict]:
+    """A run of `steps` steps drawing a batch a step, that draws none from `stall_at` for three steps (a
+    `data_stalled` incident dated at `stall_at`); each record's `ts` is `ts(step)`, left out where it gives
+    `None`, written as it is otherwise."""
+    out = []
+    for step in range(steps):
+        drawn = stall_at <= step < stall_at + 3
+        data = {"batches": 0} if drawn else {"batches": 1, "batch_hash": f"v2:{step:016x}"}
+        made = record(step, data=data, **more)
+        value = ts(step)
+        if value is None:
+            del made["ts"]
+        else:
+            made["ts"] = value
+        out.append(made)
+    return out
+
+
+def test_no_incident_reads_null():
+    evidence = ev.build_evidence([record(s, data={"batches": 1, "batch_hash": f"v2:{s:016x}"}) for s in range(10)])
+    assert evidence["incidents"] == [] and evidence["compute_at_risk"] is None
+
+
+def test_the_hours_run_from_the_record_at_the_first_incident_to_the_last_record():
+    evidence = ev.build_evidence(_stalled())
+    [incident] = evidence["incidents"]
+    assert (incident["kind"], incident["step"]) == ("data_stalled", 5)
+    assert evidence["compute_at_risk"] == {
+        "label": "at risk", "hours": (60.0 * 11 - 60.0 * 5) / HOUR, "since_step": 5, "since_ts": 1300.0,
+        "until_step": 11, "until_ts": 1660.0, "incident": "data_stalled"}
+
+
+def test_the_first_incident_is_the_one_with_the_smallest_whole_step():
+    records = _stalled(steps=30, stall_at=20)
+    for made in records:
+        if made["step"] == 3:
+            made["grad_norm"] = float("nan")
+    evidence = ev.build_evidence(records)
+    steps = sorted(i["step"] for i in evidence["incidents"])
+    assert steps[0] == 3 and evidence["compute_at_risk"]["since_step"] == 3
+    assert evidence["compute_at_risk"]["incident"] == min(evidence["incidents"], key=lambda i: i["step"])["kind"]
+
+
+@pytest.mark.parametrize("name,ts,why", [
+    ("missing at the incident", lambda s: None if s == 5 else 1000.0 + s, "the record at step 5 has no ts"),
+    ("missing at the end", lambda s: None if s == 11 else 1000.0 + s, "the record at step 11 has no ts"),
+    ("text at the incident", lambda s: "1005" if s == 5 else 1000.0 + s, "the record at step 5 has a ts that is not a number"),
+    ("a bool at the end", lambda s: True if s == 11 else 1000.0 + s, "the record at step 11 has a ts that is not a number"),
+    ("infinite at the end", lambda s: math.inf if s == 11 else 1000.0 + s, "the record at step 11 has a ts that is not a number"),
+    ("backwards at the incident", lambda s: 900.0 if s == 5 else 1000.0 + s, "the ts at step 5 is before the ts of the record before it"),
+    ("backwards at the end", lambda s: 1003.0 if s == 11 else 1000.0 + s, "the ts at step 11 is before the ts of the record before it"),
+    ("the end before the incident", lambda s: 900.0 + s if s >= 6 else 1000.0 + s,
+     "the ts of the last record (step 11) is before the ts at step 5: the clock went backwards"),
+])
+def test_a_ts_that_cannot_be_read_gives_null_with_the_reason_never_a_number(name, ts, why):
+    found = ev.build_evidence(_stalled(ts=ts))["compute_at_risk"]
+    assert found["hours"] is None and found["since_step"] == 5 and found["label"] == "at risk", name
+    assert why in found["reason"], (name, found["reason"])
+
+
+def test_the_end_before_the_incident_with_nothing_between_gives_null():
+    records = _stalled(steps=8, ts=lambda s: 1000.0 + s if s < 7 else 1000.0)
+    found = ev.build_evidence(records)["compute_at_risk"]
+    assert found["hours"] is None and "before" in found["reason"]
+
+
+@pytest.mark.parametrize("name,records", [
+    ("clean", _stalled()),
+    ("a ts missing at the incident", _stalled(ts=lambda s: None if s == 5 else 1000.0 + s)),
+    ("a resume", _stalled(steps=10) + [record(s, attempt=2, data={"batches": 1, "batch_hash": f"v2:{s:016x}"})
+                                       for s in range(10, 16)]),
+])
+def test_the_prefix_rule_holds(name, records):
+    assert _hold_the_prefix_rule(name, records) > 0
+
+
+def test_the_summary_gives_one_line_beside_the_first_incident():
+    evidence = ev.build_evidence(_stalled())
+    lines = ev.incident_summary(evidence).splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("Compute at risk"))
+    assert "step 5" in lines[at - 1] or "step 5" in lines[at]
+    assert lines[at] == ("Compute at risk since the first incident (data_stalled at step 5): 0.10 hours of this rank's"
+                         " device, to its last record at step 11.")
+    assert not any("wasted" in line.lower() for line in lines)
+
+
+def test_the_summary_says_why_there_is_no_number():
+    evidence = ev.build_evidence(_stalled(ts=lambda s: None if s == 5 else 1000.0 + s))
+    [line] = [line for line in ev.incident_summary(evidence).splitlines() if line.startswith("Compute at risk")]
+    assert line == ("Compute at risk since the first incident (data_stalled at step 5): not known, as the record at step"
+                    " 5 has no ts.")
+
+
+def test_evidence_read_from_a_stores_report_says_not_available_never_zero(tmp_path):
+    from test_judge_report import _read_back
+
+    got, want, report = _read_back(tmp_path, _stalled())
+    assert "compute_at_risk" not in report and "compute_at_risk" not in got and want["compute_at_risk"]["hours"] > 0
+    assert got["detection"]["source"] == "server"
+    [line] = [line for line in ev.incident_summary(got).splitlines() if line.startswith("Compute at risk")]
+    assert line == "Compute at risk: not available from a store's report."
+
+
+def test_the_judges_report_does_not_carry_it():
+    evidence = ev.build_evidence(_stalled())
+    report = jd.report_from_evidence(evidence, attempt=1, last_step=11, steps=12)
+    assert "compute_at_risk" not in report
+
+
+def _rank(records, rank):
+    return [{**made, "rank": rank} for made in records]
+
+
+def test_the_ranks_hours_are_summed_as_rank_hours():
+    per_rank = {0: ev.build_evidence(_rank(_stalled(), 0)), 1: ev.build_evidence(_rank(_stalled(stall_at=2), 1)),
+                2: ev.build_evidence(_rank([record(s, data={"batches": 1, "batch_hash": f"v2:{s:016x}"})
+                                            for s in range(10)], 2))}
+    found = ev.combine_rank_evidence(per_rank)["compute_at_risk"]
+    assert found == {"label": "at risk", "unit": "rank-hours, one device a rank",
+                     "rank_hours": (360.0 + 540.0) / HOUR, "since_step": 2, "since_rank": 1,
+                     "ranks": {"0": 360.0 / HOUR, "1": 540.0 / HOUR}, "ranks_without_incident": [2]}
+
+
+def test_a_rank_without_a_number_makes_the_sum_null_with_the_rank_named():
+    broken = ev.build_evidence(_rank(_stalled(ts=lambda s: None if s == 5 else 1000.0 + s), 1))
+    from_store = ev.build_evidence(_rank(_stalled(), 2))
+    del from_store["compute_at_risk"]
+    from_store["detection"] = {"source": "server"}
+    found = ev.combine_rank_evidence({0: ev.build_evidence(_rank(_stalled(), 0)), 1: broken})["compute_at_risk"]
+    assert found["rank_hours"] is None and found["reason"] == "rank 1: the record at step 5 has no ts"
+    found = ev.combine_rank_evidence({0: ev.build_evidence(_rank(_stalled(), 0)), 2: from_store})["compute_at_risk"]
+    assert found["rank_hours"] is None and found["reason"] == "rank 2: not available from a store's report"
+
+
+def test_no_rank_with_an_incident_reads_null():
+    clean = [record(s, data={"batches": 1, "batch_hash": f"v2:{s:016x}"}) for s in range(10)]
+    assert ev.combine_rank_evidence({0: ev.build_evidence(clean)})["compute_at_risk"] is None

@@ -270,6 +270,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 ## sdk-evidence
 
+- [Compute at risk is a rank's hours from its first incident to its last record, kept out of the judge's report, and summed per rank from each rank's own first incident](sdk-evidence/compute-at-risk.md)
 - [A cross-rank kind with one rank observed is compared with nothing and is never said to agree](sdk-evidence/one-rank-cross-kind-never-agrees.md)
 - [A failed probe puts the attention kinds under not_checked](sdk-evidence/failed-probe-unchecks-attention.md)
 - [A gathered spread on a row whose extra_json was not read is not raised and the kind stays unavailable there](sdk-evidence/replica-spread-not-raised-unread-extra-json.md)

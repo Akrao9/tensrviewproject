@@ -27,7 +27,7 @@ from .data_checks import DataStalled, EpochOrder, LossMaskEmpty, ResumeState, re
 from .evidence_system import SystemIncidents, _LatestMemory, _number as _finite
 from .evidence_common import (
     DRIFT_TOLERANCE, OVERLOAD_THRESHOLD, STARVE_RATIO, STARVE_WINDOW, UPDATE_WINDOW, _ScalarContext, _carried,
-    _gradient_key, _held_spread_table,
+    _gradient_key, _held_spread_table, _Stamps, compute_at_risk,
 )
 from .evidence_kinds import INCIDENT_CLASSES, with_classes
 from .evidence_records import (
@@ -135,6 +135,8 @@ class RankJudge:
       bytes a logged value (measured at 6,500 Granite records with 50 scalars a step, Nov 30, 2026:
       11.0 MB held against 8.1 MB with none, about 9 bytes a scalar a step; it was 39.2 MB against
       6.9 MB when the record's map itself was kept);
+    - each record's step and `ts` (`_Stamps`, 17 bytes a record), for `compute_at_risk`, whose first incident is
+      known only when the evidence is built;
     - the total gradient norm of each step, and each attention module's largest logit at each probe
       (`_TrendSeries`, the points of `robust_trend`), with the two thirds of each kept sorted;
     - for each attempt, its steps and how often each was written (`_RepeatedSteps`);
@@ -449,6 +451,7 @@ class RankJudge:
         self.replica_records = 0
         self.measurements = _Measurements(self._grad_key)
         self.scalars = _ScalarContext()
+        self.stamps = _Stamps()
         self.count = 0
         self.max_step = 0
         self.newest_ts: float | None = None
@@ -706,6 +709,7 @@ class RankJudge:
         self.replica_drift.feed(records)
         self.measurements.feed(records)
         self.scalars.feed(records)
+        self.stamps.feed(records)
         made = self.moe.feed(records)
         self.starved.feed(made)
         self.starved_firsts.feed(made)
@@ -846,6 +850,7 @@ class RankJudge:
             "replica_records": self.replica_records if self.observed else 0,
             "has_scalars": self.has_scalars,
             "context": self.scalars.context,
+            "stamps": self.stamps,
             "run_id": self.run_id,
             "trends": self.measurements.weight_trends(),
             "head_trends": self.measurements.head_trends(),
@@ -1058,6 +1063,7 @@ def _build_evidence(
             if context:
                 incident["scalars"] = context
     with_classes(incidents)
+    at_risk = compute_at_risk(incidents, parts["stamps"])
 
     run_id = parts["run_id"]
     trends = parts["trends"]
@@ -1084,6 +1090,7 @@ def _build_evidence(
             "update_window": update_window, "below_precision": below_precision,
         }) else {}),
         "incidents": incidents,
+        "compute_at_risk": at_risk,
         "samples": samples,
         **({"replica": replica} if replica is not None else {}),
         **({"run_end": read_end_marker(ended)} if (ended := _records_file(source, records_file)) else {}),

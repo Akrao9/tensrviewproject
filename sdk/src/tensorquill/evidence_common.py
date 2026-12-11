@@ -437,3 +437,173 @@ UNREAD_SPREAD_STEPS_KEPT = 20
 def _spread_table(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
     found = record.get("replica_spread")
     return found if isinstance(found, Mapping) else None
+
+
+AT_RISK = "at risk"
+AT_RISK_UNIT = "rank-hours, one device a rank"
+FROM_A_STORES_REPORT = "not available from a store's report"
+_TS_NUMBER, _TS_MISSING, _TS_NOT_A_NUMBER = 0, 1, 2
+
+
+class _Stamps:
+    """The `ts` of each record that counts, fed in step order (`RankJudge._feed_rules`), for `compute_at_risk`: the
+    record's step, its `ts` as a float, and one byte saying whether the record had a `ts` that is a finite number (a
+    bool is not), had none, or had one that is not. 17 bytes a record; no record is kept."""
+
+    __slots__ = ("steps", "stamps", "kinds", "ordered")
+
+    def __init__(self) -> None:
+        self.steps: Any = array("q")
+        self.stamps: Any = array("d")
+        self.kinds = bytearray()
+        self.ordered = True
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Stamps":
+        for record in records:
+            step = int(record["step"])
+            if self.ordered and self.steps and step < self.steps[-1]:
+                self.ordered = False
+            self.steps.append(step)
+            value = _finite(record["ts"]) if "ts" in record else None
+            self.stamps.append(math.nan if value is None else value)
+            self.kinds.append(_TS_MISSING if "ts" not in record else _TS_NUMBER if value is not None else _TS_NOT_A_NUMBER)
+        return self
+
+    def place(self, step: int) -> int | None:
+        """The place of the first record at `step`, or None."""
+        steps = self.steps
+        if self.ordered:
+            at = bisect.bisect_left(steps, step)
+            return at if at < len(steps) and steps[at] == step else None
+        return next((i for i, kept in enumerate(steps) if kept == step), None)
+
+    def last(self) -> int | None:
+        """The place of the rank's last record: the last fed at its greatest step, or None."""
+        if not self.steps:
+            return None
+        if self.ordered:
+            return len(self.steps) - 1
+        top = max(self.steps)
+        return max(i for i, kept in enumerate(self.steps) if kept == top)
+
+    def why_not(self, place: int) -> str | None:
+        """Why the `ts` at `place` cannot start or end a span, or None: none, not a number, or below the `ts` of the
+        record fed before it (a clock that went backwards there)."""
+        step, kind = self.steps[place], self.kinds[place]
+        if kind == _TS_MISSING:
+            return f"the record at step {step} has no ts"
+        if kind == _TS_NOT_A_NUMBER:
+            return f"the record at step {step} has a ts that is not a number"
+        if place > 0 and self.kinds[place - 1] == _TS_NUMBER and self.stamps[place] < self.stamps[place - 1]:
+            return f"the ts at step {step} is before the ts of the record before it (step {self.steps[place - 1]})"
+        return None
+
+
+def first_of_incidents(incidents: Iterable[Any]) -> Mapping[str, Any] | None:
+    """The run's or rank's first incident, as the runs list picks it (`runs_rows._first`): of the incidents that are
+    objects, the one with the smallest whole `step` (a step that is not one counts as after every step), the first
+    listed on a tie. A `moe_imbalance` is dated by its `step`, the start of a router collapsed since its start, not its
+    `reportable_step`. None when there is none. `evidence_summary.first_incident` is another thing: the MoE sample
+    the `moe_imbalance` incident reports."""
+    stepped = [i for i in incidents if isinstance(i, Mapping)]
+    if not stepped:
+        return None
+
+    def step(incident: Mapping[str, Any]) -> float:
+        value = incident.get("step")
+        return value if isinstance(value, int) and not isinstance(value, bool) else math.inf
+
+    return min(stepped, key=step)
+
+
+def compute_at_risk(incidents: Iterable[Any], stamps: _Stamps) -> dict[str, Any] | None:
+    """The evidence's `compute_at_risk` for one rank (lane evidence, Dec 11, 2026): the
+    hours from the `ts` of the record at the first incident's step (`first_of_incidents`, over the evidence's final
+    incidents) to the `ts` of the rank's last record (the one at its greatest step, not the greatest `ts`, so that a
+    clock gone backwards is seen), as one device's hours, labelled `at risk`. Compute since an incident is at risk:
+    it counts as wasted only once the run is abandoned or rolled back past it, which nothing in the records says, so
+    the word is never used here.
+
+    None with no incident. `hours` is None, with `reason`, where the first incident has no whole step, no record of the
+    rank is at it, either end's `ts` is missing, not a finite number or below the `ts` of the record before it, or the
+    last record's `ts` is before the first's: never a number made from such a `ts`. A record's `ts` is Unix seconds
+    from its own host's clock."""
+    first = first_of_incidents(incidents)
+    if first is None:
+        return None
+    since = first.get("step")
+    whole = isinstance(since, int) and not isinstance(since, bool)
+    found: dict[str, Any] = {"label": AT_RISK, "hours": None, "since_step": since if whole else None,
+                             "since_ts": None, "until_step": None, "until_ts": None, "incident": first.get("kind")}
+    if not whole:
+        found["reason"] = "the first incident has no step"
+        return found
+    at, end = stamps.place(since), stamps.last()
+    if at is None or end is None:
+        found["reason"] = f"no record of this rank is at step {since}, where the first incident is dated"
+        return found
+    found["until_step"] = stamps.steps[end]
+    for place, key in ((at, "since_ts"), (end, "until_ts")):
+        if stamps.kinds[place] == _TS_NUMBER:
+            found[key] = stamps.stamps[place]
+    why = stamps.why_not(at) or stamps.why_not(end)
+    if why is None and found["until_ts"] < found["since_ts"]:
+        why = (f"the ts of the last record (step {found['until_step']}) is before the ts at step {since}: the clock"
+               " went backwards")
+    if why is not None:
+        found["reason"] = why
+        return found
+    found["hours"] = (found["until_ts"] - found["since_ts"]) / 3600.0
+    return found
+
+
+def run_compute_at_risk(per_rank: Mapping[int, Mapping[str, Any]]) -> dict[str, Any] | None:
+    """The run's `compute_at_risk` from one evidence per rank: the ranks' hours summed as rank-hours, one device a
+    rank, with the run's first incident (`since_step`, `since_rank`: the smallest `since_step` of the ranks, the lowest
+    rank on a tie). Each rank counts from its own first incident: its `ts` are its own host's clock, and two hosts'
+    clocks are not compared. A rank whose evidence holds no incident is listed as `ranks_without_incident` and not
+    counted. It does not read the run's hardware from the manifest, so a rank is one device. None when no rank has an
+    incident.
+
+    `rank_hours` is None, with `reason` naming each rank, where a rank with an incident has no number: its `hours` is
+    None, or its evidence has no `compute_at_risk` (read from a store's report, `detection.source` `server`, which
+    carries none; or another evidence without the key). Never a partial total."""
+    counted: dict[str, float] = {}
+    without: list[int] = []
+    store: list[int] = []
+    other: list[str] = []
+    first: tuple[int, int] | None = None
+    for number in sorted(per_rank):
+        evidence = per_rank[number]
+        if "compute_at_risk" not in evidence:
+            if not evidence.get("incidents"):
+                without.append(number)
+            elif (evidence.get("detection") or {}).get("source") == "server":
+                store.append(number)
+            else:
+                other.append(f"rank {number}: its evidence has no compute_at_risk")
+            continue
+        found = evidence["compute_at_risk"]
+        if not isinstance(found, Mapping):
+            without.append(number)
+            continue
+        since = found.get("since_step")
+        if isinstance(since, int) and not isinstance(since, bool) and (first is None or (since, number) < first):
+            first = (since, number)
+        hours = found.get("hours")
+        if isinstance(hours, (int, float)) and not isinstance(hours, bool):
+            counted[str(number)] = float(hours)
+        else:
+            other.append(f"rank {number}: {found.get('reason') or 'no hours'}")
+    if not counted and not store and not other:
+        return None
+    reasons = ([f"rank{'s' if len(store) != 1 else ''} {_rank_ranges(store, 8)}: {FROM_A_STORES_REPORT}"]
+               if store else []) + other
+    out: dict[str, Any] = {"label": AT_RISK, "unit": AT_RISK_UNIT,
+                           "rank_hours": None if reasons else sum(counted.values()),
+                           "since_step": first[0] if first is not None else None,
+                           "since_rank": first[1] if first is not None else None,
+                           "ranks": counted, "ranks_without_incident": without}
+    if reasons:
+        out["reason"] = "; ".join(reasons)
+    return out

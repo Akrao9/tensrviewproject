@@ -168,9 +168,12 @@ def test_the_incidents_of_a_current_report_are_python_s_and_the_summary_shows_th
         return [line for line in lines if "kinds checked" in line]
 
     def rest(lines):
-        return [line for line in lines if not line.startswith("Heatmap") and "kinds checked" not in line]
+        return [line for line in lines if not line.startswith(("Heatmap", "Compute at risk")) and "kinds checked" not in line]
 
     assert rest(expected) == rest(ours[2:-1])
+    assert [line for line in ours if line.startswith("Compute at risk")] == [
+        "Compute at risk: not available from a store's report."]
+    assert [line for line in python_lines if line.startswith("Compute at risk since the first incident")]
     alone = tensorquill.build_evidence(records)["kind_checks"]
     here = evidence["kind_checks"]
     assert list(here) == list(alone)
