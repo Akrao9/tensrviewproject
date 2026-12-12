@@ -32,6 +32,7 @@ from .data import (
     dataset_info,
 )
 from .disabled import DisabledSession
+from .resume_config import build_config
 
 
 class TensorQuillCallback(TrainerCallback):
@@ -67,6 +68,9 @@ class TensorQuillCallback(TrainerCallback):
     - **Resumes.** The checkpoint folder a resumed `train()` loaded is recorded (`checkpoint_files`,
       with the model's tensors compared): the one given to `train(resume_from_checkpoint=...)`,
       else `TrainingArguments.resume_from_checkpoint`, else `<output_dir>/checkpoint-<global_step>`.
+      With `resume_config=True` (off by default) each save writes the effective configuration
+      (`trainer_config`) to a sidecar in its folder and a resume compares the folder's with the one
+      in force after the Trainer loaded the optimizer and scheduler (`resume_config_mismatch`).
 
     - **A `train()` that raises.** `Trainer` has no event for it (it calls `on_train_end`
       only at the end of a finished loop), so the session stays open after the raise: the
@@ -102,6 +106,7 @@ class TensorQuillCallback(TrainerCallback):
         dataset_revision: str | None = None,
         dataset_name: str | None = None,
         ids: Callable[[Any], Any] | None = None,
+        resume_config: bool = False,
         **init_kwargs: Any,
     ) -> None:
         self.loss_name = loss_name
@@ -114,6 +119,7 @@ class TensorQuillCallback(TrainerCallback):
         self.dataset_name = dataset_name
         self.ids = ids
         self.init_kwargs = init_kwargs
+        self.resume_config = resume_config is True
         self.session: Session | None = None
         self._watch: Watch | None = None
         self._batch_watch: _TrainerBatchWatch | None = None
@@ -170,7 +176,8 @@ class TensorQuillCallback(TrainerCallback):
                 given = getattr(args, "resume_from_checkpoint", None)
             folder = _checkpoint_folder(args, state, given)
             if folder is not None:
-                self.session.checkpoint_files(folder, event="load")
+                self.session.checkpoint_files(folder, event="load", **_config_given(
+                    self.resume_config, args, state, optimizer, _.get("lr_scheduler"), model))
         if getattr(args, "eval_on_start", False) is True:
             self.session.set_phase(_BASELINE)
 
@@ -226,7 +233,8 @@ class TensorQuillCallback(TrainerCallback):
             self.session.set_phase("train")
             folder = _checkpoint_folder(args, state)
             if folder is not None:
-                self.session.checkpoint_files(folder, event="save")
+                self.session.checkpoint_files(folder, event="save", **_config_given(
+                    self.resume_config, args, state, _.get("optimizer"), _.get("lr_scheduler"), _.get("model")))
 
     def on_train_end(self, args: Any, state: Any, control: Any, **_: Any) -> None:
         self._training = None
@@ -783,3 +791,79 @@ class _TrainerBatchWatch:
             self._sampler_target = self._sampler_orig_cls = None
         self._pending.clear()
         self._pending_order.clear()
+
+
+_TRAINER_DEFAULTS = {"grad_accum": "gradient_accumulation_steps", "micro_batch_size": "per_device_train_batch_size",
+                     "max_grad_norm": "max_grad_norm", "scheduler": "lr_scheduler_type", "warmup_steps": "warmup_steps"}
+
+
+def trainer_config(args: Any, state: Any, *, optimizer: Any = None, lr_scheduler: Any = None,
+                   model: Any = None) -> dict[str, Any]:
+    """The effective configuration of a `Trainer` for `resume_config=` (`resume_config.build_config`): the
+    optimizer's family and each group's hyperparameters, its configured learning rate (`initial_lr`, restored by
+    `load_state_dict` at a resume) and the model's dtype, read from the live objects; the scheduler policy
+    (`lr_scheduler_type`, since the Trainer's schedules are all `LambdaLR`), its warm-up steps
+    (`get_warmup_steps`) and total steps (`state.max_steps`), the accumulation, the batch per device and per
+    process (`train_batch_size`, which counts the GPUs of a `DataParallel` process), the number of processes, the
+    clipping norm, the mixed precision (`bf16`, `fp16`) and, for a TRL config, `max_length` (or `max_seq_length`)
+    and `packing`, from the arguments. `learning_rate` of the arguments is the requested rate: one the effective rate
+    does not match is listed under `overridden`. Fields set to the arguments' own defaults are listed under
+    `defaults`. Logging, saving and evaluation intervals, paths, hub and tracker settings, seeds and trial IDs are
+    not read: they change no step of the training, or are private."""
+    settings: dict[str, Any] = {}
+
+    def put(field: str, read: Callable[[], Any]) -> None:
+        try:
+            value = read()
+        except Exception:  # noqa: BLE001
+            return
+        if value is not None:
+            settings[field] = value
+
+    put("scheduler", lambda: getattr(args.lr_scheduler_type, "value", args.lr_scheduler_type))
+    steps = _pos_int(getattr(state, "max_steps", None))
+    if steps > 0:
+        settings["total_steps"] = steps
+        put("warmup_steps", lambda: args.get_warmup_steps(steps))
+    put("grad_accum", lambda: args.gradient_accumulation_steps)
+    put("micro_batch_size", lambda: args.per_device_train_batch_size)
+    put("process_batch_size", lambda: args.train_batch_size)
+    put("data_parallel_size", lambda: args.world_size)
+    put("max_grad_norm", lambda: args.max_grad_norm)
+    put("precision", lambda: "bf16-mixed" if args.bf16 is True else "fp16-mixed" if args.fp16 is True else "fp32")
+    for name in ("max_length", "max_seq_length"):
+        length = getattr(args, name, None)
+        if isinstance(length, int) and not isinstance(length, bool):
+            settings["seq_length"] = length
+            break
+    if isinstance(getattr(args, "packing", None), bool):
+        settings["packing"] = args.packing
+    snapshot = build_config(optimizer, lr_scheduler, model, {"learning_rate": getattr(args, "learning_rate", None)},
+                            settings)
+    for field in settings:
+        if snapshot["sources"].get(field) == "given":
+            snapshot["sources"][field] = "trainer"
+    try:
+        import dataclasses
+
+        defaults = {f.name: f.default for f in dataclasses.fields(args)}
+        same = [field for field, name in _TRAINER_DEFAULTS.items() if field in snapshot["fields"]
+                and name in defaults and getattr(args, name, None) == defaults[name]]
+    except Exception:  # noqa: BLE001
+        same = []
+    if same:
+        snapshot["defaults"] = same
+    return snapshot
+
+
+def _config_given(enabled: bool, args: Any, state: Any, optimizer: Any, lr_scheduler: Any,
+                  model: Any) -> dict[str, Any]:
+    """`checkpoint_files`' `resume_config=` keyword for `TensorQuillCallback`: `trainer_config` when enabled, else
+    nothing. Never raises: a configuration that cannot be read is an empty one."""
+    if not enabled:
+        return {}
+    try:
+        return {"resume_config": trainer_config(args, state, optimizer=optimizer, lr_scheduler=lr_scheduler,
+                                                model=model)}
+    except Exception:  # noqa: BLE001
+        return {"resume_config": {}}

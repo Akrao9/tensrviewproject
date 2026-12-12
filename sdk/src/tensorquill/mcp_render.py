@@ -76,6 +76,9 @@ def _where(incident: Mapping[str, Any]) -> dict[str, Any]:
             where["dataset_revisions"] = list(incident["dataset_revisions"][:WHERE_NAMES])
         if isinstance(incident.get("microbatches"), list):
             where["microbatches"] = [m.get("mb") for m in incident["microbatches"][:WHERE_NAMES] if isinstance(m, Mapping) and "mb" in m]
+    if incident.get("kind") == "resume_config_mismatch" and isinstance(incident.get("changes"), list) and incident["changes"]:
+        first = incident["changes"][0] if isinstance(incident["changes"][0], Mapping) else {}
+        where["fields"] = [d["field"] for d in first.get("differences") or () if isinstance(d, Mapping) and isinstance(d.get("field"), str)][:WHERE_NAMES]
     for key in ("overloaded", "dead", "parameters", "modules", "layers", "gradients", "experts", "ranks", "blocks",
                 "routers"):
         if key == "routers" and not (isinstance(incident.get(key), list) and len(incident[key]) > 1):
@@ -288,6 +291,7 @@ def _rank_dropped(dropped: Mapping[str, Any] | None, rank: int) -> dict[str, Any
 
 MEASUREMENT_BLOCKS = ("gradient_trend", "attention_trends", "update_trends", "weight_jumps")
 EVIDENCE_BLOCKS = ("skipped_updates", "skipped_updates_by_rank", "checkpoint_tensors", "checkpoint_tensors_by_rank",
+                   "resume_config",
                    *MEASUREMENT_BLOCKS,
                    *(f"{name}_by_rank" for name in MEASUREMENT_BLOCKS), "moe_source_by_rank")
 KIND_CHECK_KEYS = ("parameters_not_judged", "parameters_not_judged_by_rank", "modules_not_judged", "coverage",
@@ -296,6 +300,7 @@ KIND_CHECK_KEYS = ("parameters_not_judged", "parameters_not_judged_by_rank", "mo
 _SKIPS = ("skipped_updates", "skipped_updates_by_rank")
 INCIDENT_BLOCKS = {
     "resume_incomplete": ("checkpoint_tensors", "checkpoint_tensors_by_rank"),
+    "resume_config_mismatch": ("resume_config",),
     **{kind: _SKIPS for kind in ("non_finite", "update_spike", "stalled_weights", "loss_scale_trouble")},
     "grad_spike": (*_SKIPS, "gradient_trend", "gradient_trend_by_rank"),
     "update_spike": (*_SKIPS, "update_trends", "weight_jumps", "update_trends_by_rank", "weight_jumps_by_rank"),

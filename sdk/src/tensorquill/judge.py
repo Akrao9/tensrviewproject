@@ -319,7 +319,7 @@ def report_from_evidence(
         "head_trends": dict(evidence["head_trends"]) if evidence.get("head_trends") else None,
         "incidents": incidents,
     }
-    for key in ("moe_source", *_ev_trends.MEASUREMENT_BLOCKS, "skipped_updates", "checkpoint_tensors"):
+    for key in ("moe_source", *_ev_trends.MEASUREMENT_BLOCKS, "skipped_updates", "checkpoint_tensors", "resume_config"):
         if isinstance(evidence.get(key), Mapping) and evidence[key]:
             report[key] = dict(evidence[key])
     return report

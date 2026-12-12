@@ -49,6 +49,7 @@ from .evidence import (
 )
 from .compare import compare_runs
 from .evidence_system import detect_memory_imbalance, latest_memory
+from .resume_config import training_config
 from .runs import list_runs
 from .sink import JsonlSink, MemorySink, Sink
 from .tracker import RunInfo, resolve_run
@@ -101,6 +102,7 @@ __all__ = [
     "routing_colors",
     "scan",
     "spread_from_fingerprints",
+    "training_config",
 ]
 __version__ = "0.1.0"
 

@@ -42,7 +42,7 @@ KINDS = {
                    "non_finite", "routing_entropy_collapse", "replica_activation_mismatch"],
     "probe_json": ["attention_collapse", "attention_uniform", "attention_logit_growth"],
     "data_json": ["resume_data_mismatch", "data_stalled", "epoch_order_repeated", "loss_mask_empty"],
-    "checkpoint_json": ["resume_incomplete", "resume_lr_change"],  # the second since a load inside an attempt places the rate's comparison (Dec 5, 2026)
+    "checkpoint_json": ["resume_incomplete", "resume_lr_change", "resume_config_mismatch"],  # the second since a load inside an attempt places the rate's comparison (Dec 5, 2026)
     "system_json": ["memory_growth", "memory_pressure", "allocator_retries", "hardware_errors", "gpu_throttled"],
 }
 # JSON values that are not an object: the record's own value in every column but extra_json.
@@ -157,7 +157,7 @@ def test_an_unreadable_checkpoint_column_that_hid_a_resume_finding_reads_not_che
     got = ev.build_evidence(stored)
     assert got["incidents"] == []
     entry = _entry(got, "checkpoint_json")
-    assert (entry["kinds"], entry["records"], entry["first_step"], entry["last_step"]) == (["resume_incomplete", "resume_lr_change"], 1, 6, 6)
+    assert (entry["kinds"], entry["records"], entry["first_step"], entry["last_step"]) == (["resume_incomplete", "resume_lr_change", "resume_config_mismatch"], 1, 6, 6)
     assert entry["reason"].startswith("checkpoint_json was stored but could not be read on 1 record (step 6; the first:")
     check = got["kind_checks"]["resume_incomplete"]
     assert (check["value"], check["check"], check["reason"]) == ("unavailable", "columns_not_read", entry["reason"])

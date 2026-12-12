@@ -24,6 +24,7 @@ from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .identity import check as check_identity, in_list, is_scalar_record
 from .sink import is_records_path, read_end_marker, writers_block
 from .data_checks import DataStalled, EpochOrder, LossMaskEmpty, ResumeState, resume_state_result
+from .resume_config_checks import ResumeConfig, mark_related, resume_config_incident
 from .evidence_system import SystemIncidents, _LatestMemory, _number as _finite
 from .evidence_common import (
     DRIFT_TOLERANCE, OVERLOAD_THRESHOLD, STARVE_RATIO, STARVE_WINDOW, UPDATE_WINDOW, _ScalarContext, _carried,
@@ -416,6 +417,7 @@ class RankJudge:
         self.observed = False
         self.resume_lr = _ResumeLr(rank)
         self.resume_state = ResumeState(rank)
+        self.resume_config = ResumeConfig(rank)
         self.unread_rows = _RowsUnread()
 
     def _rule_states(self) -> None:
@@ -622,6 +624,7 @@ class RankJudge:
     def _resume_row(self, attempt: Any, step: int, record: Mapping[str, Any]) -> None:
         self.resume_state.row(attempt, step, record)
         self.resume_lr.row(attempt, step, _lr_values(record), self.resume_state.placed)
+        self.resume_config.row(attempt, step, record)
 
     def _refused(self, records: list[dict[str, Any]]) -> str | None:
         """Why `records` cannot be judged forward, or None."""
@@ -782,6 +785,11 @@ class RankJudge:
         lm_partial = self.loss_mask_empty.not_checked_entry()
         if lm_partial is not None:
             not_checked.append(lm_partial)
+        config_hit = resume_config_incident([self.resume_config])
+        mark_related(config_hit, incidents)
+        if config_hit is not None:
+            incidents.append(config_hit)
+        not_checked.extend(copy.deepcopy(self.resume_config.skipped))
         incidents.extend(self.activation.result())
         incidents.extend(self.attention.result(not_checked))
         non_finite_hit = self.non_finite.result()
@@ -858,6 +866,7 @@ class RankJudge:
             "moe_source": self.moe_source.result(),
             "skipped_updates": self.skipped.result(),
             "superseded": self.superseded.late,
+            "resume_config": self.resume_config.block(),
             "measurements": self.measurements.blocks(),
             "steps_judged": bool(self.count),
             "attempt": next(reversed(self.step_attempts), None),
@@ -1097,6 +1106,7 @@ def _build_evidence(
         **({"not_checked": not_checked} if not_checked else {}),
         **({"skipped_updates": skipped} if (skipped := parts["skipped_updates"]) else {}),
         **({"checkpoint_tensors": tensors_block} if (tensors_block := checkpoint_tensors_block(tensor_entries)) else {}),
+        **({"resume_config": config_block} if (config_block := parts.get("resume_config")) else {}),
         **({"lines_left_out": left_out} if left_out else {}),
         **({"superseded_rows": late} if (late := parts["superseded"]) else {}),
         **({"weight_trends": trends} if trends else {}),

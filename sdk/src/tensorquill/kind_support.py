@@ -99,6 +99,15 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
         ),
     ),
     "loss_mask_empty": ("untested", "", ()),
+    "resume_config_mismatch": (
+        "cpu",
+        "resume_config_check.py saves a checkpoint and its configuration sidecar in one process, loads it in a second and exits 1 unless the detected case raises the incident at the resumed step naming the changed fields, the healthy case reads checked with none and the unavailable case reads unavailable; it ran on the CPU of an Apple M1 Pro on Dec 12, 2026",
+        (
+            ("sdk/examples/resume_config_check.py", "problems.append(\"expected the incident at step 8 naming grad_accum and global_batch_size\")"),
+            ("sdk/examples/resume_config_check.py", "return 1 if any(r[\"problems\"] for r in results) else 0"),
+            ("sdk/README.md", "`examples/resume_config_check.py --case all` passed its three cases"),
+        ),
+    ),
     "duplicate_batches": (
         "cpu",
         "multi_host_check.py row 8 plants one batch drawn by two ranks and exits 1 unless the incident names them; every row passed in three runs, Gloo on CPU in Docker containers",
