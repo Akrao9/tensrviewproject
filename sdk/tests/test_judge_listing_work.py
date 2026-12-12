@@ -19,16 +19,16 @@ from tensorquill import evidence as ev
 from tensorquill import evidence_records as er
 from tensorquill import judge as jd
 
-pa = pytest.importorskip("pyarrow", reason="the parts are written with the SDK's flight extra")
-pq = pytest.importorskip("pyarrow.parquet", reason="the parts are written with the SDK's flight extra")
-
-
 def _records(run: str, rank: int, first: int, last: int, attempt: int = 1) -> list[dict]:
     return [{"schema_version": 1, "run_id": run, "rank": rank, "attempt": attempt, "step": step, "ts": float(step),
              "loss": 2.0 - step / 1000, "grad_norm": 1.0 + 0.01 * (step % 7)} for step in range(first, last + 1)]
 
 
 def _part(store: Path, run: str, rank: int, attempt: int, rows: list[dict]) -> Path:
+    """One part written as the server writes it; a test that writes one is skipped where the parts cannot be
+    written (the SDK's flight extra), and the listing's test, which writes only empty files, runs everywhere."""
+    pa = pytest.importorskip("pyarrow", reason="the parts are written with the SDK's flight extra")
+    pq = pytest.importorskip("pyarrow.parquet", reason="the parts are written with the SDK's flight extra")
     from tensorquill.flight import records_to_batch
 
     folder = store / "runs" / run / f"rank={rank}" / f"attempt={attempt}"
