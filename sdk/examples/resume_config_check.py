@@ -5,8 +5,9 @@ Each case runs two processes, the way a job restarted by its scheduler does: the
 AdamW and a cosine schedule for 8 optimizer steps of 2 accumulated microbatches, saves a checkpoint with
 `torch.save` after step 7 and records it with `session.checkpoint(state, path=..., resume_config=...)`, which writes
 the effective configuration to a TensorQuill sidecar beside the checkpoint file; then it exits. The second process
-starts with `start_step=8`, loads the checkpoint with `torch.load(weights_only=True)` into a new model, optimizer
-and scheduler, records the load with `resume_config=` read after the load, trains 4 more steps and closes. Then
+starts with `start_step=8`, loads the checkpoint with `torch.load(weights_only=True, map_location="cpu")` into a new model,
+optimizer and scheduler (the CPU generator's state must stay a CPU tensor for `torch.set_rng_state`; each
+`load_state_dict` moves the rest to the model's device), records the load with `resume_config=` read after the load, trains 4 more steps and closes. Then
 `build_evidence` reads both attempts.
 
 - `--case healthy`: the resume uses the saved configuration. `resume_config_mismatch` reads `checked` with no
@@ -63,7 +64,7 @@ def _phase(phase: str, case: str, out: Path, device: str) -> int:
         if case == "unavailable":
             for sidecar in out.glob(f"{case}.pt.tensorquill-config.rank*.json"):
                 sidecar.unlink()
-        state = torch.load(checkpoint, weights_only=True, map_location=device)
+        state = torch.load(checkpoint, weights_only=True, map_location="cpu")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
