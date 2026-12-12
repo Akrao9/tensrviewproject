@@ -91,14 +91,19 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+DEVICE = {"name": "cpu"}
+CUDA_RUNNERS = ("dense", "moe")
+
+
 def platform_line() -> str:
     try:
         import torch
 
         version = torch.__version__
+        where = torch.cuda.get_device_name() if DEVICE["name"] == "cuda" else "CPU"
     except ImportError:
-        version = "no torch"
-    return f"{platform.system()} {platform.machine()}, Python {platform.python_version()}, torch {version}, CPU"
+        version, where = "no torch", "CPU"
+    return f"{platform.system()} {platform.machine()}, Python {platform.python_version()}, torch {version}, {where}"
 
 
 def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -523,7 +528,8 @@ def run_dense(case: dict[str, Any], seed: int, folder: Path) -> dict[str, Any]:
     plan = case["plan"]
     torch.manual_seed(seed)
     dtype = getattr(torch, plan.get("dtype", "float32"))
-    model = _dense_model(torch).to(dtype)
+    device = torch.device(DEVICE["name"])
+    model = _dense_model(torch).to(device=device, dtype=dtype)
     w1, w2 = _teacher(torch)
     params = dict(model.named_parameters())
     lr = plan.get("lr", 1e-3)
@@ -578,6 +584,7 @@ def run_dense(case: dict[str, Any], seed: int, folder: Path) -> dict[str, Any]:
             state["micro"] = index
             x = torch.randn(32, 32, generator=data).to(dtype)
             y = (torch.tanh(x.float() @ w1) @ w2 + 0.05 * torch.randn(32, generator=data)).to(dtype)
+            x, y = x.to(device), y.to(device)
             loss = ((model(x).squeeze(-1) - y) ** 2).mean() / micro * loss_scale.get(str(step), 1.0)
             loss.backward()
         if plan.get("clip"):
@@ -713,7 +720,8 @@ def run_moe(case: dict[str, Any], seed: int, folder: Path) -> dict[str, Any]:
     tensorquill = _tensorquill()
     plan = case["plan"]
     torch.manual_seed(seed)
-    model = _moe_model(torch, plan["top_k"], bool(plan.get("gate_softmax")))
+    device = torch.device(DEVICE["name"])
+    model = _moe_model(torch, plan["top_k"], bool(plan.get("gate_softmax"))).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), 1e-3)
     run_id = f"{case['id']}-s{seed}"
     path = folder / f"{run_id}.rank0.jsonl"
@@ -736,7 +744,7 @@ def run_moe(case: dict[str, Any], seed: int, folder: Path) -> dict[str, Any]:
                 gate.bias.mul_(sharpen["factor"])
         offsets = torch.randint(0, 128, (batch, 1), generator=data)
         noise = (torch.rand(batch, seq, generator=data) < 0.1) * torch.randint(0, 128, (batch, seq), generator=data)
-        tokens = (base[None, :] + offsets + noise) % 128
+        tokens = ((base[None, :] + offsets + noise) % 128).to(device)
         loss = model(tokens)
         optimizer.zero_grad()
         loss.backward()
@@ -1123,6 +1131,48 @@ def run_seeded_kinds(case: dict[str, Any], seed: int, folder: Path, script: Path
             "command": command, "artifact": str(planted[0])}
 
 
+SEEDED_STATUSES = ("PASS", "FAIL", "BLOCKED", "NOT RUN", "INCONCLUSIVE")
+
+
+def run_seeded_rows(case: dict[str, Any], seed: int, folder: Path, script: Path | None) -> dict[str, Any]:
+    """Another lane's predeclared cases of one row: `seeded_kinds.py --toy --case rowNN --seed N`, whose scored rows,
+    one a case, it appends to `<out>/summary.jsonl` (row, kind, case, case_type, expected, actual, status). Those rows
+    are taken into this matrix as that script scored them; this runner does not score them again."""
+    if script is None or not script.is_file():
+        raise Missing("seeded_kinds.py is not in this tree (give --seeded-kinds)")
+    out = folder / "out"
+    command = [sys.executable, str(script), "--toy", "--case", case["plan"]["selector"], "--seed", str(seed),
+               "--out", str(out)]
+    done = subprocess.run(command, capture_output=True, text=True, env=child_env(), timeout=3600)
+    (folder / "script.log").write_text(done.stdout + done.stderr, encoding="utf-8")
+    summary = out / "summary.jsonl"
+    rows = [json.loads(line) for line in summary.read_text(encoding="utf-8").splitlines() if line.strip()] \
+        if summary.is_file() else []
+    if not rows:
+        return {"status": FAIL, "decided": True, "command": command, "artifact": str(folder),
+                "reason": f"the script wrote no summary rows (exit {done.returncode}; see script.log)"}
+    return {"status": "EXTERNAL", "decided": True, "rows": rows, "command": command, "artifact": str(summary),
+            "exit_code": done.returncode}
+
+
+def external_entries(case: dict[str, Any], outcome: dict[str, Any], seed: int, where: str) -> list[dict[str, Any]]:
+    """The matrix entries of the rows an external script scored: its case, type, expectation, result and status kept,
+    a status outside this runner's five read as INCONCLUSIVE, the case's row and kind checked against the row run."""
+    entries = []
+    for row in outcome["rows"]:
+        status = row.get("status") if row.get("status") in SEEDED_STATUSES else INCONCLUSIVE
+        wrong_row = str(row.get("row")) != case["row"]
+        entries.append({
+            "row": str(row.get("row")), "kind": row.get("kind"), "case": f"{case['row']}-sk-{row.get('case')}",
+            "type": row.get("case_type"), "expected": row.get("expected"), "actual": row.get("actual"),
+            "status": FAIL if wrong_row else status,
+            "reason": f"row {row.get('row')} came back for {case['plan']['selector']}" if wrong_row else str(row.get("detail", "")),
+            "proof": case["proof"], "command": outcome.get("command"), "platform": row.get("platform") or where,
+            "seed": row.get("seed", seed), "artifact": outcome.get("artifact"), "scored_by": "seeded_kinds.py",
+        })
+    return entries
+
+
 def run_case(case: dict[str, Any], seed: int, folder: Path, args: argparse.Namespace) -> dict[str, Any]:
     runner = case["runner"]
     if runner == "blocked":
@@ -1138,6 +1188,7 @@ def run_case(case: dict[str, Any], seed: int, folder: Path, args: argparse.Names
         "flight_recorder": lambda: run_flight_recorder(case, seed, folder),
         "pytest": lambda: run_pytest(case, seed, folder),
         "external_seeded_kinds": lambda: run_seeded_kinds(case, seed, folder, args.seeded_kinds),
+        "seeded_kinds_rows": lambda: run_seeded_rows(case, seed, folder, args.seeded_kinds),
     }
     try:
         return table[runner]()
@@ -1171,6 +1222,12 @@ def campaign(cases: list[dict[str, Any]], seeds: list[int], out: Path, args: arg
                 except Exception as error:  # noqa: BLE001
                     outcome = {"status": FAIL, "decided": True, "reason": f"the run raised {type(error).__name__}: {error}"}
                 shared[(case["id"], seed)] = outcome
+            if outcome.get("rows"):
+                for entry in external_entries(case, outcome, seed, where):
+                    entries.append(entry)
+                    print(f"{entry['status']:12} {entry['case'][:34]:34} seed {seed}  {entry['reason'][:120]}", flush=True)
+                (out / "summary.json").write_text(json.dumps({"platform": where, "entries": entries}, indent=1, default=str))
+                continue
             scored = score(case, outcome)
             entry = {
                 "row": case["row"], "kind": case["kind"], "case": case["id"], "type": case["type"],
@@ -1210,6 +1267,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--list", action="store_true", help="print the cases and exit")
     parser.add_argument("--expected", type=Path, default=EXPECTED, help=argparse.SUPPRESS)
     parser.add_argument("--server-bin", help="the tensorquill-server binary for the server cases")
+    parser.add_argument("--cuda", action="store_true",
+                        help="run the dense and MoE cases (rows 03 to 06, 15 and 17) on the CUDA device; the others are left out")
     parser.add_argument("--seeded-kinds", type=Path, default=HERE / "seeded_kinds.py", help="path of seeded_kinds.py")
     parser.add_argument("--worker", choices=("data", "silent"), help=argparse.SUPPRESS)
     parser.add_argument("--worker-plan", help=argparse.SUPPRESS)
@@ -1235,6 +1294,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         print(f"validate_detectors.py: {error}", file=sys.stderr)
         return EXIT_USAGE
+    if args.cuda:
+        cases = [c for c in cases if c["runner"] in CUDA_RUNNERS]
     if args.list:
         for case in cases:
             print(f"{case['id']:34} {case['kind']:26} {case['type']:11} {case['proof']:9} expects {case['expect']}")
@@ -1245,6 +1306,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.out.exists() and any(args.out.iterdir()):
         print(f"validate_detectors.py: {args.out} is not empty; give a new folder", file=sys.stderr)
         return EXIT_USAGE
+    if args.cuda:
+        try:
+            import torch
+        except ImportError:
+            torch = None
+        if torch is None or not torch.cuda.is_available():
+            print("validate_detectors.py: --cuda needs PyTorch with a CUDA device", file=sys.stderr)
+            return EXIT_USAGE
+        DEVICE["name"] = "cuda"
     args.out.mkdir(parents=True, exist_ok=True)
     entries = campaign(cases, seeds, args.out, args)
     counts = {s: sum(1 for e in entries if e["status"] == s) for s in (PASS, FAIL, BLOCKED, NOT_RUN, INCONCLUSIVE)}

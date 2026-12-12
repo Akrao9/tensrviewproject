@@ -2376,6 +2376,142 @@
    },
    "expect": "pytest_pass",
    "derivation": "Rule arithmetic only, on dumps written by the test (a wrapped ring buffer): the existing unit test's own assertions."
+  },
+  {
+   "id": "11-seeded-kinds",
+   "row": "11",
+   "kind": "data_stalled",
+   "type": "external",
+   "proof": "pipeline",
+   "runner": "seeded_kinds_rows",
+   "plan": {
+    "selector": "row11"
+   },
+   "expect": "external",
+   "added": {
+    "date": "2026-12-12",
+    "why": "Rows of the other lane, whose cases and expectations its script predeclares (seeded_kinds.py --list) and scores; this runner runs them by selector and takes their summary rows into the matrix, so that one command gives all twenty rows."
+   },
+   "derivation": "The cases of row 11 (data_stalled) as seeded_kinds.py --toy --case row11 --seed N predeclares, runs and scores them; one matrix entry per case, NOT RUN when the script is absent."
+  },
+  {
+   "id": "12-seeded-kinds",
+   "row": "12",
+   "kind": "resume_lr_change",
+   "type": "external",
+   "proof": "pipeline",
+   "runner": "seeded_kinds_rows",
+   "plan": {
+    "selector": "row12"
+   },
+   "expect": "external",
+   "added": {
+    "date": "2026-12-12",
+    "why": "Rows of the other lane, whose cases and expectations its script predeclares (seeded_kinds.py --list) and scores; this runner runs them by selector and takes their summary rows into the matrix, so that one command gives all twenty rows."
+   },
+   "derivation": "The cases of row 12 (resume_lr_change) as seeded_kinds.py --toy --case row12 --seed N predeclares, runs and scores them; one matrix entry per case, NOT RUN when the script is absent."
+  },
+  {
+   "id": "16-seeded-kinds",
+   "row": "16",
+   "kind": "starved_experts",
+   "type": "external",
+   "proof": "pipeline",
+   "runner": "seeded_kinds_rows",
+   "plan": {
+    "selector": "row16"
+   },
+   "expect": "external",
+   "added": {
+    "date": "2026-12-12",
+    "why": "Rows of the other lane, whose cases and expectations its script predeclares (seeded_kinds.py --list) and scores; this runner runs them by selector and takes their summary rows into the matrix, so that one command gives all twenty rows."
+   },
+   "derivation": "The cases of row 16 (starved_experts) as seeded_kinds.py --toy --case row16 --seed N predeclares, runs and scores them; one matrix entry per case, NOT RUN when the script is absent."
+  },
+  {
+   "id": "01-seeded-kinds",
+   "row": "01",
+   "kind": "non_finite",
+   "type": "external",
+   "proof": "pipeline",
+   "runner": "seeded_kinds_rows",
+   "plan": {
+    "selector": "row01"
+   },
+   "expect": "external",
+   "added": {
+    "date": "2026-12-12",
+    "why": "Rows of the other lane, whose cases and expectations its script predeclares (seeded_kinds.py --list) and scores; this runner runs them by selector and takes their summary rows into the matrix, so that one command gives all twenty rows."
+   },
+   "derivation": "The cases of row 01 (non_finite) as seeded_kinds.py --toy --case row01 --seed N predeclares, runs and scores them; one matrix entry per case, NOT RUN when the script is absent."
+  },
+  {
+   "id": "02-seeded-kinds",
+   "row": "02",
+   "kind": "loss_scale_trouble",
+   "type": "external",
+   "proof": "pipeline",
+   "runner": "seeded_kinds_rows",
+   "plan": {
+    "selector": "row02"
+   },
+   "expect": "external",
+   "added": {
+    "date": "2026-12-12",
+    "why": "Rows of the other lane, whose cases and expectations its script predeclares (seeded_kinds.py --list) and scores; this runner runs them by selector and takes their summary rows into the matrix, so that one command gives all twenty rows."
+   },
+   "derivation": "The cases of row 02 (loss_scale_trouble) as seeded_kinds.py --toy --case row02 --seed N predeclares, runs and scores them; one matrix entry per case, NOT RUN when the script is absent."
+  },
+  {
+   "id": "07-seeded-kinds",
+   "row": "07",
+   "kind": "activation_drift",
+   "type": "external",
+   "proof": "pipeline",
+   "runner": "seeded_kinds_rows",
+   "plan": {
+    "selector": "row07"
+   },
+   "expect": "external",
+   "added": {
+    "date": "2026-12-12",
+    "why": "Rows of the other lane, whose cases and expectations its script predeclares (seeded_kinds.py --list) and scores; this runner runs them by selector and takes their summary rows into the matrix, so that one command gives all twenty rows."
+   },
+   "derivation": "The cases of row 07 (activation_drift) as seeded_kinds.py --toy --case row07 --seed N predeclares, runs and scores them; one matrix entry per case, NOT RUN when the script is absent."
+  },
+  {
+   "id": "08-seeded-kinds",
+   "row": "08",
+   "kind": "dead_activations",
+   "type": "external",
+   "proof": "pipeline",
+   "runner": "seeded_kinds_rows",
+   "plan": {
+    "selector": "row08"
+   },
+   "expect": "external",
+   "added": {
+    "date": "2026-12-12",
+    "why": "Rows of the other lane, whose cases and expectations its script predeclares (seeded_kinds.py --list) and scores; this runner runs them by selector and takes their summary rows into the matrix, so that one command gives all twenty rows."
+   },
+   "derivation": "The cases of row 08 (dead_activations) as seeded_kinds.py --toy --case row08 --seed N predeclares, runs and scores them; one matrix entry per case, NOT RUN when the script is absent."
+  },
+  {
+   "id": "09-seeded-kinds",
+   "row": "09",
+   "kind": "loss_mask_empty",
+   "type": "external",
+   "proof": "pipeline",
+   "runner": "seeded_kinds_rows",
+   "plan": {
+    "selector": "row09"
+   },
+   "expect": "external",
+   "added": {
+    "date": "2026-12-12",
+    "why": "Rows of the other lane, whose cases and expectations its script predeclares (seeded_kinds.py --list) and scores; this runner runs them by selector and takes their summary rows into the matrix, so that one command gives all twenty rows."
+   },
+   "derivation": "The cases of row 09 (loss_mask_empty) as seeded_kinds.py --toy --case row09 --seed N predeclares, runs and scores them; one matrix entry per case, NOT RUN when the script is absent."
   }
  ]
 }

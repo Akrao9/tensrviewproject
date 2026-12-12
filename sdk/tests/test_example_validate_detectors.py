@@ -50,13 +50,14 @@ def spike(step, *names, kind="grad_spike"):
     return {"kind": kind, "step": step, "parameters": [{"name": n} for n in names]}
 
 
-def test_every_case_is_well_formed_and_the_rows_are_the_twelve_of_this_lane(cases):
-    rows = sorted({c["row"] for c in cases.values()})
-    assert rows == ["03", "04", "05", "06", "10", "12", "13", "14", "15", "17", "18", "19", "20"]
-    types = {"positive", "control", "boundary", "confounder", "missing"}
+def test_every_case_is_well_formed_and_the_twenty_rows_are_covered(cases):
+    own = {c["row"] for c in cases.values() if c["runner"] != "seeded_kinds_rows"}
+    assert sorted(own) == ["03", "04", "05", "06", "10", "12", "13", "14", "15", "17", "18", "19", "20"]
+    assert sorted({c["row"] for c in cases.values()}) == [f"{n:02d}" for n in range(1, 21)]
+    types = {"positive", "control", "boundary", "confounder", "missing", "external"}
     for case in cases.values():
         assert case["type"] in types and case["proof"] in ("pipeline", "rule") and case["derivation"], case["id"]
-    for row in rows:
+    for row in own:
         kinds = {c["type"] for c in cases.values() if c["row"] == row}
         assert "positive" in kinds or row == "20", row
         assert kinds & {"control", "confounder"} or row == "12", row
@@ -139,6 +140,43 @@ def test_a_liveness_negative_fails_when_a_rank_read_stopped_whatever_the_inciden
     assert ["job_stalled", -1] in scored["secondary"]
 
 
+FAKE_SEEDED = '''
+import argparse, json, sys
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument("--toy", action="store_true")
+parser.add_argument("--case", action="append")
+parser.add_argument("--seed", type=int)
+parser.add_argument("--out", type=Path)
+args = parser.parse_args()
+args.out.mkdir(parents=True)
+row = args.case[0][3:]
+with (args.out / "summary.jsonl").open("a") as handle:
+    for case, status in (("a.positive", "PASS"), ("a.control", "FAIL"), ("a.odd", "SOMETHING")):
+        handle.write(json.dumps({"row": row, "kind": "data_stalled", "case": case, "case_type": "positive",
+                                 "expected": {"outcome": "detected"}, "actual": {}, "status": status,
+                                 "detail": "fake", "seed": args.seed}) + "\\n")
+'''
+
+
+def test_the_other_lanes_rows_are_read_into_the_matrix_or_not_run(vd, tmp_path):
+    absent = tmp_path / "absent"
+    vd.main(["--case", "11-seeded-kinds", "--seeds", "1", "--out", str(absent), "--seeded-kinds",
+             str(tmp_path / "missing.py")])
+    [entry] = json.loads((absent / "summary.json").read_text())["entries"]
+    assert (entry["row"], entry["status"]) == ("11", "NOT RUN") and "seeded_kinds.py" in entry["reason"]
+    script = tmp_path / "fake_seeded_kinds.py"
+    script.write_text(FAKE_SEEDED)
+    read = tmp_path / "read"
+    code = vd.main(["--case", "11-seeded-kinds", "--seeds", "1,2", "--out", str(read), "--seeded-kinds", str(script)])
+    entries = json.loads((read / "summary.json").read_text())["entries"]
+    assert [(e["case"], e["seed"], e["status"]) for e in entries] == [
+        ("11-sk-a.positive", 1, "PASS"), ("11-sk-a.control", 1, "FAIL"), ("11-sk-a.odd", 1, "INCONCLUSIVE"),
+        ("11-sk-a.positive", 2, "PASS"), ("11-sk-a.control", 2, "FAIL"), ("11-sk-a.odd", 2, "INCONCLUSIVE")]
+    assert all(e["row"] == "11" and e["scored_by"] == "seeded_kinds.py" for e in entries)
+    assert code == vd.EXIT_FAIL
+
+
 def test_selection_exit_status_and_arguments(vd, cases, tmp_path, capsys):
     every = list(cases.values())
     assert [c["id"] for c in vd.select(every, ["05"])] == [c["id"] for c in every if c["row"] == "05"]
@@ -153,6 +191,9 @@ def test_selection_exit_status_and_arguments(vd, cases, tmp_path, capsys):
     assert vd.main(["--case", "03-control"]) == vd.EXIT_USAGE
     assert vd.main(["--list", "--case", "19"]) == vd.EXIT_PASS
     assert "19-pos" in capsys.readouterr().out
+    assert vd.main(["--list", "--cuda"]) == vd.EXIT_PASS
+    listed = {line.split()[0][:2] for line in capsys.readouterr().out.splitlines()}
+    assert listed == {"03", "04", "05", "06", "15", "17"}
 
 
 def test_cpu_cases_run_and_write_a_summary(vd, tmp_path):
