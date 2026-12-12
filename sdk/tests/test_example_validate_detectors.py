@@ -2,7 +2,7 @@
 predeclared expectation and the evidence a run gave, and a few of its cases run for real on the CPU. Added Dec 12,
 2026 with the runner.
 
-The scoring must hold the brief's rules: an incident of another kind never satisfies a positive case and is listed
+The scoring holds these rules: an incident of another kind never satisfies a positive case and is listed
 as secondary; an incident outside the predeclared window, or naming another parameter, fails; a control with an
 incident fails, and one whose rule did not look (not checked, or without enough history) is inconclusive; a
 missing-input case that reads checked fails. The deliberate breaks at the end disable or misdate the rule itself
