@@ -98,6 +98,8 @@ class DisabledSession:
         dataset_name: str | None = None,
         dataset: Mapping[str, str] | None = None,
         token_stats: Mapping[str, Any] | None = None,
+        reply_endings: Any = None,
+        reply_counts: Mapping[str, Any] | None = None,
     ) -> None:
         return None
 
@@ -114,6 +116,7 @@ class DisabledSession:
         pad_token_id: int | None = None,
         dataset_revision: str | None = None,
         dataset_name: str | None = None,
+        reply_endings: Any = None,
     ) -> Any:
         """`loader` itself: iterating it is iterating the loader."""
         return loader

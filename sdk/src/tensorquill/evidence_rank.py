@@ -24,6 +24,7 @@ from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .identity import check as check_identity, in_list, is_scalar_record
 from .sink import is_records_path, read_end_marker, writers_block
 from .data_checks import DataStalled, EpochOrder, LossMaskEmpty, ResumeState, resume_state_result
+from .reply_terminator import ReplyTerminatorMasked
 from .evidence_system import SystemIncidents, _LatestMemory, _number as _finite
 from .evidence_common import (
     DRIFT_TOLERANCE, OVERLOAD_THRESHOLD, STARVE_RATIO, STARVE_WINDOW, UPDATE_WINDOW, _ScalarContext, _carried,
@@ -446,6 +447,7 @@ class RankJudge:
         self.data_stalled = DataStalled()
         self.epoch_order = EpochOrder()
         self.loss_mask_empty = LossMaskEmpty()
+        self.reply_terminator = ReplyTerminatorMasked()
         self.system = SystemIncidents()
         self.replica_drift = _ReplicaDrift(options["drift_tolerance"])
         self.replica_records = 0
@@ -705,6 +707,7 @@ class RankJudge:
         self.data_stalled.feed(records)
         self.epoch_order.feed(records)
         self.loss_mask_empty.feed(records)
+        self.reply_terminator.feed(records)
         self.system.feed(records)
         self.replica_drift.feed(records)
         self.measurements.feed(records)
@@ -776,12 +779,14 @@ class RankJudge:
             incidents.append(resume_hit)
         incidents.extend(hit for hit in resume_state_result([self.resume_state], not_checked) if hit is not None)
         tensor_entries = copy.deepcopy(self.resume_state.tensors)
-        for data_hit in (self.data_stalled.result(), self.epoch_order.result(), self.loss_mask_empty.result()):
+        for data_hit in (self.data_stalled.result(), self.epoch_order.result(), self.loss_mask_empty.result(),
+                         self.reply_terminator.result()):
             if data_hit is not None:
                 incidents.append(data_hit)
         lm_partial = self.loss_mask_empty.not_checked_entry()
         if lm_partial is not None:
             not_checked.append(lm_partial)
+        not_checked.extend(self.reply_terminator.not_checked_entries())
         incidents.extend(self.activation.result())
         incidents.extend(self.attention.result(not_checked))
         non_finite_hit = self.non_finite.result()

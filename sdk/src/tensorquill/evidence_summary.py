@@ -822,6 +822,18 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             f"Empty loss mask at step {incident['step']} on {mb_text}{conv}{rev}: "
             f"real input tokens had 0 effective supervised targets ({scope_text}){more}"
         )
+    if kind == "reply_terminator_masked":
+        where = (f" (microbatch {incident['first_microbatch']})"
+                 if isinstance(incident.get("first_microbatch"), int) else "")
+        steps_aff = incident.get("steps_affected", 1)
+        more = (f"; {steps_aff} steps affected through step {incident['through_step']}, "
+                f"{incident.get('total_masked')} of {incident.get('total_eligible')} replies"
+                if isinstance(steps_aff, int) and steps_aff > 1 else "")
+        return (
+            f"Reply terminator masked at step {incident['step']}{where}: {incident.get('masked')} of "
+            f"{incident.get('eligible')} trained replies ended on a declared terminator that was not a loss target, "
+            f"so the model is not trained to stop{more}"
+        )
     if kind == "duplicate_batches":
         return (
             f"Ranks {', '.join(map(str, incident['ranks']))} drew the same batch at step {incident['step']}"

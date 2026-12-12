@@ -62,10 +62,9 @@ def hits(evidence):
 
 
 def entries(evidence):
-    return [e for e in evidence["not_checked"] if KIND in (e.get("kinds") or ())]
+    return [e for e in evidence.get("not_checked") or () if KIND in (e.get("kinds") or ())]
 
 
-# --- the rule over records ------------------------------------------------------------------------------------
 
 
 def test_a_masked_terminator_under_the_require_policy_is_an_invariant_at_its_first_step():
@@ -195,7 +194,6 @@ def test_the_summary_says_what_was_masked_and_where():
     assert "step 1" in line and "1 of 2" in line and "microbatch 1" in line
 
 
-# --- the session's path ---------------------------------------------------------------------------------------
 
 
 class TinyLM(nn.Module):
@@ -322,9 +320,50 @@ def test_session_data_with_a_spec_and_no_batch_is_unread(tmp_path):
     model = TinyLM()
     path = tmp_path / "nobatch.jsonl"
     session = tensorquill.init(model, run_id="nobatch", sink=tensorquill.JsonlSink(path), every=1,
-                               heartbeat_seconds=None, stack_seconds=None)
+                               heartbeat_seconds=None, stack_seconds=None, auto_step=False)
     session.data([0, 1], reply_endings=SPEC)
     session.step()
     session.close()
     [record] = tensorquill.load_records(path)
     assert record["data"]["reply_endings"]["unread"] == 1
+
+
+def test_the_example_passes_each_case_and_fails_when_the_rule_is_off(tmp_path, monkeypatch, capsys):
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "examples" / "reply_terminator_check.py"
+    loaded = importlib.util.spec_from_file_location("reply_terminator_check", path)
+    example = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(example)
+    assert example.main(["--case", "all", "--out", str(tmp_path / "on")]) == 0
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines() if line[:4] in ("PASS", "FAIL")] == [
+        "PASS"] * 4
+    from tensorquill import reply_terminator
+
+    monkeypatch.setattr(reply_terminator.ReplyTerminatorMasked, "_violation", lambda *args: None)
+    assert example.main(["--case", "masked", "--out", str(tmp_path / "off")]) == 1
+
+
+def test_counts_kept_on_the_device_are_moved_at_the_flush_and_equal_the_counts_read_at_once(tmp_path):
+    from tensorquill.reply_endings import reply_endings_for
+
+    def run(name, defer):
+        model = TinyLM()
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        path = tmp_path / f"{name}.jsonl"
+        session = tensorquill.init(model, run_id=name, sink=tensorquill.JsonlSink(path), every=2,
+                                   heartbeat_seconds=None, stack_seconds=None)
+        for index, batch in enumerate([sft_batch(), sft_batch(mask_terminator=True), sft_batch(), sft_batch()]):
+            counts = reply_endings_for(batch, SPEC, defer_device=defer)
+            if defer == "always":
+                assert all(isinstance(v, torch.Tensor) and v.dim() == 0 for v in counts["counts"].values())
+            session.data([index], reply_counts=counts)
+            loss_of(model, batch).backward()
+            opt.step()
+            opt.zero_grad()
+        session.close()
+        return [r["data"]["reply_endings"] for r in tensorquill.load_records(path)]
+
+    deferred, at_once = run("deferred", "always"), run("at-once", False)
+    assert deferred == at_once and [b["masked"] for b in deferred] == [0, 2, 0, 0]
+    assert all(isinstance(b[field], int) for b in deferred for field in COUNT_FIELDS)

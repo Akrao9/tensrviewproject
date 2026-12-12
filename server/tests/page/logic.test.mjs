@@ -147,8 +147,8 @@ export const tests = {
     equal(L.recordLabel("moe_imbalance", "diversity"), "Diversity");
   },
 
-  "each of the 36 kinds has its class"() {
-    equal(Object.keys(L.KIND_CLASS).length, 36);
+  "each of the 37 kinds has its class"() {
+    equal(Object.keys(L.KIND_CLASS).length, 37);
     equal(L.classOf({ kind: "replica_drift" }), "invariant");
     equal(L.classOf({ kind: "grad_spike", class: "observation" }), "observation");
     equal(L.classOf({ kind: "something_new" }), "unknown");

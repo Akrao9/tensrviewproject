@@ -44,6 +44,7 @@ from .capture_options import (
     _auto_routers, _ddp_config_verdict, _holds_shard_view, _ownership, _sharded,
 )
 from .capture_routers import Router, _auto_refusal, _check_router, _entropy_refusal
+from .reply_endings import TEMPLATE_CHECK, check_template
 
 INVARIANT = "invariant"
 OBSERVATION = "observation"
@@ -304,12 +305,17 @@ _CHECKS: tuple[tuple[str, str, Callable[..., Any]], ...] = (
 )
 
 
-def scan(model: nn.Module, optimizers: Any = None, *, routers: Any = None) -> list[dict[str, Any]]:
+def scan(
+    model: nn.Module, optimizers: Any = None, *, routers: Any = None, tokenizer: Any = None, reply_endings: Any = None,
+) -> list[dict[str, Any]]:
     """The pre-flight findings for `model` (and `optimizers`: one optimizer, or a list or tuple of them; and
     `routers`: `"auto"` or a mapping as `init` takes them), in a fixed order: `init_before_compile`,
     `optimizer_ownership`, `optimizer_holds_model_parameters`, `optimizer_holds_other_tensors`, `sharding`,
     `parameters_on_meta`, `weights_compared_exactly`, `numerical_settings`, then, with `routers`,
-    `router_readable` and `router_token_entropy`. See the module's docstring. Never raises."""
+    `router_readable` and `router_token_entropy`, then, with `tokenizer` (one with a chat template),
+    `reply_terminator_template`: whether the template's assistant span ends on a terminator `reply_endings` (a
+    `tensorquill.reply_endings.ReplyEndings`) declares (`reply_endings.check_template`; an observation, a template
+    risk). See the module's docstring. Never raises."""
     findings: list[dict[str, Any]] = []
     try:
         if not isinstance(model, nn.Module):
@@ -329,4 +335,9 @@ def scan(model: nn.Module, optimizers: Any = None, *, routers: Any = None) -> li
             findings.extend(_router_checks(m, routers))
         except Exception as error:  # noqa: BLE001
             findings.append(_finding("router_readable", OBSERVATION, NOT_CHECKED, _raised(error)))
+    if tokenizer is not None:
+        try:
+            findings.append(check_template(tokenizer, reply_endings))
+        except Exception as error:  # noqa: BLE001
+            findings.append(_finding(TEMPLATE_CHECK, OBSERVATION, NOT_CHECKED, _raised(error)))
     return findings

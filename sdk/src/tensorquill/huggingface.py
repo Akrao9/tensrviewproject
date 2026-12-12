@@ -32,6 +32,7 @@ from .data import (
     dataset_info,
 )
 from .disabled import DisabledSession
+from .reply_endings import reply_endings_for
 
 
 class TensorQuillCallback(TrainerCallback):
@@ -86,6 +87,11 @@ class TensorQuillCallback(TrainerCallback):
       still running on one of the process's threads; when that cannot be read, it is closed
       as raised, as above.
 
+    - **Reply terminators.** `reply_endings=` (a `tensorquill.reply_endings.ReplyEndings`, opt-in) counts, in each
+      microbatch the `Trainer` trains on, the assistant replies whose terminator is or is not a loss target
+      (`reply_terminator_masked`). The batches hold `input_ids`, `attention_mask` and `labels` (TRL's collator drops
+      its masks), so the replies are found by `reply_start=` (the template's assistant header) or `sequence_end=True`.
+
     Other keyword arguments go to `tensorquill.init`, for example `routers=`, `capture=`
     or `probe=`.
     """
@@ -102,9 +108,11 @@ class TensorQuillCallback(TrainerCallback):
         dataset_revision: str | None = None,
         dataset_name: str | None = None,
         ids: Callable[[Any], Any] | None = None,
+        reply_endings: Any = None,
         **init_kwargs: Any,
     ) -> None:
         self.loss_name = loss_name
+        self.reply_endings = reply_endings
         self.batch_stats = bool(batch_stats)
         self.batch_refs = bool(batch_refs)
         self.shift_labels = shift_labels
@@ -145,7 +153,7 @@ class TensorQuillCallback(TrainerCallback):
             return
         self._watch = watch_accelerator(self.session, loss_name=self.loss_name, checkpoints=False, data_wait=False)
         self._training, self._trainer, given, resume_state = _training_frame(self)
-        if (self.batch_stats or self.batch_refs) and self._trainer is not None:
+        if (self.batch_stats or self.batch_refs or self.reply_endings is not None) and self._trainer is not None:
             start_epoch, skip_batches = _resume_position(args, state, given, resume_state)
             self._batch_watch = _TrainerBatchWatch(
                 self.session,
@@ -162,6 +170,7 @@ class TensorQuillCallback(TrainerCallback):
                 ids=self.ids,
                 start_epoch=start_epoch,
                 skip_batches=skip_batches,
+                reply_endings=self.reply_endings,
             )
         self._pid = os.getpid()
         atexit.register(self._at_exit)
@@ -564,9 +573,11 @@ class _TrainerBatchWatch:
         ids: Callable[[Any], Any] | None,
         start_epoch: int = 0,
         skip_batches: int = 0,
+        reply_endings: Any = None,
     ) -> None:
         self._session = session
         self._trainer = trainer
+        self._reply_endings = reply_endings
         self._loader = train_dataloader
         self._batch_stats = batch_stats
         self._batch_refs = batch_refs
@@ -715,6 +726,8 @@ class _TrainerBatchWatch:
                     pad_token_id=self._pad_token_id,
                     defer_device=True,
                 )
+            reply = (reply_endings_for(batch, self._reply_endings, pad_token_id=self._pad_token_id)
+                     if self._reply_endings is not None else None)
             key = id(batch)
             self._pending[key] = {
                 "indices": indices,
@@ -722,6 +735,7 @@ class _TrainerBatchWatch:
                 "epoch": self._epoch,
                 "sampler_epoch": getattr(self._sampler, "epoch", None) if self._sampler is not None else None,
                 "stats": stats,
+                "reply": reply,
             }
             self._pending_order.append(key)
 
@@ -749,6 +763,9 @@ class _TrainerBatchWatch:
                 pad_token_id=self._pad_token_id,
                 defer_device=True,
             )
+        reply = meta.get("reply") if meta is not None else None
+        if reply is None and self._reply_endings is not None:
+            reply = reply_endings_for(inputs, self._reply_endings, pad_token_id=self._pad_token_id)
         self._session.data(
             indices,
             epoch=epoch,
@@ -759,6 +776,7 @@ class _TrainerBatchWatch:
             batch_ref=self._batch_refs,
             batch_index=bidx,
             dataset=self._dataset,
+            reply_counts=reply,
         )
 
     def close(self) -> None:
