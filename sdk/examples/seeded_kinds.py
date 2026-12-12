@@ -86,7 +86,7 @@ middle one unless `--layer` names another. Hooks that plant a fault in a module'
 Each case prints a PASS, FAIL or NOT PROVEN line with the numbers behind it and writes `<case>-planted.jsonl`,
 `<case>-control.jsonl`, their evidence and `<case>.verdict.json` into `--out`. Exit status: 0 when every case
 passed, 1 when one failed, 2 for bad arguments or a missing requirement (CUDA without `--toy`, `transformers`), 3
-when none failed and one was not proven.
+when none failed and one was not proven. `starved_experts` alone needs no `transformers`.
 """
 
 from __future__ import annotations
@@ -973,13 +973,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a CUDA GPU is required; use --toy to check the script on CPU")
     if args.every_system < 1 or (args.probe_every is not None and args.probe_every < 1):
         parser.error("--every-system and --probe-every must be at least 1")
-    try:
-        import transformers  # noqa: F401
-    except ImportError:
-        print("transformers is required for the dense models (pip install transformers)", file=sys.stderr)
-        return 2
+    dense = any(case != "starved_experts" for case in cases)
+    if dense:
+        try:
+            import transformers  # noqa: F401
+        except ImportError:
+            print("transformers is required for the dense models (pip install transformers)", file=sys.stderr)
+            return 2
     args.out.mkdir(parents=True)
-    batches = make_batches(args, device, BATCHES)
+    batches = make_batches(args, device, BATCHES) if dense else None
     name = torch.cuda.get_device_name() if device.type == "cuda" else "CPU"
     print(f"{torch.__version__} on {name} | {'toy Llama' if args.toy else args.model} | eager\n", flush=True)
     verdicts = []
