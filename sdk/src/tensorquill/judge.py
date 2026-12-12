@@ -46,7 +46,19 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from . import activation_compare as _ac
-from . import evidence as _ev
+from . import evidence_all_ranks as _ev_all_ranks
+from . import evidence_checks as _ev_checks
+from . import evidence_common as _ev_common
+from . import evidence_kinds as _ev_kinds
+from . import evidence_rank as _ev_rank
+from . import evidence_records as _ev_records
+from . import evidence_replica as _ev_replica
+from . import evidence_status as _ev_status
+from . import evidence_steps as _ev_steps
+from . import evidence_summary as _ev_summary
+from . import evidence_thresholds as _ev_thresholds
+from . import evidence_trends as _ev_trends
+from . import identity as _identity
 from . import kind_support as _kind_support
 from .jsontext import loads as _json_loads
 from .data_checks import (
@@ -69,9 +81,9 @@ from .evidence_system import (
     MEMORY_RESERVED_FRACTION,
     THROTTLE_REPORTED,
 )
-from .flight import COLUMNS_NOT_READ, ColumnsNotRead
-from .flight import TOKEN_ENV as SENDER_TOKEN_ENV
-from .flight import HANDS_OVER_TOKENS, serve_token_path
+from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
+from .flight_auth import TOKEN_ENV as SENDER_TOKEN_ENV
+from .flight_auth import HANDS_OVER_TOKENS, serve_token_path
 from .identity import is_scalar_record
 
 ENGINE = "python"
@@ -176,25 +188,30 @@ def report_thresholds(options: Mapping[str, Any]) -> dict[str, Any]:
     """The thresholds a report lists as applied: the detector options (`THRESHOLD_NAMES`, `below_precision` among
     them) and every fixed constant the retired Rust detectors' report listed, by the same names.
     `read_server_report` reads `spike_sustain`."""
-    six = {**_ev.THRESHOLD_DEFAULTS, **{k: v for k, v in options.items() if k in _ev.THRESHOLD_NAMES}}
+    six = {**_ev_thresholds.THRESHOLD_DEFAULTS,
+           **{k: v for k, v in options.items() if k in _ev_thresholds.THRESHOLD_NAMES}}
     fixed = {
-        "activation_dead_rise": _ev.ACT_DEAD_RISE, "activation_drift_factor": _ev.ACT_DRIFT_FACTOR,
-        "activation_spike_factor": _ev.ACT_SPIKE_FACTOR, "attention_collapse_ratio": _ev.ATTN_COLLAPSE_RATIO,
-        "attention_logit_factor": _ev.ATTN_LOGIT_FACTOR, "attention_min_history": _ev.ATTN_MIN_HISTORY,
-        "attention_sustain": _ev.ATTN_SUSTAIN, "attention_uniform": _ev.ATTN_UNIFORM,
-        "attention_uniform_rise": _ev.ATTN_UNIFORM_RISE, "attention_window": _ev.ATTN_WINDOW,
-        "data_stall_steps": DATA_STALL_STEPS, "diversity_drop": _ev.DIVERSITY_DROP,
-        "duplicate_window": DUPLICATE_WINDOW, "entropy_collapse_ratio": _ev.ENTROPY_COLLAPSE_RATIO, "entropy_gap": _ev.ENTROPY_GAP,
-        "entropy_min_history": _ev.ENTROPY_MIN_HISTORY, "entropy_sustain": _ev.ENTROPY_SUSTAIN,
-        "entropy_window": _ev.ENTROPY_WINDOW, "input_rise": INPUT_RISE, "input_share": INPUT_SHARE,
+        "activation_dead_rise": _ev_common.ACT_DEAD_RISE, "activation_drift_factor": _ev_common.ACT_DRIFT_FACTOR,
+        "activation_spike_factor": _ev_common.ACT_SPIKE_FACTOR,
+        "attention_collapse_ratio": _ev_common.ATTN_COLLAPSE_RATIO,
+        "attention_logit_factor": _ev_common.ATTN_LOGIT_FACTOR, "attention_min_history": _ev_common.ATTN_MIN_HISTORY,
+        "attention_sustain": _ev_common.ATTN_SUSTAIN, "attention_uniform": _ev_common.ATTN_UNIFORM,
+        "attention_uniform_rise": _ev_common.ATTN_UNIFORM_RISE, "attention_window": _ev_common.ATTN_WINDOW,
+        "data_stall_steps": DATA_STALL_STEPS, "diversity_drop": _ev_common.DIVERSITY_DROP,
+        "duplicate_window": DUPLICATE_WINDOW, "entropy_collapse_ratio": _ev_common.ENTROPY_COLLAPSE_RATIO,
+        "entropy_gap": _ev_common.ENTROPY_GAP,
+        "entropy_min_history": _ev_common.ENTROPY_MIN_HISTORY, "entropy_sustain": _ev_common.ENTROPY_SUSTAIN,
+        "entropy_window": _ev_common.ENTROPY_WINDOW, "input_rise": INPUT_RISE, "input_share": INPUT_SHARE,
         "input_window": INPUT_WINDOW, "memory_growth_bytes": MEMORY_GROWTH_BYTES,
         "memory_growth_fraction": MEMORY_GROWTH_FRACTION, "memory_growth_readings": MEMORY_GROWTH_READINGS,
         "memory_reserved_fraction": MEMORY_RESERVED_FRACTION, "order_compare": ORDER_COMPARE,
-        "order_min_batches": ORDER_MIN_BATCHES, "overload_jump": _ev.OVERLOAD_JUMP,
-        "resume_lr_tolerance": _ev.RESUME_LR_TOLERANCE, "scale_floor": _ev.SCALE_FLOOR,
-        "scale_skip_run": _ev.SCALE_SKIP_RUN, "scheduler_slack": SCHEDULER_SLACK, "spike_factor": _ev.SPIKE_FACTOR,
-        "spike_sustain": _ev.SPIKE_SUSTAIN, "spike_window": _ev.SPIKE_WINDOW, "stall_steps": _ev.STALL_STEPS,
-        "throttle_reported": list(THROTTLE_REPORTED), "update_alpha": _ev.UPDATE_ALPHA,
+        "order_min_batches": ORDER_MIN_BATCHES, "overload_jump": _ev_common.OVERLOAD_JUMP,
+        "resume_lr_tolerance": _ev_steps.RESUME_LR_TOLERANCE, "scale_floor": _ev_common.SCALE_FLOOR,
+        "scale_skip_run": _ev_common.SCALE_SKIP_RUN, "scheduler_slack": SCHEDULER_SLACK,
+        "spike_factor": _ev_common.SPIKE_FACTOR,
+        "spike_sustain": _ev_common.SPIKE_SUSTAIN, "spike_window": _ev_common.SPIKE_WINDOW,
+        "stall_steps": _ev_common.STALL_STEPS,
+        "throttle_reported": list(THROTTLE_REPORTED), "update_alpha": _ev_common.UPDATE_ALPHA,
     }
     return dict(sorted({**fixed, **six}.items()))
 
@@ -223,7 +240,7 @@ def incident_sentence(incident: Mapping[str, Any]) -> str | None:
     when they cannot be made from it (an incident the describing function cannot read): the report then carries the
     incident without a sentence, as a report from before the key did, and the rank's report is still made."""
     try:
-        text = _ev.incident_line(incident)
+        text = _ev_summary.incident_line(incident)
     except Exception:
         return None
     if not isinstance(text, str):
@@ -276,7 +293,7 @@ def report_from_evidence(
     rank; the other kinds are the reader's to work out from the status (`other_kind_checks`). The value is not
     made safe for the wire here: `report_body` does that."""
     incidents = [_with_sentence(i) for i in evidence.get("incidents") or ()
-                 if isinstance(i, Mapping) and i.get("kind") not in _ev._STATUS_INCIDENT_KINDS]
+                 if isinstance(i, Mapping) and i.get("kind") not in _ev_all_ranks._STATUS_INCIDENT_KINDS]
     checks = evidence.get("kind_checks") or {}
     options: dict[str, Any] = {name: evidence[name] for name in ("overload_threshold", "starve_window", "starve_ratio")
                                if name in evidence}
@@ -292,16 +309,17 @@ def report_from_evidence(
         "last_step": last_step,
         "steps": steps,
         "rebuilds": rebuilds,
-        "checked": list(_ev.SERVER_KINDS),
+        "checked": list(_ev_kinds.SERVER_KINDS),
         "not_checked": [dict(item) for item in evidence.get("not_checked") or ()],
-        "kind_checks": {kind: dict(checks[kind]) for kind in _ev.SERVER_KINDS if isinstance(checks.get(kind), Mapping)},
+        "kind_checks": {kind: dict(checks[kind]) for kind in _ev_kinds.SERVER_KINDS
+                        if isinstance(checks.get(kind), Mapping)},
         "thresholds": report_thresholds(options),
         "moe_flagged": dict(moe_flagged) if moe_flagged is not None else {"samples": 0, "last_step": None},
         "memory": evidence.get("memory"),
         "head_trends": dict(evidence["head_trends"]) if evidence.get("head_trends") else None,
         "incidents": incidents,
     }
-    for key in ("moe_source", *_ev.MEASUREMENT_BLOCKS, "skipped_updates", "checkpoint_tensors"):
+    for key in ("moe_source", *_ev_trends.MEASUREMENT_BLOCKS, "skipped_updates", "checkpoint_tensors"):
         if isinstance(evidence.get(key), Mapping) and evidence[key]:
             report[key] = dict(evidence[key])
     return report
@@ -459,7 +477,7 @@ def _replica_part(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _observed(record: Mapping[str, Any]) -> bool:
-    return _ev._observation(record) is not None or _ev._held_spread_table(record) is not None
+    return _ev_replica._observation(record) is not None or _ev_common._held_spread_table(record) is not None
 
 
 def _hashed(record: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -508,7 +526,7 @@ class RankCross:
         self.note_unread([record], "extra_json")
         held = self.attempts.setdefault(record.get("attempt", 0), [step, step, set()])
         held[0], held[1] = min(held[0], step), max(held[1], step)
-        observation = _ev._observation(record)
+        observation = _ev_replica._observation(record)
         if observation is not None and isinstance(observation.get("launch"), str):
             held[2].add(observation["launch"])
 
@@ -535,7 +553,7 @@ class RankCross:
         training = [r for r in records if not is_scalar_record(r) and r.get("rank", 0) == self.rank]
         for record in training:
             self.reached(record)
-        resolved = _ev.resolve_attempts(training)
+        resolved = _ev_records.resolve_attempts(training)
         self.hashed.extend(_hashed_steps(resolved).get(self.rank, []))
         self.note_unread(resolved, "data_json")
         self.pending.extend(_replica_part(r) for r in training if _observed(r))
@@ -554,7 +572,7 @@ class RankCross:
         return built.finish()
 
 
-class RunReplica(_ev._ReplicaObservations):
+class RunReplica(_ev_replica._ReplicaObservations):
     """One run's replica comparison kept between looks (`compare_replicas`'s rules, `_ReplicaObservations`), given
     each rank's observations as they come (`take`), and able to forget a rank (`forget`) that is judged again.
 
@@ -610,7 +628,7 @@ class RunReplica(_ev._ReplicaObservations):
 
     def take(self, rank: int, records: Iterable[Mapping[str, Any]]) -> None:
         """One rank's next records (`_replica_part` of each, in the rank's order)."""
-        given = _ev._ReplicaObservations(self.tolerance)
+        given = _ev_replica._ReplicaObservations(self.tolerance)
         given.keeps = self.keeps
         given.feed(records)
         for key, seen in given.cells.items():
@@ -636,8 +654,8 @@ class RunReplica(_ev._ReplicaObservations):
         for key, ranks in given.aside.items():
             self.aside.setdefault(key, set()).update(ranks)
         for number, held in given.unread_over.items():
-            _ev._note_unread_over(self.unread_over, number, held["steps"], held["rows"], held["count"], held["first"],
-                                  held["last"])
+            _ev_replica._note_unread_over(self.unread_over, number, held["steps"], held["rows"], held["count"],
+                                          held["first"], held["last"])
         self.legacy.extend(given.legacy)
         self.made = None
 
@@ -738,7 +756,7 @@ class RunReplica(_ev._ReplicaObservations):
                 continue
             group = tuple(entry["group"])
             members = {rank: o for rank, o in seen.items() if tuple(o.get("group") or ()) == group}
-            facts, drifted = _ev._compare_one_group(members, self.tolerance)
+            facts, drifted = _ev_replica._compare_one_group(members, self.tolerance)
             parts.append(("complete", group, facts, drifted))
         self.parts[key] = (parts, list(share[2]))
         self.final.add(key)
@@ -815,9 +833,9 @@ def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: floa
     result = dict(replica.current())
     if "legacy" in result:
         result["legacy"] = sorted(result["legacy"], key=lambda entry: (entry["step"], entry["rank"]))
-    replica_object = _ev._replica_object(result, tolerance)
+    replica_object = _ev_replica._replica_object(result, tolerance)
     unread = {str(rank): {column: {"records": count, "first_step": first, "last_step": last,
-                                   "kinds": [_ev.CROSS_RANK_COLUMNS[column]]}
+                                   "kinds": [_ev_checks.CROSS_RANK_COLUMNS[column]]}
                           for column, (count, first, last) in sorted(cross.unread.items())}
               for rank, cross in sorted(ranks.items()) if cross.unread}
     if unread:
@@ -1003,7 +1021,7 @@ class _Rank:
     __slots__ = ("judge", "cross", "read", "rebuilds", "pending", "skipped", "skipped_at", "bad", "waits_at")
 
     def __init__(self) -> None:
-        self.judge: _ev.RankJudge | None = None
+        self.judge: _ev_rank.RankJudge | None = None
         self.cross: RankCross | None = None
         self.read: set[str] = set()
         self.rebuilds = 0
@@ -1044,10 +1062,10 @@ class _Stopped(Exception):
 def _checked_thresholds(given: Mapping[str, Any]) -> dict[str, Any]:
     """The detector options given, refused as the server's `--thresholds` refuses them: a key that is not one of
     the six, or a value the detectors refuse (`check_thresholds`)."""
-    unknown = sorted(set(given) - set(_ev.THRESHOLD_NAMES))
+    unknown = sorted(set(given) - set(_ev_thresholds.THRESHOLD_NAMES))
     if unknown:
         raise ValueError(f"unknown thresholds: {', '.join(map(str, unknown))}")
-    _ev.check_thresholds(**given)
+    _ev_thresholds.check_thresholds(**given)
     return dict(given)
 
 
@@ -1138,12 +1156,12 @@ def _read_records(part: Path) -> list[dict[str, Any]]:
     pyarrow does."""
     import pyarrow.parquet as pq
 
-    from .flight import row_to_record
+    from .flight_rows import row_to_record
 
     table = pq.read_table(_part_buffer(part))
     rows = [row_to_record(row) for row in table.to_pylist()]
     for index, record in enumerate(rows):
-        _ev.check_identity(record, _ev.in_part(part, index))
+        _identity.check(record, _identity.in_part(part, index))
     return rows
 
 
@@ -1176,7 +1194,7 @@ def _part_listing(folder: Path, rank: int) -> set[str]:
                 inside = entry.is_dir(follow_symlinks=False)
             except OSError:
                 inside = False
-            if inside and (prefix or _ev.rank_number(entry.name) in (None, rank)):
+            if inside and (prefix or _ev_records.rank_number(entry.name) in (None, rank)):
                 stack.append((entry.path, prefix + entry.name + "/"))
     return found
 
@@ -1197,34 +1215,35 @@ def _in_part_order(folder: Path, found: list[tuple[Path, str]]) -> list[tuple[Pa
         number, attempt, depth_of_rank = 0, 0, None
         for depth, component in enumerate(components):
             key, _, value = component.partition("=")
-            if key == "rank" and _ev.rank_number(component) is not None:
+            if key == "rank" and _ev_records.rank_number(component) is not None:
                 number, depth_of_rank = int(value), depth
-            elif key == "attempt" and (given := _ev._attempt_number(value)) is not None:
+            elif key == "attempt" and (given := _ev_records._attempt_number(value)) is not None:
                 attempt = given
         if depth_of_rank is None:
             rank_folder = part.parent.parent if part.parent.name.startswith("attempt=") else part.parent
         else:
             rank_folder = folder.parent.joinpath(*components[: depth_of_rank + 1])
         if rank_folder not in orders:
-            orders[rank_folder] = _ev.stored_attempt_order(rank_folder)[0]
-        match = _ev._PART_NAME.search(part.name)
-        return number, _ev._attempt_place(orders[rank_folder], attempt), 0, int(match.group(1)) if match else 0, part.name
+            orders[rank_folder] = _ev_records.stored_attempt_order(rank_folder)[0]
+        match = _ev_records._PART_NAME.search(part.name)
+        return (number, _ev_records._attempt_place(orders[rank_folder], attempt), 0,
+                int(match.group(1)) if match else 0, part.name)
 
     return sorted(found, key=place)
 
 
 def _newest_of(folder: Path, names: Iterable[str]) -> tuple[int, int] | None:
     """The attempt and last step of the newest of these parts of a rank, by their names and the rank's stored order."""
-    order = _ev.stored_attempt_order(folder)[0]
+    order = _ev_records.stored_attempt_order(folder)[0]
     best: tuple[Any, ...] | None = None
     for name in names:
         directory, _, file_name = name.rpartition("/")
         key, _, value = directory.partition("=")
-        match = _ev._PART_NAME.search(file_name)
-        number = _ev._attempt_number(value) if key == "attempt" else None
+        match = _ev_records._PART_NAME.search(file_name)
+        number = _ev_records._attempt_number(value) if key == "attempt" else None
         if match is None or number is None:
             continue
-        ranked = (_ev._attempt_place(order, number), int(match.group(2)), number)
+        ranked = (_ev_records._attempt_place(order, number), int(match.group(2)), number)
         if best is None or ranked > best:
             best = ranked
     return (best[2], best[1]) if best is not None else None
@@ -1284,7 +1303,7 @@ class Judge:
         self.host, self.port = _address_parts(address)
         self.token = token
         self.given = {k: v for k, v in given.items() if v is not None}
-        self.options = {**_ev.THRESHOLD_DEFAULTS, **self.given}
+        self.options = {**_ev_thresholds.THRESHOLD_DEFAULTS, **self.given}
         self.timeout = timeout
         self.interval = interval
         self.statuses = statuses
@@ -1324,7 +1343,7 @@ class Judge:
             for entry in rank_entries:
                 if stop is not None and stop.is_set():
                     return
-                rank = _ev.rank_number(entry.name)
+                rank = _ev_records.rank_number(entry.name)
                 if rank is None:
                     continue
                 try:
@@ -1402,7 +1421,7 @@ class Judge:
         if state is None:
             state = self.ranks[(run, rank)] = _Rank()
             asked = {name: value for name, value in self.options.items() if value is not None}
-            look = _ev.read_server_report(folder, **asked) if self.looks == 0 and names else None
+            look = _ev_status.read_server_report(folder, **asked) if self.looks == 0 and names else None
             if look is not None and look["state"] == "current":
                 state.skipped, state.skipped_at = set(names), tuple(look["stored"])
                 return False
@@ -1422,7 +1441,7 @@ class Judge:
         fed = False
         if new:
             if state.judge is None:
-                state.judge, state.cross, state.read = _ev.RankJudge(rank=rank, samples=False, **self.options), \
+                state.judge, state.cross, state.read = _ev_rank.RankJudge(rank=rank, samples=False, **self.options), \
                     RankCross(rank), set()
             fed = self._forward(run, rank, folder, state, new)
             if fed:
@@ -1470,7 +1489,7 @@ class Judge:
                 del records
                 self._judge_parts(run, rank, folder, state, [p for p, n in self._listed(folder, rank) if n in state.read])
                 return True
-            if answer == _ev.START_OVER:
+            if answer == _ev_rank.START_OVER:
                 del records
                 self.rebuild(run, rank, folder, state)
                 return True
@@ -1482,7 +1501,7 @@ class Judge:
         return fed
 
     def _listed(self, folder: Path, rank: int) -> list[tuple[Path, str]]:
-        return [(part, part.relative_to(folder).as_posix()) for part in _ev._parquet_parts(folder, rank)]
+        return [(part, part.relative_to(folder).as_posix()) for part in _ev_records._parquet_parts(folder, rank)]
 
     def rebuild(self, run: str, rank: int, folder: Path, state: _Rank) -> None:
         """Judge the rank again from its first part, after a `"start_over"`, and count it. The parts are listed once,
@@ -1506,7 +1525,7 @@ class Judge:
         again at each call, one part's records alive at a time, and the first reading also makes the `RankCross`
         (`RankCross.whole`). A part that cannot be read on the way is waited at, and the rank is judged at the next
         look from its first part, a part at a time."""
-        judge = _ev.RankJudge(rank=rank, samples=False, **self.options)
+        judge = _ev_rank.RankJudge(rank=rank, samples=False, **self.options)
         made: list[RankCross] = []
         at: list[tuple[Path, str]] = []
         calls = [0]
@@ -1620,13 +1639,13 @@ class Judge:
                     if named == run and state.skipped is not None and state.skipped_at is not None}
         if not expected or not self.statuses:
             return True
-        status = _ev.read_watchdog(run_folder / "watchdog.json")
+        status = _ev_status.read_watchdog(run_folder / "watchdog.json")
         replica = (status or {}).get("replica")
         if not isinstance(replica, Mapping) or not isinstance(replica.get("covers"), Mapping):
             return False
         made_with = replica.get("made_with")
         if not isinstance(made_with, Mapping) or set(made_with) != set(self.made_with()) or not all(
-                _ev._same_threshold(value, made_with[name]) for name, value in self.made_with().items()):
+                _ev_thresholds._same_threshold(value, made_with[name]) for name, value in self.made_with().items()):
             return False
         return {str(k): list(v) if isinstance(v, list) else v for k, v in replica["covers"].items()} == expected
 
@@ -1716,9 +1735,9 @@ class Judge:
     def _ended(self, run_folder: Path) -> set[int]:
         """The ranks the run's status says have ended (`finished` or `capture_stopped`): none of them sends a record
         again under its launch."""
-        status = _ev.read_watchdog(run_folder / "watchdog.json") if self.statuses else None
+        status = _ev_status.read_watchdog(run_folder / "watchdog.json") if self.statuses else None
         return {entry["rank"] for entry in (status or {}).get("ranks") or ()
-                if isinstance(entry, Mapping) and _ev._whole_attempt(entry.get("rank")) is not None
+                if isinstance(entry, Mapping) and _ev_records._whole_attempt(entry.get("rank")) is not None
                 and entry.get("state") in ("finished", "capture_stopped")}
 
     def _give(self, held: _Run, crosses: Mapping[int, RankCross]) -> None:
@@ -1832,7 +1851,7 @@ class _Whole:
         for record in records:
             if is_scalar_record(record) or record.get("rank", 0) != rank:
                 continue
-            key, step = (_ev.run_of(record), record.get("attempt", 0)), int(record["step"])
+            key, step = (_ev_records.run_of(record), record.get("attempt", 0)), int(record["step"])
             first = self.firsts.get(key)
             if first is None:
                 first = self.firsts[key] = {"run_id": record.get("run_id"), "rank": rank, "attempt": key[1], "step": step}
@@ -1854,7 +1873,7 @@ class _Whole:
         self.cross.names.add(name)
 
     def finish(self) -> RankCross:
-        resolved = _ev.resolve_attempts(self.slim)
+        resolved = _ev_records.resolve_attempts(self.slim)
         self.cross.hashed.extend(_hashed_steps(resolved).get(self.rank, []))
         self.cross.note_unread(resolved, "data_json")
         self.slim, self.firsts = [], {}

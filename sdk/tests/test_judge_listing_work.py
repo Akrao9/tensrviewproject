@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-from tensorquill import evidence as ev
 from tensorquill import evidence_records as er
 from tensorquill import judge as jd
 
@@ -82,9 +81,8 @@ def counted(monkeypatch) -> Counter:
         seen["parts opened"] += 1
         return opened(part)
 
-    for module in (er, ev):
-        monkeypatch.setattr(module, "_parquet_parts", parts)
-        monkeypatch.setattr(module, "stored_attempt_order", attempts)
+    monkeypatch.setattr(er, "_parquet_parts", parts)
+    monkeypatch.setattr(er, "stored_attempt_order", attempts)
     monkeypatch.setattr(jd, "_open_part", opening)
     return seen
 
@@ -187,7 +185,7 @@ def test_the_judges_listing_and_order_are_the_store_readers_on_an_odd_rank_folde
         (folder / "attempts.json").unlink()
     elif attempt_order == "unreadable":
         (folder / "attempts.json").write_text("{", encoding="utf-8")
-    store_order = [part.relative_to(folder).as_posix() for part in ev._parquet_parts(folder, 0)]
+    store_order = [part.relative_to(folder).as_posix() for part in er._parquet_parts(folder, 0)]
     listed = jd._part_listing(folder, 0)
     assert listed == set(store_order) and len(store_order) == len(set(store_order))
     everything = [(folder / name, name) for name in sorted(listed, reverse=True)]
