@@ -12,9 +12,8 @@ place where the rule's text and a planted fault (or a healthy run) part ways, an
 - `moe_imbalance` judges each step alone: at 16 assignments a step (one sequence of 8 tokens, top-2 of 8 experts) the
   share threshold is 0.373, and one expert chosen by 6 of the 8 tokens (0.375), common under healthy routing over a
   few hundred steps, raises it.
-- `resume_incomplete` reads checked, with enough history, from the optimizer snapshot the capture takes at a resumed
-  attempt's first step, when nothing else about the checkpoint was recorded: the model, scheduler, RNG and data
-  position were not inspected and the kind's entry does not say so.
+- `resume_incomplete` read checked, with enough history, from the optimizer snapshot alone when nothing else about the
+  checkpoint was recorded; fixed the same day: such a resume is listed under `not_checked` (the tests below).
 """
 
 from __future__ import annotations
@@ -76,14 +75,51 @@ def test_one_healthy_step_of_sixteen_assignments_raises_moe_imbalance():
     assert tensorquill.effective_overload_threshold(8, 16) < 6 / 16
 
 
-def test_a_resume_with_no_checkpoint_recorded_reads_checked_from_the_optimizer_alone(tmp_path):
+def _resumed_records(first_checkpoint):
+    """Two attempts of one rank: steps 0 to 9, then a resume at step 6 whose first row carries `first_checkpoint`
+    (None for none)."""
+    records = [{"run_id": "r", "rank": 0, "attempt": 1, "step": s, "lr": [1e-3], "grad_norm": 1.0} for s in range(10)]
+    resumed = [{"run_id": "r", "rank": 0, "attempt": 2, "step": s, "lr": [1e-3], "grad_norm": 1.0} for s in range(6, 13)]
+    if first_checkpoint is not None:
+        resumed[0]["checkpoint"] = first_checkpoint
+    return records + resumed
+
+
+def test_a_resume_judged_from_the_optimizer_snapshot_alone_is_not_checked():
+    """Fixed Dec 12, 2026: a resume with no checkpoint load or save recorded was read as checked from the optimizer
+    snapshot the capture takes at the resumed attempt's first step, while the model, scheduler, RNG state and data
+    position went uncompared. The resume is now listed under `not_checked` (`resume_state`), saying what was compared
+    and what was not, and the kind reads unavailable."""
+    snapshot = {"optimizer": {"entries_before": 2, "entries_after": 2, "step_after": 7.0}}
+    evidence = tensorquill.build_evidence(_resumed_records(snapshot))
+    assert evidence["kind_checks"]["resume_incomplete"]["value"] == "unavailable"
+    [entry] = [n for n in evidence.get("not_checked", []) if n.get("check") == "resume_state"]
+    assert entry["step"] == 6 and entry["rank"] == 0
+    assert "only the optimizer snapshot" in entry["reason"] and "the model" in entry["reason"]
+    assert not [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
+
+
+def test_a_reset_optimizer_seen_in_the_snapshot_is_still_raised_beside_the_entry():
+    snapshot = {"optimizer": {"entries_before": 0, "entries_after": 2, "step_after": 1.0}}
+    evidence = tensorquill.build_evidence(_resumed_records(snapshot))
+    [found] = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
+    assert found["step"] == 6 and found["changes"][0]["findings"][0]["finding"] == "empty"
+    assert [n["step"] for n in evidence.get("not_checked", []) if n.get("check") == "resume_state"] == [6]
+
+
+def test_a_resume_of_a_run_that_records_no_checkpoint_field_adds_nothing():
+    evidence = tensorquill.build_evidence(_resumed_records(None))
+    assert evidence["kind_checks"]["resume_incomplete"]["value"] == "not_configured"
+    assert not [n for n in evidence.get("not_checked", []) if n.get("check") == "resume_state"]
+
+
+def test_a_resume_with_no_checkpoint_recorded_is_not_read_as_checked(tmp_path):
     spec = importlib.util.spec_from_file_location("data_checkpoint_check", EXAMPLES / "data_checkpoint_check.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules["data_checkpoint_check"] = module
     spec.loader.exec_module(module)
     evidence = module.run("unrecorded", tmp_path)
-    check = evidence["kind_checks"]["resume_incomplete"]
-    assert (check["value"], check["enough_history"]) == ("checked", True)
+    assert evidence["kind_checks"]["resume_incomplete"]["value"] == "unavailable"
     assert not [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
     records = tensorquill.load_records(tmp_path / "data-unrecorded.rank0.jsonl", all_attempts=True)
     inspected = [r["checkpoint"] for r in records if r.get("checkpoint")]
