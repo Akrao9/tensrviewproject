@@ -4,7 +4,7 @@ Status: accepted. Recorded Dec 11, 2026.
 
 ## Context
 
-`get_series` built a series from every record of the rank at each call and then kept only the asked window: the last ten points of a logged loss took 1.2, 12.5 and 70.9 ms at 1,000, 10,000 and 50,000 records (Apple M1 Pro, Python 3.12.3, Dec 11, 2026), and a router's series also ran the judge's refusal of routers over every record and searched every record for the router's routing source and entropy scoring. An agent asks for windows of one series again and again while the capture stands still.
+`get_series` built a series from every record of the rank at each call and then kept only the asked window: the last ten points of a logged loss took 1.26, 13.2 and 71.9 ms at 1,000, 10,000 and 50,000 records (Apple M1 Pro, Python 3.12.3, Dec 11, 2026), and a router's series also ran the judge's refusal of routers over every record and searched every record for the router's routing source and entropy scoring. An agent asks for windows of one series again and again while the capture stands still.
 
 ## Decision
 

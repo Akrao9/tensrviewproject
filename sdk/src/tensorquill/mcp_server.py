@@ -92,6 +92,8 @@ from .evidence import (
 from .mcp_source import (  # noqa: F401
     SERIES_KINDS,
     RUN_LEVEL,
+    SERIES_KEPT,
+    SeriesIndex,
     ToolError,
     _stamp,
     _parts_stamp,
@@ -192,6 +194,9 @@ from .mcp_series import (  # noqa: F401
     _probe_point,
     _not_read,
     _sample_rows,
+    _Series,
+    _index_of,
+    _kept_series,
     _over_range,
     get_series,
 )
