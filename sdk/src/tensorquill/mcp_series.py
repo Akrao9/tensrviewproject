@@ -400,7 +400,10 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
     twice the stride until it fits or holds one point; what does not depend on the stride (the range's summary
     of each column, the router's refusal, routing, scoring and first flagged step) is computed once before that,
     so only the steps and values shown are built again. Before Dec 11, 2026 a reply cut from 128 points to 8
-    computed the whole range's summary, median included, five times."""
+    computed the whole range's summary, median included, five times. The judge's refusal of a router with a
+    negative count (`routers_refused`) runs only for a series that can be a router's (the kind asked is a router,
+    or none is asked and a router has the name), and then over every record of the rank, so a refusal before the
+    range is still said; at 50,000 records it took 19 ms of a logged loss's series."""
     name = arguments.get("name")
     if not isinstance(name, str) or not name:
         raise ToolError("`name` is required: a layer (module), parameter, router, logged scalar, or the probe's head or"
@@ -421,7 +424,7 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
 
     held = source.rank_records(rank)
     refusals: dict[str, dict[str, Any]] = {}
-    if held is not None:
+    if held is not None and (kind or "router") == "router" and name in held[1]["router"]:
         refusing, refusals = routers_refused(held[0])
         held = (refusing, *held[1:])
     origin: dict[str, Any]

@@ -66,3 +66,35 @@ def test_a_routers_reply_cut_to_fit_says_its_routing_once(tmp_path, monkeypatch)
     assert said == {"_routing": 1} and scoring == {"_entropy_scoring": 1}
     assert answer["first_flagged_step"] == direct["first_flagged_step"]
     assert json.dumps(answer) == json.dumps(direct)
+
+
+def _refused_router_records(steps: range) -> list[dict]:
+    """A rank with two routers, `r1` refused at step 30 for a negative count, and a logged loss."""
+    return [{"schema_version": 1, "run_id": "r", "rank": 0, "step": step, "scalars": {"loss": 1.0 + step / 1000},
+             "moe": {"r0": [10, 10], "r1": [5, -3] if step == 30 else [6, 4]}} for step in steps]
+
+
+def test_a_series_that_is_no_routers_runs_no_router_refusal(tmp_path, monkeypatch):
+    """The judge's refusal of a router with a negative count read every record, sorted them and copied the
+    refused ones, for a logged scalar too. A series that cannot be a router's (another kind asked, or a name no
+    router has) no longer runs it, and its reply is the same."""
+    capture = _write(tmp_path / "r.jsonl", _refused_router_records(range(60)))
+    asked = [{"kind": "scalar", "name": "loss"}, {"name": "loss"}, {"name": "loss", "start": 40, "end": 50}]
+    before = [json.dumps(mcp_series.get_series(mcp_server.Source(capture), arguments)) for arguments in asked]
+    calls = _counting(monkeypatch, "routers_refused")
+    after = [json.dumps(mcp_series.get_series(mcp_server.Source(capture), arguments)) for arguments in asked]
+    assert calls == Counter()
+    assert after == before
+
+
+def test_a_router_refused_before_the_range_is_still_said_refused(tmp_path, monkeypatch):
+    """A router's series still runs the refusal over every record, from the first step, so a range that starts
+    after the refusal's step still says it: the series ends at step 29 and the reply names step 30."""
+    capture = _write(tmp_path / "r.jsonl", _refused_router_records(range(60)))
+    calls = _counting(monkeypatch, "routers_refused")
+    answer = mcp_series.get_series(mcp_server.Source(capture), {"name": "r1", "start": 20, "end": 50})
+    assert calls == {"routers_refused": 1}
+    assert answer["range"] == {"start": 20, "end": 29, "steps": 10} and answer["recorded"]["last_step"] == 29
+    assert answer["refused"]["step"] == 30 and "negative number" in answer["refused"]["reason"]
+    other = mcp_series.get_series(mcp_server.Source(capture), {"name": "r0", "kind": "router", "start": 40})
+    assert other["steps"][-1] == 59 and "refused" not in other
