@@ -1,6 +1,6 @@
 import { formatStep, plural, rankList } from "./words.js";
 import { CLASSES, classOf } from "./kinds.js";
-import { hasCurrentReport, judgedThrough, omittedWords, unreportedRanks } from "./reports.js";
+import { earlierOf, hasCurrentReport, judgedThrough, omittedWords, unreportedRanks, withEarlier } from "./reports.js";
 
 export function checkedShapes(fired) {
   return { fired: CLASSES.find((cls) => fired.some((entry) => entry.cls === cls)) || "unknown", clear: "clear", off: "not_checked" };
@@ -22,9 +22,9 @@ export function clearStanding(options) {
     qualifier = " on " + formatStep(reported) + " of " + plural(ranks.length, "rank's report", "ranks' reports") + "; " + rankList(unreported) + " " +
       (unreported.length === 1 ? "has" : "have") + " no current report";
   } else if (omitted) qualifier = " on the " + plural(ranks.length, "rank", "ranks") + " read; " + omittedWords(omitted);
-  else if (reading && reading.total > 0 && (reading.pending > 0 || failed.length)) {
-    qualifier = " on " + formatStep(reading.read) + " of " + plural(reading.total, "rank's report", "ranks' reports") +
-      (reading.pending > 0 ? " read so far" : " read; " + (failed.length === 1 ? "the report of " : "the reports of ") + rankList(failed) + " could not be read");
+  else if (reading && reading.total > 0 && (reading.pending > 0 || failed.length || earlierOf(reading).length)) {
+    qualifier = withEarlier(" on " + formatStep(reading.read) + " of " + plural(reading.total, "rank's report", "ranks' reports") +
+      (reading.pending > 0 || !failed.length ? " read so far" : " read; " + (failed.length === 1 ? "the report of " : "the reports of ") + rankList(failed) + " could not be read"), reading);
   } else if (judged === null) qualifier = " over no known step";
   else if (judged < last) qualifier = " through step " + formatStep(judged) + "; steps " + formatStep(judged + 1) + " to " + formatStep(last) + " not judged yet";
   const whole = qualifier === "" && !options.stale;

@@ -1,4 +1,4 @@
-import { formatStep, plural, rankList, stepText } from "./words.js";
+import { capital, formatStep, plural, rankList, stepText } from "./words.js";
 
 export function joinRanks(ranks, status) {
   const entries = new Map();
@@ -56,11 +56,38 @@ export function judgedThrough(ranks, last, first) {
   return behind.length ? Math.min(...behind) : last;
 }
 
+const REPORT_FACTS = ["attempt", "last_step", "steps", "rebuilds"];
+
+export function reportMatches(report, summary) {
+  if (!report || typeof report !== "object" || !summary || typeof summary !== "object") return false;
+  return REPORT_FACTS.every((key) => typeof summary[key] !== "number" || report[key] === summary[key]);
+}
+
+function earlierOf(reading) {
+  return reading && Array.isArray(reading.earlier) ? reading.earlier : [];
+}
+
+export function earlierWords(earlier) {
+  if (!earlier || !earlier.length) return "";
+  const steps = earlier.map((entry) => entry.step).filter((step) => typeof step === "number");
+  const low = steps.length ? Math.min(...steps) : null;
+  const high = steps.length ? Math.max(...steps) : null;
+  const through = low === null ? "" : low === high ? " through step " + formatStep(low) : " through steps " + formatStep(low) + " to " + formatStep(high);
+  return "what " + rankList(earlier.map((entry) => entry.rank)) + " checked is shown from " + (earlier.length === 1 ? "its report" : "their reports") + through;
+}
+
+function withEarlier(text, reading) {
+  const earlier = earlierWords(earlierOf(reading));
+  return earlier ? text + "; " + earlier : text;
+}
+
 export function readingWhy(reading) {
   if (!reading || !(reading.total > 0)) return "";
   const failed = Array.isArray(reading.failed) ? reading.failed : [];
-  if (failed.length) return "the " + (failed.length === 1 ? "report of " : "reports of ") + rankList(failed) + " could not be read";
-  if (reading.pending > 0) return formatStep(reading.read) + " of " + plural(reading.total, "rank's report", "ranks' reports") + " read so far";
+  if (failed.length) return withEarlier("the " + (failed.length === 1 ? "report of " : "reports of ") + rankList(failed) + " could not be read", reading);
+  if (reading.pending > 0 || earlierOf(reading).length) {
+    return withEarlier(formatStep(reading.read) + " of " + plural(reading.total, "rank's report", "ranks' reports") + " read so far", reading);
+  }
   return "";
 }
 
@@ -74,6 +101,10 @@ export function reportsReadNote(reading) {
   }
   if (failed.length) parts.push("The " + (failed.length === 1 ? "report of " : "reports of ") + rankList(failed) + " could not be read, so what " +
     (failed.length === 1 ? "it" : "they") + " checked is not known.");
+  const earlier = earlierOf(reading);
+  if (earlier.length) {
+    parts.push(capital(earlierWords(earlier)) + " until " + (earlier.length === 1 ? "its current report is" : "their current reports are") + " read.");
+  }
   if (reading.omitted > 0) parts.push("The run's summary leaves out " + plural(reading.omitted, "rank", "ranks") + ", whose reports were not read.");
   return parts.join(" ");
 }
@@ -83,4 +114,4 @@ export function readingSentence(options) {
   return "No incident in " + stepText(first, last) + ", but what was checked is not known whole: " + readingWhy(reading) + ".";
 }
 
-export { omittedWords, upToDate };
+export { earlierOf, omittedWords, upToDate, withEarlier };

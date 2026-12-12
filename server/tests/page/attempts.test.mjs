@@ -102,6 +102,7 @@ function fakeServer(options) {
       server.perRank.set(rank, (server.perRank.get(rank) || 0) + 1);
       server.mostPerRank = Math.max(server.mostPerRank, server.perRank.get(rank));
     }
+    if (options.hold && parts[5] === "report" && options.hold()) await options.hold();
     if (options.delay) await new Promise((resolve) => setTimeout(resolve, options.delay));
     else await null;
     if (counts) {
@@ -209,7 +210,6 @@ export const tests = {
     // A view's read again while the pass runs starts no second pass.
     await data.loadRun("r", { wait: 0 });
     await until(() => data.withReads(first).reading.pending === 0, "every report");
-    stop();
     const done = data.withReads(first);
     equal([done.reading.read, done.reading.failed, done.reports.length], [40, [], 40]);
     check(server.most <= 2, "at most two reads at once, saw " + server.most);
@@ -220,6 +220,7 @@ export const tests = {
     // Nothing changed: a read again reads no report.
     await data.loadRun("r", { wait: 50 });
     equal(server.reads.filter((path) => path.endsWith("/report")).length, 40, "no report read again");
+    stop();
   },
 
   async "a report that cannot be read, or that the read API does not have, is said and makes the run not judged whole"() {
@@ -235,21 +236,128 @@ export const tests = {
     equal(standing.why, "the reports of ranks 1, 2 could not be read");
   },
 
-  async "a report of the same attempt read before stands until its read again answers; one of an earlier attempt does not"() {
+  async "a changed report of the same attempt is shown from the read before with its own step and never counted read, through a delay, a failure, a stale answer and a retry, until a matching read answers"() {
+    const now = Date.UTC(2026, 11, 11, 12, 0, 0);
+    await atFixedClock(now, async () => {
+      data.forgetReaders();
+      let ranks = summaryRanks(2);
+      let answer = (rank) => reportOf(rank);
+      let gate = null;
+      const server = fakeServer({ ranks: () => ranks, reports: (rank) => answer(rank), hold: () => gate, delay: 1 });
+      const reportReads = () => server.reads.filter((path) => path.endsWith("/report")).length;
+      const reader = data.readerFor("r");
+      const stop = reader.listen(() => {});
+      const standing = (loaded) => L.clearStanding({ ranks: loaded.ranks, first: 0, last: loaded.last, reading: loaded.reading, count: 1 });
+      try {
+        const first = await data.loadRun("r", { wait: 2000 });
+        equal([first.reading.read, first.reading.earlier, standing(first).whole], [2, [], true], "both read and current");
+        ranks = ranks.map((rank) => Object.assign({}, rank, { last_step: 12, report: { attempt: 1, last_step: 12 } }));
+        let release = null;
+        gate = new Promise((resolve) => { release = resolve; });
+        const moved = await data.loadRun("r", { wait: 0 });
+        equal([moved.reading.read, moved.reading.pending, moved.reading.failed, moved.reading.earlier],
+          [0, 2, [], [{ rank: 0, step: 9 }, { rank: 1, step: 9 }]], "a delayed replacement is refreshing");
+        equal(moved.reports.map((report) => report.last_step), [9, 9], "the reports read before stay shown");
+        equal(standing(moved).whole, false, "not clear while refreshing");
+        check(standing(moved).heading.endsWith("shown from their reports through step 9"), standing(moved).heading);
+        const target = element("div");
+        runView.draw(target, moved, { view: "run", run: "r" }, null);
+        check(target.querySelectorAll(".stroke-clear").length === 0, "no check mark while refreshing");
+        check(target.textContent.includes("what ranks 0, 1 checked is shown from their reports through step 9"), "the view names the step shown");
+        answer = () => 503;
+        gate = null;
+        release();
+        await until(() => !reader.pass, "the delayed reads");
+        const failed = data.withReads(moved);
+        equal([failed.reading.read, failed.reading.failed, failed.reading.earlier.length, failed.reports.length], [0, [0, 1], 2, 2], "a failed replacement");
+        equal(standing(failed).whole, false, "not clear after a failed read");
+        equal(reader.page(now).length, 0, "not read again before RETRY_MS");
+        answer = (rank) => reportOf(rank);
+        const before = reportReads();
+        for (const task of reader.page(now + data.RETRY_MS)) await task();
+        equal(reportReads() - before, 2, "read again once each");
+        const stale = data.withReads(moved);
+        equal([stale.reading.read, stale.reading.pending, stale.reading.failed], [0, 2, []], "an answer that is not the report the summary names is not taken");
+        equal(stale.reports.map((report) => report.last_step), [9, 9]);
+        equal(standing(stale).whole, false, "not clear on a stale answer");
+        equal(reader.page(now).length, 0, "a stale answer is not read again at once");
+        answer = (rank) => Object.assign(reportOf(rank, "insufficient"), { last_step: 12 });
+        for (const task of reader.page(now + data.RETRY_MS)) await task();
+        const current = data.withReads(moved);
+        equal([current.reading.read, current.reading.pending, current.reading.failed, current.reading.earlier], [2, 0, [], []], "the matching answer");
+        equal(current.reports.map((report) => report.kind_checks.grad_spike.value), ["insufficient", "insufficient"]);
+        equal(L.checkedParts(current.reports, []).clear, [], "the kind that turned insufficient is not clear");
+        ranks = ranks.map((rank) => Object.assign({}, rank, { attempt: 2, report: { attempt: 2, last_step: 12 } }));
+        gate = new Promise((resolve) => { release = resolve; });
+        const resumed = await data.loadRun("r", { wait: 0 });
+        equal([resumed.reading.pending, resumed.reading.earlier, resumed.reports.length], [2, [], 0], "a report of another attempt is not shown for this one");
+        equal(standing(resumed).whole, false);
+        gate = null;
+        release();
+        await until(() => !reader.pass, "the reads of the new attempt");
+      } finally {
+        stop();
+        data.forgetReaders();
+      }
+    });
+  },
+
+  async "a mismatched answer read again three times is said as not read, and the run's summary moving on reads it afresh"() {
+    const now = Date.UTC(2026, 11, 11, 12, 0, 0);
+    await atFixedClock(now, async () => {
+      data.forgetReaders();
+      let ranks = summaryRanks(1).map((rank) => Object.assign({}, rank, { last_step: 12, report: { attempt: 1, last_step: 12 } }));
+      const server = fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank), delay: 1 });
+      const reader = data.readerFor("r");
+      const stop = reader.listen(() => {});
+      try {
+        const loaded = await data.loadRun("r", { wait: 2000 });
+        equal([loaded.reading.read, loaded.reading.pending, loaded.reading.failed], [0, 1, []], "the first stale answer");
+        for (let round = 0; round < 5; round += 1) for (const task of reader.page(now + data.RETRY_MS)) await task();
+        equal(server.reads.filter((path) => path.endsWith("/report")).length, 4, "the first read and three again");
+        equal(data.withReads(loaded).reading.failed, [0], "then said as not read");
+        ranks = summaryRanks(1);
+        const moved = await data.loadRun("r", { wait: 2000 });
+        equal([moved.reading.read, moved.reading.failed], [1, []], "read afresh when the summary names the report it holds");
+      } finally {
+        stop();
+        data.forgetReaders();
+      }
+    });
+  },
+
+  async "the readers of runs no longer shown are let go once their reads end, and the run shown keeps its own"() {
     data.forgetReaders();
-    let ranks = summaryRanks(2);
-    let value = "checked";
-    fakeServer({ ranks: () => ranks, reports: (rank) => reportOf(rank, value), delay: 30 });
-    await data.loadRun("r", { wait: 2000 });
-    ranks = ranks.map((rank) => Object.assign({}, rank, { last_step: 12, report: { attempt: 1, last_step: 12 } }));
-    value = "insufficient";
-    const moved = await data.loadRun("r", { wait: 0 });
-    equal(moved.reading.pending, 0, "the earlier report stands");
-    equal(moved.reports.map((report) => report.kind_checks.grad_spike.value), ["checked", "checked"]);
-    ranks = ranks.map((rank) => Object.assign({}, rank, { attempt: 2, report: { attempt: 2, last_step: 12 } }));
-    const resumed = await data.loadRun("r", { wait: 0 });
-    equal([resumed.reading.pending, resumed.reports.length], [2, 0], "a report of another attempt is not shown for this one");
-    data.forgetReaders();
+    fakeServer({ ranks: () => summaryRanks(3), reports: (rank) => reportOf(rank), delay: 2 });
+    const shell = makeShell({ main: element("main"), crumbs: element("ol"), forRoute: () => runView, visible: () => false, clock: () => "8:00:00 PM" });
+    try {
+      for (let at = 0; at < 12; at += 1) {
+        await shell.show({ view: "run", run: "shown-" + at });
+        await until(() => data.readersKept() === 1, "only the reader of the run shown, after run " + at);
+      }
+      shell.leave();
+      await until(() => data.readersKept() === 0, "the last reader let go once its view left");
+      const stops = [];
+      for (let at = 0; at < 12; at += 1) {
+        stops.push(data.listenReads("left-" + at, () => {}));
+        await data.loadRun("left-" + at, { wait: 0, attempts: true });
+      }
+      for (const stop of stops) stop();
+      check(data.readersKept() > 0, "a reader whose reads are under way is kept until they end");
+      await until(() => data.readersKept() === 0, "every reader let go once its reads ended");
+      const kept = data.readerFor("again");
+      const stop = kept.listen(() => {});
+      await data.loadRun("again", { wait: 2000 });
+      equal(data.readersKept(), 1, "a run shown keeps its reader after its reads end");
+      stop();
+      equal(data.readersKept(), 0, "and lets it go with its last listener");
+      const unwatched = await data.loadRun("unwatched", { wait: 2000 });
+      equal([data.readersKept(), unwatched.reading.read], [0, 3], "a read with no listener answers from its reader and keeps none");
+      equal(data.withReads(unwatched).reading.read, 0, "and data drawn again without its reader is not read as current");
+    } finally {
+      shell.leave();
+      data.forgetReaders();
+    }
   },
 
   async "the run view draws what it has read and draws again as each page of ranks comes, until its owner lets go"() {
@@ -394,6 +502,7 @@ export const tests = {
       data.forgetReaders();
       const ranks = summaryRanks(2);
       const server = fakeServer({ ranks: () => ranks, reports: (rank) => (rank === 0 ? 503 : reportOf(rank)), delay: 1 });
+      const stop = data.listenReads("r", () => {});
       const loaded = await data.loadRun("r", { wait: 2000 });
       equal(loaded.reading.failed, [0]);
       equal(server.reads.filter((path) => path.endsWith("/ranks/0/report")).length, 1, "read once, not again at once");
@@ -405,6 +514,7 @@ export const tests = {
       }
       equal(server.reads.filter((path) => path.endsWith("/ranks/0/report")).length, 4, "the first read and three again");
       equal(data.withReads(loaded).reading.failed, [0], "still said");
+      stop();
       data.forgetReaders();
     });
   },

@@ -1,6 +1,6 @@
 import { apiPath, limited, read } from "./api.js";
 import { reporter } from "./dom.js";
-import { failureReport, firstStepRank, hasCurrentReport, joinRanks, judgedThrough, mergeIncidents } from "./logic.js";
+import { failureReport, firstStepRank, hasCurrentReport, joinRanks, judgedThrough, mergeIncidents, reportMatches } from "./logic.js";
 
 export const PAGE_RANKS = 16;
 const WIDTH = 2;
@@ -42,15 +42,22 @@ export async function loadRun(runId, options) {
   if (withReports || withAttempts) {
     const reader = readerFor(runId);
     await reader.want(ranks, { reports: withReports, attempts: withAttempts, wait: options && typeof options.wait === "number" ? options.wait : WAIT_MS });
+    return withReads(base, reader);
   }
   return withReads(base);
 }
 
-export function withReads(data) {
-  const reader = readers.get(data.runId);
+function unread(total) {
+  return { total, read: 0, failed: [], pending: total, earlier: [] };
+}
+
+export function withReads(data, given) {
+  const reader = given || readers.get(data.runId);
   const omitted = typeof data.summary.ranks_omitted === "number" && data.summary.ranks_omitted > 0 ? data.summary.ranks_omitted : 0;
-  const reports = data.withReports && reader ? reader.reportsNow(data.ranks) : { reports: [], reading: { total: 0, read: 0, failed: [], pending: 0 } };
-  const attempts = data.withAttempts && reader ? reader.attemptsNow(data.ranks) : { attempts: [], reading: { total: 0, read: 0, failed: [], pending: 0 } };
+  const reports = !data.withReports ? { reports: [], reading: unread(0) }
+    : reader ? reader.reportsNow(data.ranks) : { reports: [], reading: unread(data.ranks.filter(hasCurrentReport).length) };
+  const attempts = !data.withAttempts ? { attempts: [], reading: unread(0) }
+    : reader ? reader.attemptsNow(data.ranks) : { attempts: [], reading: unread(data.ranks.length) };
   attempts.reading.omitted = data.withAttempts ? omitted : 0;
   return Object.assign({}, data, {
     reports: reports.reports,
@@ -74,6 +81,10 @@ export function readerFor(runId, reader) {
 export function forgetReaders() {
   for (const reader of readers.values()) reader.stop();
   readers.clear();
+}
+
+export function readersKept() {
+  return readers.size;
 }
 
 function reportKey(rank) {
@@ -108,6 +119,7 @@ class RunReader {
     this.listeners.set(listener, typeof failed === "function" ? failed : null);
     return () => {
       this.listeners.delete(listener);
+      this.release();
     };
   }
 
@@ -117,8 +129,16 @@ class RunReader {
     this.timer = null;
   }
 
+  release() {
+    if (this.listeners.size || this.waiting || this.pass) return;
+    this.stop();
+    if (readers.get(this.runId) === this) readers.delete(this.runId);
+  }
+
   want(ranks, options) {
-    this.wanted.reports = options.reports ? ranks.filter(hasCurrentReport).map((rank) => ({ rank: rank.rank, key: reportKey(rank), attempt: reportAttempt(rank) })) : [];
+    this.wanted.reports = options.reports
+      ? ranks.filter(hasCurrentReport).map((rank) => ({ rank: rank.rank, key: reportKey(rank), attempt: reportAttempt(rank), summary: rank.report }))
+      : [];
     this.wanted.attempts = options.attempts ? ranks.map((rank) => ({ rank: rank.rank, key: attemptKey(rank) })) : [];
     this.waiting += 1;
     const pass = this.start();
@@ -129,6 +149,7 @@ class RunReader {
     return Promise.race([pass, waited]).then(() => {
       clearTimeout(timer);
       this.waiting -= 1;
+      this.release();
     });
   }
 
@@ -137,6 +158,7 @@ class RunReader {
       this.pass = this.run().finally(() => {
         this.pass = null;
         this.again();
+        this.release();
       });
     }
     return this.pass;
@@ -194,14 +216,17 @@ class RunReader {
 
   async readReport(want, held) {
     const tries = held && held.key === want.key ? held.tries + 1 : 1;
+    const kept = held && held.report && held.attempt === want.attempt ? held.report : null;
+    let entry;
     try {
       const report = await this.read(apiPath("runs", this.runId, "ranks", want.rank, "report"), { missing: true });
       if (!report) throw new Error("no report");
-      this.reports.set(want.rank, { key: want.key, attempt: want.attempt, report, failed: null, tries, at: Date.now() });
+      entry = reportMatches(report, want.summary) ? { report, current: true, failed: null, unmatched: false }
+        : { report: kept, current: false, failed: new Error("the report read is not the one the run's summary names"), unmatched: true };
     } catch (error) {
-      const kept = held && held.report && held.attempt === want.attempt ? held.report : null;
-      this.reports.set(want.rank, { key: want.key, attempt: want.attempt, report: kept, failed: error, tries, at: Date.now() });
+      entry = { report: kept, current: false, failed: error, unmatched: false };
     }
+    this.reports.set(want.rank, Object.assign({ key: want.key, attempt: want.attempt, tries, at: Date.now() }, entry));
   }
 
   async readAttempts(want, held) {
@@ -217,16 +242,26 @@ class RunReader {
   reportsNow(ranks) {
     const reports = [];
     const failed = [];
+    const earlier = [];
+    let read = 0;
     let pending = 0;
-    for (const rank of ranks.filter(hasCurrentReport)) {
+    const current = ranks.filter(hasCurrentReport);
+    for (const rank of current) {
       const held = this.reports.get(rank.rank);
-      const key = reportKey(rank);
-      if (held && held.key === key && held.failed) failed.push(rank.rank);
-      else if (held && held.report && (held.key === key || held.attempt === reportAttempt(rank))) reports.push(held.report);
+      const same = Boolean(held) && held.key === reportKey(rank);
+      if (same && held.current) {
+        reports.push(held.report);
+        read += 1;
+        continue;
+      }
+      if (same && held.failed && !(held.unmatched && held.tries <= RETRIES)) failed.push(rank.rank);
       else pending += 1;
+      if (held && held.report && held.attempt === reportAttempt(rank)) {
+        reports.push(held.report);
+        earlier.push({ rank: rank.rank, step: held.report.last_step });
+      }
     }
-    const total = ranks.filter(hasCurrentReport).length;
-    return { reports, reading: { total, read: reports.length, failed, pending } };
+    return { reports, reading: { total: current.length, read, failed, pending, earlier } };
   }
 
   attemptsNow(ranks) {

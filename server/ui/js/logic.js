@@ -14,8 +14,8 @@ export {
 } from "./logic/incidents.js";
 export { bandDrawn, seriesFor, seriesQuery, tickLabels } from "./logic/series.js";
 export {
-  earlierReports, firstStepRank, hasCurrentReport, joinRanks, judgedThrough, judgeHint, readingSentence, readingWhy,
-  reportsReadNote, unreportedRanks,
+  earlierReports, earlierWords, firstStepRank, hasCurrentReport, joinRanks, judgedThrough, judgeHint, readingSentence, readingWhy,
+  reportMatches, reportsReadNote, unreportedRanks,
 } from "./logic/reports.js";
 export {
   niceTicks, notchLabel, notchMarks, notchWords, resumeCaption, resumeNotches, ribbonCaptionText, ribbonJudged,

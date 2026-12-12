@@ -43,6 +43,35 @@ export const tests = {
     equal([stale.whole, stale.fill, stale.mark, stale.legend], [false, "fill-none", "unknown", "3 checked and clear"], "last known (the view adds its words)");
   },
 
+  "a rank shown from its report read before is named with that report's own step and keeps every judgement qualified"() {
+    const ranks = L.joinRanks([0, 1].map((rank) => ({ rank, attempt: 1, last_step: 200, report: { attempt: 1, last_step: 200 } })),
+      { ranks: [0, 1].map((rank) => ({ rank, attempt: 1, state: "finished", last_step: 200 })) });
+    const healthy = { run_state: { state: "healthy", reasons: [] } };
+    const one = { total: 2, read: 1, failed: [], pending: 1, earlier: [{ rank: 1, step: 100 }] };
+    const standing = L.clearStanding({ ranks, first: 0, last: 200, reading: one, count: 3 });
+    equal([standing.whole, standing.fill, standing.mark], [false, "fill-none", "unknown"], "a rank refreshing is not clear");
+    equal(standing.heading, "Checked and clear on 1 of 2 ranks' reports read so far; what rank 1 checked is shown from its report through step 100");
+    equal(L.readingWhy(one), "1 of 2 ranks' reports read so far; what rank 1 checked is shown from its report through step 100");
+    equal(L.reportsReadNote(one), "Read from 1 of 2 ranks' reports so far; the others are being read. " +
+      "What rank 1 checked is shown from its report through step 100 until its current report is read.");
+    const run = L.runStanding({ incidents: [], ranks, status: healthy, first: 0, last: 200, reading: one });
+    equal([run.partial, run.mark], [true, "not_checked"], "the run is not judged whole");
+    const two = { total: 2, read: 0, failed: [0, 1], pending: 0, earlier: [{ rank: 0, step: 90 }, { rank: 1, step: 100 }] };
+    equal(L.clearStanding({ ranks, first: 0, last: 200, reading: two, count: 3 }).legend,
+      "3 checked and clear on 0 of 2 ranks' reports read; the reports of ranks 0, 1 could not be read; what ranks 0, 1 checked is shown from their reports through steps 90 to 100");
+    equal(L.reportsReadNote(two), "Read from 0 of 2 ranks' reports. The reports of ranks 0, 1 could not be read, so what they checked is not known. " +
+      "What ranks 0, 1 checked is shown from their reports through steps 90 to 100 until their current reports are read.");
+    const counted = { total: 2, read: 2, failed: [], pending: 0, earlier: [{ rank: 1, step: 100 }] };
+    equal(L.clearStanding({ ranks, first: 0, last: 200, reading: counted, count: 3 }).whole, false, "a report shown from before never reads clear");
+    equal(L.reportMatches({ attempt: 1, last_step: 200, steps: 201, rebuilds: 0 }, { attempt: 1, last_step: 200, steps: 201, rebuilds: 0, incidents: 2 }), true);
+    equal(L.reportMatches({ attempt: 1, last_step: 100, steps: 101, rebuilds: 0 }, { attempt: 1, last_step: 200, steps: 201, rebuilds: 0 }), false, "older");
+    equal(L.reportMatches({ attempt: 1, last_step: 300 }, { attempt: 1, last_step: 200 }), false, "newer than the summary");
+    equal(L.reportMatches({ attempt: 2, last_step: 200 }, { attempt: 1, last_step: 200 }), false, "another attempt");
+    equal(L.reportMatches({ attempt: 1, last_step: 200, rebuilds: 1 }, { attempt: 1, last_step: 200, rebuilds: 0 }), false, "judged again");
+    equal(L.reportMatches({ attempt: 1, last_step: 200 }, { attempt: 1, last_step: 200, steps: null, rebuilds: null }), true, "a fact the summary does not give");
+    equal([L.reportMatches(null, { attempt: 1, last_step: 200 }), L.reportMatches({ attempt: 1, last_step: 200 }, null)], [false, false]);
+  },
+
   "routes parse and are written back, a run ID kept whole"() {
     equal(L.parseRoute(""), { view: "runs" });
     equal(L.parseRoute("#/runs"), { view: "runs" });

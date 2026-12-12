@@ -688,13 +688,14 @@ band's lowest and highest share, and each expert the report names keeps a row of
 summary say how many experts a band holds. What was checked is read from every rank's report, 16 ranks a page and two
 reads at once beside the view's own: until every report is read the bar says from how many and the run is not
 judged whole, and a report that could not be read is named and keeps it so (it is tried again after 10 s, three
-times). A rank's report is read again when the run's summary says it changed; until that read answers, the report
-read before, of the same attempt, stands. A rank's attempts are found from pages of one row of `.../rows`, halving
-over the steps: one read for a rank of one attempt, about twenty for one that resumed and two to four for a rank
-that resumed where another did; they are read again only when the rank's attempt changes, so rows an earlier
-attempt stores after that are not seen until the page is loaded again, and the incident view's ribbon shows no
-notch. The Rerun command records every stored step of the one rank, since the command has no option for a range of
-steps, reads a store from a folder (`<store>` stands for it: the page does not know where the store is) and also
+times). A rank's report is read again when the run's summary says it changed; until a read answers with the report the
+summary names, the report read before, of the same attempt, is shown and named with its own step, and the run is not
+judged whole. A run's reader is let go when no view shows the run and its reads have ended. A rank's attempts are
+found from pages of one row of `.../rows`, halving over the steps: one read for a rank of one attempt, about twenty
+for one that resumed and two to four for a rank that resumed where another did; they are read again only when the
+rank's attempt changes, so rows an earlier attempt stores after that are not seen until the page is loaded again,
+and the incident view's ribbon shows no notch. The Rerun command records every stored step of the one rank, since
+the command has no option for a range of steps, reads a store from a folder (`<store>` stands for it: the page does not know where the store is) and also
 writes `<run_id>.evidence.json` where it runs. Checked in headless Chrome on macOS at 1280 and 390 pixels wide; the resumes, the reports read and the Rerun
 command also in Playwright's builds of WebKit (27.2) and Firefox (159.0) on macOS (Dec 3, 2026, before the
 last-known state was added: no error from the page, the notch reached with the keyboard); not in Safari itself, whose
