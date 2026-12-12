@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterable, Mapping
 from . import manifest as _manifest
 from .jsontext import loads as _json_loads
 from .identity import MalformedRecordError, check as check_identity, in_file, is_scalar_record
+from .evidence_rank import judged_rank, rank_conflict
 from .sink import GZIP_SUFFIX, RECORDS_SUFFIX, is_records_path, read_end_marker, read_records, writers_block
 from .evidence import (
     with_run_end,
@@ -418,6 +419,8 @@ class Source:
                     raise ToolError(f"{where} is rank {own}'s evidence; it says nothing about rank {rank}.")
                 if isinstance(own, int):
                     source["rank"] = own
+                if note := rank_conflict(evidence):
+                    source["rank_note"] = note
         else:
             if not _discover_rank_folders(where) and read_watchdog(where / "watchdog.json") is None:
                 raise ToolError(
@@ -431,14 +434,7 @@ class Source:
         return {"shape": shape, "evidence": evidence, "source": source, "default_rank": own_rank}
 
 
-def _judged_rank(document: Mapping[str, Any]) -> int | None:
-    """The rank one rank's evidence file judged: its `rank` (lane U7, Nov 19, 2026), else the
-    `detection` a watcher adds; None when it says neither (a file written before the key)."""
-    detection = document.get("detection")
-    for value in (document.get("rank"), detection.get("rank") if isinstance(detection, Mapping) else None):
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-    return None
+_judged_rank = judged_rank
 
 
 def _pick_rank(asked: int | None, default: int | None, ranks: list[int], what: str) -> int:

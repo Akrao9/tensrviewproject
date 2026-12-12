@@ -91,6 +91,7 @@ from . import manifest as _manifest
 from . import runs as _runs
 from .jsontext import loads as _json_loads
 from .identity import MalformedRecordError
+from .evidence_rank import judged_rank, rank_conflict
 from .sink import is_records_path, read_records
 
 COMPARE_VIEW = "compare"
@@ -569,8 +570,8 @@ def _open_evidence_file(path: Path, rank: int | None) -> dict[str, Any]:
         return _open_all_ranks_file(path, evidence)
     if not isinstance(evidence, dict) or "incidents" not in evidence:
         raise _runs.RunLookupError(f"{path} is not one rank's evidence or an all-ranks view")
-    own = (evidence.get("detection") or {}).get("rank") if isinstance(evidence.get("detection"), Mapping) else None
-    if rank is not None and _is_step(own) and own != rank:
+    own, note = judged_rank(evidence), rank_conflict(evidence)
+    if rank is not None and own is not None and own != rank:
         raise _runs.RunLookupError(f"{path} is rank {own}'s evidence, not rank {rank}'s")
     run_id = evidence.get("run_id")
     block = evidence.get("run") if isinstance(evidence.get("run"), Mapping) else None
@@ -578,7 +579,8 @@ def _open_evidence_file(path: Path, rank: int | None) -> dict[str, Any]:
         "run_id": run_id, "manifest": None,
         "block": {**_manifest.run_block(run_id, block), "run_id": run_id},
         "evidence": evidence, "last_step": None,
-        "read_from": {"path": str(path), "kind": "evidence file", "rank": own if _is_step(own) else None, "ranks": None,
+        "read_from": {"path": str(path), "kind": "evidence file", "rank": own, "ranks": None,
+                      **({"rank_note": note} if note else {}),
                       "judged_by": "whatever wrote the file" + (" (compact)" if isinstance(evidence.get("compact"), Mapping) else "")},
         "records": None,
     }

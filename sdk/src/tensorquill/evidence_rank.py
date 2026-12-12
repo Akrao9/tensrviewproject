@@ -1172,6 +1172,37 @@ def with_run_end(evidence: Mapping[str, Any], run_end: Mapping[str, Any]) -> dic
     return {**evidence, "run_end": dict(run_end), "run_state": {**found, "state": state, "reasons": reasons}}
 
 
+def _ranks_said(document: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    """The rank at the top of one rank's evidence and the one its `detection` names, each None
+    when it is not a whole number of zero or more."""
+    detection = document.get("detection")
+    said = (document.get("rank"), detection.get("rank") if isinstance(detection, Mapping) else None)
+    top, nested = (v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None for v in said)
+    return top, nested
+
+
+def judged_rank(document: Mapping[str, Any]) -> int | None:
+    """The rank one rank's evidence document judged, as every reader of a saved file takes it.
+
+    `build_evidence` and the evidence of a server's report write it at the top (`rank`, since
+    Nov 19, 2026); a file written before that key says it only in the `detection` a watcher adds.
+    The top-level rank is taken when there is one, the nested one otherwise, and None when the file
+    names neither: such a file is not assigned to a rank, and a rank asked for is not checked
+    against it. When the two name different ranks, `rank_conflict` says so."""
+    top, nested = _ranks_said(document)
+    return top if top is not None else nested
+
+
+def rank_conflict(document: Mapping[str, Any]) -> str | None:
+    """The sentence a reader shows beside the rank (`rank_note`) when an evidence document's
+    top-level rank and its `detection` name different ranks; None when they agree or one is
+    missing."""
+    top, nested = _ranks_said(document)
+    if top is None or nested is None or top == nested:
+        return None
+    return f"the file's rank is {top} but its detection names rank {nested}: rank {top} is read"
+
+
 def _records_file(source: Any, records_file: Any) -> Path | None:
     """The local `.jsonl` file whose end marker the evidence reports, if there is one."""
     for candidate in (records_file, source):
