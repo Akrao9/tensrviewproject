@@ -402,17 +402,9 @@ fn a_declared_pause_with_heartbeats_is_paused_and_is_measured() {
     assert_eq!(status["summary"], "active");
 }
 
-/// Holds the rule as it reads today, found by the CPU validation campaign of Dec 12, 2026 (`19-confounder-eval` and
-/// `19-confounder-checkpoint` of `sdk/examples/validate_detectors.py`, two Gloo ranks at `--silent-seconds 5`): a rank
-/// whose declared pause outlasted the silence threshold reads `silent` from the heartbeat that ends the pause until its
-/// next batch lands, since the clock of a rank that has stored a batch runs from its last stored step, which was before
-/// the pause, and the end of the pause does not restart it. Live, that was about 2 s of `rank_silent` after every such
-/// pause (the sender batches every 2 s). Whether the clock should restart at the end of a pause is a decision on the rule,
-/// reported and not made here.
-#[test]
-fn a_rank_back_in_training_after_a_long_pause_reads_silent_until_its_next_batch() {
-    let t0 = Instant::now();
-    let dog = Watchdog::new(config(60));
+/// A rank paused in `eval` from second 10 to 250 under a 60 s floor, its heartbeats every 15 s: the pause the
+/// tests below start from.
+fn paused_until_250(dog: &Watchdog, t0: Instant) {
     dog.stream_opened(&key(0), t0);
     dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
     dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 2));
@@ -420,12 +412,104 @@ fn a_rank_back_in_training_after_a_long_pause_reads_silent_until_its_next_batch(
     for second in (25..250).step_by(15) {
         dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, second));
     }
+}
+
+/// Found by the CPU validation campaign of Dec 12, 2026 (`19-confounder-eval` and `19-confounder-checkpoint` of
+/// `sdk/examples/validate_detectors.py`): a rank back in training after a pause longer than the threshold read `silent`
+/// until its next batch landed. The end of the pause now restarts the clock: never silent while steps follow.
+#[test]
+fn a_pause_that_ends_with_steps_following_is_never_silent() {
+    let t0 = Instant::now();
+    let dog = Watchdog::new(config(60));
+    paused_until_250(&dog, t0);
     assert_eq!(states(&dog, at(t0, 249)), ["paused"]);
     dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 250));
-    assert_eq!(states(&dog, at(t0, 250)), ["silent"]);
-    assert_eq!(rank_field(&dog, at(t0, 250), "phase"), "train");
-    dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 251));
-    assert_eq!(states(&dog, at(t0, 251)), ["active"]);
+    for second in 250..=254 {
+        assert_eq!(states(&dog, at(t0, second)), ["active"], "second {second}");
+    }
+    dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 254));
+    assert_eq!(states(&dog, at(t0, 255)), ["active"]);
+    assert_eq!(summary(&dog, at(t0, 255)), "active");
+}
+
+/// A hang right after the pause: silent exactly the floor (60 s) after the pause ended, warning first, critical the
+/// configured 180 s after the end, not after the last step before the pause.
+#[test]
+fn a_pause_that_ends_with_nothing_following_is_silent_the_threshold_after_its_end() {
+    let t0 = Instant::now();
+    let dog = Watchdog::new(config(60));
+    paused_until_250(&dog, t0);
+    for second in (250..500).step_by(15) {
+        dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, second));
+    }
+    assert_eq!(states(&dog, at(t0, 310)), ["active"]);
+    assert_eq!(states(&dog, at(t0, 311)), ["silent"]);
+    assert_eq!(rank_field(&dog, at(t0, 311), "severity"), "warning");
+    assert_eq!(rank_field(&dog, at(t0, 430), "severity"), "warning");
+    assert_eq!(rank_field(&dog, at(t0, 431), "severity"), "critical");
+}
+
+/// A pause never declared ended is a pause up to `pause_limit` (600 s here), then silent, as before the change.
+#[test]
+fn a_pause_never_declared_ended_is_silent_after_the_pause_limit() {
+    let t0 = Instant::now();
+    let dog = Watchdog::new(config(60));
+    paused_until_250(&dog, t0);
+    for second in (250..700).step_by(15) {
+        dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, second));
+    }
+    assert_eq!(states(&dog, at(t0, 610)), ["paused"]);
+    assert_eq!(states(&dog, at(t0, 611)), ["silent"]);
+}
+
+/// Two pauses back to back (an evaluation, then a checkpoint): the clock restarts when training resumes after the
+/// second, and each pause is measured.
+#[test]
+fn two_pauses_back_to_back_restart_the_clock_at_the_end_of_the_second() {
+    let t0 = Instant::now();
+    let dog = Watchdog::new(config(60));
+    dog.stream_opened(&key(0), t0);
+    dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
+    dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, 10));
+    dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, 25));
+    dog.heartbeat(&key(0), "checkpoint", 15.0, None, None, at(t0, 40));
+    for second in (55..200).step_by(15) {
+        dog.heartbeat(&key(0), "checkpoint", 15.0, None, None, at(t0, second));
+    }
+    assert_eq!(states(&dog, at(t0, 199)), ["paused"]);
+    dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 200));
+    dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 215));
+    dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 230));
+    dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 245));
+    assert_eq!(states(&dog, at(t0, 260)), ["active"]);
+    assert_eq!(states(&dog, at(t0, 261)), ["silent"]);
+    let status = &dog.statuses(at(t0, 261), true)["run"];
+    assert_eq!(status["pauses"]["eval"]["count"], 1);
+    assert_eq!(status["pauses"]["checkpoint"]["count"], 1);
+}
+
+/// A rank already silent before it declared a pause: paused while the pause lasts, then given the whole threshold
+/// from the pause's end (its training thread declared the pause, so it was not hung there), silent again after it.
+#[test]
+fn a_rank_silent_before_a_pause_gets_the_threshold_again_from_the_pause_end() {
+    let t0 = Instant::now();
+    let dog = Watchdog::new(config(60));
+    dog.stream_opened(&key(0), t0);
+    dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
+    for second in (5..110).step_by(15) {
+        dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, second));
+    }
+    assert_eq!(states(&dog, at(t0, 100)), ["silent"]);
+    dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, 110));
+    for second in (125..200).step_by(15) {
+        dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, second));
+    }
+    assert_eq!(states(&dog, at(t0, 150)), ["paused"]);
+    for second in (200..300).step_by(15) {
+        dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, second));
+    }
+    assert_eq!(states(&dog, at(t0, 260)), ["active"]);
+    assert_eq!(states(&dog, at(t0, 261)), ["silent"]);
 }
 
 #[test]
