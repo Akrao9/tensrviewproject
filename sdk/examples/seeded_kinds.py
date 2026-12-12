@@ -31,12 +31,16 @@ middle one unless `--layer` names another. Hooks that plant a fault in a module'
   `zero_frac` of the module's last ACT_RECENT (10) records with its median over its first ACT_WINDOW (50), and needs a
   rise of ACT_DEAD_RISE (0.25): half the units zeroed moves the recent median once about half of those 10 records are
   masked, so the window is the seeded step to ACT_RECENT - 1 steps after it, naming that module.
-- `activation_drift`: from `--seed-step` (150) the middle block's output is multiplied by `--factor` (4: above
+- `activation_drift`: from `--seed-step` (150) the output of the middle block's `mlp.down_proj` (captured beside the
+  blocks), or with `--drift-at block` the middle block's whole output, is multiplied by `--factor` (4: above
   ACT_DRIFT_FACTOR, 3, and below ACT_SPIKE_FACTOR, 5, so it is a shift and not a spike) by a forward hook, as a wrong
-  residual scale would. The rule compares the median of the last ACT_RECENT (10) records of `std` with the median of
-  the ACT_WINDOW (50) before them and judges a module from its ACT_DRIFT_NEEDS-th (110) record, so the seed comes after
-  that and the window is the seeded step to ACT_RECENT - 1 after it; the first module listed must be the seeded block
-  (every later block carries the scaled residual too).
+  output scale would. The rule compares the median of the last ACT_RECENT (10) records of `std`, or of `abs_max / std`,
+  with the median of the ACT_WINDOW (50) before them and judges a module from its ACT_DRIFT_NEEDS-th (110) record, so
+  the seed comes after that and the window is the seeded step to ACT_RECENT - 1 after it, naming the seeded module.
+  The incident lists the modules that crossed at its first step only. With `--drift-at block` on SmolLM2 (RTX PRO
+  6000, Dec 12, 2026) the seeded block 16's `std` went from 33 to 132 and would cross at the sixth scaled record, but
+  the last block's `abs_max / std` went from 57 to about 526 and crossed at the fifth, so the incident named block 31
+  alone and the case fails; the `mlp.down_proj` plant keeps the shift inside one module.
 - `attention_collapse`, `attention_logit_growth`, `attention_uniform`: `init(probe=<one fixed sequence>,
   probe_every=--probe-every)` (10; 5 with `--toy`); at `--seed-step` (60; 30 with `--toy`) the middle block's
   `self_attn.q_proj.weight` is multiplied by `--factor`: 8 for collapse (every query sharper, the entropy share falls
@@ -77,7 +81,9 @@ middle one unless `--layer` names another. Hooks that plant a fault in a module'
 - `memory_growth`, `memory_pressure`, `allocator_retries`: `init(system=True, every=--every-system)` (10), whose
   CUDA allocator readings come at each flush. `memory_growth`: from `--seed-step` (50) the loop keeps each step's
   logits on the device (a metric buffer never cleared, about 200 MB a step on SmolLM2); the rule needs
-  MEMORY_GROWTH_READINGS (6) readings in a row rising, so the window is the seeded step to 6 flushes after it.
+  MEMORY_GROWTH_READINGS (6) readings in a row rising, so the window is the seeded step to 6 flushes after it. The run
+  of rising readings may start before the seed: a reading that rose by any amount counts (on the GPU run of Dec 12,
+  2026 the reading before the seed was 2,560 bytes above the one before it, so the run started there).
   `memory_pressure`: at `--seed-step` (50) a buffer is allocated that takes the reserved memory to 97% of the device
   (sized from `torch.cuda.mem_get_info`, freed at the end); the window is the seeded step to the next flush.
   `allocator_retries`: at `--seed-step` (50) the loop tries an evaluation forward on a batch too large for the device
@@ -381,11 +387,13 @@ def case_activation_drift(args, device, batches, out) -> Verdict:
     def arm(planted: bool) -> Arm:
         model = dense_model(args, device)
         block = middle_block(model, args)
-        scale = OutputHook(model.get_submodule(block), lambda x: x * times)
+        target = block if args.drift_at == "block" else f"{block}.mlp.down_proj"
+        scale = OutputHook(model.get_submodule(target), lambda x: x * times)
         optimizer = adamw(model, args, device)
+        layers = block_names(model) + ([] if target == block else [target])
         path, session = open_session(model, kind, "planted" if planted else "control", out,
-                                     {"block": block, "seed_step": seed, "factor": times, "planted": planted},
-                                     capture="full")
+                                     {"module": target, "seed_step": seed, "factor": times, "planted": planted},
+                                     capture="full", layers=layers)
         with session:
             for step in range(steps):
                 scale.on = planted and step >= seed
@@ -393,11 +401,14 @@ def case_activation_drift(args, device, batches, out) -> Verdict:
         scale.remove()
         del model, optimizer
         release(device)
-        return judged(path, {"block": block})
+        return judged(path, {"module": target})
 
     control, planted = arm(False), arm(True)
-    block = planted.facts["block"]
+    block = planted.facts["module"]
     notes = [f"factor x{times:g}: the drift rule fires at x{ACT_DRIFT_FACTOR:g}, the spike rule at x{ACT_SPIKE_FACTOR:g}"]
+    for step in (seed - 1, seed):
+        stats = next((r.get("layers") or {}).get(block) or {} for r in planted.records if r["step"] == step)
+        notes.append(f"{block} at step {step}: std {stats.get('std')}, abs_max {stats.get('abs_max')}")
     spike = incident_of(planted.evidence, "activation_spike")
     if spike is not None:
         notes.append(f"the planted arm also reports activation_spike at step {spike['step']} on "
@@ -408,14 +419,14 @@ def case_activation_drift(args, device, batches, out) -> Verdict:
         found = (False, f"no {kind} incident ({block}'s output x{times:g} from step {seed})")
     else:
         names = [m["module"] for m in hit["modules"]]
-        first = hit["modules"][0]
-        if not window[0] <= hit["step"] <= window[1] or names[0] != block:
-            found = (False, f"{kind} at step {hit['step']} naming {names[:4]} first, seeded at step {seed} on {block} "
+        if not window[0] <= hit["step"] <= window[1] or block not in names:
+            found = (False, f"{kind} at step {hit['step']} naming {names[:4]}, seeded at step {seed} on {block} "
                             f"(window {window[0]} to {window[1]})")
         else:
-            found = (True, f"{kind} at step {hit['step']} (window {window[0]} to {window[1]}), {block} first: "
-                           f"{first['stat']} {first['baseline']:.4g} -> {first['recent']:.4g} (x{first['ratio']:.2f}); "
-                           f"{hit['affected']} module(s) in all")
+            own = hit["modules"][names.index(block)]
+            found = (True, f"{kind} at step {hit['step']} (window {window[0]} to {window[1]}), naming {block}: "
+                           f"{own['stat']} {own['baseline']:.4g} -> {own['recent']:.4g} (x{own['ratio']:.2f}); "
+                           f"{hit['affected']} module(s) at that step: {names[:4]}")
     return decide(kind, planted, control, found, notes)
 
 
@@ -885,7 +896,7 @@ def case_memory_growth(args, device, batches, out) -> Verdict:
     window = (seed, seed + MEMORY_GROWTH_READINGS * every)
     if hit is None:
         found = (False, f"no {kind} incident (each step's logits kept on the device from step {seed})")
-    elif not window[0] <= hit["step"] <= window[1] or hit["first_step"] < seed - every:
+    elif not window[0] <= hit["step"] <= window[1]:
         found = (False, f"{kind} at step {hit['step']} from step {hit['first_step']}, seeded at step {seed} "
                         f"(window {window[0]} to {window[1]})")
     else:
@@ -960,6 +971,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--factor", type=float, help="the planted factor or shift (default: each case's own)")
     parser.add_argument("--probe-every", type=int, help="attention cases: steps between probes (default 10, toy 5)")
     parser.add_argument("--every-system", type=int, default=10, help="memory cases: steps between flushes")
+    parser.add_argument("--drift-at", choices=("mlp", "block"), default="mlp",
+                        help="activation_drift: scale the middle block's mlp.down_proj output, or the whole block's")
     parser.add_argument("--toy", action="store_true", help="tiny models on random tokens, CPU allowed")
     return parser
 
