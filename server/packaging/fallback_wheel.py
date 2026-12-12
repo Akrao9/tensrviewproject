@@ -4,7 +4,7 @@
 
 The SDK depends on `tensorquill-server` with no platform markers, so pip must find some wheel on
 every platform. Where there is no build (Windows, Intel macOS, musl Linux), it finds this one:
-tagged `py3-none-any`, holding the metadata and the two license files and nothing else. No program
+tagged `py3-none-any`, holding the metadata and nothing else. No program
 and no stand-in script are in it, so "is `tensorquill-server` in the scripts directory" stays a true
 test of whether the binary is installed.
 
@@ -33,14 +33,12 @@ def make(source: Path, out_dir: Path) -> Path:
     files: dict[str, bytes] = {}
     with zipfile.ZipFile(source) as wheel:
         for entry in wheel.namelist():
-            # Kept: METADATA and licenses/. Dropped: the program under .data/, the bill of
+            # Kept: METADATA. Dropped: the program under .data/, the bill of
             # materials of that program (sboms/), and WHEEL and RECORD, which are rewritten.
-            if entry == f"{dist_info}/METADATA" or entry.startswith(f"{dist_info}/licenses/"):
+            if entry == f"{dist_info}/METADATA":
                 files[entry] = wheel.read(entry)
     if f"{dist_info}/METADATA" not in files:
         raise SystemExit(f"{source.name}: no {dist_info}/METADATA")
-    if len(files) != 3:
-        raise SystemExit(f"{source.name}: expected METADATA and two license files, found {sorted(files)}")
     files[f"{dist_info}/WHEEL"] = (
         f"Wheel-Version: 1.0\nGenerator: tensorquill fallback_wheel.py\nRoot-Is-Purelib: true\nTag: {TAG}\n"
     ).encode()

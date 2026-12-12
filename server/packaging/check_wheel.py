@@ -6,7 +6,8 @@
 <platform> is one of: manylinux_2_17_x86_64, manylinux_2_17_aarch64, macosx_arm64, any.
 
 `wheel` checks the file: its tags, that it holds the program (or, for `any`, that it holds none),
-both license files, the license expression, and that the version is the crate's. Every field of
+that it names no license and holds no license file (the project has chosen none while it is in
+development), and that the version is the crate's. Every field of
 the file name (distribution, version, interpreter, ABI and platform tags) must say what METADATA
 and WHEEL say, since the name is what pip and PyPI read; a build tag is refused, as the release
 builds none. For a Linux wheel it also reads the program's own GLIBC symbol versions with
@@ -27,7 +28,6 @@ import zipfile
 from pathlib import Path
 
 PROGRAM = "tensorquill-server"
-LICENSES = {"LICENSE-APACHE", "LICENSE-MIT"}
 # The tags each platform's wheel may carry. `manylinux2014` is the older name of `manylinux_2_17`
 # (PEP 600), and maturin writes both. Anything else, such as `manylinux_2_28` or `linux`, fails.
 ALLOWED = {
@@ -132,16 +132,17 @@ def check_wheel(path: Path, platform: str) -> None:
             fail(f"{path.name}: Name is {get('Name')}")
         if get("Version") != [crate_version()]:
             fail(f"{path.name}: Version {get('Version')} is not Cargo.toml's {crate_version()}")
-        if get("License-Expression") != ["Apache-2.0 OR MIT"]:
-            fail(f"{path.name}: License-Expression is {get('License-Expression')}")
-        if set(get("License-File")) != LICENSES:
-            fail(f"{path.name}: License-File lines are {get('License-File')}")
+        for key in ("License-Expression", "License", "License-File"):
+            if get(key):
+                fail(f"{path.name}: {key} is {get(key)}; the project names no license while it is in development")
+        if [value for value in get("Classifier") if value.startswith("License ::")]:
+            fail(f"{path.name}: has a License classifier")
         for key in ("Author", "Author-email", "Maintainer", "Maintainer-email", "Home-page", "Project-URL"):
             if get(key):
                 fail(f"{path.name}: {key} is set; the owner chooses it at first publish")
-        for license_name in LICENSES:
-            if f"{dist_info}/licenses/{license_name}" not in names:
-                fail(f"{path.name}: {license_name} is not in the wheel")
+        licenses = [n for n in names if n.startswith(f"{dist_info}/licenses/")]
+        if licenses:
+            fail(f"{path.name}: holds license files {licenses}; the project names no license while it is in development")
 
         outside = [n for n in names if not n.startswith(dist_info + "/")]
         script = f"{dist_info[: -len('.dist-info')]}.data/scripts/{PROGRAM}"

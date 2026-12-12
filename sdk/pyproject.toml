@@ -8,8 +8,6 @@ version = "0.1.0"
 description = "See inside a PyTorch training run: cheap per-layer capture that survives torch.compile."
 readme = "README.md"
 requires-python = ">=3.11"
-license = "Apache-2.0 OR MIT"
-license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 keywords = ["pytorch", "training", "observability", "debugging", "mixture-of-experts", "torch-compile", "profiling"]
 classifiers = [
     "Development Status :: 3 - Alpha",

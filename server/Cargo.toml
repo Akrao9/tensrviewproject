@@ -8,12 +8,11 @@ edition = "2021"
 # pins; nothing was built on a 1.95 compiler.
 rust-version = "1.95"
 description = "Self-hosted ingest server for TensorQuill: Arrow Flight DoPut in, partitioned Parquet out."
-license = "Apache-2.0 OR MIT"
 keywords = ["pytorch", "observability", "arrow-flight", "parquet", "training"]
 categories = ["development-tools::profiling", "network-programming"]
 # No `repository` or `homepage` yet: the project owner chooses the URLs at first publish. The
 # README is named in pyproject.toml, which is what builds the wheels for PyPI; this crate is not
-# published to crates.io. Licenses are listed so `cargo package` ships them.
+# published to crates.io.
 include = [
     "src/**/*.rs",
     "tests/**/*.rs",
@@ -22,8 +21,6 @@ include = [
     "ui/**/*",
     "Cargo.toml",
     "Cargo.lock",
-    "LICENSE-APACHE",
-    "LICENSE-MIT",
 ]
 
 [dependencies]

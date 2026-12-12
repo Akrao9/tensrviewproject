@@ -151,7 +151,7 @@ def build(image: str) -> None:
         sdk = root / "sdk"
         shutil.copytree(sdk / "src", stage / "sdk" / "src",
                         ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
-        for name in ("pyproject.toml", "README.md", "LICENSE-APACHE", "LICENSE-MIT"):
+        for name in ("pyproject.toml", "README.md"):
             shutil.copy2(sdk / name, stage / "sdk" / name)
         shutil.copy2(Path(__file__).resolve(), stage / "multi_host_check.py")
         shutil.copy2(Path(__file__).resolve().parent / "multi_host" / "Dockerfile", stage / "Dockerfile")

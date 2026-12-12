@@ -67,8 +67,4 @@ With a coding agent, through the read-only MCP server over standard input and ou
 - [server/README.md](server/README.md): the server, its store, rank states, the folder route and the read API.
 - [CHANGELOG.unreleased.md](CHANGELOG.unreleased.md) and [BREAKING.md](BREAKING.md): what changed for 0.1.0.
 
-## License
-
-Apache-2.0 OR MIT, at your option. Each package carries both license files (`sdk/` and `server/`).
-
 Running multi-node Slurm or Kubernetes clusters and want automated bad-run kill/rollback, Slack/PagerDuty alerts, or a multi-team VPC deployment? Reach out.

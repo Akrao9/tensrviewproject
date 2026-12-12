@@ -23,7 +23,7 @@ environment):
 | macOS arm64 | `macosx_11_0_arm64` |
 
 On every other platform (Windows, Intel macOS, Alpine and other musl Linux) pip installs a
-fallback wheel that holds the license files and nothing else: the install succeeds and there is
+fallback wheel that holds its metadata and nothing else: the install succeeds and there is
 no `tensorquill-server` command. The `tensorquill` package still reads records files with its own
 detectors; `python -m tensorquill serve` needs the program. To get it there, build it from the
 source with `cargo build --release` in the `server` directory.
@@ -781,7 +781,3 @@ put there by hand is not listed (its own routes answer), and a copy of a store t
 copied from. Delete the catalog file, which the start line names, and the next start rebuilds it
 from the store. A second server on the same machine and store runs with its catalog off (one file,
 one server), and so do a viewer and a read-only server.
-
-## License
-
-Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.

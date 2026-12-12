@@ -1,12 +1,11 @@
 """Cheap packaging checks: no network, no build, no import of `tensorquill`.
 
-They pin what a release must carry: the dual `Apache-2.0 OR MIT` license in both packages with
-both license files shipped, the sdist kept to source, and no author or URL metadata that the
-project owner has not chosen yet. The wheel and sdist contents themselves are checked by the
+They pin what a release must carry: no license named in either package and no license file of the
+project's own (none is chosen while it is in development), the sdist kept to source, and no author
+or URL metadata that the project owner has not chosen yet. The wheel and sdist contents themselves are checked by the
 build job (see the packaging notes), because that needs a real `python -m build`.
 """
 
-import hashlib
 import re
 from pathlib import Path
 
@@ -18,11 +17,7 @@ SDK = Path(__file__).resolve().parents[1]
 ROOT = SDK.parent
 SERVER = ROOT / "server"
 
-LICENSE_EXPRESSION = "Apache-2.0 OR MIT"
 LICENSE_FILES = ["LICENSE-APACHE", "LICENSE-MIT"]
-# SHA-256 of the unmodified Apache-2.0 text served at https://www.apache.org/licenses/LICENSE-2.0.txt
-APACHE_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-MIT_COPYRIGHT = "Copyright (c) 2026 TensorQuill contributors"
 
 needs_server = pytest.mark.skipif(not (SERVER / "Cargo.toml").exists(), reason="server/ not in this checkout")
 
@@ -41,52 +36,18 @@ def _read(path: Path) -> bytes:
 
 
 @pytest.mark.parametrize("name", LICENSE_FILES)
-# The license files are kept with the two packages that ship them. The repository root has none since
-# Nov 23, 2026 (the author: this private repository is where the code is developed, not what is published).
-@pytest.mark.parametrize("where", ["sdk", "server"])
-def test_license_file_exists_and_is_not_empty(where, name):
-    directory = {"sdk": SDK, "server": SERVER}[where]
-    if where == "server" and not SERVER.exists():
-        pytest.skip("server/ not in this checkout")
-    path = directory / name
-    assert path.is_file(), f"{path} is missing, so the package built from {directory} would not ship it"
-    assert path.stat().st_size > 500, f"{path} is empty or truncated"
+@pytest.mark.parametrize("where", ["", "sdk", "server"])
+def test_the_repository_holds_no_license_file_of_its_own(where, name):
+    """The project names no license while it is in development (the author, Dec 11, 2026): the two packages'
+    license files are gone, and the repository root has held none since Nov 23, 2026. The licences of the files
+    the page takes from others (`server/ui/vendor`, `server/ui/fonts`) stay beside those files."""
+    assert not (ROOT / where / name).exists(), f"{where or 'the repository root'} holds {name} again"
 
 
-def test_apache_text_is_the_unmodified_original():
-    text = _read(SDK / "LICENSE-APACHE")
-    assert hashlib.sha256(text).hexdigest() == APACHE_SHA256, "LICENSE-APACHE differs from the apache.org text"
-
-
-def test_mit_text_uses_the_project_copyright_line():
-    text = _read(SDK / "LICENSE-MIT").decode()
-    assert text.startswith("MIT License")
-    assert MIT_COPYRIGHT in text
-    assert "Permission is hereby granted, free of charge" in text
-    assert len(re.findall(r"^Copyright \(c\)", text, flags=re.M)) == 1
-
-
-@pytest.mark.parametrize("name", LICENSE_FILES)
-def test_the_two_packages_license_copies_are_the_same(name):
-    if not SERVER.exists():
-        pytest.skip("server/ not in this checkout")
-    assert (SERVER / name).read_bytes() == (SDK / name).read_bytes(), f"server/{name} and sdk/{name} differ"
-
-
-@pytest.mark.parametrize("name", LICENSE_FILES)
-def test_the_repository_root_holds_no_license_file(name):
-    assert not (ROOT / name).exists(), f"{name} is back at the repository root; the packages carry their own"
-
-
-def test_sdk_license_is_the_dual_spdx_expression():
+def test_the_sdk_names_no_license():
     project = _project()
-    assert project["license"] == LICENSE_EXPRESSION
-    assert project["license-files"] == LICENSE_FILES
-
-
-def test_sdk_has_no_license_classifier():
-    # Setuptools rejects a `License ::` classifier next to a license expression (PEP 639).
-    assert not [c for c in _project().get("classifiers", []) if c.startswith("License ::")]
+    assert "license" not in project and "license-files" not in project
+    assert not [c for c in project.get("classifiers", []) if c.startswith("License ::")]
 
 
 def test_sdk_names_every_python_version_from_its_floor_in_its_classifiers():
@@ -101,12 +62,6 @@ def test_sdk_names_every_python_version_from_its_floor_in_its_classifiers():
     assert named and min(named) == low and named == set(range(low, max(named) + 1)), sorted(named)
 
 
-def test_sdk_build_backend_understands_pep_639():
-    requires = _toml(SDK / "pyproject.toml")["build-system"]["requires"]
-    versions = [int(m.group(1)) for r in requires if (m := re.fullmatch(r"setuptools\s*>=\s*(\d+)(?:\.\S*)?", r.strip()))]
-    assert versions and max(versions) >= 77, "license expressions and license-files need setuptools>=77"
-
-
 def test_sdk_readme_is_declared_and_present():
     assert _project()["readme"] == "README.md"
     assert (SDK / "README.md").is_file()
@@ -119,10 +74,10 @@ def test_sdist_is_kept_to_source():
 
 
 @needs_server
-def test_server_license_matches_the_sdk():
+def test_the_server_names_no_license():
     package = _toml(SERVER / "Cargo.toml")["package"]
-    assert package["license"] == LICENSE_EXPRESSION
-    assert "license-file" not in package, "the license is the SPDX expression alone, as in both pyproject.toml files"
+    assert "license" not in package and "license-file" not in package
+    assert not [name for name in package.get("include", []) if "LICENSE" in name.upper() and "/" not in name]
 
 
 @needs_server
@@ -131,8 +86,7 @@ def test_server_wheel_metadata_matches_the_crate():
     pyproject = _toml(SERVER / "pyproject.toml")
     project = pyproject["project"]
     assert project["name"] == _toml(SERVER / "Cargo.toml")["package"]["name"] == "tensorquill-server"
-    assert project["license"] == LICENSE_EXPRESSION
-    assert project["license-files"] == LICENSE_FILES
+    assert "license" not in project and "license-files" not in project
     assert not [c for c in project.get("classifiers", []) if c.startswith("License ::")]
     # One version number: maturin reads it from Cargo.toml when it is dynamic here.
     assert "version" not in project and project["dynamic"] == ["version"]
@@ -142,15 +96,6 @@ def test_server_wheel_metadata_matches_the_crate():
     # The wheel has no Python in it, so its floor must not be tighter than the SDK's.
     floor = lambda spec: tuple(int(n) for n in re.fullmatch(r">=(\d+)\.(\d+)", spec).groups())
     assert floor(project["requires-python"]) <= floor(_project()["requires-python"])
-
-
-@needs_server
-def test_server_crate_ships_both_license_files():
-    package = _toml(SERVER / "Cargo.toml")["package"]
-    include = package.get("include")
-    if include is not None:  # without `include`, cargo packages every tracked file
-        for name in LICENSE_FILES:
-            assert name in include, f"{name} is missing from [package] include, so `cargo package` would drop it"
 
 
 @needs_server

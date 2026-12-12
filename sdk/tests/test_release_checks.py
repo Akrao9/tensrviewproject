@@ -33,7 +33,6 @@ SDK = ROOT / "sdk"
 CHECK_ARCHIVES = SDK / "packaging" / "check_archives.py"
 CHECK_WHEEL = ROOT / "server" / "packaging" / "check_wheel.py"
 DRIVER = ROOT / "server" / "examples" / "simulated_ranks.sh"
-LICENSES = {name: (SDK / name).read_bytes() for name in ("LICENSE-APACHE", "LICENSE-MIT")}
 
 
 def _load(name: str, path: Path):
@@ -46,8 +45,8 @@ def _load(name: str, path: Path):
 # --- X05: the SDK's wheel and sdist ---------------------------------------------------------
 
 SDK_METADATA = (
-    "Metadata-Version: 2.4\nName: tensorquill\nVersion: 0.0.1\nLicense-Expression: Apache-2.0 OR MIT\n"
-    "License-File: LICENSE-APACHE\nLicense-File: LICENSE-MIT\nProvides-Extra: torch\nRequires-Dist: torch>=2.6; extra == \"torch\"\n"
+    "Metadata-Version: 2.4\nName: tensorquill\nVersion: 0.0.1\n"
+    "Provides-Extra: torch\nRequires-Dist: torch>=2.6; extra == \"torch\"\n"
     "Provides-Extra: server\nRequires-Dist: tensorquill-server<0.1,>=0.0.1; extra == \"server\"\n\nThe description.\n"
 )
 SDK_INFO = "tensorquill-0.0.1.dist-info"
@@ -64,11 +63,9 @@ def sdk_archives(folder: Path, metadata: list[str] | None = None, text: str = SD
         wheel.writestr(f"{SDK_INFO}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
         wheel.writestr(f"{SDK_INFO}/entry_points.txt", "[console_scripts]\ntensorquill = tensorquill.evidence:main\n"
                                                        "tensorquill-mcp = tensorquill.mcp_server:main\n")
-        for name, data in LICENSES.items():
-            wheel.writestr(f"{SDK_INFO}/licenses/{name}", data)
         wheel.writestr(f"{SDK_INFO}/RECORD", "")
     with tarfile.open(folder / "tensorquill-0.0.1.tar.gz", "w:gz") as sdist:
-        files = {**LICENSES, "README.md": b"readme", "pyproject.toml": b"[project]", "PKG-INFO": SDK_METADATA.encode(),
+        files = {"README.md": b"readme", "pyproject.toml": b"[project]", "PKG-INFO": SDK_METADATA.encode(),
                  "src/tensorquill/__init__.py": b""}
         for name, data in files.items():
             info = tarfile.TarInfo(f"tensorquill-0.0.1/{name}")
@@ -141,14 +138,10 @@ def server_wheel(folder: Path, file_name: str | None = None, *, platform: str = 
     with zipfile.ZipFile(path, "w") as wheel:
         for record in records:
             if record == "METADATA":
-                wheel.writestr(f"{dist_info}/METADATA", f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n"
-                                                        "License-Expression: Apache-2.0 OR MIT\n"
-                                                        "License-File: LICENSE-APACHE\nLicense-File: LICENSE-MIT\n\n")
+                wheel.writestr(f"{dist_info}/METADATA", f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n\n")
             else:
                 wheel.writestr(f"{dist_info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: false\n"
                                                      + "".join(f"Tag: {t}\n" for t in tags))
-        for license_name, data in LICENSES.items():
-            wheel.writestr(f"{dist_info}/licenses/{license_name}", data)
         if platform != "any":
             program = zipfile.ZipInfo(f"{dist_info[: -len('.dist-info')]}.data/scripts/tensorquill-server")
             program.external_attr = 0o755 << 16

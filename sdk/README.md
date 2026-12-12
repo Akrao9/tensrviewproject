@@ -1393,15 +1393,6 @@ python examples/gpu_check.py --dim 1024 --blocks 8 --batch 4096
 
 Set the sizes close to the real job, because a small model makes the fixed per-step cost look large.
 
-## License
-
-TensorQuill is licensed under either of
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in TensorQuill, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.
-
 ## No telemetry
 
 The SDK sends no usage statistics, update checks or crash reports. Its only network traffic is the opt-in Arrow Flight sender, which is off unless you set `endpoint=` or `TENSORQUILL_ENDPOINT`, and which connects only to that address (checked with an audit hook that raises on any non-loopback socket use, on a clean install of the wheel running `toy_moe.py`). `tensorquill-server` listens on the address you give it and writes to the store you configure (local disk, or S3 or GCS if you choose one); a reading of its source and its dependency list found no analytics or crash-reporting code, but it has not been run under a network trace. TensorQuill itself sends nothing, with or without the `rerun` extra: `export_rerun` and `--rerun` only write an `.rrd` file. Rerun's own programs are another matter. As read in the source of Rerun 0.43.2, the version the extra pins: the `rerun` command, and the native viewer it opens (`rerun file.rrd`), send anonymous usage analytics to Rerun by default, with a random ID kept on the machine, from the first time either runs. To turn them off, run `rerun analytics disable` once, as each user and on each machine that opens a recording; it writes `analytics_enabled: false` to Rerun's config file, which `rerun analytics config` prints. The command is itself a `rerun` command, and Rerun records each command before running it, so on a machine where analytics are on, that one call is recorded before the setting changes (whether it is then sent was not traced). `FORCE_RERUN_ANALYTICS` turns them back on even after that, so leave it unset. Rerun also keeps them off where the `CI` variable is set. The Python SDK alone, writing an `.rrd` file without opening the viewer, does not turn them on: in 0.43.2 only the command's entry point and the viewer's start do, which is a reading of the source, not a network trace. The web viewer is built with analytics too; its analytics config is kept in the browser's local storage, holds no on-or-off setting, and is not reached by `rerun analytics disable` (`rerun --web-viewer` serves it, as [Run TensorQuill on your own job](RUN_ON_YOUR_JOB.md) suggests on a cluster).

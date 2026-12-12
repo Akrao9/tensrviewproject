@@ -2,9 +2,9 @@
 
     python packaging/check_archives.py <dist-dir>
 
-Fails (exit 1) if tests, examples, experiments or bytecode ship, if either license file is missing
-or differs between the two archives, if the wheel's dist-info lacks exactly one METADATA (or the
-sdist exactly one PKG-INFO), if the metadata lacks the dual license expression, or if it carries
+Fails (exit 1) if tests, examples, experiments or bytecode ship, if either archive names a license
+or holds a license file (the project has chosen none while it is in development), if the wheel's
+dist-info lacks exactly one METADATA (or the sdist exactly one PKG-INFO), or if the metadata carries
 author, maintainer or URL fields the project owner has not chosen yet, or if the wheel requires anything of every
 install or holds the `tensorquill-server` requirement anywhere but its `server` extra, by a version range.
 """
@@ -14,7 +14,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-LICENSES = ["LICENSE-APACHE", "LICENSE-MIT"]
+LICENSE_NAME = re.compile(r"(?i)^(licen[sc]e|copying|notice)")
 FORBIDDEN_TOP = {"tests", "test", "examples", "experiments", "server", "docs"}
 problems: list[str] = []
 
@@ -26,8 +26,7 @@ def check(ok: bool, message: str) -> None:
 
 def check_metadata(text: str, where: str) -> None:
     header = text.split("\n\n", 1)[0]
-    check(re.search(r"^License-Expression: Apache-2\.0 OR MIT$", header, re.M) is not None, f"{where}: License-Expression is not 'Apache-2.0 OR MIT'")
-    check(sorted(re.findall(r"^License-File: (.+)$", header, re.M)) == LICENSES, f"{where}: License-File lines are not exactly {LICENSES}")
+    check(not re.search(r"^(License-Expression|License|License-File):", header, re.M), f"{where}: names a license; the project names none while it is in development")
     check(not re.search(r"^(Author|Author-email|Maintainer|Maintainer-email|Project-URL|Home-page|Download-URL):", header, re.M), f"{where}: has author, maintainer or URL fields")
     check(not re.search(r"^Classifier: License ::", header, re.M), f"{where}: has a License classifier")
 
@@ -35,8 +34,6 @@ def check_metadata(text: str, where: str) -> None:
 dist = Path(sys.argv[1])
 wheels, sdists = sorted(dist.glob("*.whl")), sorted(dist.glob("*.tar.gz"))
 check(len(wheels) == 1 and len(sdists) == 1, f"expected exactly one wheel and one sdist in {dist}, found {len(wheels)} and {len(sdists)}")
-wheel_licenses: dict[str, bytes] = {}
-sdist_licenses: dict[str, bytes] = {}
 
 if wheels:
     with zipfile.ZipFile(wheels[0]) as z:
@@ -49,11 +46,8 @@ if wheels:
             check(top == "tensorquill" or top in distinfo, f"wheel: unexpected top-level entry {n}")
             check("__pycache__" not in n and not n.endswith((".pyc", ".pyo")), f"wheel: bytecode shipped: {n}")
         info = next(iter(distinfo)) if len(distinfo) == 1 else "<dist-info>"
-        for lic in LICENSES:
-            member = f"{info}/licenses/{lic}"
-            check(member in names, f"wheel: {member} missing")
-            if member in names:
-                wheel_licenses[lic] = z.read(member)
+        for n in names:
+            check(not n.startswith(f"{info}/licenses/") and not LICENSE_NAME.match(n.rsplit("/", 1)[-1]), f"wheel: holds a license file: {n}")
         # Exactly one metadata record, at the dist-info's top: pip reads that file and no other.
         meta = [n for n in names if n == f"{info}/METADATA"]
         check(len(meta) == 1, f"wheel: expected exactly one {info}/METADATA, found {len(meta)}")
@@ -83,21 +77,14 @@ if sdists:
             check(parts[0] == root, f"sdist: entry outside {root}/: {n}")
             check(len(parts) < 2 or parts[1] not in FORBIDDEN_TOP, f"sdist: ships {n}")
             check("__pycache__" not in n and not n.endswith((".pyc", ".pyo")), f"sdist: bytecode shipped: {n}")
-        for needed in [*LICENSES, "README.md", "pyproject.toml", "PKG-INFO", "src/tensorquill/__init__.py"]:
+        for needed in ["README.md", "pyproject.toml", "PKG-INFO", "src/tensorquill/__init__.py"]:
             check(f"{root}/{needed}" in names, f"sdist: {needed} missing")
-        for lic in LICENSES:
-            if f"{root}/{lic}" in names:
-                sdist_licenses[lic] = t.extractfile(f"{root}/{lic}").read()
+        for n in names:
+            check(not LICENSE_NAME.match(n.rsplit("/", 1)[-1]), f"sdist: holds a license file: {n}")
         pkg_info = [n for n in names if n == f"{root}/PKG-INFO"]
         check(len(pkg_info) <= 1, f"sdist: expected exactly one {root}/PKG-INFO, found {len(pkg_info)}")
         if pkg_info:
             check_metadata(t.extractfile(f"{root}/PKG-INFO").read().decode(), "sdist PKG-INFO")
-
-for lic in LICENSES:
-    check(wheel_licenses.get(lic) == sdist_licenses.get(lic), f"{lic} differs between the wheel and the sdist")
-    check(len(wheel_licenses.get(lic, b"")) > 500, f"{lic} is missing or truncated")
-check(b"Apache License" in wheel_licenses.get("LICENSE-APACHE", b"") and b"Version 2.0, January 2004" in wheel_licenses.get("LICENSE-APACHE", b""), "LICENSE-APACHE is not the Apache-2.0 text")
-check(b"Copyright (c) 2026 TensorQuill contributors" in wheel_licenses.get("LICENSE-MIT", b""), "LICENSE-MIT lacks the project copyright line")
 
 if problems:
     print("\n".join(f"FAIL: {p}" for p in problems))
