@@ -723,3 +723,33 @@ def test_a_tensor_moved_to_another_device_takes_a_new_baseline_and_mps_compares_
                "device" in str(r["frozen_weights"].get("baselined_why")) for r in rows)
     found = incident_of(tensorquill.build_evidence(tensorquill.load_records(path)))
     assert found is not None and found["parameters"] == ["backbone.0.weight"] and found["step"] == 9
+
+
+def test_the_example_counts_only_synchronizing_calls_and_says_why_a_case_failed():
+    """The first `set_sync_debug_mode` of a process warns that the mode is a prototype; on a GPU (Dec 12, 2026) the
+    example counted that notice as a synchronizing call of the training thread and failed its first case."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "frozen_weights_check", Path(__file__).resolve().parents[1] / "examples" / "frozen_weights_check.py")
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+    assert not example.is_sync_warning("Synchronization debug mode is a prototype feature and does not yet detect "
+                                       "all synchronizing operations (Triggered internally at Module.cpp:1081.)")
+    assert example.is_sync_warning("called a synchronizing CUDA operation")
+    assert example.why_failed("healthy", "checked", "healthy", [], ["called a synchronizing CUDA operation"]) == [
+        "1 synchronizing call on the training thread"]
+    assert example.why_failed("healthy", "unavailable", "degraded", [], []) == ["the kind reads unavailable, not checked"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device on this machine")
+@pytest.mark.parametrize("more", [[], ["--dtype", "bfloat16", "--compile", "inductor"]], ids=["eager", "bf16-inductor"])
+def test_on_cuda_the_check_adds_no_synchronizing_call_to_the_training_thread(tmp_path, more):
+    """The example's three cases on a GPU with the pinned flush, under `set_sync_debug_mode("warn")`: every
+    synchronizing call the training thread makes is a failure, apart from the compiling step of a compiled model."""
+    script = Path(__file__).resolve().parents[1] / "examples" / "frozen_weights_check.py"
+    done = subprocess.run([sys.executable, str(script), "--out", str(tmp_path), "--device", "cuda", "--pinned-flush",
+                           "--sync-debug", *more], capture_output=True, text=True, timeout=900)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    verdict = json.loads((tmp_path / "verdict.json").read_text())
+    assert all(c["ok"] and c["training_thread_syncs"] == [] for c in verdict["cases"])
