@@ -1405,6 +1405,21 @@ def run_mask(args, device, batches, out, spec: Spec) -> Arm:
     return judged(path, {"seed": seed, "where": 1})
 
 
+class EchoSampler(torch.utils.data.Sampler):
+    """Each batch's row indices in order, and from batch `seed` on each batch's ECHO times in a row: data echoing on
+    purpose, through a sampler the capture reads indices from."""
+
+    def __init__(self, seed: int, steps: int, size: int) -> None:
+        batches = [*range(seed), *(b for b in range(seed, steps) for _ in range(ECHO))][:steps]
+        self.order = [i for b in batches for i in range(b * size, (b + 1) * size)]
+
+    def __iter__(self):
+        return iter(self.order)
+
+    def __len__(self) -> int:
+        return len(self.order)
+
+
 def run_data(args, device, batches, out, spec: Spec) -> Arm:
     """`data_stalled` cases: one batch a step through `watch_loader` (unless `watch` is False); from the seeded step
     `mode` draws the loader's first batch again each step (`same_batch`), draws nothing and trains on the last batch
@@ -1415,9 +1430,8 @@ def run_data(args, device, batches, out, spec: Spec) -> Arm:
     size = batches.shape[1]
     mode = o["mode"]
     if mode == "echo":
-        order = [list(range(s * size, (s + 1) * size)) for s in range(seed)]
-        order += [list(range(b * size, (b + 1) * size)) for b in range(seed, steps) for _ in range(ECHO)]
-        loader = torch.utils.data.DataLoader(TokenRows(rows_of(batches)), batch_sampler=order[:steps])
+        loader = torch.utils.data.DataLoader(TokenRows(rows_of(batches)), batch_size=size,
+                                             sampler=EchoSampler(seed, steps, size))
     else:
         loader = torch.utils.data.DataLoader(TokenRows(rows_of(batches)), batch_size=size, shuffle=False)
     model = dense_model(args, device)
