@@ -162,6 +162,22 @@ def _refusal(param: torch.Tensor) -> str | None:
     return None
 
 
+def _gather(data: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """`data`'s elements at the flat positions `positions` (row-major over its shape), read where they are, without a
+    copy of the tensor: `torch.take`, or on Apple MPS, which has no `take` in PyTorch 2.6, an index for each
+    dimension (measured on an M1 Pro on Dec 12, 2026: PyTorch 2.6.0 raised NotImplementedError for `aten::take` on MPS)."""
+    if data.device.type != "mps":
+        return torch.take(data, positions)
+    if data.dim() == 0:
+        return data.reshape(1)[positions]
+    index = []
+    rest = positions
+    for size in reversed(data.shape):
+        index.append(rest % size)
+        rest = rest // size
+    return data[tuple(reversed(index))]
+
+
 def _float_dtype(device: torch.device) -> torch.dtype:
     return torch.float32 if device.type == "mps" else torch.float64
 
@@ -515,7 +531,7 @@ class FrozenWatch:
         data = p.detach()
         e.k = sample_count(e.numel, self.samples)
         e.positions = _device_positions(e.name, e.numel, self.samples, data.device)
-        e.bits = torch.take(data, e.positions).view(_BITS[data.element_size()]).clone()
+        e.bits = _gather(data, e.positions).view(_BITS[data.element_size()]).clone()
         e.norm = None
         if data.is_floating_point():
             try:
@@ -531,7 +547,7 @@ class FrozenWatch:
         device, n = group.device, len(group.entries)
         fdt = _float_dtype(device)
         params = [e.ref().detach() for e in group.entries]
-        current = torch.cat([torch.take(t, e.positions) for t, e in zip(params, group.entries)])
+        current = torch.cat([_gather(t, e.positions) for t, e in zip(params, group.entries)])
         baseline = torch.cat([e.bits for e in group.entries])
         bits = current.view(_BITS[current.element_size()])
         differ = bits != baseline

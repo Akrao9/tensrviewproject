@@ -595,3 +595,131 @@ def test_the_example_passes_its_healthy_detected_and_unavailable_cases_on_the_cp
     verdict = json.loads((tmp_path / "verdict.json").read_text())
     assert [(c["case"], c["kind"], c["run_state"]) for c in verdict["cases"]] == [
         ("healthy", "checked", "healthy"), ("detected", "checked", "unhealthy"), ("unavailable", "unavailable", "degraded")]
+
+
+VARYING = ("ts", "attempt", "step_time")
+
+
+def _scaled_run(tmp_path, name, frozen, steps=12, inf_at=6, at=None):
+    """Steps through a `GradScaler` on the CPU, the loss made infinite at `inf_at` so that step is skipped."""
+    torch.manual_seed(0)
+    model = Backbone()
+    scaler = torch.amp.GradScaler("cpu")
+    path = tmp_path / f"{name}.jsonl"
+    session = tensorquill.init(model, run_id="scaled", capture="full", every=4, weights=2, scaler=scaler,
+                               sink=tensorquill.JsonlSink(path), **({"frozen_check": True} if frozen else {}))
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+    g = torch.Generator().manual_seed(0)
+    for step in range(steps):
+        optimizer.zero_grad()
+        loss = model(torch.randn(8, 16, generator=g))
+        if step == inf_at:
+            loss = loss * float("inf")
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        if at is not None:
+            at(step, session)
+    session.close()
+    return tensorquill.load_records(path)
+
+
+def test_with_the_option_on_a_record_gains_only_frozen_weights_and_no_scaler_field(tmp_path):
+    on, _ = train(tmp_path, model_and_clone()[0], name="on")
+    off, _ = train(tmp_path, model_and_clone()[0], name="off", frozen_check=False)
+    strip = lambda rows, drop: [{k: v for k, v in r.items() if k not in VARYING + drop} for r in rows]
+    assert strip(on, ("frozen_weights",)) == strip(off, ())
+    assert not any(key in r for r in on for key in ("scaler_applied", "step_skipped", "grad_scale"))
+    assert tensorquill.build_evidence(on)["kind_checks"]["loss_scale_trouble"]["value"] == "not_configured"
+
+
+def test_beside_a_grad_scaler_the_scaler_fields_are_unchanged_and_a_change_is_still_found(tmp_path):
+    on = _scaled_run(tmp_path, "on", True)
+    off = _scaled_run(tmp_path, "off", False)
+    strip = lambda rows, drop: [{k: v for k, v in r.items() if k not in VARYING + drop} for r in rows]
+    assert strip(on, ("frozen_weights",)) == strip(off, ())
+    assert [r["step"] for r in on if r.get("step_skipped")] == [6]
+    assert [r["step"] for r in frozen_rows(on)] == [1, 3, 5, 7, 9, 11]
+    assert all(r["frozen_weights"]["changed"] == 0 for r in frozen_rows(on)[1:])
+
+    from tensorquill.capture_frozen import sample_positions
+
+    def silent(step, session):
+        if step == 4:
+            weight = session._frozen_watch._model().backbone[0].weight
+            with torch.no_grad():
+                weight.view(-1)[sample_positions("backbone.0.weight", weight.numel(), 64)[0]] += 0.5
+
+    found = incident_of(tensorquill.build_evidence(_scaled_run(tmp_path, "hit", True, at=silent)))
+    assert found is not None and (found["since_step"], found["step"]) == (3, 5)
+    assert found["evidence"]["backbone.0.weight"]["max_abs_diff"] == pytest.approx(0.5, rel=1e-6)
+
+
+def test_a_position_past_two_to_the_24_is_named_exactly(tmp_path):
+    """Positions travel as sample numbers and are mapped back on the host, so a tensor larger than a float32 can
+    count is still named at the exact element."""
+    from tensorquill.capture_frozen import sample_positions
+
+    model, _ = model_and_clone()
+    numel = 2 ** 25 + 1031
+    model.big = nn.Parameter(torch.zeros(numel, dtype=torch.bfloat16), requires_grad=False)
+    last = next(p for p in reversed(sample_positions("big", numel, 64)) if p > 2 ** 24 and p % 2)
+    assert float(torch.tensor(last, dtype=torch.float32)) != last
+
+    def write(step, session):
+        if step == 4:
+            with torch.no_grad():
+                model.big[last] = 1.0
+
+    records, _ = train(tmp_path, model, at=write)
+    found = incident_of(tensorquill.build_evidence(records))
+    assert found["parameters"] == ["big"] and found["evidence"]["big"]["first_position"] == last
+
+
+def test_a_records_file_cut_inside_a_line_is_judged_as_the_lines_before_the_cut(tmp_path):
+    def silent(step, session):
+        if step == 4:
+            with torch.no_grad():
+                session._frozen_watch._model().backbone[0].weight.view(-1)[0] += 0.5
+
+    records, _ = train(tmp_path, model_and_clone()[0], at=silent, name="whole")
+    text = (tmp_path / "whole.jsonl").read_text()
+    lines = text.splitlines(keepends=True)
+    view = lambda e: ([i for i in e["incidents"] if i["kind"] == KIND], e["kind_checks"][KIND])
+    for keep in range(1, len(lines)):
+        cut = tmp_path / f"cut{keep}.jsonl"
+        cut.write_text("".join(lines[:keep]) + lines[keep][: len(lines[keep]) // 2])
+        read = tensorquill.load_records(cut)
+        assert read == records[:keep]
+        assert view(tensorquill.build_evidence(read)) == view(tensorquill.build_evidence(records[:keep]))
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="no MPS device on this machine")
+def test_a_tensor_moved_to_another_device_takes_a_new_baseline_and_mps_compares_in_float32(tmp_path):
+    model, _ = model_and_clone()
+
+    def move(step, session):
+        if step == 4:
+            model.backbone.to("mps")
+            model.head.to("mps")
+
+    path = tmp_path / "mps.jsonl"
+    session = tensorquill.init(model, run_id="mps", capture="full", every=4, weights=2, frozen_check=True,
+                               sink=tensorquill.JsonlSink(path))
+    optimizer = torch.optim.SGD(model.head.parameters(), lr=0.1)
+    g = torch.Generator().manual_seed(0)
+    for step in range(12):
+        device = next(model.parameters()).device
+        optimizer.zero_grad()
+        model(torch.randn(8, 16, generator=g).to(device)).backward()
+        optimizer.step()
+        move(step, session)
+        if step == 8:
+            with torch.no_grad():
+                model.backbone[0].weight.view(-1)[0] += 0.5
+    session.close()
+    rows = frozen_rows(tensorquill.load_records(path))
+    assert any("its device changed" in str(r["frozen_weights"].get("baselined_why")) or
+               "device" in str(r["frozen_weights"].get("baselined_why")) for r in rows)
+    found = incident_of(tensorquill.build_evidence(tensorquill.load_records(path)))
+    assert found is not None and found["parameters"] == ["backbone.0.weight"] and found["step"] == 9
