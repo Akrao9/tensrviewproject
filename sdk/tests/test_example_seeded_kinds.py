@@ -5,6 +5,10 @@ The dense toy runs need `transformers` (the toy Llama) and skip without it; the 
 nothing but the SDK.
 On the CPU the thirteen kinds that do not read the CUDA allocator pass, and the three memory kinds are NOT PROVEN (their
 checks read `unavailable` there), so the script exits 3. Added Dec 12, 2026 with the script.
+
+The validation cases (`--case validation`, Dec 12, 2026): each case's expected outcome was fixed from its rule's source
+before it ran; on the CPU every one meets it but the KNOWN_FINDINGS, which hold what those runs found, and a positive case
+of each row stops reading PASS when its rule is disabled or misdated through a test double of `judged`.
 """
 
 from __future__ import annotations
@@ -147,3 +151,112 @@ def test_an_output_hook_changes_the_output_only_while_on_and_reaches_a_later_hoo
     hook.remove()
     module(x)
     assert torch.equal(seen[2], plain.detach())
+
+
+
+KNOWN_FINDINGS = {
+    "non_finite.neginf_activation": "torch.std_mean's running mean turns one -inf into NaN, so no record keeps the sign",
+    "non_finite.reduction_overflow_gradient": "a float32 gradient norm whose squares overflow (4096 values of 1e18) is "
+                                              "recorded as inf and raises non_finite on finite values",
+    "dead_activations.never_called": "a captured module that is never called is named nowhere, not under "
+                                     "layers_not_read nor modules_not_judged",
+}
+SUMMARY_KEYS = {"row", "kind", "case", "case_type", "expected", "actual", "status", "command", "platform", "seed"}
+
+
+def summary_rows(out: Path) -> dict[str, dict]:
+    return {row["case"]: row for row in map(json.loads, (out / "summary.jsonl").read_text().splitlines())}
+
+
+@pytest.fixture(scope="module")
+def validation(tmp_path_factory):
+    pytest.importorskip("transformers")
+    out = tmp_path_factory.mktemp("seeded-validation") / "out"
+    code, text = run_main(out, "--case", "validation")
+    return {"code": code, "text": text, "rows": summary_rows(out)}
+
+
+def test_validation_exits_1_for_its_known_findings_and_runs_every_case(validation):
+    assert validation["code"] == 1, validation["text"][-4000:]
+    assert set(validation["rows"]) == {spec.case for spec in sk.SPECS}
+
+
+@pytest.mark.parametrize("case", [spec.case for spec in sk.SPECS])
+def test_each_validation_case_meets_its_expectation_on_the_cpu(validation, case):
+    row = validation["rows"][case]
+    assert row["status"] == (sk.FAILED if case in KNOWN_FINDINGS else sk.PASSED), row
+    assert SUMMARY_KEYS <= set(row) and row["row"] == sk.ROW_OF[row["kind"]] and row["seed"] == 0
+
+
+def test_every_row_has_a_positive_a_control_a_boundary_or_confounder_and_a_missing_case():
+    for kind in sk.ROW_OF:
+        types = {spec.case_type for spec in sk.SPECS if spec.kind == kind}
+        assert {"positive", "control", "missing"} <= types and types & {"boundary", "confounder"}, kind
+
+
+def test_list_prints_every_case_with_its_expected_outcome(capsys):
+    assert sk.main(["--list"]) == 0
+    listed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [item["case"] for item in listed] == [spec.case for spec in sk.SPECS]
+    assert all(item["expect"] in ("detected", "clean", "not_enough_history", "not_configured") for item in listed)
+
+
+def test_the_starved_experts_row_runs_without_transformers(tmp_path):
+    code, text = run_main(tmp_path / "out", "--case", "row16")
+    rows = summary_rows(tmp_path / "out")
+    assert code == 0, text[-3000:]
+    assert {r["status"] for r in rows.values()} == {sk.PASSED} and len(rows) == 6
+
+
+FIRST_POSITIVE = {kind: next(s.case for s in sk.SPECS if s.kind == kind and s.case_type == "positive") for kind in sk.ROW_OF}
+
+
+@pytest.mark.parametrize("kind", list(sk.ROW_OF))
+def test_a_positive_case_fails_when_its_rule_reports_nothing_or_reports_late(tmp_path, monkeypatch, kind):
+    """The rule disabled (its incidents dropped from the evidence) or misdated (moved 40 steps on) through a test double
+    of `judged`: the positive case must then not read PASS."""
+    if kind != "starved_experts":
+        pytest.importorskip("transformers")
+    real = sk.judged
+
+    def without(path, facts=None):
+        arm = real(path, facts)
+        arm.evidence["incidents"] = [i for i in arm.evidence["incidents"] if i.get("kind") != kind]
+        return arm
+
+    def late(path, facts=None):
+        arm = real(path, facts)
+        for incident in arm.evidence["incidents"]:
+            if incident.get("kind") == kind:
+                incident["step"] = incident["step"] + 40
+        return arm
+
+    for double, name in ((without, "disabled"), (late, "late")):
+        monkeypatch.setattr(sk, "judged", double)
+        out = tmp_path / name
+        run_main(out, "--case", FIRST_POSITIVE[kind])
+        status = summary_rows(out)[FIRST_POSITIVE[kind]]["status"]
+        assert status in (sk.FAILED, sk.INCONCLUSIVE), (name, status)
+
+
+def made_arm(incidents, checks, facts):
+    return sk.Arm(Path("x.jsonl"), [], {"incidents": incidents, "kind_checks": checks}, facts)
+
+
+def test_score_never_lets_another_kind_satisfy_a_positive_case():
+    spec = sk.SPEC_BY_CASE["non_finite.nan_gradient"]
+    looked = {"non_finite": {"value": "checked", "records": 70, "records_needed": 1, "enough_history": True}}
+    arm = made_arm([{"kind": "grad_spike", "step": 60}], looked, {"seed": 60, "where": "w"})
+    assert sk.score(spec, arm)[0] == sk.FAILED
+    arm = made_arm([{"kind": "non_finite", "step": 60, "gradients": ["other"], "layers": []}], looked, {"seed": 60, "where": "w"})
+    assert sk.score(spec, arm)[0] == sk.FAILED
+    arm = made_arm([{"kind": "non_finite", "step": 60, "gradients": ["w"], "layers": []}], looked, {"seed": 60, "where": "w"})
+    assert sk.score(spec, arm)[0] == sk.PASSED
+
+
+def test_score_reads_a_clean_case_without_history_as_inconclusive():
+    spec = sk.SPEC_BY_CASE["activation_drift.control"]
+    short = {"activation_drift": {"value": "checked", "records": 80, "records_needed": 110, "enough_history": False}}
+    assert sk.score(spec, made_arm([], short, {"seed": 150}))[0] == sk.INCONCLUSIVE
+    missing = sk.SPEC_BY_CASE["activation_drift.short_history"]
+    assert sk.score(missing, made_arm([], short, {"seed": 60}))[0] == sk.PASSED
