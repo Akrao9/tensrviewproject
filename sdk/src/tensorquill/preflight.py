@@ -45,6 +45,7 @@ from .capture_options import (
 )
 from .capture_routers import Router, _auto_refusal, _check_router, _entropy_refusal
 from .capture_frozen import FROZEN_SAMPLES, FrozenWatch, check_options as _frozen_options, enabled as _frozen_enabled
+from .reply_endings import TEMPLATE_CHECK, check_template
 
 INVARIANT = "invariant"
 OBSERVATION = "observation"
@@ -351,14 +352,19 @@ _CHECKS: tuple[tuple[str, str, Callable[..., Any]], ...] = (
 )
 
 
-def scan(model: nn.Module, optimizers: Any = None, *, routers: Any = None, frozen_check: Any = None
-         ) -> list[dict[str, Any]]:
+def scan(
+    model: nn.Module, optimizers: Any = None, *, routers: Any = None, frozen_check: Any = None, tokenizer: Any = None,
+    reply_endings: Any = None,
+) -> list[dict[str, Any]]:
     """The pre-flight findings for `model` (and `optimizers`: one optimizer, or a list or tuple of them; and
     `routers`: `"auto"` or a mapping as `init` takes them), in a fixed order: `init_before_compile`,
     `optimizer_ownership`, `optimizer_holds_model_parameters`, `optimizer_holds_other_tensors`, `sharding`,
     `parameters_on_meta`, `weights_compared_exactly`, `numerical_settings`, then, with `routers`,
     `router_readable` and `router_token_entropy`, then, with `frozen_check` (as `init` takes it),
-    `frozen_check_scope` and `frozen_held_by_optimizer`. See the module's docstring. Never raises."""
+    `frozen_check_scope` and `frozen_held_by_optimizer`, then, with `tokenizer` (one with a chat template),
+    `reply_terminator_template`: whether the template's assistant span ends on a terminator `reply_endings` (a
+    `tensorquill.reply_endings.ReplyEndings`) declares (`reply_endings.check_template`; an observation, a template
+    risk). See the module's docstring. Never raises."""
     findings: list[dict[str, Any]] = []
     try:
         if not isinstance(model, nn.Module):
@@ -383,4 +389,9 @@ def scan(model: nn.Module, optimizers: Any = None, *, routers: Any = None, froze
                 findings.extend(_frozen_checks(m, optimizers, frozen_check))
             except Exception as error:  # noqa: BLE001
                 findings.append(_finding("frozen_check_scope", OBSERVATION, NOT_CHECKED, _raised(error)))
+    if tokenizer is not None:
+        try:
+            findings.append(check_template(tokenizer, reply_endings))
+        except Exception as error:  # noqa: BLE001
+            findings.append(_finding(TEMPLATE_CHECK, OBSERVATION, NOT_CHECKED, _raised(error)))
     return findings

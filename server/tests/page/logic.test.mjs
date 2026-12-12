@@ -147,8 +147,8 @@ export const tests = {
     equal(L.recordLabel("moe_imbalance", "diversity"), "Diversity");
   },
 
-  "each of the 38 kinds has its class"() {
-    equal(Object.keys(L.KIND_CLASS).length, 38);
+  "each of the 39 kinds has its class"() {
+    equal(Object.keys(L.KIND_CLASS).length, 39);
     equal(L.classOf({ kind: "resume_config_mismatch" }), "observation");
     equal(L.classOf({ kind: "frozen_weights_changed" }), "invariant");
     equal(L.classOf({ kind: "replica_drift" }), "invariant");
@@ -231,6 +231,7 @@ export const tests = {
       const spec = L.seriesFor({ kind, step: 1 });
       if (!spec.none && !spec.kind) throw new Error(kind + ": neither a series nor why not");
     }
+    equal(L.seriesFor({ kind: "reply_terminator_masked", step: 1 }), L.seriesFor({ kind: "loss_mask_empty", step: 1 }));
   },
 
 "the series of the readings in the records' own fields, each in its own unit"() {

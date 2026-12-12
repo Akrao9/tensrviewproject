@@ -267,7 +267,7 @@ def test_evidence_with_no_incidents_keeps_no_samples_and_reads_the_same():
     assert marker["around"] == [] and marker["kept_steps"] == []
     assert marker["samples"] == {"total": 120, "kept": 0, "omitted": 120}
     assert marker["moe_flagged"] == {"samples": 0, "last_step": None}
-    assert incident_summary(small) == incident_summary(full) == "No incidents detected.\n5 of 38 kinds checked, 33 not configured"
+    assert incident_summary(small) == incident_summary(full) == "No incidents detected.\n5 of 39 kinds checked, 34 not configured"
     assert run_state_line(small) == run_state_line(full)
     with pytest.raises(SamplesOmitted, match="no step, since no MoE incident is listed"):
         tensorquill.expert_load_table(small, 10, 1)
@@ -441,7 +441,7 @@ def test_an_early_replica_fault_then_many_healthy_steps_keeps_the_fault_and_coun
     assert small["replica"]["attribution"] == full["replica"]["attribution"]
     assert small["kind_checks"]["replica_drift"] == full["kind_checks"]["replica_drift"]
     assert small["kind_checks"]["replica_drift"]["coverage"] == {"steps": 200, "compared": 200}
-    # Small, and no larger for a longer run: ~9.0 KB against ~35 KB for the full view (38 kind_checks entries).
+    # Small, and no larger for a longer run: ~9.2 KB against ~35 KB for the full view (39 kind_checks entries).
     shorter = compact_evidence(_replica_view(2_000, fault_at=99))
     assert _size(small) < 10_000 < 30_000 < _size(full) and _size(small) - _size(shorter) < 50
     # A window of 0 keeps the faulty step alone.

@@ -63,6 +63,7 @@ from .data import (
     trainer_global_step,
 )
 from . import datawait
+from .reply_endings import reply_endings_for
 from .distributed import (
     FINGERPRINT_WIDTH,
     PROJECTION_NAME,
@@ -3179,6 +3180,8 @@ class Session:
         dataset_name: str | None = None,
         dataset: Mapping[str, str] | None = None,
         token_stats: Mapping[str, Any] | None = None,
+        reply_endings: Any = None,
+        reply_counts: Mapping[str, Any] | None = None,
     ) -> None:
         """Note one batch drawn for the step in progress: its sample indices (or ids), which
         are hashed (and stored as a bounded retrievable reference only when `batch_ref=True`),
@@ -3194,6 +3197,10 @@ class Session:
         and loss-mask counts; `shift_labels` follows Hugging Face's causal-LM shift convention
         when `labels` is supplied without `shift_labels` or `loss_mask`. Call once per batch,
         micro-batches included. `session.watch_loader(loader)` calls it for you.
+
+        `reply_endings=` (a `tensorquill.reply_endings.ReplyEndings`, opt-in) also counts, in `batch`, each assistant
+        reply's ending by whether its terminator is a loss target (row 29, `reply_terminator_masked`), kept on the
+        device until the flush; `reply_counts=` is such a count made already (`reply_endings.reply_endings_for`).
         """
         if self._closed_call("data()"):
             return
@@ -3232,6 +3239,9 @@ class Session:
             if (dataset_revision is not None or dataset_name is not None)
             else None
         )
+        reply = reply_counts
+        if reply is None and reply_endings is not None:
+            reply = reply_endings_for(batch, reply_endings, pad_token_id=pad_token_id)
         self._data_step.add(
             indices,
             data_fields(epoch=epoch, sampler_epoch=sampler_epoch, shuffle=shuffle, data_rank=data_rank,
@@ -3240,6 +3250,7 @@ class Session:
             batch_ref=ref,
             dataset=ds,
             world_size=_world_size() if stats is not None else None,
+            reply=reply,
         )
 
     def watch_loader(
@@ -3255,6 +3266,7 @@ class Session:
         pad_token_id: int | None = None,
         dataset_revision: str | None = None,
         dataset_name: str | None = None,
+        reply_endings: Any = None,
     ) -> WatchedLoader:
         """Iterate `loader` through this instead, and each batch is noted with `session.data`.
 
@@ -3263,8 +3275,10 @@ class Session:
         `IterableDataset` has no indices: pass `ids`, a callable that takes a batch and returns
         its sample ids (CPU values). Pass `batch_stats=True` to record per-microbatch input,
         padding, and loss-bearing token counts (CPU-side, no device sync); pass `batch_refs=True`
-        to keep bounded retrievable sample references beside the hash fingerprint. On a closed
-        session it returns `loader` itself, untouched.
+        to keep bounded retrievable sample references beside the hash fingerprint. Pass
+        `reply_endings=` (a `tensorquill.reply_endings.ReplyEndings`) to count each batch's reply endings by whether
+        their terminator is a loss target (`reply_terminator_masked`). On a closed session it returns `loader`
+        itself, untouched.
         """
         if self._closed_call("watch_loader()"):
             return loader
@@ -3280,6 +3294,7 @@ class Session:
             pad_token_id=pad_token_id,
             dataset_revision=dataset_revision,
             dataset_name=dataset_name,
+            reply_endings=reply_endings,
         )
 
     def checkpoint(self, state: Mapping[str, Any], *, event: str = "save", model_state: Any = None,

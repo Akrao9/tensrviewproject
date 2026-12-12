@@ -150,6 +150,22 @@ def cases() -> dict[str, list[dict]]:
     ]
     out["resume config mismatch"] = resume_config_mismatch()
     out["frozen weights changed"] = frozen_weights_changed()
+    out["reply terminator masked"] = [
+        {
+            "run_id": "reply-ending", "rank": 0, "attempt": 1, "step": s, "ts": float(s),
+            "data": {
+                "batches": 2, "epoch": 0,
+                "reply_endings": {
+                    "policy": "require", "boundary": "reply_start", "reply_start": [[5, 6]], "shift": "model",
+                    "terminators": [2, 7], "ignore_index": -100, "counted": 2, "unread": 0, "replies": 4,
+                    "eligible": 4, "supervised": 3 if s in (2, 3) else 4, "masked": 1 if s in (2, 3) else 0,
+                    "excluded": 0, "empty_batch": 0, "truncated": 0, "missing": 0, "pad_only": 0, "unknown": 0,
+                    "rows_without_reply": 0, **({"first_masked_mb": 1, "masked_mbs": [1]} if s in (2, 3) else {}),
+                },
+            },
+        }
+        for s in range(5)
+    ]
     return out
 
 

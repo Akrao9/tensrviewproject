@@ -104,9 +104,10 @@ def test_the_preregistered_kinds_are_kept_apart_from_the_three_added_since():
     assert len(harness.PREREGISTERED_KINDS) == 32
     assert hashlib.sha256(",".join(harness.PREREGISTERED_KINDS).encode()).hexdigest() == PREREGISTERED_DIGEST
     assert harness.ADDED_KINDS == ("frozen_weights_changed", "loss_mask_empty", "replica_activation_mismatch",
-                                   "resume_config_mismatch", "routing_entropy_collapse", "update_spike")
+                                   "reply_terminator_masked", "resume_config_mismatch", "routing_entropy_collapse",
+                                   "update_spike")
     assert not set(harness.PREREGISTERED_KINDS) & set(harness.ADDED_KINDS)
-    assert set(harness.KINDS) == set(INCIDENT_CLASSES) and len(harness.KINDS) == 38
+    assert set(harness.KINDS) == set(INCIDENT_CLASSES) and len(harness.KINDS) == 39
     assert list(harness.KINDS) == sorted(harness.KINDS)
     assert harness.prompt_text().splitlines()[-1] == ", ".join(f"`{k}`" for k in sorted(INCIDENT_CLASSES)) + \
         f", or `{harness.NO_INCIDENT}`."
@@ -289,9 +290,9 @@ def test_an_answer_naming_an_added_kind_is_counted_apart(built):
                                                                        "magnitude"}
     assert [r["added_kind"] for r in rows if r["fixture"] != "unseen-1"] == [None] * 5
     table = harness.results_table(rows)
-    assert ("- The prompt lists 38 kinds: the 32 of the preregistration and 6 added later "
-            "(`frozen_weights_changed`, `loss_mask_empty`, `replica_activation_mismatch`, `resume_config_mismatch`,"
-            " `routing_entropy_collapse`, `update_spike`). No key's kind is an added "
+    assert ("- The prompt lists 39 kinds: the 32 of the preregistration and 7 added later "
+            "(`frozen_weights_changed`, `loss_mask_empty`, `replica_activation_mismatch`, `reply_terminator_masked`,"
+            " `resume_config_mismatch`, `routing_entropy_collapse`, `update_spike`). No key's kind is an added "
             "one, so the scores above are unchanged by them.") in table
     assert f"- Arm C: 1 of 6 answer files name an added kind: {first['file']} (routing_entropy_collapse)." in table
     # The validation sets name none.

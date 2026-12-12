@@ -798,6 +798,7 @@ class DataStep:
         self._datasets: list[dict[str, str]] = []
         self._missing_dataset = False
         self._world_size: int | None = None
+        self._reply: list[tuple[int, Mapping[str, Any]]] = []
 
     def add(
         self,
@@ -808,6 +809,7 @@ class DataStep:
         batch_ref: Mapping[str, Any] | None = None,
         dataset: Mapping[str, str] | None = None,
         world_size: int | None = None,
+        reply: Mapping[str, Any] | None = None,
     ) -> None:
         mb = self.batches
         raw, mixed = _identity(values)
@@ -826,6 +828,8 @@ class DataStep:
             self._datasets.append(ds_copy)
         if world_size is not None and not isinstance(world_size, bool) and int(world_size) > 0:
             self._world_size = int(world_size)
+        if reply is not None:
+            self._reply.append((mb, reply))
         if token_stats is None and batch_ref is None:
             return
         if _is_deferred_stats(token_stats):
@@ -836,8 +840,15 @@ class DataStep:
             return
         self._stats.fold(mb, token_stats, batch_ref, dataset=ds_copy)
 
+    def _reply_deferred(self) -> list[tuple[int, str, torch.Tensor]]:
+        if not self._reply:
+            return []
+        from .reply_endings import deferred
+
+        return deferred(self._reply)
+
     def has_deferred(self) -> bool:
-        return bool(self._deferred_raw)
+        return bool(self._deferred_raw) or bool(self._reply_deferred())
 
     def deferred_tensors(self) -> list[tuple[int, str, torch.Tensor]]:
         out: list[tuple[int, str, torch.Tensor]] = []
@@ -846,12 +857,13 @@ class DataStep:
                 val = raw.get(field)
                 if isinstance(val, torch.Tensor):
                     out.append((mb, field, val))
+        out.extend(self._reply_deferred())
         return out
 
     def snapshot(self) -> "dict[str, Any] | DataStep":
         """Step-end handoff into the ring buffer: returns a plain dict when all counts are already
         on the host, or `self` when device scalar counts are deferred until flush (zero sync)."""
-        if self._deferred_raw:
+        if self._deferred_raw or self._reply_deferred():
             return self
         return self._build_record(self._stats)
 
@@ -859,14 +871,16 @@ class DataStep:
         """Materialize the step record from host-side resolved scalar counts without mutating
         `self` (safe when `hold_newest=True` keeps the newest step's snapshot in the ring)."""
         if not self._deferred_raw:
-            return self._build_record(self._stats)
+            return self._build_record(self._stats, resolved)
         acc = self._stats.copy()
         for mb, raw, ref, ds_copy in self._deferred_raw:
             stats = _resolve_deferred_stats(raw, mb, resolved)
             acc.fold(mb, stats, ref, dataset=ds_copy)
-        return self._build_record(acc)
+        return self._build_record(acc, resolved)
 
-    def _build_record(self, acc: _TokenStatsAccumulator) -> dict[str, Any]:
+    def _build_record(
+        self, acc: _TokenStatsAccumulator, resolved: Mapping[tuple[int, str], int] | None = None
+    ) -> dict[str, Any]:
         out: dict[str, Any] = {"batches": self.batches}
         if self.batches and self._known:
             out["batch_hash"] = (MIXED_PREFIX if self._mixed else HASH_PREFIX) + self._hash.hexdigest()
@@ -925,10 +939,14 @@ class DataStep:
             out["microbatches"] = microbatches
             if truncated:
                 out["microbatches_truncated"] = self.batches
+        if self._reply:
+            from .reply_endings import reply_block
+
+            out["reply_endings"] = reply_block(self._reply, resolved or {})
         return out
 
     def record(self) -> dict[str, Any]:
-        if not self._deferred_raw:
+        if not self._deferred_raw and not self._reply_deferred():
             return self._build_record(self._stats)
         by_device: dict[torch.device, list[tuple[int, str, torch.Tensor]]] = {}
         for mb, field, tensor in self.deferred_tensors():
@@ -1141,9 +1159,11 @@ class WatchedLoader:
         pad_token_id: int | None = None,
         dataset_revision: str | None = None,
         dataset_name: str | None = None,
+        reply_endings: Any = None,
     ) -> None:
         self._session = session
         self._loader = loader
+        self._reply_endings = reply_endings
         self._ids = ids
         self._epoch = epoch - 1
         self._warned = False
@@ -1244,6 +1264,10 @@ class WatchedLoader:
             kwargs["batch_index"] = batch_index
         if self._dataset is not None:
             kwargs["dataset"] = self._dataset
+        if self._reply_endings is not None:
+            from .reply_endings import reply_endings_for
+
+            kwargs["reply_counts"] = reply_endings_for(batch, self._reply_endings, pad_token_id=self._pad_token_id)
         self._session.data(values, **kwargs)
 
 
