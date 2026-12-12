@@ -441,9 +441,9 @@ def test_an_early_replica_fault_then_many_healthy_steps_keeps_the_fault_and_coun
     assert small["replica"]["attribution"] == full["replica"]["attribution"]
     assert small["kind_checks"]["replica_drift"] == full["kind_checks"]["replica_drift"]
     assert small["kind_checks"]["replica_drift"]["coverage"] == {"steps": 200, "compared": 200}
-    # Small, and no larger for a longer run: ~8.6 KB against ~35 KB for the full view (36 kind_checks entries).
+    # Small, and no larger for a longer run: ~9.0 KB against ~35 KB for the full view (38 kind_checks entries).
     shorter = compact_evidence(_replica_view(2_000, fault_at=99))
-    assert _size(small) < 9_000 < 30_000 < _size(full) and _size(small) - _size(shorter) < 50
+    assert _size(small) < 10_000 < 30_000 < _size(full) and _size(small) - _size(shorter) < 50
     # A window of 0 keeps the faulty step alone.
     alone = compact_evidence(full, window=0)
     assert [e["step"] for e in alone["replica"]["steps"]] == [99] and alone["compact"]["replica_steps"]["omitted"] == 199

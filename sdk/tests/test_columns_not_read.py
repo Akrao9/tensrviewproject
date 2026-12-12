@@ -447,7 +447,7 @@ def test_the_judge_and_every_reader_take_a_stored_row_whose_checkpoint_text_is_n
     assert report["last_step"] == 59
     [entry] = [i for i in report["not_checked"] if i["check"] == "columns_not_read"]
     assert (entry["column"], entry["records"], entry["first_step"], entry["kinds"]) == (
-        "checkpoint_json", 1, 30, ["resume_incomplete", "resume_lr_change"])
+        "checkpoint_json", 1, 30, ["resume_incomplete", "resume_lr_change", "resume_config_mismatch"])
     assert report["kind_checks"]["resume_incomplete"]["value"] == "unavailable"
     # The store read back: the records with no checkpoint on row 30, and the entry, from the parts.
     stored = ev.load_records(folder / "rank=0", all_attempts=True)
