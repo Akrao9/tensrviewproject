@@ -13,7 +13,7 @@ import copy
 import math
 from typing import Any, Iterable, Mapping
 
-from .flight import COLUMNS_NOT_READ, ColumnsNotRead
+from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .evidence_system import _number as _finite
 from .evidence_common import STALL_ONSETS, STALL_STEPS, _UNCARRIED, _object, _unchanged_names, _wire_float
 from .evidence_steps import skipped_by

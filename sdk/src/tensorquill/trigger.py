@@ -175,7 +175,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from .jsontext import loads as _json_loads
-from .flight import _urllib_proxy_unusable, proxy_unusable_words
+from .flight_proxy import _urllib_proxy_unusable, proxy_unusable_words
 from .evidence_common import ALL_RANKS_VIEW, _rank_ranges
 from .evidence_kinds import INCIDENT_CLASSES, incident_class
 from .evidence_summary import _group_line

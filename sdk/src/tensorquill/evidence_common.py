@@ -16,7 +16,7 @@ import math
 from array import array
 from typing import Any, Iterable, Mapping
 
-from .flight import _encodable
+from .flight_rows import _encodable
 from .evidence_system import _median, _number as _finite
 
 

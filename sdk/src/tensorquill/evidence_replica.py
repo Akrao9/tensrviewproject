@@ -16,7 +16,7 @@ import json
 import math
 from typing import Any, Iterable, Mapping
 
-from .flight import COLUMNS_NOT_READ, ColumnsNotRead
+from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .evidence_system import _median, _number as _finite
 from .evidence_common import (
     DRIFT_TOLERANCE, NO_PEER_WORDS, UNREAD_SPREAD_STEPS_KEPT, _held_spread_table, _rank_ranges, _spread_table,

@@ -13,7 +13,7 @@ import pytest
 
 pytest.importorskip("pyarrow.flight")
 
-from tensorquill import flight, send  # noqa: E402
+from tensorquill import flight_sender, send  # noqa: E402
 from tensorquill.sink import end_marker_path, write_end_marker, write_stop_notice  # noqa: E402
 
 RUN = "ends"
@@ -34,7 +34,7 @@ def sent(monkeypatch, path: Path, newest: int | None) -> tuple[dict, dict, dict]
     made: dict = {}
     closed: dict = {}
 
-    class Recorded(flight.FlightSender):
+    class Recorded(flight_sender.FlightSender):
         def __init__(self, *args, **kwargs):
             made.update(kwargs)
             super().__init__(*args, **kwargs)
@@ -43,7 +43,7 @@ def sent(monkeypatch, path: Path, newest: int | None) -> tuple[dict, dict, dict]
             closed.update(kwargs, attempt=self.attempt)
             return super().close(0.2, **kwargs)
 
-    monkeypatch.setattr(flight, "FlightSender", Recorded)
+    monkeypatch.setattr(flight_sender, "FlightSender", Recorded)
     file = send._File(path, RUN, 0, "send")
     send._scan(file)
     result = send.send_one(file, "grpc://127.0.0.1:9", 0.2, None, newest)

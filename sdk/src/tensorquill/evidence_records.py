@@ -664,7 +664,7 @@ def _read_part(path: Path) -> list[dict[str, Any]]:
         import pyarrow.parquet as pq
     except ImportError as error:
         raise ImportError('reading Parquet parts needs pyarrow: pip install pyarrow') from error
-    from .flight import row_to_record
+    from .flight_rows import row_to_record
 
     return [row_to_record(row) for row in pq.read_table(path, partitioning=None).to_pylist()]
 

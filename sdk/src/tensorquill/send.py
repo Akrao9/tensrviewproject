@@ -29,7 +29,8 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable
 
-from .flight import ENDPOINT_ENV, TLS_CA_ENV, TOKEN_ENV
+from .flight import ENDPOINT_ENV
+from .flight_auth import TLS_CA_ENV, TOKEN_ENV
 from .sink import is_records_path, read_end_marker, records_file_parts
 
 DEFAULT_SOURCE = "tensorquill-out"
@@ -135,7 +136,7 @@ def _files_at(path: Path) -> list[_File]:
 def find_files(paths: list[Path], run_ids: list[str] | None) -> list[_File]:
     """Every records file at `paths`, each once, in the order of run ID, rank and name; with `run_ids`, only those
     runs' files. Raises `_UsageError` when a path is neither a records file nor a folder, or nothing is found."""
-    from .flight import offset_path
+    from .flight_file import offset_path
     from .sink import is_gzip_records
 
     seen: dict[str, _File] = {}
@@ -289,7 +290,7 @@ def offset_place(path: Path, offsets: Path | None) -> Path:
     """Where the offset of the records file `path` is kept: beside it, as every sender keeps it
     (`flight.offset_path`), or with `--offsets DIR` in DIR as `<file name>.<12 hex digits>.offset`, the digits the
     start of the SHA-256 of the file's absolute path, so two files of one name in two folders keep two offsets."""
-    from .flight import offset_path
+    from .flight_file import offset_path
 
     if offsets is None:
         return offset_path(path)
@@ -382,9 +383,10 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     end is told only when its marker is of that attempt. `stop`, once set, ends this send where it is (another file's
     verdict, above, or Ctrl-C); what the server confirmed until then is kept. `flights` gets this send's `_Flight`
     while it runs, for Ctrl-C to keep."""
-    from .flight import (
-        LINE_BYTES_CAP, NOT_PROVEN, FlightSender, OverTheLimit, ProxyUnusable, RunIdRefused, read_binding, read_lines,
-    )
+    from .flight_file import LINE_BYTES_CAP, read_binding, read_lines
+    from .flight_proof import NOT_PROVEN
+    from .flight_sender import FlightSender
+    from .flight_errors import OverTheLimit, ProxyUnusable, RunIdRefused
     from .sink import is_gzip_records
 
     path = file.path

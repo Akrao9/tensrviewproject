@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from . import manifest as _manifest
-from .flight import COLUMNS_NOT_READ, ColumnsNotRead
+from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .identity import check as check_identity, in_list, is_scalar_record
 from .sink import is_records_path, read_end_marker, writers_block
 from .data_checks import DataStalled, EpochOrder, LossMaskEmpty, ResumeState, resume_state_result
