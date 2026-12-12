@@ -658,7 +658,7 @@ class Trigger:
         the evidence looked at, so a firing still to be sent names its incident as it reads now,
         and never kept in the state file. A unit it cannot be made for has none."""
         try:
-            from .mcp_server import lookup_ids
+            from .mcp_lookup import lookup_ids
 
             made = lookup_ids(evidence, self._run_id,
                               [(unit["incident"], [r for r in unit["ranks"] if isinstance(r, int)]) for unit in self._units])
