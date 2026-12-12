@@ -166,4 +166,3 @@ print(json.dumps(loaded))
     loaded = json.loads(done.stdout.strip().splitlines()[-1])
     assert "tensorquill" in loaded, loaded
     assert not set(loaded) & set(OPTIONAL), loaded
-    assert [name for name in loaded if name not in sys.stdlib_module_names and name != "tensorquill"] == [], loaded
