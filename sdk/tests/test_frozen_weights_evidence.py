@@ -152,6 +152,26 @@ def test_a_real_server_stores_the_records_and_its_report_and_status_carry_the_ki
     assert group["class"] == "invariant" and "after step 3 and by step 5" in summary
 
 
+def test_the_mcp_server_lists_the_incident_and_gives_it_by_its_id(detected, tmp_path):
+    from test_mcp_server import Client
+
+    path = tmp_path / "data" / "frozen.rank0.jsonl"
+    path.parent.mkdir()
+    path.write_text("".join(json.dumps(r) + "\n" for r in detected), encoding="utf-8")
+    (tmp_path / "cwd").mkdir()
+    client = Client(path, cwd=tmp_path / "cwd", log=tmp_path / "mcp.log")
+    try:
+        client.initialize()
+        listed = client.call("list_incidents")
+        [listed_one] = [i for i in listed["incidents"] if i["kind"] == KIND]
+        found = client.call("get_incident", id=listed_one["id"])
+        assert client.close() == 0
+    finally:
+        client.kill()
+    assert listed_one["class"] == "invariant" and listed_one["step"] == 5
+    assert found["incident"]["since_step"] == 3 and found["incident"]["parameters"] == ["backbone.0.weight"]
+
+
 OLD = "eb7f98b6"
 
 
