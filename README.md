@@ -66,5 +66,3 @@ With a coding agent, through the read-only MCP server over standard input and ou
 - [sdk/README.md](sdk/README.md): the reference: what is captured, what has been verified and on what hardware, the detectors and their measurements.
 - [server/README.md](server/README.md): the server, its store, rank states, the folder route and the read API.
 - [CHANGELOG.unreleased.md](CHANGELOG.unreleased.md) and [BREAKING.md](BREAKING.md): what changed for 0.1.0.
-
-Running multi-node Slurm or Kubernetes clusters and want automated bad-run kill/rollback, Slack/PagerDuty alerts, or a multi-team VPC deployment? Reach out.
