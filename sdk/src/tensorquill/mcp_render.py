@@ -76,6 +76,9 @@ def _where(incident: Mapping[str, Any]) -> dict[str, Any]:
             where["dataset_revisions"] = list(incident["dataset_revisions"][:WHERE_NAMES])
         if isinstance(incident.get("microbatches"), list):
             where["microbatches"] = [m.get("mb") for m in incident["microbatches"][:WHERE_NAMES] if isinstance(m, Mapping) and "mb" in m]
+    if incident.get("kind") == "resume_config_mismatch" and isinstance(incident.get("changes"), list) and incident["changes"]:
+        first = incident["changes"][0] if isinstance(incident["changes"][0], Mapping) else {}
+        where["fields"] = [d["field"] for d in first.get("differences") or () if isinstance(d, Mapping) and isinstance(d.get("field"), str)][:WHERE_NAMES]
     for key in ("overloaded", "dead", "parameters", "modules", "layers", "gradients", "experts", "ranks", "blocks",
                 "routers"):
         if key == "routers" and not (isinstance(incident.get(key), list) and len(incident[key]) > 1):

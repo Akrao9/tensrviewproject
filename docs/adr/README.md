@@ -288,6 +288,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [A refused-routers entry carries each router's own step](sdk-evidence/refused-router-steps.md)
 - [A report's moe_flagged counts what compact._flagged counts, even when samples are not kept](sdk-evidence/moe-flagged-matches-compact.md)
 - [A resume row is given to the checkpoint-state rule before the learning-rate rule](sdk-evidence/resume-state-before-resume-lr.md)
+- [A resume's configuration is compared with a TensorQuill sidecar of the checkpoint loaded, as an observation, and is unavailable without one](sdk-evidence/resume-config-sidecar.md)
 - [A router refused after its entropy entries were seen makes a later feed answer start_over](sdk-evidence/entropy-refusal-after-seen-starts-over.md)
 - [A router whose counts hold a negative number is refused before the other router states; a sum of 0 or less is a missing sample](sdk-evidence/negative-counts-refuse-router.md)
 - [A single parameter's gradient spike is reported only when it lasts SPIKE_SUSTAIN consecutive steps](sdk-evidence/grad-spike-parameter-sustain.md)

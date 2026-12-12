@@ -385,6 +385,15 @@ def test_the_snapshots_cross_the_flight_row_and_back_unchanged():
     assert _incident(tensorquill.build_evidence(back)) == _incident(tensorquill.build_evidence(records))
 
 
+def test_the_mcp_view_names_the_changed_fields():
+    """The MCP server's one shape of what an incident names gives, for this kind, the fields that differ at the first
+    resume."""
+    from tensorquill.mcp_render import _where
+
+    incident = _incident(tensorquill.build_evidence(run_records({"grad_accum": 8})))
+    assert _where(incident)["fields"] == ["grad_accum", "global_batch_size"]
+
+
 def test_the_summary_names_the_fields():
     summary = ev.incident_summary(tensorquill.build_evidence(run_records({"grad_accum": 8})))
     assert "grad_accum 4 -> 8" in summary and "checkpoint saved after step 9" in summary

@@ -1664,7 +1664,7 @@ fn an_activation_mismatch_in_the_cross_rank_object_is_counted_and_evidence_is_no
 /// read, so a protocol-6 binary given the same reports gives the same run state.
 #[test]
 fn the_kinds_of_protocol_7_are_classed() {
-    assert_eq!(INCIDENT_CLASSES.len(), 36);
+    assert_eq!(INCIDENT_CLASSES.len(), 37);
     assert_eq!(incident_class("routing_entropy_collapse"), Some("anomaly"));
     assert_eq!(incident_class("replica_activation_mismatch"), Some("invariant"));
     assert_eq!(incident_class("loss_mask_empty"), Some("invariant"));
