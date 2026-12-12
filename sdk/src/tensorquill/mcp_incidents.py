@@ -5,8 +5,8 @@ and where to look next).
 Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorquill.mcp_server` still gives every name
 defined here.
 
-Imports: the standard library and, of the package, `compact`, `evidence`, `mcp_source`, `mcp_render` and
-`mcp_lookup`. It must not import `mcp_server`, `mcp_tools` or `mcp_protocol`, which import it.
+Imports: the standard library and, of the package, `compact`, `evidence_common`, `evidence_status`, `mcp_source`,
+`mcp_render` and `mcp_lookup`. It must not import `mcp_server`, `mcp_tools` or `mcp_protocol`, which import it.
 """
 
 from __future__ import annotations
@@ -14,11 +14,8 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from . import compact as _compact
-from .evidence import (
-    ATTN_KINDS,
-    _router_total,
-    capture_stopped_words,
-)
+from .evidence_common import ATTN_KINDS, _router_total
+from .evidence_status import capture_stopped_words
 from .mcp_source import ToolError, _ranges, Source, _integer
 from .mcp_render import (
     _class_of,

@@ -66,7 +66,7 @@ def _scan(file: _File) -> None:
     `run_id` is that run's, `flight.parse_lines`, so it passes over these and its offset still reaches the file's end),
     and the newest attempt of its own run. A line that is not a JSON object (torn, blank, a gzip member cut short) is
     neither, and a last line with no newline is not read: no sender sends it. A file that cannot be read is marked so."""
-    from .evidence import run_of
+    from .evidence_records import run_of
     from .sink import records_lines
     from .jsontext import loads
 

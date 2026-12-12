@@ -5,8 +5,9 @@ Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorqu
 defined here. `Source` looks up `_stamp` and
 `build_evidence` here, so a test that replaces either replaces it in this module.
 
-Imports: the standard library and, of the package, `evidence`, `sink`, `identity`, `manifest` and `jsontext`. It
-must not import `mcp_server` or another `mcp_*` module: every other module of the server imports this one.
+Imports: the standard library and, of the package, `evidence_common`, `evidence_records`, `evidence_status`,
+`evidence_rank`, `evidence_all_ranks`, `sink`, `identity`, `manifest` and `jsontext`. It must not import `mcp_server` or
+another `mcp_*` module: every other module of the server imports this one.
 """
 
 from __future__ import annotations
@@ -18,26 +19,15 @@ from typing import Any, Callable, Iterable, Mapping
 from . import manifest as _manifest
 from .jsontext import loads as _json_loads
 from .identity import MalformedRecordError, check as check_identity, in_file, is_scalar_record
-from .evidence_rank import judged_rank, rank_conflict
+from .evidence_rank import judged_rank, rank_conflict, with_run_end, with_writers, build_evidence
 from .sink import GZIP_SUFFIX, RECORDS_SUFFIX, is_records_path, read_end_marker, read_records, writers_block
-from .evidence import (
-    with_run_end,
-    with_writers,
-    ALL_RANKS_VIEW,
-    _discover_rank_folders,
-    _load_counted,
-    _parquet_parts,
-    rank_number,
-    all_ranks_evidence,
-    attempts_first_seen,
-    build_evidence,
-    check_one_run,
-    load_records,
-    read_watchdog,
-    resolve_attempts,
-    scalar_points_in_order,
-    set_apart_scalars,
+from .evidence_common import ALL_RANKS_VIEW
+from .evidence_all_ranks import _discover_rank_folders, all_ranks_evidence
+from .evidence_records import (
+    _load_counted, _parquet_parts, rank_number, attempts_first_seen, check_one_run, load_records, resolve_attempts,
+    scalar_points_in_order, set_apart_scalars,
 )
+from .evidence_status import read_watchdog
 
 
 SERIES_KINDS = ("layer", "parameter", "router", "scalar", "data", "head", "attention")

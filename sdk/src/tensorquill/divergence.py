@@ -155,7 +155,7 @@ def _resolved(rows: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     without the keyword gets them as they are, and raw rows whose first attempt sits wholly
     above a later one look exactly like those rows, so they are still read unresolved here.
     """
-    from .evidence import resolve_attempts, run_of
+    from .evidence_records import resolve_attempts, run_of
     from .identity import is_scalar_record
 
     ranges: dict[str, dict[Any, list[int]]] = {}
@@ -192,7 +192,7 @@ class _Run:
 
     def __init__(self, records: Iterable[Mapping[str, Any]], rank: int, resolved: bool = False,
                  label: str = "A") -> None:
-        from .evidence import attempts_first_seen, run_of, scalar_points_in_order, set_apart_scalars
+        from .evidence_records import attempts_first_seen, run_of, scalar_points_in_order, set_apart_scalars
         from .identity import check, in_list, is_scalar_record
 
         self.series: dict[str, dict[int, float]] = {}
@@ -219,7 +219,7 @@ class _Run:
         trained = [record for record in own if not is_scalar_record(record)]
         kept, scalar_only = set_apart_scalars(kept)
         self.replaced = len(trained) - len(kept)
-        from .evidence import routers_refused
+        from .evidence_moe import routers_refused
 
         for record in routers_refused(kept)[0]:
             self.records += 1

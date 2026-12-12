@@ -57,7 +57,9 @@ import json
 import sys
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .evidence import NO_PEER_WORDS, _attributed_by_signatures, is_scalar_record
+from .evidence_common import NO_PEER_WORDS
+from .evidence_replica import _attributed_by_signatures
+from .identity import is_scalar_record
 
 KIND = "replica_activation_mismatch"
 SOURCE = "replica_probe"

@@ -7,9 +7,9 @@ Shared by the incident tools, the all-ranks status and the tools over other runs
 Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorquill.mcp_server` still gives every name
 defined here.
 
-Imports: the standard library and, of the package, `evidence`, `kind_support`, `runs` and `mcp_source`. It must not
-import `mcp_server` or a module of tools (`mcp_incidents`, `mcp_series`, `mcp_status`, `mcp_other_runs`), which
-import it.
+Imports: the standard library and, of the package, `evidence_common`, `evidence_kinds`, `evidence_checks`,
+`evidence_status`, `evidence_all_ranks`, `evidence_summary`, `kind_support`, `runs` and `mcp_source`. It must not import
+`mcp_server` or a module of tools (`mcp_incidents`, `mcp_series`, `mcp_status`, `mcp_other_runs`), which import it.
 """
 
 from __future__ import annotations
@@ -22,17 +22,12 @@ from typing import Any, Iterable, Mapping
 
 from . import runs as _runs
 from .kind_support import PROVEN_WORDS, proven
-from .evidence import (
-    NO_PEER_WORDS,
-    capture_stopped_words,
-    _stop_reason,
-    judged_to_stop_words,
-    all_ranks_kinds,
-    incident_class,
-    incident_summary,
-    kinds_by_value,
-    read_watchdog,
-)
+from .evidence_common import NO_PEER_WORDS
+from .evidence_status import capture_stopped_words, _stop_reason, judged_to_stop_words, read_watchdog
+from .evidence_all_ranks import all_ranks_kinds
+from .evidence_kinds import incident_class
+from .evidence_summary import incident_summary
+from .evidence_checks import kinds_by_value
 from .mcp_source import ToolError, _ranges
 
 

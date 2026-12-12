@@ -5,16 +5,17 @@ each tool (`_HANDLERS`).
 Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorquill.mcp_server` still gives every name
 defined here.
 
-Imports: the standard library and, of the package, `evidence`, `mcp_source`, `mcp_render` and the modules of the
-tools (`mcp_incidents`, `mcp_series`, `mcp_status`, `mcp_other_runs`), for the functions and the limits they define.
-It must not import `mcp_server` or `mcp_protocol`, which import it.
+Imports: the standard library and, of the package, `evidence_common`, `evidence_kinds`, `mcp_source`, `mcp_render` and
+the modules of the tools (`mcp_incidents`, `mcp_series`, `mcp_status`, `mcp_other_runs`), for the functions and the
+limits they define. It must not import `mcp_server` or `mcp_protocol`, which import it.
 """
 
 from __future__ import annotations
 
 from typing import Any, Callable
 
-from .evidence import NO_PEER_WORDS, SERVER_KINDS
+from .evidence_common import NO_PEER_WORDS
+from .evidence_kinds import SERVER_KINDS
 from .mcp_source import SERIES_KINDS
 from .mcp_render import PER_RANK_ROWS
 from .mcp_incidents import DEFAULT_INCIDENTS, MAX_INCIDENTS, list_incidents, get_incident

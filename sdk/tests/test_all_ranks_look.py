@@ -19,6 +19,7 @@ import pytest
 pytest.importorskip("pyarrow.flight")
 
 from tensorquill import evidence as ev  # noqa: E402
+from tensorquill import evidence_rank  # noqa: E402
 from tensorquill import mcp_server  # noqa: E402
 from tensorquill.evidence import all_ranks_evidence, watch  # noqa: E402
 
@@ -40,7 +41,8 @@ def nothing_but_the_reports_is_used(monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("the all-ranks look ran the detectors")
 
-    monkeypatch.setattr(ev, "build_evidence", refuse)
+    for module in (ev, evidence_rank):
+        monkeypatch.setattr(module, "build_evidence", refuse)
     yield
     for server in test_watch_all_ranks.STARTED:
         if server.process.poll() is None:

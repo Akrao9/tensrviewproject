@@ -5,8 +5,8 @@ Divided out of `runs.py` on Dec 6, 2026, moved without a change: `tensorquill.ru
 defined here.
 
 Imports: the standard library and, of the package, `manifest`, `runs_find`, `runs_rows`, `runs_freshness` and
-`runs_not_stored`, and `evidence` inside `list_runs` and `_below_precision_text`. It must not import `runs`, which
-imports it, nor `evidence` at its top: `evidence` imports `runs` at its top.
+`runs_not_stored`, and `evidence_status` and `evidence_summary` inside the functions that read them. It must not import
+`runs`, which imports it, nor `evidence` at its top: `evidence` imports `runs` at its top.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from .runs_rows import refused_detail, run_row
 
 
 def _below_precision_text(found: Mapping[str, Any]) -> str:
-    from .evidence import optimizer_words
+    from .evidence_summary import optimizer_words
 
     ranks = [rank for rank in found.get("ranks") or () if isinstance(rank, int)]
     where = f" on rank{'s' if len(ranks) != 1 else ''} {', '.join(map(str, ranks))}" if ranks else ""
@@ -33,7 +33,7 @@ def _below_precision_text(found: Mapping[str, Any]) -> str:
 def list_runs(source: str | Path = DEFAULT_SOURCE, project: str | None = None) -> list[dict[str, Any]]:
     """One row for each run at `source`, ordered by project, then start time, then run ID.
     `project` keeps one project's runs. See the module's text for what is read."""
-    from .evidence import STATUS_RECHECK_BUDGET_SECONDS, status_wait_budget
+    from .evidence_status import STATUS_RECHECK_BUDGET_SECONDS, status_wait_budget
 
     with status_wait_budget(STATUS_RECHECK_BUDGET_SECONDS):
         rows = [run_row(run) for run in discover_runs(source)]
@@ -111,11 +111,11 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
             if evidence.get("detail"):
                 notes.append(f"{row['run_id']}: {evidence['detail']}")
                 if evidence.get("capture_stopped"):
-                    from .evidence import capture_stopped_words
+                    from .evidence_status import capture_stopped_words
 
                     notes.append(f"{row['run_id']}: {capture_stopped_words(evidence['capture_stopped'])}")
             elif evidence.get("state") == "ranks_unknown":
-                from .evidence import capture_stopped_words, judged_to_stop_words
+                from .evidence_status import capture_stopped_words, judged_to_stop_words
 
                 stopped = capture_stopped_words(evidence.get("capture_stopped") or {})
                 judged_said = judged_to_stop_words(evidence.get("judged_to_stop"))

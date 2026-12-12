@@ -9,9 +9,9 @@ Divided out of `runs.py` on Dec 6, 2026, moved without a change: `tensorquill.ru
 defined here. `compare` reads `files_holding_run` as an attribute
 of `runs`, so a test that replaces it there still reaches `compare`.
 
-Imports: the standard library and, of the package, `manifest`, `sink`, `runs_scan` and `runs_ranks`, and `evidence`
-inside `_is_run_folder` and `records_folder_runs`. It must not import `runs` or the `runs_*` modules that import
-it, nor `evidence` at its top: `evidence` imports `runs` at its top.
+Imports: the standard library and, of the package, `manifest`, `sink`, `runs_scan` and `runs_ranks`, and
+`evidence_records` inside `_is_run_folder` and `records_folder_runs`. It must not import `runs` or the `runs_*` modules
+that import it, nor `evidence` at its top: `evidence` imports `runs` at its top.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def _rank_of_file(path: Path, first: Mapping[str, Any] | None) -> int:
 
 
 def _is_run_folder(folder: Path) -> bool:
-    from .evidence import rank_number
+    from .evidence_records import rank_number
 
     try:
         if (folder / _manifest.STORE_MANIFEST).is_file() or (folder / "watchdog.json").is_file():
@@ -185,7 +185,7 @@ def records_folder_runs(folder: str | Path) -> list[dict[str, Any]] | None:
     goes to the files changed last. It is not the order `list_runs` shows, which is by the time a run first
     started (the manifest keeps the first start's `created_at` when a run is resumed): a run started early and
     resumed after a later one is listed first there and is the newest here."""
-    from .evidence import rank_number
+    from .evidence_records import rank_number
 
     folder = Path(folder)
     try:

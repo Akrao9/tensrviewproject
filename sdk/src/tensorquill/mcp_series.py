@@ -8,8 +8,9 @@ defined here. Since Dec 11, 2026 a series read once is kept in the index the sou
 (`mcp_source.SeriesIndex`, `_kept_series`), and a window of it is found by halving: the last ten points of a loss at
 50,000 records took 122 ms on the first query and 0.04 ms on the next (Apple M1 Pro, Python 3.12.3).
 
-Imports: the standard library and, of the package, `compact`, `evidence`, `sink`, `mcp_source` and `mcp_render`.
-It must not import `mcp_server`, `mcp_tools` or `mcp_protocol`, which import it.
+Imports: the standard library and, of the package, `compact`, `evidence_common`, `evidence_trends`,
+`evidence_activations`, `evidence_moe`, `evidence_records`, `sink`, `mcp_source` and `mcp_render`. It must not import
+`mcp_server`, `mcp_tools` or `mcp_protocol`, which import it.
 """
 
 from __future__ import annotations
@@ -23,14 +24,11 @@ from typing import Any, Callable, Iterable, Mapping
 
 from . import compact as _compact
 from .sink import is_records_path
-from .evidence import (
-    ALL_RANKS_VIEW,
-    HEAD_NUMBERS,
-    _attention_values,
-    _router_total,
-    routers_refused,
-    merged_scalar_points,
-)
+from .evidence_common import ALL_RANKS_VIEW, _router_total
+from .evidence_trends import HEAD_NUMBERS
+from .evidence_activations import _attention_values
+from .evidence_moe import routers_refused
+from .evidence_records import merged_scalar_points
 from .mcp_source import (
     DATA_SCALARS, SERIES_KEPT, SERIES_KINDS, RUN_LEVEL, SeriesIndex, ToolError, Source, _judged_rank, _integer,
 )

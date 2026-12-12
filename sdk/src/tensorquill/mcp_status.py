@@ -4,7 +4,7 @@ or with incidents, from one look at the run (`all_ranks_look`). An unknown rank 
 Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorquill.mcp_server` still gives every name
 defined here.
 
-Imports: the standard library and, of the package, `evidence`, `mcp_source`, `mcp_render` and `mcp_incidents`. It
+Imports: the standard library and, of the package, `evidence_common`, `mcp_source`, `mcp_render` and `mcp_incidents`. It
 must not import `mcp_server`, `mcp_tools` or `mcp_protocol`, which import it.
 """
 
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from .evidence import ALL_RANKS_VIEW
+from .evidence_common import ALL_RANKS_VIEW
 from .mcp_source import ToolError, _ranges, Source, _integer
 from .mcp_render import (
     PER_RANK_ROWS,

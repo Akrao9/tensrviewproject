@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 from tensorquill import compare as compare_module
-from tensorquill import evidence, runs
+from tensorquill import evidence, evidence_records, runs
 from tensorquill.compare import compare_runs, open_run
 from tensorquill.divergence import divergence_summary, first_divergence
 from tensorquill.evidence import load_records, resolve_attempts, resolve_attempts_across, scalar_series
@@ -376,8 +376,8 @@ def test_a_refused_file_is_read_once_while_it_stays_the_same(tmp_path, monkeypat
     path = write(out / "far.rank0.jsonl", [{**step_row("far", 1, s), "ts": float(s)} for s in range(4)]
                  + [step_row("far", 1, 2**63)])
     reads = []
-    real = evidence.records_refusal
-    monkeypatch.setattr(evidence, "records_refusal", lambda found: reads.append(found) or real(found))
+    real = evidence_records.records_refusal
+    monkeypatch.setattr(evidence_records, "records_refusal", lambda found: reads.append(found) or real(found))
     for _ in range(3):
         (row,) = runs.list_runs(out)
         assert row["refused"]["path"] == str(path)

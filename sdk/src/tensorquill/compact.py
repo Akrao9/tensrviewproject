@@ -32,7 +32,7 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Mapping
 
-from .evidence import write_evidence
+from .evidence_records import write_evidence
 
 COMPACT_VERSION = 1
 DEFAULT_WINDOW = 5

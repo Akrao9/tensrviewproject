@@ -7,7 +7,7 @@ Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorqu
 defined here. `trigger` imports `lookup_ids`
 through `mcp_server`.
 
-Imports: the standard library and, of the package, `evidence`, `jsontext`, `mcp_source` and `mcp_render`, and
+Imports: the standard library and, of the package, `evidence_common`, `jsontext`, `mcp_source` and `mcp_render`, and
 `trigger` inside `_stall_of_episode`. It must not import `mcp_server` or a module of tools, which import it.
 """
 
@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Any, Iterable, Mapping
 
 from .jsontext import loads as _json_loads
-from .evidence import ALL_RANKS_VIEW
+from .evidence_common import ALL_RANKS_VIEW
 from .mcp_source import ToolError, _ranges
 from .mcp_render import _entries
 

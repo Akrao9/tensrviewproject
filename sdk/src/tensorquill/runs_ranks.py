@@ -9,9 +9,9 @@ defined here. `_local_ranks` looks up `_scan_file` and
 `_rank_across_files` here, and `_rank_across_files` looks up `_file_lines`, so a test that replaces one of them
 replaces it in this module.
 
-Imports: the standard library and, of the package, `identity`, `sink` and `runs_scan`, and `evidence` inside
-`_refusal`. It must not import `runs` or the `runs_*` modules that import it, nor `evidence` at its top: `evidence`
-imports `runs` at its top.
+Imports: the standard library and, of the package, `identity`, `sink` and `runs_scan`, and `evidence_records` inside the
+functions that read it. It must not import `runs` or the `runs_*` modules that import it, nor `evidence` at its top:
+`evidence` imports `runs` at its top.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def _hidden_attempts(path: Path, before: int, tail: list[dict[str, Any]], by_ran
     while a newer one, of the same run, is in the part of the file before it (L21): the newest is
     the last to first appear in the file (contract 1), and only reading the file whole says where
     such a rank stands. `scanned` is `_attempts_in_file(path, before)` when it was read already."""
-    from .evidence import run_of
+    from .evidence_records import run_of
 
     order = {rank: list(keys) for rank, keys in (scanned if scanned is not None else _attempts_in_file(path, before)).items()}
     for record in tail:
@@ -69,7 +69,7 @@ def _attempts_by_rank(tail: list[dict[str, Any]]) -> dict[int, set[Any]]:
     an attempt that a later one replaced (XC4), and the rank's last line is then not where it
     stands. One means its last line stands: a resume whose new attempt fills the last megabyte is
     not read again (a late row of the old attempt after it would be in the tail too)."""
-    from .evidence import run_of
+    from .evidence_records import run_of
 
     found: dict[int, set[Any]] = {}
     for record in tail:
@@ -138,7 +138,7 @@ def _rank_across_files(paths: list[Path], rank: int, run_id: str | None = None) 
     from array import array
     from bisect import bisect_left
 
-    from .evidence import run_of, attempt_order_report, resolve_attempts
+    from .evidence_records import run_of, attempt_order_report, resolve_attempts
 
     seen: set[int] = set()
     firsts: list[list[dict[str, Any]]] = []
@@ -205,7 +205,7 @@ def _run_ids_by_rank(tail: Iterable[Mapping[str, Any]], scanned: Mapping[int, li
     and the scan of the part before it (`scanned`, `_scan_file`, whose keys are `(run, attempt)`
     read from every line's start): "" for a line that names none. No line is read again for this
     (WAVE_AE_CONTRACT.md, section 5)."""
-    from .evidence import run_of
+    from .evidence_records import run_of
 
     found: dict[int, set[str]] = {rank: {key[0] for key in keys} for rank, keys in scanned.items()}
     for record in tail:
@@ -274,7 +274,7 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
     the count. `split` has, for each rank in `more`, its files read whole (`_rank_across_files`):
     the attempts' order across them, the last step and the files of the newest attempt.
     """
-    from .evidence import MAX_EXPECTED_RANKS
+    from .identity import MAX_EXPECTED_RANKS
 
     seen: set[int] = set()
     own_name: list[str] = []
@@ -408,7 +408,7 @@ REFUSED_REASON_CHARS = 300
 
 def _refusal(path: Path) -> str | None:
     """`evidence.records_refusal` of `path`, read once while the file stays the same."""
-    from .evidence import records_refusal
+    from .evidence_records import records_refusal
 
     try:
         stat = path.stat()

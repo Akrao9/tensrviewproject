@@ -112,7 +112,7 @@ def _is_step(value: Any) -> bool:
 
 def _read_local(path: Path) -> tuple[list[dict[str, Any]], bool]:
     """Every record of a `.jsonl` file, and whether a line that is not whole was left out."""
-    from .evidence import _load_counted, _Tail
+    from .evidence_records import _load_counted, _Tail
 
     records, left_out = _load_counted(path, None)
     if not left_out:
@@ -145,7 +145,7 @@ def _last_step(records: list[dict[str, Any]]) -> int | None:
     `resolve_attempts` keeps, the same records the detectors judge. After a resume from an
     earlier checkpoint, the steps the later attempt rolled back are not the run's (lane V4, E2:
     the highest step of every attempt was taken, and a run that ended at 199 read as 299)."""
-    from .evidence import resolve_attempts
+    from .evidence_records import resolve_attempts
 
     steps = [r["step"] for r in resolve_attempts([r for r in records if _is_step(r.get("step"))])]
     return max(steps) if steps else None
@@ -156,7 +156,7 @@ def _across_files(per_file: list[list[dict[str, Any]]], names: list[str]) -> tup
     files (each file's own order first, then `ts`, then number; never path order: lane W3), and
     what `read_from` says of that order: `attempt_order`, and `reason` and `files` when the files
     disagree, or `by_number` when attempt numbers decided."""
-    from .evidence import attempt_order_report, in_attempt_order
+    from .evidence_records import attempt_order_report, in_attempt_order
 
     report = attempt_order_report(per_file, names)
     ordered = in_attempt_order([r for records in per_file for r in records], {k: v["order"] for k, v in report.items()})
@@ -172,7 +172,7 @@ def _across_files(per_file: list[list[dict[str, Any]]], names: list[str]) -> tup
 
 def _world_size(manifest: Mapping[str, Any] | None) -> int:
     """The run manifest's `world_size`, or 0 when it does not say one that can be counted."""
-    from .evidence import MAX_EXPECTED_RANKS
+    from .identity import MAX_EXPECTED_RANKS
 
     world = (manifest or {}).get("world_size")
     return world if isinstance(world, int) and not isinstance(world, bool) and 0 < world <= MAX_EXPECTED_RANKS else 0
@@ -182,14 +182,15 @@ def _world_over_cap(manifest: Mapping[str, Any] | None) -> int:
     """The run manifest's `world_size` when it is above the ranks a reader lists
     (`MAX_EXPECTED_RANKS`), else 0. Such a run is never judged as the ranks it has files of
     (XC6, lane Y3): the others are counted, not listed, and are unknown."""
-    from .evidence import MAX_EXPECTED_RANKS
+    from .identity import MAX_EXPECTED_RANKS
 
     world = (manifest or {}).get("world_size")
     return world if isinstance(world, int) and not isinstance(world, bool) and world > MAX_EXPECTED_RANKS else 0
 
 
 def _open_local(run: Mapping[str, Any], rank: int | None) -> dict[str, Any]:
-    from .evidence import build_evidence, capture_stopped_in
+    from .evidence_rank import build_evidence
+    from .evidence_status import capture_stopped_in
     from .sink import read_end_marker
 
     files: Mapping[int, Path] = run.get("files") or {}
@@ -265,7 +266,10 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
     (`combine_rank_evidence`). The ranks are those the records hold, the files' names and the
     run manifest's `world_size`: a rank named by a file or counted by the world size that no
     file holds a record of is unknown, with why."""
-    from .evidence import MAX_EXPECTED_RANKS, RUN_STATES, build_evidence, combine_rank_evidence
+    from .identity import MAX_EXPECTED_RANKS
+    from .evidence_status import RUN_STATES
+    from .evidence_rank import build_evidence
+    from .evidence_all_ranks import combine_rank_evidence
     from .sink import read_end_marker
 
     by_rank: dict[int, list[dict[str, Any]]] = {}
@@ -358,10 +362,11 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
 
 
 def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> dict[str, Any]:
-    from .evidence import (
-        _discover_rank_folders, _ranks_without_folder, _report_evidence, applied_thresholds, build_evidence,
-        load_records, read_server_report, read_status_once, read_watchdog,
-    )
+    from .evidence_all_ranks import _discover_rank_folders, _ranks_without_folder
+    from .evidence_status import _report_evidence, read_server_report, read_status_once, read_watchdog
+    from .evidence_thresholds import applied_thresholds
+    from .evidence_rank import build_evidence
+    from .evidence_records import load_records
 
     folder = Path(run["path"])
     folders = _discover_rank_folders(folder)
@@ -421,7 +426,7 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
 def _unknown_said(combined: Mapping[str, Any], rank: int) -> str:
     """Why an unknown rank of a run put together by `combine_rank_evidence` is unknown, when nothing else said: its
     capture's stop (`evidence.capture_stopped_words`), or that the all-ranks rules left it out."""
-    from .evidence import CAPTURE_STOPPED_LOOK, capture_stopped_words
+    from .evidence_status import CAPTURE_STOPPED_LOOK, capture_stopped_words
 
     stop = (combined.get("capture_stopped") or {}).get(str(rank))
     if isinstance(stop, Mapping):
@@ -432,7 +437,7 @@ def _unknown_said(combined: Mapping[str, Any], rank: int) -> str:
 def _store_rank_stop(folder: Path, rank: int) -> dict[str, Any] | None:
     """The stop of one rank of a store whose capture stopped, as the server's status says it
     (`evidence.capture_stopped_in`), else None."""
-    from .evidence import capture_stopped_in, read_watchdog
+    from .evidence_status import capture_stopped_in, read_watchdog
 
     return capture_stopped_in(read_watchdog(folder / "watchdog.json"), [rank]).get(rank)
 
@@ -441,7 +446,8 @@ def _earlier_attempt_reason(folder: Path, folders: Mapping[int, Path], rank: int
     """`earlier_attempt: why` when the server's status shows that rank `rank`'s current report
     was judged by an earlier attempt (`evidence._not_current_by_status`, the all-ranks view's
     rule, L6), else None."""
-    from .evidence import EARLIER_ATTEMPT, _not_current_by_status, _whole_attempt, read_server_report, read_watchdog
+    from .evidence_status import EARLIER_ATTEMPT, _not_current_by_status, read_server_report, read_watchdog
+    from .evidence_records import _whole_attempt
 
     status = read_watchdog(folder / "watchdog.json")
     if status is None or rank not in folders:
@@ -459,7 +465,8 @@ def _unread_store_rank(run: Mapping[str, Any], folder: Path, folders: Mapping[in
     `pyarrow`, a torn part): unknown, with why, as the all-ranks path leaves such a rank. Its
     evidence is the all-ranks rules' over no judged rank: no incident of its own, what was
     checked not stated, the run state unknown; the server's status still counts."""
-    from .evidence import combine_rank_evidence, read_status_once
+    from .evidence_all_ranks import combine_rank_evidence
+    from .evidence_status import read_status_once
 
     combined = combine_rank_evidence({}, status=read_status_once(folder / "watchdog.json"), status_expected=True,
                                      unknown_ranks={picked: why})
@@ -482,10 +489,11 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
     judged here, as for one rank, and the ranks are put together by the same rules
     (`combine_rank_evidence`); a rank whose parts cannot be read (no `pyarrow`, a torn part)
     stays unknown, with why."""
-    from .evidence import (
-        _report_evidence, all_ranks_evidence, applied_thresholds, build_evidence, combine_rank_evidence,
-        load_records, read_server_report, read_status_once,
-    )
+    from .evidence_status import _report_evidence, read_server_report, read_status_once
+    from .evidence_all_ranks import all_ranks_evidence, combine_rank_evidence
+    from .evidence_thresholds import applied_thresholds
+    from .evidence_rank import build_evidence
+    from .evidence_records import load_records
 
     view = all_ranks_evidence(folder)
     reasons = {entry["rank"]: f"{entry['detection'].get('state')}: {entry['detection'].get('reason')}"
@@ -678,7 +686,7 @@ def _store_dropped(folder: Path, rank: int | None) -> dict[str, Any] | None:
     read) that rank's alone, in the same shape. None when none was dropped (of that rank), so such a run's result
     is as before. An upper bound: a batch sent again after a lost acknowledgement is counted
     again. Never raises."""
-    from .evidence import read_watchdog
+    from .evidence_status import read_watchdog
 
     try:
         dropped = _runs.dropped_rows(read_watchdog(folder / "watchdog.json"))
@@ -701,7 +709,7 @@ def _store_refused(folder: Path, rank: int | None) -> dict[str, Any] | None:
     `watchdog.json`; RS10, lane AB5, Nov 20, 2026): the whole run's, or with `rank` (the rank
     read) that rank's alone, in the same shape. None when none was refused (of that rank).
     Never added to `_store_dropped`. Never raises."""
-    from .evidence import read_watchdog
+    from .evidence_status import read_watchdog
 
     try:
         refused = _runs.refused_batches(read_watchdog(folder / "watchdog.json"))
@@ -723,7 +731,7 @@ def _store_not_newer(folder: Path, rank: int | None) -> dict[str, Any] | None:
     WAVE_AE_CONTRACT.md, section 6): the whole run's, or with `rank` (the rank read) that rank's
     alone, in the same shape with the note of its own counts. None when there are none (of that
     rank), so such a run's result is as before. Never added to `_store_dropped`. Never raises."""
-    from .evidence import read_watchdog
+    from .evidence_status import read_watchdog
 
     try:
         found = _runs.rows_not_newer(read_watchdog(folder / "watchdog.json"))
@@ -952,7 +960,7 @@ def _looked(evidence: Mapping[str, Any], kind: Any) -> str:
         return "not_said"
     value = check.get("value")
     if value == "checked" and "judged_ranks" in evidence:
-        from .evidence import kind_history
+        from .evidence_checks import kind_history
 
         return {"enough": "checked", "not_enough": "not_enough_history"}.get(kind_history(check), "history_not_stated")
     if value == "checked":
@@ -961,7 +969,7 @@ def _looked(evidence: Mapping[str, Any], kind: Any) -> str:
 
 
 def compare_checked(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[str, Any]:
-    from .evidence import INCIDENT_CLASSES
+    from .evidence_kinds import INCIDENT_CLASSES
 
     kinds = list(INCIDENT_CLASSES)
     for run in opened:
@@ -1055,7 +1063,8 @@ def incident_identity(incident: Mapping[str, Any]) -> str:
     parameters and its source: its launch is each launch's own and its group of ranks each run's,
     shown in `where`.
     """
-    from .evidence import ATTN_KINDS, _incident_identity
+    from .evidence_common import ATTN_KINDS
+    from .evidence_all_ranks import _incident_identity
 
     if incident.get("kind") in RUN_LEVEL_KINDS:
         return json.dumps([incident["kind"], _run_level_parts(incident)], sort_keys=True, default=str)
@@ -1128,7 +1137,7 @@ def incident_where(incident: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def compare_incidents(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[str, Any]:
-    from .evidence import INCIDENT_CLASSES, incident_class
+    from .evidence_kinds import INCIDENT_CLASSES, incident_class
 
     groups: dict[str, dict[str, Any]] = {}
     for label, run in zip(labels, opened):
@@ -1313,7 +1322,7 @@ def _step_records(path: str | Path | list[str], rank: int) -> tuple[list[dict[st
     attempt's in the order read, so the order `first_divergence` reads from them is the whole
     stream's: once a rollback has left out every training record of an older attempt, its late
     scalar-only point would otherwise come after the newer attempt's records and stand (BUG-20)."""
-    from .evidence import _load_counted, resolve_attempts_across
+    from .evidence_records import _load_counted, resolve_attempts_across
 
     if isinstance(path, (list, tuple)):
         per_file: list[list[dict[str, Any]]] = []
@@ -1336,7 +1345,7 @@ def _in_stream_order(every: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """`resolve_attempts(every)`, the records it keeps with each rank's attempts in the order they
     first appear in `every` (`attempts_first_seen`), oldest first: the same records `load_records`
     keeps, in the order `resolve_attempts_across` gives a rank's several files."""
-    from .evidence import attempts_first_seen, in_attempt_order, resolve_attempts
+    from .evidence_records import attempts_first_seen, in_attempt_order, resolve_attempts
 
     order = attempts_first_seen(every)
     return resolve_attempts(in_attempt_order(every, order), order=order)
@@ -1479,7 +1488,7 @@ def _where_ranks_part(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
 
 
 def _ev_budget() -> Any:
-    from .evidence import STATUS_RECHECK_BUDGET_SECONDS, status_wait_budget
+    from .evidence_status import STATUS_RECHECK_BUDGET_SECONDS, status_wait_budget
 
     return status_wait_budget(STATUS_RECHECK_BUDGET_SECONDS)
 
@@ -1544,7 +1553,7 @@ _LOOKED_TEXT = {
     "history_not_stated": "checked, without saying whether it had enough history on every rank",
 }
 def _rank_text(ranks: list[int]) -> str:
-    from .evidence import _rank_ranges
+    from .evidence_common import _rank_ranges
 
     return f"rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 8)}"
 
@@ -1590,7 +1599,7 @@ def summary_text(result: Mapping[str, Any]) -> str:
         read = run["read_from"]
         if read.get("all_ranks"):
             judged, unknown = read.get("judged_ranks") or [], read.get("unknown_ranks") or []
-            from .evidence import capture_stopped_words, judged_to_stop_words
+            from .evidence_status import capture_stopped_words, judged_to_stop_words
 
             stopped = read.get("capture_stopped") or {}
             others = [n for n in unknown if str(n) not in stopped]
@@ -1608,13 +1617,13 @@ def summary_text(result: Mapping[str, Any]) -> str:
             of = f" of {len(read['ranks'])}" if read.get("ranks") and len(read["ranks"]) > 1 else ""
             stop = (read.get("capture_stopped") or {}).get(str(read.get("rank")))
             if isinstance(stop, Mapping) and read.get("judged_ranks") != []:
-                from .evidence import capture_stopped_words
+                from .evidence_status import capture_stopped_words
 
                 of += f" ({capture_stopped_words({read['rank']: stop})})"
             elif read.get("unknown_ranks"):
                 why = (read.get("unknown_why") or {}).get(read["rank"], "no current report")
                 if isinstance(stop, Mapping) and str(why).find("capture stopped") < 0:
-                    from .evidence import capture_stopped_words
+                    from .evidence_status import capture_stopped_words
 
                     why = f"{why}; {capture_stopped_words({read['rank']: stop})}"
                 of += f" (not judged: {why})"
@@ -1694,7 +1703,7 @@ def summary_text(result: Mapping[str, Any]) -> str:
                 text += " (" + ", ".join(f"{_LOOKED_TEXT.get(value, value)} on {_rank_text(ranks)}" for value, ranks in within.items()) + ")"
             states.append(f"{text} in {label}")
         lines.append(f"   {item['kind']}: " + "; ".join(states))
-    from .evidence import optimizer_words
+    from .evidence_summary import optimizer_words
 
     for label, found in (checked.get("below_precision") or {}).items():
         ranks = found.get("ranks") or ()
@@ -1769,7 +1778,7 @@ def main(argv: list[str]) -> None:
         raise
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))
-    from .evidence import write_evidence
+    from .evidence_records import write_evidence
 
     written = write_evidence(result, args.output)
     print(result["summary"])

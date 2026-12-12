@@ -962,7 +962,7 @@ def manifest_candidates(source: str | Path, run_id: str | None = None) -> list[P
     if source.name == STORE_MANIFEST or source.name.endswith(MANIFEST_SUFFIX):
         return [source]
     if source.is_dir():
-        from .evidence import rank_number
+        from .evidence_records import rank_number
 
         folder = source.resolve()
         if rank_number(folder.name) is not None:

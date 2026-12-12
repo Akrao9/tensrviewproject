@@ -8,8 +8,9 @@ Divided out of `runs.py` on Dec 6, 2026, moved without a change: `tensorquill.ru
 defined here.
 
 Imports: the standard library and, of the package, `manifest`, `jsontext`, `sink`, `runs_ranks`, `runs_freshness` and
-`runs_not_stored`, and `evidence` inside the functions that read it. It must not import `runs` or `runs_listing`,
-which import it, nor `evidence` at its top: `evidence` imports `runs` at its top.
+`runs_not_stored`, and `identity`, `evidence_common`, `evidence_kinds`, `evidence_status`, `evidence_rank` and
+`evidence_all_ranks` inside the functions that read them. It must not import `runs` or `runs_listing`, which import it,
+nor `evidence` at its top: `evidence` imports `runs` at its top.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from .runs_not_stored import dropped_rows, refused_batches, rows_not_newer
 
 
 def _by_class(incidents: Iterable[Any]) -> dict[str, int]:
-    from .evidence import incident_class
+    from .evidence_kinds import incident_class
 
     counts: dict[str, int] = {}
     for incident in incidents:
@@ -152,7 +153,7 @@ def _local_row_of(run: Mapping[str, Any], known: Mapping[str, Any] | None) -> di
     row["started_from_records"] = _iso((first or {}).get("ts"))
     evidence, look = _read_evidence_file(records)
     if evidence is not None:
-        from .evidence import with_run_end
+        from .evidence_rank import with_run_end
 
         evidence = with_run_end(evidence, read_end_marker(records))
     if evidence is None:
@@ -361,7 +362,10 @@ def _local_all_ranks_row(files: Mapping[int, Path], row: dict[str, Any], known: 
     files, the attempts in contract 1's order across them (`known["split"]`), so an attempt that
     a later one replaced does not count (lane V4, CLI-13), and one seen only in the middle of a
     file is seen (lane X5). The files are named."""
-    from .evidence import MAX_EXPECTED_RANKS, RUN_STATES, _incident_identity, _rank_ranges, combine_rank_evidence, run_state
+    from .identity import MAX_EXPECTED_RANKS
+    from .evidence_status import RUN_STATES, run_state
+    from .evidence_all_ranks import _incident_identity, combine_rank_evidence
+    from .evidence_common import _rank_ranges
 
     def ranks(numbers: list[int]) -> str:
         return f"rank{'s' if len(numbers) != 1 else ''} {_rank_ranges(numbers, 8)}"
@@ -556,7 +560,8 @@ def _status_clock_cell(view: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
     """From each rank's `incidents.json`, the names of the newest parts and `watchdog.json`."""
-    from .evidence import _report_evidence, all_ranks_evidence, read_server_report, read_watchdog
+    from .evidence_status import _report_evidence, read_server_report, read_watchdog
+    from .evidence_all_ranks import all_ranks_evidence
 
     folder = Path(run["path"])
     row: dict[str, Any] = {}
@@ -668,7 +673,7 @@ def _local_end(files: Mapping[int, Path], missing: Mapping[int, str] | None = No
         found["raised_ranks"] = raised
     if stopped:
         found["capture_stopped_ranks"] = sorted(stopped)
-        from .evidence import capture_stopped_in
+        from .evidence_status import capture_stopped_in
 
         found["capture_stopped"] = {str(n): stop for n, stop in capture_stopped_in(None, None, stopped).items()}
     if other:

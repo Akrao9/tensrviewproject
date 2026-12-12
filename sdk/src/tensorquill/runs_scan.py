@@ -8,7 +8,7 @@ Divided out of `runs.py` on Dec 6, 2026, moved without a change: `tensorquill.ru
 defined here. `_scan_file` looks up `_scan_lines` here, so a
 test that replaces it replaces it in this module.
 
-Imports: the standard library and, of the package, `jsontext`, `identity` and `sink`, and `evidence` inside
+Imports: the standard library and, of the package, `jsontext`, `identity` and `sink`, and `evidence_records` inside
 `_scan_block`. It must not import `runs` or another `runs_*` module, which import it, nor `evidence` at its top:
 `evidence` imports `runs` at its top.
 """
@@ -169,7 +169,7 @@ def _scan_block(block: bytes, found: dict[int, dict[Any, None]], decoded: dict[A
     starts with the same bytes, to the character after the attempt, is of the same rank, run and
     attempt: they are passed over by one search for the next line that does not (in C). A line
     that does not start as a record is parsed whole."""
-    from .evidence import run_of
+    from .evidence_records import run_of
 
     at, size = 0, len(block)
     while at < size:

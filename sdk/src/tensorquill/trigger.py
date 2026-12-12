@@ -176,10 +176,11 @@ from typing import Any, Callable, Iterable, Mapping
 
 from .jsontext import loads as _json_loads
 from .flight import _urllib_proxy_unusable, proxy_unusable_words
-from .evidence import (
-    ALL_RANKS_VIEW, INCIDENT_CLASSES, _group_line, _rank_ranges, incident_class, json_safe, rank_is_stopped,
-    replace_atomically,
-)
+from .evidence_common import ALL_RANKS_VIEW, _rank_ranges
+from .evidence_kinds import INCIDENT_CLASSES, incident_class
+from .evidence_summary import _group_line
+from .evidence_records import json_safe, replace_atomically
+from .evidence_liveness import rank_is_stopped
 
 STATE_VERSION = 1
 PAYLOAD_VERSION = 1
