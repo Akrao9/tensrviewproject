@@ -256,3 +256,100 @@ async fn one_row_pages_over_sparse_steps_and_overlapping_attempts_give_every_row
         .expect_err("a token of a view that changed");
     assert_eq!((refused.status, refused.code), (409, "view_changed"));
 }
+
+/// A scalars object of `steps`, `seqs` and `loss` values, as the writer stores scalar-only rows.
+fn scalar_rows(steps: &[i64], seqs: &[i64], values: &[f64]) -> RecordBatch {
+    use arrow::array::{Float64Builder, MapBuilder, StringBuilder};
+    let mut scalars = MapBuilder::new(None, StringBuilder::new(), Float64Builder::new());
+    for value in values {
+        scalars.keys().append_value("loss");
+        scalars.values().append_value(*value);
+        scalars.append(true).unwrap();
+    }
+    let scalars = scalars.finish();
+    let n = steps.len();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("run_id", DataType::Utf8, false),
+        Field::new("rank", DataType::Int32, false),
+        Field::new("attempt", DataType::Int64, false),
+        Field::new("step", DataType::Int64, false),
+        Field::new("scalars", scalars.data_type().clone(), true),
+        Field::new("seq", DataType::Int64, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec![RUN; n])),
+            Arc::new(Int32Array::from(vec![0; n])),
+            Arc::new(Int64Array::from(vec![1; n])),
+            Arc::new(Int64Array::from(steps.to_vec())),
+            Arc::new(scalars),
+            Arc::new(Int64Array::from(seqs.to_vec())),
+        ],
+    )
+    .unwrap()
+}
+
+/// A logged scalar's series of steps 0 to 9 counts every scalars object, whatever its name's `seq` range (one named
+/// `5000` holds step 3), and reserves the same beside eight large parts past its window as without them, with the
+/// same points; without that object it reserves less and lacks step 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrow_scalar_series_counts_every_scalars_object_and_not_large_parts_outside_it() {
+    let made = |large: bool, far: bool| async move {
+        let store = store();
+        let storage = Storage::new(store.store.clone(), "".into());
+        part(&storage, 1, 0, 9, 64).await;
+        storage
+            .write_scalars(
+                RUN,
+                0,
+                1,
+                &[scalar_rows(&[0, 1, 2], &[100, 101, 102], &[1.0, 2.0, 3.0])],
+                100,
+                102,
+            )
+            .await
+            .unwrap();
+        if far {
+            storage
+                .write_scalars(RUN, 0, 1, &[scalar_rows(&[3], &[5000], &[4.0])], 5000, 5000)
+                .await
+                .unwrap();
+        }
+        if large {
+            for at in 0..8i64 {
+                part(&storage, 1, 1000 + at * 50, 1000 + at * 50 + 49, 20_000).await;
+            }
+        }
+        store
+    };
+    let read = |store: Store| async move {
+        let store = store;
+        let reader = StoreReader::new(store.store.clone(), "".into());
+        let query = SeriesQuery::parse(&Query::parse(Some(
+            "kind=scalar&name=loss&from_step=0&to_step=10&points=5",
+        )))
+        .unwrap();
+        let cost = reader.series_estimate(RUN, 0, &query).await.unwrap().cost();
+        let body: Value = serde_json::from_str(&reader.series(RUN, 0, &query, None).await.unwrap()).unwrap();
+        (cost, body["points"].clone())
+    };
+    let (alone, points) = read(made(false, true).await).await;
+    let (beside, beside_points) = read(made(true, true).await).await;
+    let (without, without_points) = read(made(false, false).await).await;
+    eprintln!("a scalar series of steps 0 to 9 reserved {alone} bytes, {beside} beside eight large parts past it, {without} without the scalars object named 5000");
+    assert_eq!(beside_points, points);
+    assert!(
+        beside <= alone + 64 * 1024,
+        "{beside} beside large parts past the window, {alone} without them"
+    );
+    assert!(
+        without < alone,
+        "the scalars object named 5000 is counted: {without} without it, {alone} with it"
+    );
+    assert!(points.as_array().unwrap().iter().any(|point| point[0] == 3), "{points}");
+    assert!(
+        !without_points.as_array().unwrap().iter().any(|point| point[0] == 3),
+        "{without_points}"
+    );
+}
