@@ -592,6 +592,8 @@ def run_kind_checks(
     _run_below_precision(checks["stalled_weights"], {rank: found["stalled_weights"] for rank, found in rank_checks.items()})
     for kind in LAYERS_NOT_READ_KINDS:
         _run_names_not_judged(checks[kind], {rank: found[kind] for rank, found in rank_checks.items()}, "modules_not_judged")
+    for kind, key in (("starved_experts", "routers_not_judged"), ("data_stalled", "reasons_not_judged")):
+        _run_names_not_judged(checks[kind], {rank: found[kind] for rank, found in rank_checks.items()}, key)
     _run_starting_state(checks["moe_imbalance"], {rank: found["moe_imbalance"] for rank, found in rank_checks.items()})
     checks.update({kind: dict(check) for kind, check in others.items()})
 

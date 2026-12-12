@@ -1116,9 +1116,11 @@ SPECS: list[Spec] = [
          "evidence_moe._StarvedMarks: window share below STARVE_RATIO of even over STARVE_WINDOW samples",
          {}, (0, STARVE_WINDOW), True),
     Spec("starved_experts.control", "control", "clean", "starve", "evidence_moe._StarvedMarks", {"shift": 0.0}),
-    Spec("starved_experts.low_traffic", "boundary", "clean", "starve",
+    Spec("starved_experts.low_traffic", "boundary", "unavailable", "starve",
          "evidence_moe._StarvedMarks: a window whose expected share is under STARVE_MIN_EXPECTED tokens is not "
-         "judged (passed over without a not_checked entry)", {"rows": 1, "seq": 4}),
+         "judged; since Dec 12, 2026 a router whose every window was passed over is named under not_checked "
+         "(starve_traffic) and the kind reads unavailable (until then it read checked: the first expectation was "
+         "clean)", {"rows": 1, "seq": 4}),
     Spec("starved_experts.short_starvation", "boundary", "clean", "starve",
          "evidence_moe._StarvedMarks: 20 starved samples of a window of 50 keep the share near 0.6 of even",
          {"until": 20}),
@@ -1728,7 +1730,8 @@ def score(spec: Spec, arm: Arm) -> tuple[str, dict[str, Any], str]:
                    and n.get("step") == seed]
         actual["not_checked"] = entries[:2]
         return (PASSED if entries else FAILED), actual, f"no incident; not_checked {entries[:1]}"
-    ok = check.get("value") in ("not_configured", "unavailable")
+    ok = check.get("value") == "unavailable" if spec.expect == "unavailable" else \
+        check.get("value") in ("not_configured", "unavailable")
     return (PASSED if ok else FAILED), actual, f"no incident; check {said(check)}"
 
 

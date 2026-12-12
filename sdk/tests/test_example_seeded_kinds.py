@@ -158,8 +158,6 @@ KNOWN_FINDINGS = {
     "non_finite.neginf_activation": "torch.std_mean's running mean turns one -inf into NaN, so no record keeps the sign",
     "non_finite.reduction_overflow_gradient": "a float32 gradient norm whose squares overflow (4096 values of 1e18) is "
                                               "recorded as inf and raises non_finite on finite values",
-    "dead_activations.never_called": "a captured module that is never called is named nowhere, not under "
-                                     "layers_not_read nor modules_not_judged",
 }
 SUMMARY_KEYS = {"row", "kind", "case", "case_type", "expected", "actual", "status", "command", "platform", "seed"}
 
@@ -198,7 +196,8 @@ def test_list_prints_every_case_with_its_expected_outcome(capsys):
     assert sk.main(["--list"]) == 0
     listed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [item["case"] for item in listed] == [spec.case for spec in sk.SPECS]
-    assert all(item["expect"] in ("detected", "clean", "not_enough_history", "not_configured", "not_checked")
+    assert all(item["expect"] in ("detected", "clean", "not_enough_history", "not_configured", "not_checked",
+                                  "unavailable")
                for item in listed)
 
 
@@ -246,12 +245,16 @@ def test_a_positive_case_fails_when_its_rule_reports_nothing_or_reports_late(tmp
         assert status in (sk.FAILED, sk.INCONCLUSIVE), (name, status)
 
 
-@pytest.mark.xfail(strict=True, reason="validation finding, Dec 12, 2026: a starvation window with fewer than "
-                                       "STARVE_MIN_EXPECTED expected tokens is passed over and the check reads checked")
 def test_a_router_with_too_little_traffic_to_judge_starvation_does_not_read_as_checked(tmp_path):
+    """Validation finding, Dec 12, 2026, fixed the same day: every window under STARVE_MIN_EXPECTED expected tokens
+    an expert was passed over while the check read `checked`; the `starve_traffic` entry now names the router."""
     run_main(tmp_path / "out", "--case", "starved_experts.low_traffic")
     row = summary_rows(tmp_path / "out")["starved_experts.low_traffic"]
-    assert row["actual"]["check"]["value"] != "checked"
+    assert row["status"] == sk.PASSED and row["actual"]["check"]["value"] == "unavailable"
+    evidence = json.loads(next((tmp_path / "out" / "starved_experts.low_traffic").glob("*.evidence.json")).read_text())
+    entry = next(n for n in evidence["not_checked"] if n.get("check") == "starve_traffic")
+    assert entry["routers"] == ["gate"] and entry["kinds"] == ["starved_experts"] and entry["coverage"] == "none"
+    assert evidence["kind_checks"]["starved_experts"]["reason"] == entry["reason"]
 
 
 def made_arm(incidents, checks, facts):

@@ -99,16 +99,45 @@ class DataStalled:
     tells nothing. `same_batch` needs the hashes; `no_batch` only the count.
 
     The state, fed records in step order: the stretch so far and the hash before; the incident once
-    found, after which nothing more is read."""
+    found, after which nothing more is read. Also the first step that drew a batch and whether any
+    such step carried a hash, for `not_checked_entry`."""
 
-    __slots__ = ("run", "first", "reason", "previous", "found")
+    __slots__ = ("run", "first", "reason", "previous", "found", "first_drawn", "hashed")
 
     def __init__(self) -> None:
         self.run, self.first, self.reason, self.previous = 0, 0, "", None
         self.found: dict[str, Any] | None = None
+        self.first_drawn: int | None = None
+        self.hashed = False
 
     def result(self) -> dict[str, Any] | None:
         return dict(self.found) if self.found is not None else None
+
+    def not_checked_entry(self) -> dict[str, Any] | None:
+        """The `data_hash` entry of `not_checked` (validation finding, Dec 12, 2026): steps drew batches and no
+        record of them carried a `batch_hash`, as with a loader whose `batch_sampler` is a plain list, so a stall
+        that draws the same batch again (`same_batch`) could not be seen. Coverage `partial` and no `kinds`, as
+        the `layers` entry with some module read: `data_stalled` stays `checked`, since steps that drew no batch
+        (`no_batch`) are still judged. None once an incident is found, or when a step drew no batch at all or
+        carried a hash."""
+        if self.found is not None or self.first_drawn is None or self.hashed:
+            return None
+        return {
+            "check": "data_hash",
+            "coverage": "partial",
+            "step": self.first_drawn,
+            "reason": "no record that drew a batch carries a batch hash, so data_stalled could not see the same "
+                      "batch drawn again (same_batch); steps that drew no batch (no_batch) are still judged",
+        }
+
+    def name_not_judged(self, checks: dict[str, dict[str, Any]], not_checked: Iterable[Mapping[str, Any]]) -> None:
+        """Name the stall the `data_hash` entry of `not_checked` says was not looked for on the `data_stalled` entry
+        of `checks`, as `reasons_not_judged` (`["same_batch"]`), when the kind is not itself `unavailable`, as
+        `modules_not_judged` names an activation kind's modules."""
+        check = checks.get("data_stalled")
+        if (isinstance(check, dict) and check.get("value") != "unavailable"
+                and any(isinstance(item, Mapping) and item.get("check") == "data_hash" for item in not_checked)):
+            check["reasons_not_judged"] = ["same_batch"]
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "DataStalled":
         if self.found is not None:
@@ -120,6 +149,10 @@ class DataStalled:
                 run, previous = 0, None
                 continue
             batches, digest = _int(data.get("batches")), _hash(data)
+            if batches is not None and batches > 0:
+                if self.first_drawn is None:
+                    self.first_drawn = int(record["step"])
+                self.hashed = self.hashed or digest is not None
             if digest is not None and previous is not None and hash_kind(digest) != hash_kind(previous):
                 digest = None
             if batches == 0:

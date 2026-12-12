@@ -59,6 +59,17 @@ def _dead_experts_significant(
     return (dead_count / n_experts) >= 0.25 or diversity < 0.5
 
 
+def name_routers_not_judged(checks: dict[str, dict[str, Any]], not_checked: Iterable[Mapping[str, Any]]) -> None:
+    """Name the routers a `starve_traffic` entry of `not_checked` with coverage "partial" lists on the
+    `starved_experts` entry of `checks`, as `routers_not_judged`, when the kind is not itself `unavailable`, as
+    `modules_not_judged` names an activation kind's modules."""
+    names = sorted({str(name) for item in not_checked if isinstance(item, Mapping) and item.get("check") == "starve_traffic"
+                    and item.get("coverage") == "partial" for name in item.get("routers") or ()})
+    check = checks.get("starved_experts")
+    if names and isinstance(check, dict) and check.get("value") != "unavailable":
+        check["routers_not_judged"] = names
+
+
 def _mark_starved(samples: list[dict[str, Any]], window: int, ratio: float) -> None:
     """Set `sample["starved"]` from each router's trailing window of `window` samples."""
     _StarvedMarks(window, ratio).feed(samples)
@@ -67,13 +78,38 @@ def _mark_starved(samples: list[dict[str, Any]], window: int, ratio: float) -> N
 class _StarvedMarks:
     """`_mark_starved`'s state: each router's trailing window, so that the samples of later records
     can be marked as they come (`feed`, in step order), as `_GradSpikes` is fed (lane AD11). A sample
-    is marked when it is fed and never again: the window ends at it."""
+    is marked when it is fed and never again: the window ends at it.
 
-    __slots__ = ("window", "ratio", "layers")
+    Also, per router, how many full windows were judged and the first of those passed over because
+    fewer than STARVE_MIN_EXPECTED tokens were expected an expert (`low`, `judged`), for `entry`."""
+
+    __slots__ = ("window", "ratio", "layers", "low", "judged")
 
     def __init__(self, window: int, ratio: float) -> None:
         self.window, self.ratio = window, ratio
         self.layers: dict[Any, tuple[list[dict[str, Any]], list[int], int]] = {}
+        self.low: dict[str, int] = {}
+        self.judged: dict[str, int] = {}
+
+    def entry(self) -> dict[str, Any] | None:
+        """The `starve_traffic` entry of `not_checked` (validation finding, Dec 12, 2026): each router whose every
+        full window was passed over for traffic, with the first such step, so `starved_experts` is not read as
+        judged clean there. With no router judged on any window, the entry names the kind, which reads
+        `unavailable`; while another router was judged, coverage is `partial` and the kind stays `checked`, as the
+        `layers` entry is. None when no router had a full window passed over without one judged."""
+        names = sorted(name for name, step in self.low.items() if not self.judged.get(name))
+        if not names:
+            return None
+        read = any(self.judged.values())
+        return {
+            "check": "starve_traffic",
+            "coverage": "partial" if read else "none",
+            **({} if read else {"kinds": ["starved_experts"]}),
+            "routers": names,
+            "step": min(self.low[name] for name in names),
+            "reason": "; ".join(f"router {name}: every window of {self.window} steps expected fewer than"
+                                f" {STARVE_MIN_EXPECTED} tokens an expert, so starvation was not judged" for name in names),
+        }
 
     def feed(self, samples: Iterable[dict[str, Any]]) -> None:
         window, ratio, layers = self.window, self.ratio, self.layers
@@ -94,8 +130,13 @@ class _StarvedMarks:
                 tokens -= old["routed_tokens"]
             layers[sample["layer"]] = (recent, sums, tokens)
             even = 1.0 / len(counts)
-            if len(recent) < window or tokens * even < STARVE_MIN_EXPECTED:
+            if len(recent) < window:
                 continue
+            name = str(sample.get("router", sample["layer"]))
+            if tokens * even < STARVE_MIN_EXPECTED:
+                self.low.setdefault(name, int(sample["step"]))
+                continue
+            self.judged[name] = self.judged.get(name, 0) + 1
             dead = set(sample["dead"])
             sample["starved"] = [
                 expert
@@ -578,20 +619,30 @@ def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
 class _Said:
     """The first step and reason each name was said under a record's `field` (a map of name to why),
     fed records in step order: the state of the `not_checked` entries `router`, `update_size`,
-    `gradients` and `layers`. `read` says whether a record carried a layer, for `layers` only."""
+    `gradients` and `layers`. `read` says whether a record carried a layer, for `layers` only; for `layers` also
+    the modules named in `layers=` that the capture watches (`layers_named`, with the step that said so) and every
+    module a record carried, so that a named module no record carried is named too (validation finding, Dec 12, 2026)."""
 
-    __slots__ = ("field", "first", "read")
+    __slots__ = ("field", "first", "read", "named", "seen")
 
     def __init__(self, field: str) -> None:
         self.field = field
         self.first: dict[str, tuple[int, str]] = {}
         self.read = False
+        self.named: dict[str, int] = {}
+        self.seen: set[str] = set()
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Said":
         first, field, layers = self.first, self.field, self.field == "layers_not_read"
         for record in records:
-            if layers and not self.read:
-                self.read = bool(layer_entries(record))
+            if layers:
+                entries = layer_entries(record)
+                self.read = self.read or bool(entries)
+                self.seen.update(str(name) for name, _ in entries)
+                named = record.get("layers_named")
+                if isinstance(named, list):
+                    for name in named:
+                        self.named.setdefault(str(name), int(record["step"]))
             said = record.get(field)
             if not isinstance(said, Mapping):
                 continue

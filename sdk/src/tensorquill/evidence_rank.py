@@ -35,7 +35,7 @@ from .evidence_records import (
 )
 from .evidence_moe import (
     _LastTopK, _MoeSamples, _MoeSource, _NegativeCounts, _RouterStarts, _RoutersRead, _RoutingEntropy, _Said,
-    _StarvedFirsts, _StarvedMarks, _entropy_refusals, _name_starting_state, _router_sizes, _top_k_at_end,
+    _StarvedFirsts, _StarvedMarks, _entropy_refusals, name_routers_not_judged, _name_starting_state, _router_sizes, _top_k_at_end,
     refused_routers_entry, routers_not_read_entry,
 )
 from .evidence_steps import (
@@ -782,6 +782,9 @@ class RankJudge:
         lm_partial = self.loss_mask_empty.not_checked_entry()
         if lm_partial is not None:
             not_checked.append(lm_partial)
+        unhashed = self.data_stalled.not_checked_entry()
+        if unhashed is not None:
+            not_checked.append(unhashed)
         incidents.extend(self.activation.result())
         incidents.extend(self.attention.result(not_checked))
         non_finite_hit = self.non_finite.result()
@@ -794,6 +797,9 @@ class RankJudge:
         unread_routers = routers_not_read_entry(self.routers_read.read)
         if unread_routers is not None:
             not_checked.append(unread_routers)
+        low_traffic = self.starved.entry()
+        if low_traffic is not None:
+            not_checked.append(low_traffic)
         entropy_unread = self.entropy.entry()
         if entropy_unread is not None:
             not_checked.append(entropy_unread)
@@ -830,6 +836,8 @@ class RankJudge:
         _name_starting_state(rank_checks, self.starts.starting())
         name_gradients_not_judged(rank_checks, not_checked)
         name_modules_not_judged(rank_checks, not_checked)
+        name_routers_not_judged(rank_checks, not_checked)
+        self.data_stalled.name_not_judged(rank_checks, not_checked)
         below = self.stalled.below_precision(options["below_precision"])
         if below is not None:
             rank_checks["stalled_weights"]["below_precision"] = below
