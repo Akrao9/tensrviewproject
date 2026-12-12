@@ -59,6 +59,29 @@ def load_inside_an_attempt(*left_out: str, scheduler: bool = False) -> list[dict
     return out
 
 
+def resume_config_mismatch() -> list[dict]:
+    """Ten steps of attempt 1 with a save after step 9 whose configuration sidecar was written, and attempt 2 resumed at
+    step 10 from it with the accumulation doubled, so the global batch doubles too (`resume_config_mismatch`)."""
+    from tensorquill.resume_config import digest, training_config
+
+    settings = dict(optimizer="adamw", learning_rate=1e-4, scheduler="cosine", grad_accum=4, micro_batch_size=8,
+                    data_parallel_size=2, precision="bf16-mixed")
+    saved, current = training_config(**settings), training_config(**{**settings, "grad_accum": 8})
+    components = {"model": {"tensors": 2, "keys": ["model"]}, "optimizer": {"entries": 2, "param_groups": 1,
+                  "keys": ["optimizer"]}}
+    out = [record(step, 1, grad_norm=wobble(step)) for step in range(10)]
+    out[9]["checkpoint"] = {"save": {"components": components, "after_step": 9, "resume_config": {
+        "v": 1, "id": "0123456789abcdef", "digest": digest(saved["fields"]), "fields": len(saved["fields"]),
+        "sidecar": "written"}}}
+    resumed = [record(step, 2, grad_norm=wobble(step)) for step in range(10, 16)]
+    resumed[0]["checkpoint"] = {"load": {"components": components, "resume_config": {
+        "v": 1, "state": "read", "checkpoint": {"id": "0123456789abcdef", "after_step": 9, "attempt": 1, "rank": 0,
+                                                 "world_size": 2},
+        "saved": saved["fields"], "saved_sources": saved["sources"], "current": current["fields"],
+        "current_sources": current["sources"]}}}
+    return out + resumed
+
+
 def growing(stretches) -> list[list[dict]]:
     sent: list[dict] = []
     return [list(sent := sent + stretch) for stretch in stretches]
@@ -124,6 +147,7 @@ def cases() -> dict[str, list[dict]]:
         }
         for s in range(5)
     ]
+    out["resume config mismatch"] = resume_config_mismatch()
     return out
 
 

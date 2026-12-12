@@ -49,9 +49,6 @@ BASE = dict(optimizer="adamw", learning_rate=1e-4, weight_decay=0.01, scheduler=
             max_grad_norm=1.0, seq_length=2048, packing=False)
 
 
-# --- the snapshot ---------------------------------------------------------------------------------------------------
-
-
 def test_aliases_normalize_to_one_value():
     a = _snapshot(optimizer="adamw_torch_fused", precision="bf16-mixed", scheduler="cosine")
     b = _snapshot(optimizer="AdamW", precision="bf16_mixed", scheduler="cosine")
@@ -110,9 +107,6 @@ def test_a_given_mapping_with_nested_secrets_keeps_only_the_allowlist():
     snap = rc.as_snapshot(given)
     assert snap["fields"] == {"grad_accum": 2} and snap["refused"] == ["optimizer"] and snap["dropped"] == 1
     assert SECRET not in json.dumps(snap)
-
-
-# --- the comparison -------------------------------------------------------------------------------------------------
 
 
 def _diff_fields(result: dict[str, Any]) -> list[str]:
@@ -183,9 +177,6 @@ def test_a_saved_effective_setting_wins_over_a_stale_requested_one():
     assert _diff_fields(rc.compare(saved["fields"], current["fields"])) == ["grad_accum"]
 
 
-# --- the sidecar ----------------------------------------------------------------------------------------------------
-
-
 def test_the_sidecar_round_trips_beside_a_file_and_inside_a_folder(tmp_path):
     snap = _snapshot(**BASE)
     for target in (tmp_path / "ckpt.pt", tmp_path / "checkpoint-5"):
@@ -221,9 +212,6 @@ def test_a_sidecar_that_cannot_be_trusted_is_unavailable(tmp_path, content, why)
 def test_no_sidecar_reads_unavailable(tmp_path):
     assert rc.read_sidecar(tmp_path, rank=0) == (None, "no_sidecar")
     assert rc.read_sidecar(tmp_path / "missing.pt", rank=0) == (None, "no_sidecar")
-
-
-# --- the rule, from records -----------------------------------------------------------------------------------------
 
 
 def _row(step: int, attempt: int, **more: Any) -> dict[str, Any]:
@@ -381,12 +369,25 @@ def test_the_report_carries_the_incident_and_the_block(tmp_path):
     assert {k: v for k, v in found.items() if k not in ("sentence", "proven")} == _incident(evidence)
 
 
+def test_the_snapshots_cross_the_flight_row_and_back_unchanged():
+    """The save's and the load's `resume_config` travel inside `checkpoint_json`, the column the checkpoint field
+    already has (protocol 8 unchanged): a record turned into an Arrow row and back is the record, and the evidence of
+    the records read back is the evidence of the records."""
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError:
+        pytest.skip("the Arrow library is not installed")
+    from tensorquill import flight
+
+    records = run_records({"grad_accum": 8})
+    back = [flight.row_to_record(flight.record_to_row(r)) for r in records]
+    assert back[9]["checkpoint"] == records[9]["checkpoint"] and back[10]["checkpoint"] == records[10]["checkpoint"]
+    assert _incident(tensorquill.build_evidence(back)) == _incident(tensorquill.build_evidence(records))
+
+
 def test_the_summary_names_the_fields():
     summary = ev.incident_summary(tensorquill.build_evidence(run_records({"grad_accum": 8})))
     assert "grad_accum 4 -> 8" in summary and "checkpoint saved after step 9" in summary
-
-
-# --- through a real session -----------------------------------------------------------------------------------------
 
 
 def _train(session: Any, model: nn.Module, optimizer: Any, steps: range) -> None:

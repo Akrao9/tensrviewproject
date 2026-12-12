@@ -1668,6 +1668,7 @@ fn the_kinds_of_protocol_7_are_classed() {
     assert_eq!(incident_class("routing_entropy_collapse"), Some("anomaly"));
     assert_eq!(incident_class("replica_activation_mismatch"), Some("invariant"));
     assert_eq!(incident_class("loss_mask_empty"), Some("invariant"));
+    assert_eq!(incident_class("resume_config_mismatch"), Some("observation"));
     let mut found = vec![
         json!({"kind": "routing_entropy_collapse", "step": 3}),
         json!({"kind": "replica_activation_mismatch", "step": 4, "class": "observation"}),

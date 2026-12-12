@@ -36,7 +36,8 @@ EXPECTED = {
         "routing_entropy_collapse",
     ],
     "observation": [
-        "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "memory_pressure", "allocator_retries",
+        "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "resume_config_mismatch", "memory_pressure",
+        "allocator_retries",
         "gpu_throttled", "memory_imbalance", "job_stalled", "rank_silent",
     ],
 }
@@ -58,7 +59,7 @@ def test_every_kind_has_the_class_its_rule_supports():
 
 def test_the_table_has_every_kind_reported_and_no_other():
     every = set(ev.SERVER_KINDS) | STREAM_KINDS | PYTHON_ONLY
-    assert len(every) == 36
+    assert len(every) == 37
     assert set(ev.INCIDENT_CLASSES) == every
 
 
