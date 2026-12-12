@@ -32,7 +32,7 @@
 "sdk/examples/activation_compare_check.py": 16,
 "sdk/examples/benchmark_detectors.py": 26,
 "sdk/examples/compiled_router_refusal_check.py": 2,
-"sdk/examples/data_checkpoint_check.py": 7,
+"sdk/examples/data_checkpoint_check.py": 4,
 "sdk/examples/dense_outlier_check.py": 16,
 "sdk/examples/fault_injection_check.py": 5,
 "sdk/examples/fault_injection_check_entry.py": 2,

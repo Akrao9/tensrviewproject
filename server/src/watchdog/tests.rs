@@ -402,6 +402,32 @@ fn a_declared_pause_with_heartbeats_is_paused_and_is_measured() {
     assert_eq!(status["summary"], "active");
 }
 
+/// Holds the rule as it reads today, found by the CPU validation campaign of Dec 12, 2026 (`19-confounder-eval` and
+/// `19-confounder-checkpoint` of `sdk/examples/validate_detectors.py`, two Gloo ranks at `--silent-seconds 5`): a rank
+/// whose declared pause outlasted the silence threshold reads `silent` from the heartbeat that ends the pause until its
+/// next batch lands, since the clock of a rank that has stored a batch runs from its last stored step, which was before
+/// the pause, and the end of the pause does not restart it. Live, that was about 2 s of `rank_silent` after every such
+/// pause (the sender batches every 2 s). Whether the clock should restart at the end of a pause is a decision on the rule,
+/// reported and not made here.
+#[test]
+fn a_rank_back_in_training_after_a_long_pause_reads_silent_until_its_next_batch() {
+    let t0 = Instant::now();
+    let dog = Watchdog::new(config(60));
+    dog.stream_opened(&key(0), t0);
+    dog.batch(&key(0), 1, Some(49), Some(1), at(t0, 1));
+    dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 2));
+    dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, 10));
+    for second in (25..250).step_by(15) {
+        dog.heartbeat(&key(0), "eval", 15.0, None, None, at(t0, second));
+    }
+    assert_eq!(states(&dog, at(t0, 249)), ["paused"]);
+    dog.heartbeat(&key(0), "train", 15.0, None, None, at(t0, 250));
+    assert_eq!(states(&dog, at(t0, 250)), ["silent"]);
+    assert_eq!(rank_field(&dog, at(t0, 250), "phase"), "train");
+    dog.batch(&key(0), 1, Some(99), Some(1), at(t0, 251));
+    assert_eq!(states(&dog, at(t0, 251)), ["active"]);
+}
+
 #[test]
 fn a_rank_in_training_with_live_heartbeats_that_stops_stepping_is_silent_then_critical() {
     let t0 = Instant::now();
