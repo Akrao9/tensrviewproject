@@ -8,6 +8,7 @@ mod matrix;
 mod not_newer;
 mod refusal_offsets;
 mod refused_rows;
+mod replay_scan;
 mod replay_values;
 mod replay_values_faults;
 mod replay_values_honest;

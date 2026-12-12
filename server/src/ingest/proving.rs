@@ -87,7 +87,7 @@
 //!
 //! **What a rank holds in memory for the proof**, beside its buffered rows: per attempt seen, its ledger's state (the
 //! files of at most 256 entries, the receipts and findings whole) and the names and ranges of the
-//! attempt's objects once listed; the proofs of at most two stored objects read (key, hash and place: 96 bytes a row by `size_of` on an Apple M1
+//! attempt's objects once listed (with their locations and names as sets and their ranges in order, `Listing`); the proofs of at most two stored objects read (key, hash and place: 96 bytes a row by `size_of` on an Apple M1
 //! Pro, Dec 2026, and about 24 more in its index by key: about 60 KB for a part of 500 rows, an estimate; held in
 //! `Proofs::recent` across attempts); the decoded rows of one
 //! object, only while one batch's row comparisons run (`Ingest::judge`), released at its end (one object at a time:
@@ -348,6 +348,181 @@ struct Listed {
     size: Option<u64>,
 }
 
+/// Key ranges, each with an id, in order of their first key with the largest last key up to each: the ranges that
+/// cover a key are found by a binary search and a walk back that stops where no range before reaches the key. A
+/// lookup visits the ranges that cover the key and one more where ranges do not overlap; where a range reaches past
+/// the ones after it, the walk goes back to it.
+#[derive(Default)]
+struct Spans {
+    by_first: Vec<(i64, i64, usize)>,
+    reach: Vec<i64>,
+}
+
+impl Spans {
+    fn new(mut ranges: Vec<(i64, i64, usize)>) -> Spans {
+        ranges.sort_unstable();
+        let mut most = i64::MIN;
+        let reach = ranges
+            .iter()
+            .map(|(_, last, _)| {
+                most = most.max(*last);
+                most
+            })
+            .collect();
+        Spans {
+            by_first: ranges,
+            reach,
+        }
+    }
+
+    /// The ids of the ranges `first <= key <= last`, in no set order.
+    fn covering(&self, key: i64) -> impl Iterator<Item = usize> + '_ {
+        let end = self.by_first.partition_point(|(first, _, _)| *first <= key);
+        (0..end)
+            .rev()
+            .take_while(move |at| self.reach[*at] >= key)
+            .filter(move |at| self.by_first[*at].1 >= key)
+            .map(|at| self.by_first[at].2)
+    }
+}
+
+/// An attempt's stored objects as its listing showed them, with those added since (`Ingest::ask_named`, a create)
+/// and those found gone taken out; kept with what finds them without visiting every one (decided Dec 11, 2026):
+/// their locations and file names as sets, and by family the ranges their names give (`Spans`, made again at the
+/// first lookup after a change). An object whose name gives no range is a candidate for every key of its family, as
+/// before. A batch of 1,000 rows at or below the watermark that no object holds, against 10,000 parts, took 6.7 s in
+/// a debug build on Apple silicon (Dec 11, 2026) with no store request, each row visiting every name twice; with the
+/// sets and ranges a row visits the names whose ranges cover its key.
+#[derive(Default)]
+struct Listing {
+    entries: Vec<Listed>,
+    locations: HashSet<Path>,
+    names: HashMap<String, usize>,
+    spans: Option<[(Spans, Vec<usize>); 2]>,
+}
+
+fn file_name(location: &Path) -> String {
+    location.filename().unwrap_or_default().to_string()
+}
+
+fn family_at(family: ObjectFamily) -> usize {
+    match family {
+        ObjectFamily::Part => 0,
+        ObjectFamily::Scalars => 1,
+    }
+}
+
+impl Listing {
+    fn new(entries: Vec<Listed>) -> Listing {
+        let mut listing = Listing::default();
+        for listed in entries {
+            listing.locations.insert(listed.location.clone());
+            *listing.names.entry(file_name(&listed.location)).or_default() += 1;
+            listing.entries.push(listed);
+        }
+        listing
+    }
+
+    /// Whether an object of the file name `name` is listed, in any folder.
+    fn shows(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
+    /// Adds `listed` unless an object of its location is listed already.
+    fn add(&mut self, listed: Listed) {
+        if self.locations.insert(listed.location.clone()) {
+            *self.names.entry(file_name(&listed.location)).or_default() += 1;
+            self.entries.push(listed);
+            self.spans = None;
+        }
+    }
+
+    /// Takes the object at `location` out.
+    fn remove(&mut self, location: &Path) {
+        if !self.locations.remove(location) {
+            return;
+        }
+        self.entries.retain(|listed| listed.location != *location);
+        let name = file_name(location);
+        if let Some(count) = self.names.get_mut(&name) {
+            *count -= 1;
+            if *count == 0 {
+                self.names.remove(&name);
+            }
+        }
+        self.spans = None;
+    }
+
+    /// The objects of `family` whose name's range covers `key` or gives none, in the listing's order, as
+    /// `(location, size)`, but those `skip` says to leave out.
+    fn covering(&mut self, family: ObjectFamily, key: i64, skip: impl Fn(&Path) -> bool) -> Vec<(Path, Option<u64>)> {
+        let entries = &self.entries;
+        let spans = self.spans.get_or_insert_with(|| {
+            let of = |wanted: ObjectFamily| {
+                let ranged = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, listed)| listed.family == wanted)
+                    .filter_map(|(at, listed)| listed.range.map(|(first, last)| (first, last, at)))
+                    .collect();
+                let open = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, listed)| listed.family == wanted && listed.range.is_none())
+                    .map(|(at, _)| at)
+                    .collect();
+                (Spans::new(ranged), open)
+            };
+            [of(ObjectFamily::Part), of(ObjectFamily::Scalars)]
+        });
+        let (ranged, open) = &spans[family_at(family)];
+        let mut found: Vec<usize> = ranged.covering(key).chain(open.iter().copied()).collect();
+        found.sort_unstable();
+        found
+            .into_iter()
+            .map(|at| &entries[at])
+            .filter(|listed| !skip(&listed.location))
+            .map(|listed| (listed.location.clone(), listed.size))
+            .collect()
+    }
+}
+
+/// The files an attempt's ledger names, by name with their family and key range, read once (`Ingest::ask_named`),
+/// with their ranges by family as `Spans` over their index in `files` (in name order).
+struct Named {
+    files: Vec<(String, ObjectFamily, i64, i64)>,
+    spans: [Spans; 2],
+}
+
+impl Named {
+    fn new(named: HashMap<String, (ObjectFamily, i64, i64)>) -> Named {
+        let mut files: Vec<(String, ObjectFamily, i64, i64)> = named
+            .into_iter()
+            .map(|(name, (family, first, last))| (name, family, first, last))
+            .collect();
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let of = |wanted: ObjectFamily| {
+            Spans::new(
+                files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file)| file.1 == wanted)
+                    .map(|(at, file)| (file.2, file.3, at))
+                    .collect(),
+            )
+        };
+        let spans = [of(ObjectFamily::Part), of(ObjectFamily::Scalars)];
+        Named { files, spans }
+    }
+
+    /// The files of `family` whose range covers `key`, in name order.
+    fn covering(&self, family: ObjectFamily, key: i64) -> Vec<&(String, ObjectFamily, i64, i64)> {
+        let mut found: Vec<usize> = self.spans[family_at(family)].covering(key).collect();
+        found.sort_unstable();
+        found.into_iter().map(|at| &self.files[at]).collect()
+    }
+}
+
 /// One object's proofs, held in memory, with its rows found by `(attempt, key)`.
 struct Held {
     name: String,
@@ -374,7 +549,7 @@ impl Held {
 /// One attempt's proof state: its ledger, what it knows of its stored objects, and what the next entry records.
 pub(super) struct AttemptProof {
     ledger: Ledger,
-    listed: Option<Vec<Listed>>,
+    listed: Option<Listing>,
     pending: Additions,
     /// Digests (`ledger::digest`) of the findings recorded by this handle or read with the ledger's state, so that a
     /// finding is not added to the pending entry twice; the ledger dedupes against every finding it holds.
@@ -385,7 +560,7 @@ pub(super) struct AttemptProof {
     members: HashMap<(Arc<str>, i64, i64), i32>,
     /// The files the attempt's ledger names, by name, with their family and key range: read once, at the first row
     /// about to be told gap or late (`Ingest::ask_named`, round 6).
-    named: Option<HashMap<String, (ObjectFamily, i64, i64)>>,
+    named: Option<Named>,
     /// Files the ledger names that a HEAD found absent: not asked again (round 6).
     gone: HashSet<String>,
 }
@@ -575,7 +750,7 @@ impl Proofs {
                 Staged::Gone(location) => {
                     recent.retain(|object| object.proofs.location != location);
                     if let Some(listed) = held.listed.as_mut() {
-                        listed.retain(|listed| listed.location != location);
+                        listed.remove(&location);
                     }
                 }
                 Staged::Counted(..) => {}
@@ -1165,22 +1340,15 @@ impl Ingest {
                 };
                 named.insert(file.key.clone(), (family, file.first, file.last));
             }
-            held.named = Some(named);
+            held.named = Some(Named::new(named));
         }
-        let shown: HashSet<String> = held
-            .listed
-            .iter()
-            .flatten()
-            .filter_map(|listed| listed.location.filename().map(String::from))
-            .collect();
+        let shown = |name: &str| held.listed.as_ref().is_some_and(|listed| listed.shows(name));
         let covering: Vec<(String, (ObjectFamily, i64, i64))> = held
             .named
             .iter()
-            .flatten()
-            .filter(|(name, (of, first, last))| {
-                *of == family && *first <= key && key <= *last && !shown.contains(*name) && !held.gone.contains(*name)
-            })
-            .map(|(name, range)| (name.clone(), *range))
+            .flat_map(|named| named.covering(family, key))
+            .filter(|(name, _, _, _)| !shown(name) && !held.gone.contains(name))
+            .map(|(name, of, first, last)| (name.clone(), (*of, *first, *last)))
             .collect();
         let folder = self.storage.attempt_dir(&run.0, run.1, attempt);
         let mut found = Vec::new();
@@ -1188,7 +1356,7 @@ impl Ingest {
             let location = folder.clone().join(name.as_str());
             match self.storage.head(&location).await.map_err(status)? {
                 Some(meta) => {
-                    held.listed.get_or_insert_with(Vec::new).push(Listed {
+                    held.listed.get_or_insert_with(Listing::default).add(Listed {
                         location: location.clone(),
                         family,
                         range: Some((first, last)),
@@ -1228,17 +1396,13 @@ impl Ingest {
             }
         }
         if held.listed.is_none() {
-            held.listed = Some(self.list_attempt(run, attempt).await?);
+            held.listed = Some(Listing::new(self.list_attempt(run, attempt).await?));
         }
-        let candidates: Vec<(Path, Option<u64>)> = held
-            .listed
-            .iter()
-            .flatten()
-            .filter(|listed| listed.family == family)
-            .filter(|listed| listed.range.is_none_or(|(first, last)| first <= key && key <= last))
-            .filter(|listed| !recent.iter().any(|held| held.proofs.location == listed.location))
-            .map(|listed| (listed.location.clone(), listed.size))
-            .collect();
+        let candidates: Vec<(Path, Option<u64>)> = held.listed.as_mut().map_or_else(Vec::new, |listed| {
+            listed.covering(family, key, |location| {
+                recent.iter().any(|held| held.proofs.location == *location)
+            })
+        });
         match self.read_candidates(attempt, key, candidates, held, recent).await? {
             Found::Nothing => {}
             found => return Ok(found),
@@ -1268,7 +1432,7 @@ impl Ingest {
                 Ok(read) => read,
                 Err(error) if is_missing(&error) => {
                     if let Some(listed) = listed.as_mut() {
-                        listed.retain(|listed| listed.location != location);
+                        listed.remove(&location);
                     }
                     continue;
                 }
@@ -1884,14 +2048,12 @@ impl Ingest {
         let name = created.location.filename().unwrap_or_default().to_string();
         let held = self.attempt_proof(key, attempt, proofs).await?;
         if let Some(listed) = held.listed.as_mut() {
-            if !listed.iter().any(|listed| listed.location == created.location) {
-                listed.push(Listed {
-                    location: created.location.clone(),
-                    family,
-                    range: Some(range),
-                    size: None,
-                });
-            }
+            listed.add(Listed {
+                location: created.location.clone(),
+                family,
+                range: Some(range),
+                size: None,
+            });
         }
         if let Outcome::Differs(refused) = &created.outcome {
             crate::say_err!(
@@ -2245,6 +2407,129 @@ fn proofs_count(counts: &mut Vec<(u64, Verdicts, bool)>, current: Option<u64>, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small generator of numbers for the cases below (xorshift).
+    fn numbers(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |below| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        }
+    }
+
+    /// The objects `Listing::covering` finds for a key are those a scan of every object finds: of the family, a range
+    /// that covers the key (ranges overlapping, nested, of one key) or none, in the listing's order, none that `skip`
+    /// leaves out; after objects are added (one already listed is not added twice) and taken out, the next lookup finds
+    /// what a scan finds; a file name is shown while an object of it is listed. `Named::covering` finds what a scan of
+    /// the ledger's files finds. On 500 random listings of up to 40 objects.
+    #[test]
+    fn the_objects_found_for_a_key_are_those_a_scan_of_every_object_finds() {
+        let mut next = numbers(0x9e37_79b9_7f4a_7c15);
+        let mut made = 0;
+        let mut object = |next: &mut dyn FnMut(u64) -> u64| {
+            made += 1;
+            let family = if next(3) == 0 {
+                ObjectFamily::Scalars
+            } else {
+                ObjectFamily::Part
+            };
+            let first = next(50) as i64 - 5;
+            let range = (next(8) != 0).then(|| (first, first + next(12) as i64));
+            let folder = if next(10) == 0 { "copy/" } else { "" };
+            Listed {
+                location: Path::from(format!("runs/r/rank=0/attempt=1/{folder}part-{}.parquet", made % 37)),
+                family,
+                range,
+                size: Some(made),
+            }
+        };
+        let scan = |entries: &[Listed], family: ObjectFamily, key: i64, skip: &Path| -> Vec<(Path, Option<u64>)> {
+            entries
+                .iter()
+                .filter(|listed| listed.family == family)
+                .filter(|listed| listed.range.is_none_or(|(first, last)| first <= key && key <= last))
+                .filter(|listed| listed.location != *skip)
+                .map(|listed| (listed.location.clone(), listed.size))
+                .collect()
+        };
+        for _ in 0..500 {
+            let mut entries: Vec<Listed> = Vec::new();
+            for _ in 0..next(40) {
+                let listed = object(&mut next);
+                if !entries.iter().any(|other| other.location == listed.location) {
+                    entries.push(listed);
+                }
+            }
+            let copy = |listed: &Listed| Listed {
+                location: listed.location.clone(),
+                family: listed.family,
+                range: listed.range,
+                size: listed.size,
+            };
+            let mut listing = Listing::new(entries.iter().map(copy).collect());
+            for round in 0..3 {
+                let skip = entries
+                    .get(next(entries.len() as u64 + 1) as usize)
+                    .map_or_else(|| Path::from("none"), |listed| listed.location.clone());
+                for key in -8..70 {
+                    for family in [ObjectFamily::Part, ObjectFamily::Scalars] {
+                        assert_eq!(
+                            listing.covering(family, key, |location| *location == skip),
+                            scan(&entries, family, key, &skip),
+                            "round {round}, key {key}"
+                        );
+                    }
+                }
+                for name in (0..37).map(|at| format!("part-{at}.parquet")) {
+                    let listed = entries
+                        .iter()
+                        .any(|listed| listed.location.filename() == Some(name.as_str()));
+                    assert_eq!(listing.shows(&name), listed, "{name}");
+                }
+                for _ in 0..next(4) {
+                    let listed = object(&mut next);
+                    if !entries.iter().any(|other| other.location == listed.location) {
+                        entries.push(copy(&listed));
+                    }
+                    listing.add(listed);
+                }
+                for _ in 0..next(4) {
+                    if entries.is_empty() {
+                        break;
+                    }
+                    let gone = entries.remove(next(entries.len() as u64) as usize).location;
+                    listing.remove(&gone);
+                    listing.remove(&gone);
+                }
+            }
+            let named: HashMap<String, (ObjectFamily, i64, i64)> = entries
+                .iter()
+                .filter_map(|listed| {
+                    listed
+                        .range
+                        .map(|(first, last)| (listed.location.to_string(), (listed.family, first, last)))
+                })
+                .collect();
+            let index = Named::new(named.clone());
+            for key in -8..70 {
+                for family in [ObjectFamily::Part, ObjectFamily::Scalars] {
+                    let mut wanted: Vec<String> = named
+                        .iter()
+                        .filter(|(_, (of, first, last))| *of == family && *first <= key && key <= *last)
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    wanted.sort();
+                    let found: Vec<String> = index
+                        .covering(family, key)
+                        .into_iter()
+                        .map(|file| file.0.clone())
+                        .collect();
+                    assert_eq!(found, wanted, "key {key}");
+                }
+            }
+        }
+    }
 
     /// The rows received and not acknowledged stay at or under [`UNACKNOWLEDGED_MAX`] however many streams send rows
     /// and end unacknowledged: at the bound the oldest streams' rows go first, the newest stay, and the map's table does
