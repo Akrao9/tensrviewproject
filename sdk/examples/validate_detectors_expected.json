@@ -1214,10 +1214,22 @@
    },
    "kind_check": {
     "value": [
-     "checked"
+     "unavailable"
     ]
    },
-   "derivation": "Insufficient history: the first attempt ended at the save, so step 60 is not in the history, and the resumed rate (x0.5) is neither the extrapolated one nor the run's first rate. The rule cannot tell a schedule change from a fault there and lists the resume under not_checked with its numbers, raising nothing."
+   "derivation": "Insufficient history: the first attempt ended at the save, so step 60 is not in the history, and the resumed rate (x0.5) is neither the extrapolated one nor the run's first rate. The rule cannot tell a schedule change from a fault there and lists the resume under not_checked with its numbers, raising nothing.",
+   "amended": {
+    "date": "2026-12-12",
+    "after": "the first CPU campaign",
+    "was": {
+     "kind_check": {
+      "value": [
+       "checked"
+      ]
+     }
+    },
+    "why": "The expectation asked kind_checks to read checked; with its only resume not comparable the kind reads unavailable (and the run degraded), which is the stricter and documented reading of a check that could not be made (not_checked entries make a kind unavailable). An error of the expectation, not of the rule: corrected to unavailable."
+   }
   },
   {
    "id": "12-pos-extrapolated-reset",
@@ -1943,11 +1955,11 @@
     "ranks": 2,
     "steps": 120,
     "step_seconds": 0.05,
-    "silent_seconds": 2,
+    "silent_seconds": 5,
     "stall": {
      "rank": 1,
      "at": 30,
-     "seconds": 8
+     "seconds": 12
     }
    },
    "expect": "incident",
@@ -1966,7 +1978,23 @@
      "checked"
     ]
    },
-   "derivation": "Two ranks stream live to a server started by `python -m tensorquill serve` with --silent-seconds 2 and --silent-factor 0. At step 30 rank 1 stops stepping for 8 s while its process lives (its heartbeat thread goes on) and rank 0 advances: once 2 s pass with no new step from rank 1, the watchdog reports it silent and the status raises rank_silent naming rank 1, a suspected hang (its stream is open). When it steps again the incident leaves the status (recovery)."
+   "derivation": "Two ranks stream live to a server started by `python -m tensorquill serve` with --silent-seconds 5 and --silent-factor 0. At step 30 rank 1 stops stepping for 12 s while its process lives (its heartbeat thread goes on) and rank 0 advances: once 5 s pass with no new step from rank 1, the watchdog reports it silent and the status raises rank_silent naming rank 1, a suspected hang (its stream is open). When it steps again the incident leaves the status (recovery).",
+   "amended": {
+    "date": "2026-12-12",
+    "after": "the first CPU campaign",
+    "was": {
+     "ranks": 2,
+     "steps": 120,
+     "step_seconds": 0.05,
+     "silent_seconds": 2,
+     "stall": {
+      "rank": 1,
+      "at": 30,
+      "seconds": 8
+     }
+    },
+    "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   }
   },
   {
    "id": "19-control",
@@ -1979,7 +2007,7 @@
     "ranks": 2,
     "steps": 120,
     "step_seconds": 0.05,
-    "silent_seconds": 2
+    "silent_seconds": 5
    },
    "expect": "clean",
    "kind_check": {
@@ -1987,7 +2015,18 @@
      "checked"
     ]
    },
-   "derivation": "Both ranks step every 0.05 s to the end and close: never silent."
+   "derivation": "Both ranks step every 0.05 s to the end and close: never silent.",
+   "amended": {
+    "date": "2026-12-12",
+    "after": "the first CPU campaign",
+    "was": {
+     "ranks": 2,
+     "steps": 120,
+     "step_seconds": 0.05,
+     "silent_seconds": 2
+    },
+    "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   }
   },
   {
    "id": "19-confounder-eval",
@@ -2000,11 +2039,11 @@
     "ranks": 2,
     "steps": 120,
     "step_seconds": 0.05,
-    "silent_seconds": 2,
+    "silent_seconds": 5,
     "phase": {
      "rank": 1,
      "at": 30,
-     "seconds": 6,
+     "seconds": 10,
      "name": "eval"
     }
    },
@@ -2014,7 +2053,24 @@
      "checked"
     ]
    },
-   "derivation": "Rank 1 spends 6 s in session.phase(\"eval\") (its heartbeat says so): a pause the server tolerates up to --pause-seconds (60 here), not silence."
+   "derivation": "Rank 1 spends 10 s in session.phase(\"eval\") (its heartbeat says so): a pause the server tolerates up to --pause-seconds (60 here), not silence.",
+   "amended": {
+    "date": "2026-12-12",
+    "after": "the first CPU campaign",
+    "was": {
+     "ranks": 2,
+     "steps": 120,
+     "step_seconds": 0.05,
+     "silent_seconds": 2,
+     "phase": {
+      "rank": 1,
+      "at": 30,
+      "seconds": 6,
+      "name": "eval"
+     }
+    },
+    "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   }
   },
   {
    "id": "19-confounder-checkpoint",
@@ -2027,11 +2083,11 @@
     "ranks": 2,
     "steps": 120,
     "step_seconds": 0.05,
-    "silent_seconds": 2,
+    "silent_seconds": 5,
     "phase": {
      "rank": 1,
      "at": 30,
-     "seconds": 6,
+     "seconds": 10,
      "name": "checkpoint"
     }
    },
@@ -2041,7 +2097,24 @@
      "checked"
     ]
    },
-   "derivation": "The same with session.phase(\"checkpoint\")."
+   "derivation": "The same with session.phase(\"checkpoint\").",
+   "amended": {
+    "date": "2026-12-12",
+    "after": "the first CPU campaign",
+    "was": {
+     "ranks": 2,
+     "steps": 120,
+     "step_seconds": 0.05,
+     "silent_seconds": 2,
+     "phase": {
+      "rank": 1,
+      "at": 30,
+      "seconds": 6,
+      "name": "checkpoint"
+     }
+    },
+    "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   }
   },
   {
    "id": "19-late-arrival",
@@ -2054,10 +2127,10 @@
     "ranks": 2,
     "steps": 120,
     "step_seconds": 0.05,
-    "silent_seconds": 2,
+    "silent_seconds": 5,
     "late": {
      "rank": 1,
-     "seconds": 4
+     "seconds": 8
     }
    },
    "expect": "clean",
@@ -2066,7 +2139,22 @@
      "checked"
     ]
    },
-   "derivation": "Rank 1 starts 4 s after rank 0 (a slow start): a rank that has stored no batch is starting for --start-seconds (20 here), not silent."
+   "derivation": "Rank 1 starts 8 s after rank 0 (a slow start): a rank that has stored no batch is starting for --start-seconds (20 here), not silent.",
+   "amended": {
+    "date": "2026-12-12",
+    "after": "the first CPU campaign",
+    "was": {
+     "ranks": 2,
+     "steps": 120,
+     "step_seconds": 0.05,
+     "silent_seconds": 2,
+     "late": {
+      "rank": 1,
+      "seconds": 4
+     }
+    },
+    "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding. The late start is 8 s, above --silent-seconds and below --start-seconds (20), so it still tests that a slow start is not silence."
+   }
   },
   {
    "id": "19-missing-no-server",
@@ -2079,7 +2167,7 @@
     "ranks": 2,
     "steps": 120,
     "step_seconds": 0.05,
-    "silent_seconds": 2,
+    "silent_seconds": 5,
     "server": false,
     "stall": {
      "rank": 1,
@@ -2094,7 +2182,24 @@
      "unavailable"
     ]
    },
-   "derivation": "The same stall with local files only: no server watchdog, so liveness is not judged; the check must not read checked."
+   "derivation": "The same stall with local files only: no server watchdog, so liveness is not judged; the check must not read checked.",
+   "amended": {
+    "date": "2026-12-12",
+    "after": "the first CPU campaign",
+    "was": {
+     "ranks": 2,
+     "steps": 120,
+     "step_seconds": 0.05,
+     "silent_seconds": 2,
+     "server": false,
+     "stall": {
+      "rank": 1,
+      "at": 30,
+      "seconds": 4
+     }
+    },
+    "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   }
   },
   {
    "id": "20-pos-cpu",
