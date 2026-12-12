@@ -1344,10 +1344,30 @@ class ResumeState:
                     "check": "resume_state", "step": resumed_at, "rank": rank,
                     "reason": "no checkpoint manifest, optimizer snapshot or loss scale recorded for this resume",
                 })
+            if checked and source is None and has_checkpoint:
+                self.state_skipped.append({
+                    "check": "resume_state", "step": resumed_at, "rank": rank,
+                    "reason": _unrecorded_resume(first, scales_compared=(
+                        _number(first.get("grad_scale")) is not None and self.first_scale is not None
+                        and previous_scale is not None)),
+                })
         self.hashes = {k: v for k, v in self.hashes.items() if k < resumed_at}
         self.scales = {k: v for k, v in self.scales.items() if k < resumed_at}
         self.lrs = {k: v for k, v in self.lrs.items() if k < resumed_at}
         self.saves = [s for s in self.saves if s[0] < resumed_at]
+
+
+def _unrecorded_resume(first: Mapping[str, Any], scales_compared: bool) -> str:
+    """The `not_checked` reason of a resume judged with no checkpoint load or save recorded (fixed Dec 12, 2026: it
+    read as checked before): what was compared, the optimizer snapshot the capture takes at the resumed attempt's first
+    step and the loss scale, and what was not."""
+    checkpoint = first.get("checkpoint")
+    looked = [*(["the optimizer snapshot taken at its first step"] if isinstance(checkpoint, Mapping)
+                and isinstance(checkpoint.get("optimizer"), Mapping) else []),
+              *(["the loss scale"] if scales_compared else [])]
+    return (f"no checkpoint load or save recorded for this resume: only {' and '.join(looked)} compared; the model,"
+            " the scheduler, the RNG state and the data position not compared; record the load with"
+            ' session.checkpoint(state, event="load")')
 
 
 def resume_state_result(

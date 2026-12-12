@@ -353,6 +353,22 @@ impl Progress {
         self.last_step.is_none() || self.attempt_since.is_some() || self.stored_only
     }
 
+    /// When the silence clock of a rank that has stored a batch starts: its last stored step, or, while it is training,
+    /// the moment it last came back to training from a declared pause if that is later. Since Dec 12, 2026 the end of a
+    /// declared pause (`session.phase`) restarts the clock, so a rank has the whole silence threshold from the pause's
+    /// end before it reads silent, and a hang right after an evaluation is called silent that threshold after the
+    /// evaluation ended. Before, the clock ran from the last step stored before the pause, and every pause longer than
+    /// the threshold was followed by a `silent` reading until the rank's next batch landed (about 2 s with the SDK's
+    /// sender; two Gloo ranks at `--silent-seconds 5` on CPU, Dec 12, 2026). A rank that has not left training since its
+    /// first heartbeat keeps its last stored step as the start.
+    fn silence_since(&self) -> Instant {
+        if self.phase == TRAIN {
+            self.last_progress.max(self.phase_since)
+        } else {
+            self.last_progress
+        }
+    }
+
     /// `at`, or the restart if that is later: the start of every verdict clock.
     fn from(&self, at: Instant) -> Instant {
         self.restarted.map_or(at, |restart| at.max(restart))
@@ -469,7 +485,7 @@ impl Progress {
                     };
                 }
                 if now
-                    .saturating_duration_since(self.from(self.last_progress))
+                    .saturating_duration_since(self.from(self.silence_since()))
                     .as_secs_f64()
                     <= self.threshold(config)
                 {
@@ -524,7 +540,7 @@ impl Progress {
                     self.last_sign()
                 }
             }
-            _ => self.last_progress,
+            _ => self.silence_since(),
         };
         now.saturating_duration_since(self.from(since)).as_secs_f64()
     }
