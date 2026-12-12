@@ -6,7 +6,8 @@
 //! It uses the parent's `StoreReader`, the buckets of `buckets`, the scalars of `scalars`, the cells of `cells`,
 //! the rank's view of `rank_view`, the sizes of `hold` and parquet's readers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
 use arrow::array::AsArray;
 use arrow::datatypes::DataType;
@@ -23,8 +24,8 @@ use super::error::ReadError;
 use super::hold::{SeriesPrepared, SortHold, KEEP_BYTES, POINT_BYTES, RESERVE_FLOOR_BYTES, SMALL_PART};
 use super::json::Json;
 use super::query::Query;
-use super::rank_view::{RankObject, RankView};
-use super::rows::{decode, in_range, meets};
+use super::rank_view::RankObject;
+use super::rows::{decode, in_range};
 use super::scalars::{merge_scalars, ScalarMerge, SmallScalars};
 use super::seams::{held_json, Held};
 use super::{blocking, StoreReader, PARTS_AT_ONCE};
@@ -219,7 +220,12 @@ impl SeriesQuery {
 impl StoreReader {
     /// What a series will hold, read from the rank's listing and the footers of its scalars objects:
     /// the parts read at once, what the count pass keeps of small parts, each scalars object's largest
-    /// row group (each is read by its row groups, all at once), and the points kept.
+    /// row group (each is read by its row groups, all at once), and the points kept. Only the parts the
+    /// series reads count (`RankView::candidates`: in its range and, but with `attempts=all`, not replaced),
+    /// their `PARTS_AT_ONCE` largest kept in one pass; every scalars object counts, since its name gives
+    /// `seq` numbers and not steps. On Dec 11, 2026 (Apple silicon, local disk) a series of steps 0 to 9
+    /// reserved 4,767,132 bytes beside eight parts of about 600 kB past its window, and 90,219 alone; since,
+    /// the same beside them as alone.
     pub async fn series_estimate(
         &self,
         run_id: &str,
@@ -227,16 +233,20 @@ impl StoreReader {
         query: &SeriesQuery,
     ) -> Result<SeriesPrepared, ReadError> {
         let view = self.rank_view(run_id, rank).await?;
-        let mut sizes: Vec<u64> = view.parts.iter().map(|part| part.size).collect();
-        sizes.sort_unstable_by(|a, b| b.cmp(a));
-        let at_once: u64 = sizes.iter().take(PARTS_AT_ONCE).sum();
-        let small: u64 = view
-            .parts
-            .iter()
-            .filter(|part| part.size <= SMALL_PART)
-            .map(|part| part.size * 8)
-            .sum::<u64>()
-            .min(KEEP_BYTES as u64);
+        let order = view.candidates(query.from_step, query.to_step, query.all, &view.positions());
+        let mut largest: BinaryHeap<Reverse<u64>> = BinaryHeap::with_capacity(PARTS_AT_ONCE + 1);
+        let mut small = 0u64;
+        for part in order.iter().map(|at| &view.parts[*at]) {
+            largest.push(Reverse(part.size));
+            if largest.len() > PARTS_AT_ONCE {
+                largest.pop();
+            }
+            if part.size <= SMALL_PART {
+                small = small.saturating_add(part.size * 8);
+            }
+        }
+        let at_once: u64 = largest.iter().map(|Reverse(size)| *size).sum();
+        let small = small.min(KEEP_BYTES as u64);
         let mut scalars = 0u64;
         if matches!(query.kind, Kind::Scalar(_)) {
             for object in &view.scalars {
@@ -248,7 +258,7 @@ impl StoreReader {
             }
         }
         let cost = (at_once + small + scalars) as usize + query.points * POINT_BYTES + RESERVE_FLOOR_BYTES;
-        Ok(SeriesPrepared { view, cost })
+        Ok(SeriesPrepared { view, order, cost })
     }
 
     /// The compressed bytes of an object's largest row group, from its footer.
@@ -317,7 +327,7 @@ impl StoreReader {
         let reader = self.clone();
         let query = query.clone();
         let handle = tokio::runtime::Handle::current();
-        blocking(move || reader.series_blocking(&handle, &query, held, prepared.view, &cap)).await?
+        blocking(move || reader.series_blocking(&handle, &query, held, prepared, &cap)).await?
     }
 
     fn series_blocking(
@@ -325,9 +335,10 @@ impl StoreReader {
         handle: &tokio::runtime::Handle,
         query: &SeriesQuery,
         held: Option<Held>,
-        view: RankView,
+        prepared: SeriesPrepared,
         cap: &SortHold,
     ) -> Result<String, ReadError> {
+        let SeriesPrepared { view, order, cost: _ } = prepared;
         let plan = SeriesPlan {
             kind: query.kind.clone(),
             from: query.from_step,
@@ -336,16 +347,7 @@ impl StoreReader {
             cutoffs: view.cutoffs.clone(),
             positions: view.positions(),
         };
-        let mut parts: Vec<RankObject> = view
-            .parts
-            .iter()
-            .filter(|part| {
-                meets(part, plan.from, plan.to)
-                    && (plan.all || plan.cut(part.attempt).is_none_or(|cut| part.first < cut))
-            })
-            .cloned()
-            .collect();
-        parts.sort_by_key(|part| plan.key(part.attempt, part.first));
+        let parts: Vec<RankObject> = order.iter().map(|at| view.parts[*at].clone()).collect();
         let scalar = matches!(plan.kind, Kind::Scalar(_));
         let mut scalars: Vec<RankObject> = if scalar { view.scalars.clone() } else { Vec::new() };
         scalars.sort_by_key(|object| (plan.position(object.attempt), object.first));

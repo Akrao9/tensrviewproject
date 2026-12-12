@@ -437,6 +437,7 @@ async fn health_while(address: SocketAddr, during: Duration) -> (Duration, usize
 mod body_budget;
 mod connections;
 mod pages;
+mod planning;
 mod reports_and_health;
 mod series;
 mod start_and_stop;

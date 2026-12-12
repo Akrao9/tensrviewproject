@@ -472,9 +472,9 @@ async fn a_long_scalar_series_leaves_health_answering() {
 
 /// A store that counts the GETs of each object.
 #[derive(Debug)]
-struct Counting {
-    inner: Arc<dyn ObjectStore>,
-    gets: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+pub(super) struct Counting {
+    pub(super) inner: Arc<dyn ObjectStore>,
+    pub(super) gets: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 
 impl std::fmt::Display for Counting {

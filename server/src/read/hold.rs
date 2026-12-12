@@ -5,6 +5,7 @@
 //! It uses the rank's view (`RankView`) and `ReadError` through the parent, and `crate::storage`'s
 //! `FOOTER_PREFETCH_BYTES`; nothing of the store itself.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use object_store::path::Path;
@@ -66,9 +67,12 @@ pub(super) fn json_width(physical: parquet::basic::Type) -> f64 {
     }
 }
 
-/// What a page of rows read and will hold: the rank's view and its cost in bytes.
+/// What a page of rows read and will hold: the rank's view, its attempts' places, the parts the page may read in
+/// its order (`RankView::candidates`, before a page token's step is applied) and its cost in bytes.
 pub struct RowsPrepared {
     pub(super) view: RankView,
+    pub(super) positions: HashMap<i64, usize>,
+    pub(super) order: Vec<usize>,
     pub(super) cost: usize,
 }
 
@@ -96,7 +100,9 @@ pub(super) struct PartShape {
 pub(super) const DECODE_FLOOR_BYTES: usize = 1024 * 1024;
 
 /// The footers a page's estimate reads at once, ahead of its walk over the parts. A page reads at most
-/// `page_size` and one parts (each holds a row at least), and its estimate reads each one's footer.
+/// `page_size` and one parts (each holds a row at least), and its estimate reads each one's footer and no other,
+/// each footer's read started only when it is among the next `FOOTERS_AT_ONCE` of those. On Dec 11, 2026 (Apple
+/// silicon, local disk) a one-row page of a rank of 200 one-row parts read 16 footers before this bound and 2 after.
 pub(super) const FOOTERS_AT_ONCE: usize = 16;
 
 impl RowsPrepared {
@@ -105,9 +111,11 @@ impl RowsPrepared {
     }
 }
 
-/// What a series read and will hold: the rank's view and its cost in bytes.
+/// What a series read and will hold: the rank's view, the parts it reads in its order (`RankView::candidates`) and
+/// its cost in bytes.
 pub struct SeriesPrepared {
     pub(super) view: RankView,
+    pub(super) order: Vec<usize>,
     pub(super) cost: usize,
 }
 

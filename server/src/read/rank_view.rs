@@ -18,6 +18,7 @@ use crate::storage::{
 
 use super::error::ReadError;
 use super::json::Json;
+use super::rows::meets;
 use super::StoreReader;
 
 /// One stored object of a rank whose name gives its range: a part (`first` and `last` its steps) or a
@@ -47,6 +48,42 @@ pub(super) struct RankView {
 }
 
 impl RankView {
+    /// The parts a read of steps `from` to `to` (excluded) takes, as indices of `parts` in the read's order:
+    /// those whose names meet the range and, but with `all`, begin below their attempt's cutoff; by first step,
+    /// or with `all` by the attempt's place in `positions` and then first step. A page of rows and a series
+    /// each make it once a request, in their estimate, and read the same parts in the same order after it.
+    pub(super) fn candidates(
+        &self,
+        from: Option<i64>,
+        to: Option<i64>,
+        all: bool,
+        positions: &HashMap<i64, usize>,
+    ) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.parts.len())
+            .filter(|at| {
+                let part = &self.parts[*at];
+                meets(part, from, to)
+                    && (all
+                        || self
+                            .cutoffs
+                            .get(&part.attempt)
+                            .copied()
+                            .flatten()
+                            .is_none_or(|cut| part.first < cut))
+            })
+            .collect();
+        order.sort_by_key(|at| {
+            let part = &self.parts[*at];
+            let place = if all {
+                positions.get(&part.attempt).copied().unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            (place, part.first)
+        });
+        order
+    }
+
     pub(super) fn positions(&self) -> HashMap<i64, usize> {
         self.order
             .iter()

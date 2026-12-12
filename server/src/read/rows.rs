@@ -12,8 +12,8 @@ use std::sync::Arc;
 use arrow::array::ArrayRef;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
-use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt};
+use futures::stream::FuturesOrdered;
+use futures::StreamExt;
 use object_store::path::Path;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
@@ -348,21 +348,8 @@ impl StoreReader {
     /// fetched) and a batch of them decoded, twice; or twice the page, while the body is written.
     pub async fn rows_estimate(&self, run_id: &str, rank: i32, query: &RowsQuery) -> Result<RowsPrepared, ReadError> {
         let view = self.rank_view(run_id, rank).await?;
-        let mut parts: Vec<&RankObject> = view
-            .parts
-            .iter()
-            .filter(|part| meets(part, query.from_step, query.to_step))
-            .filter(|part| {
-                query.all
-                    || view
-                        .cutoffs
-                        .get(&part.attempt)
-                        .copied()
-                        .flatten()
-                        .is_none_or(|cut| part.first < cut)
-            })
-            .collect();
         let positions = view.positions();
+        let order = view.candidates(query.from_step, query.to_step, query.all, &positions);
         let key_of = |attempt: i64, step: i64| {
             if query.all {
                 (positions.get(&attempt).copied().unwrap_or(usize::MAX), step)
@@ -370,7 +357,7 @@ impl StoreReader {
                 (0, step)
             }
         };
-        parts.sort_by_key(|part| key_of(part.attempt, part.first));
+        let mut parts: Vec<&RankObject> = order.iter().map(|at| &view.parts[*at]).collect();
         let after: Option<(usize, i64)> = query
             .page_token
             .as_deref()
@@ -385,15 +372,18 @@ impl StoreReader {
         let mut page = 0usize;
         let mut largest = PartShape::default();
         let columns = &query.columns;
-        let pending: Vec<BoxFuture<'_, Result<PartShape, ReadError>>> = parts
-            .iter()
-            .map(|part| self.part_shape(part, columns).boxed())
-            .collect();
-        let mut shapes = futures::stream::iter(pending).buffered(FOOTERS_AT_ONCE);
+        let mut ahead = parts.iter().take(query.page_size.saturating_add(1));
+        let mut shapes = FuturesOrdered::new();
+        for part in ahead.by_ref().take(FOOTERS_AT_ONCE) {
+            shapes.push_back(self.part_shape(part, columns));
+        }
         for part in parts.iter() {
             let Some(shape) = shapes.next().await else {
                 break;
             };
+            if let Some(next) = ahead.next() {
+                shapes.push_back(self.part_shape(next, columns));
+            }
             let shape = shape?;
             let mut first = query.from_step.map_or(part.first, |from| part.first.max(from));
             if let Some((position, step)) = after {
@@ -428,7 +418,12 @@ impl StoreReader {
         let page = page + PAGE_WRAPPER_BYTES;
         let scan = page + page / 4 + largest.fetch + 2 * largest.batch;
         let cost = scan.max(2 * page) + DECODE_FLOOR_BYTES;
-        Ok(RowsPrepared { view, cost })
+        Ok(RowsPrepared {
+            view,
+            positions,
+            order,
+            cost,
+        })
     }
 
     /// A part's shape for a page, from its footer: a row's JSON width (the columns asked by their
@@ -502,9 +497,13 @@ impl StoreReader {
         held: Option<Held>,
         prepared: RowsPrepared,
     ) -> Result<Pieces, ReadError> {
-        let view = prepared.view;
+        let RowsPrepared {
+            view,
+            positions,
+            order,
+            cost: _,
+        } = prepared;
         let fingerprint = query.fingerprint(run_id, rank);
-        let positions = view.positions();
         let key_of = |attempt: i64, step: i64| {
             if query.all {
                 (positions.get(&attempt).copied().unwrap_or(usize::MAX), step)
@@ -546,23 +545,11 @@ impl StoreReader {
             after,
             page_size: query.page_size,
         });
-        let mut parts: Vec<RankObject> = view
-            .parts
+        let parts: Vec<&RankObject> = order
             .iter()
-            .filter(|part| meets(part, query.from_step, query.to_step))
-            .filter(|part| {
-                query.all
-                    || view
-                        .cutoffs
-                        .get(&part.attempt)
-                        .copied()
-                        .flatten()
-                        .is_none_or(|cut| part.first < cut)
-            })
+            .map(|at| &view.parts[*at])
             .filter(|part| after.is_none_or(|after| key_of(part.attempt, part.last) > after))
-            .cloned()
             .collect();
-        parts.sort_by_key(|part| key_of(part.attempt, part.first));
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut read: BTreeSet<Path> = BTreeSet::new();
         let mut scanned = Scanned::default();
