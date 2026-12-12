@@ -1953,7 +1953,7 @@
    "runner": "silent",
    "plan": {
     "ranks": 2,
-    "steps": 120,
+    "steps": 300,
     "step_seconds": 0.05,
     "silent_seconds": 5,
     "stall": {
@@ -1994,6 +1994,14 @@
      }
     },
     "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   },
+   "amended_again": {
+    "date": "2026-12-12",
+    "after": "the rerun at --silent-seconds 5",
+    "was": {
+     "steps": 120
+    },
+    "why": "Second amendment, after the rerun at 5 s: rank 0 ran 120 steps of 0.05 s and finished about 5 s after rank 1 stalled, before the 5 s floor plus the sender's batching had passed, so the run read job_stalled (no rank making progress, which the rule says when every other rank has finished) and the premise that rank 0 is still stepping did not hold. Every liveness case now runs 300 steps (about 16 s), so the other rank steps through the whole stall. The expectations are unchanged."
    }
   },
   {
@@ -2005,7 +2013,7 @@
    "runner": "silent",
    "plan": {
     "ranks": 2,
-    "steps": 120,
+    "steps": 300,
     "step_seconds": 0.05,
     "silent_seconds": 5
    },
@@ -2026,6 +2034,14 @@
      "silent_seconds": 2
     },
     "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   },
+   "amended_again": {
+    "date": "2026-12-12",
+    "after": "the rerun at --silent-seconds 5",
+    "was": {
+     "steps": 120
+    },
+    "why": "Second amendment, after the rerun at 5 s: rank 0 ran 120 steps of 0.05 s and finished about 5 s after rank 1 stalled, before the 5 s floor plus the sender's batching had passed, so the run read job_stalled (no rank making progress, which the rule says when every other rank has finished) and the premise that rank 0 is still stepping did not hold. Every liveness case now runs 300 steps (about 16 s), so the other rank steps through the whole stall. The expectations are unchanged."
    }
   },
   {
@@ -2037,7 +2053,7 @@
    "runner": "silent",
    "plan": {
     "ranks": 2,
-    "steps": 120,
+    "steps": 300,
     "step_seconds": 0.05,
     "silent_seconds": 5,
     "phase": {
@@ -2070,6 +2086,14 @@
      }
     },
     "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   },
+   "amended_again": {
+    "date": "2026-12-12",
+    "after": "the rerun at --silent-seconds 5",
+    "was": {
+     "steps": 120
+    },
+    "why": "Second amendment, after the rerun at 5 s: rank 0 ran 120 steps of 0.05 s and finished about 5 s after rank 1 stalled, before the 5 s floor plus the sender's batching had passed, so the run read job_stalled (no rank making progress, which the rule says when every other rank has finished) and the premise that rank 0 is still stepping did not hold. Every liveness case now runs 300 steps (about 16 s), so the other rank steps through the whole stall. The expectations are unchanged."
    }
   },
   {
@@ -2081,7 +2105,7 @@
    "runner": "silent",
    "plan": {
     "ranks": 2,
-    "steps": 120,
+    "steps": 300,
     "step_seconds": 0.05,
     "silent_seconds": 5,
     "phase": {
@@ -2114,6 +2138,14 @@
      }
     },
     "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   },
+   "amended_again": {
+    "date": "2026-12-12",
+    "after": "the rerun at --silent-seconds 5",
+    "was": {
+     "steps": 120
+    },
+    "why": "Second amendment, after the rerun at 5 s: rank 0 ran 120 steps of 0.05 s and finished about 5 s after rank 1 stalled, before the 5 s floor plus the sender's batching had passed, so the run read job_stalled (no rank making progress, which the rule says when every other rank has finished) and the premise that rank 0 is still stepping did not hold. Every liveness case now runs 300 steps (about 16 s), so the other rank steps through the whole stall. The expectations are unchanged."
    }
   },
   {
@@ -2125,7 +2157,7 @@
    "runner": "silent",
    "plan": {
     "ranks": 2,
-    "steps": 120,
+    "steps": 300,
     "step_seconds": 0.05,
     "silent_seconds": 5,
     "late": {
@@ -2154,6 +2186,46 @@
      }
     },
     "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding. The late start is 8 s, above --silent-seconds and below --start-seconds (20), so it still tests that a slow start is not silence."
+   },
+   "amended_again": {
+    "date": "2026-12-12",
+    "after": "the rerun at --silent-seconds 5",
+    "was": {
+     "steps": 120
+    },
+    "why": "Second amendment, after the rerun at 5 s: rank 0 ran 120 steps of 0.05 s and finished about 5 s after rank 1 stalled, before the 5 s floor plus the sender's batching had passed, so the run read job_stalled (no rank making progress, which the rule says when every other rank has finished) and the premise that rank 0 is still stepping did not hold. Every liveness case now runs 300 steps (about 16 s), so the other rank steps through the whole stall. The expectations are unchanged."
+   },
+   "finding": "Run at 5 s: the late rank, which calls init 8 s after rank 0, is listed in missing_ranks once --silent-seconds has passed since the first rank connected (server/src/watchdog/status.rs, settled uses the silent floor), and rank_silent is raised with assessment ranks_never_connected. --start-seconds covers a rank that has connected and shown no step, not one that has not connected. The expectation misread the rule; kept as written, the case fails and is reported as a finding."
+  },
+  {
+   "id": "19-late-first-step",
+   "row": "19",
+   "kind": "rank_silent",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "silent",
+   "plan": {
+    "ranks": 2,
+    "steps": 300,
+    "step_seconds": 0.05,
+    "silent_seconds": 5,
+    "late": {
+     "rank": 1,
+     "seconds": 8,
+     "after_init": true
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Rank 1 calls init with the others, then waits 8 s before its first step: it is connected and starting, under --start-seconds (20), so it is neither silent nor missing.",
+   "added": {
+    "date": "2026-12-12",
+    "after": "19-late-arrival failed",
+    "why": "The case the late arrival meant to test: rank 1 connects at init (its heartbeats flow) and takes its first step 8 s later, which --start-seconds (20) covers. Added after the campaign began, with its expectation written before it was run."
    }
   },
   {
@@ -2165,7 +2237,7 @@
    "runner": "silent",
    "plan": {
     "ranks": 2,
-    "steps": 120,
+    "steps": 300,
     "step_seconds": 0.05,
     "silent_seconds": 5,
     "server": false,
@@ -2199,6 +2271,14 @@
      }
     },
     "why": "The first campaign ran with --silent-seconds 2, below the SDK sender's own batching (flight_sender.BATCH_SECONDS = 2.0: rows are sent at most every 2 s, so a rank stepping without pause can show no new stored step for about 2.4 s). That configuration tested the sender's cadence, not the watchdog: amended to --silent-seconds 5 with stalls and pauses lengthened to stay above it. The first campaign's results are kept as evidence of that finding."
+   },
+   "amended_again": {
+    "date": "2026-12-12",
+    "after": "the rerun at --silent-seconds 5",
+    "was": {
+     "steps": 120
+    },
+    "why": "Second amendment, after the rerun at 5 s: rank 0 ran 120 steps of 0.05 s and finished about 5 s after rank 1 stalled, before the 5 s floor plus the sender's batching had passed, so the run read job_stalled (no rank making progress, which the rule says when every other rank has finished) and the premise that rank 0 is still stepping did not hold. Every liveness case now runs 300 steps (about 16 s), so the other rank steps through the whole stall. The expectations are unchanged."
    }
   },
   {
