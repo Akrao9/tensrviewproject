@@ -29,6 +29,7 @@ from .evidence_records import lines_left_out_line
 from .evidence_moe import MOE_START_GRACE, _flagged_sample, moe_source_words
 from .evidence_steps import PARTIAL_STEP_WORDS
 from .evidence_weights import BELOW_PRECISION_REASON
+from .evidence_frozen import describe as _describe_frozen
 from .evidence_liveness import _capture_stopped_text, rank_is_stopped
 from .evidence_thresholds import _same_threshold, thresholds_line
 from .evidence_checks import checked_line
@@ -797,6 +798,8 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         )
     if kind == "resume_config_mismatch":
         return _describe_resume_config(incident)
+    if kind == "frozen_weights_changed":
+        return _describe_frozen(incident)
     if kind == "loss_mask_empty":
         mbs = incident.get("microbatches") or ()
         mb_nums = [str(m["mb"]) for m in mbs if isinstance(m, Mapping) and "mb" in m]

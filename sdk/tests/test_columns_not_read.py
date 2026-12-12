@@ -39,7 +39,7 @@ SDK = Path(__file__).resolve().parents[1]
 KINDS = {
     "extra_json": ["moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
                    "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
-                   "non_finite", "routing_entropy_collapse", "replica_activation_mismatch"],
+                   "non_finite", "routing_entropy_collapse", "replica_activation_mismatch", "frozen_weights_changed"],
     "probe_json": ["attention_collapse", "attention_uniform", "attention_logit_growth"],
     "data_json": ["resume_data_mismatch", "data_stalled", "epoch_order_repeated", "loss_mask_empty"],
     "checkpoint_json": ["resume_incomplete", "resume_lr_change", "resume_config_mismatch"],  # the second since a load inside an attempt places the rate's comparison (Dec 5, 2026)

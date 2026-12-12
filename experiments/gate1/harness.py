@@ -61,8 +61,8 @@ PREREGISTERED_KINDS = (
 # on Dec 1, 2026), so that the prompt lists every kind the SDK can report (35). No key holds one of
 # them: every held-out fixture's kind is among the preregistered 32, so an answer naming an added
 # kind is wrong under either list, and `results_table` counts such answers apart.
-ADDED_KINDS = ("loss_mask_empty", "replica_activation_mismatch", "resume_config_mismatch", "routing_entropy_collapse",
-               "update_spike")
+ADDED_KINDS = ("frozen_weights_changed", "loss_mask_empty", "replica_activation_mismatch", "resume_config_mismatch",
+               "routing_entropy_collapse", "update_spike")
 # The prompt's list: both, in one alphabetical order, so that it marks no kind as new. The list is
 # the same for every fixture and arm, so it says nothing about any one run.
 KINDS = tuple(sorted(PREREGISTERED_KINDS + ADDED_KINDS))
@@ -468,7 +468,7 @@ def added_kind_lines(rows: list[dict]) -> list[str]:
     so an answer naming an added kind already scores its kind (and questions 4 to 6) wrong."""
     added = ", ".join(f"`{k}`" for k in ADDED_KINDS)
     lines = [f"The prompt lists {len(KINDS)} kinds: the {len(PREREGISTERED_KINDS)} of the preregistration and "
-             f"{len(ADDED_KINDS)} added on Dec 4, 2026 ({added}). No key's kind is an added one, so the scores above "
+             f"{len(ADDED_KINDS)} added later ({added}). No key's kind is an added one, so the scores above "
              "are unchanged by them."]
     for arm in ARMS:
         mine = [r for r in rows if r["arm"] == arm]

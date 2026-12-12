@@ -18,6 +18,7 @@ from .flight_rows import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead
 from .identity import MalformedRecordError
 from .data_checks import CHANGES_LISTED, _hash as _batch_hash, _int as _data_int, has_loss_mask_stats
 from .resume_config_checks import has_resume_config_load
+from .evidence_frozen import frozen_input
 from .evidence_system import _number as _finite
 from .evidence_common import (
     STARVE_WINDOW, UNREAD_SPREAD_STEPS_KEPT, UPDATE_WINDOW, _carried, _gradient_key, _held_spread_table,
@@ -350,6 +351,7 @@ class _InputCounts:
                 _data_int(data.get("batches")) or 0) > 0
             counts["data_loss_mask"] += has_loss_mask_stats(data)
             counts["resume_config"] += has_resume_config_load(record)
+            counts["frozen_check"] += frozen_input(record)
             counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None
             counts["layers"] += layers
             probe = record.get("probe")
@@ -618,8 +620,8 @@ def _reported_kinds(evidence: Mapping[str, Any]) -> set[Any]:
 
 
 def checked_line(evidence: Mapping[str, Any]) -> str | None:
-    """`3 of 36 kinds checked, 1 of them without enough history yet (grad_spike 3 of 13
-    records), 33 not configured`, and `, N unavailable (...)` when any is, for the summary; None for
+    """`3 of 38 kinds checked, 1 of them without enough history yet (grad_spike 3 of 13
+    records), 35 not configured`, and `, N unavailable (...)` when any is, for the summary; None for
     evidence that does not say what was checked. The part about history is there only when a
     checked kind is still warming up, or when the file does not say. A warming-up kind that
     is among the incidents is marked "but reported by a faster rule", so the line is not read

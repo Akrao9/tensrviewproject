@@ -25,6 +25,7 @@ from .identity import check as check_identity, in_list, is_scalar_record
 from .sink import is_records_path, read_end_marker, writers_block
 from .data_checks import DataStalled, EpochOrder, LossMaskEmpty, ResumeState, resume_state_result
 from .resume_config_checks import ResumeConfig, mark_related, resume_config_incident
+from .evidence_frozen import FROZEN_KIND, FrozenWeightsChanged
 from .evidence_system import SystemIncidents, _LatestMemory, _number as _finite
 from .evidence_common import (
     DRIFT_TOLERANCE, OVERLOAD_THRESHOLD, STARVE_RATIO, STARVE_WINDOW, UPDATE_WINDOW, _ScalarContext, _carried,
@@ -448,6 +449,7 @@ class RankJudge:
         self.data_stalled = DataStalled()
         self.epoch_order = EpochOrder()
         self.loss_mask_empty = LossMaskEmpty()
+        self.frozen_weights = FrozenWeightsChanged()
         self.system = SystemIncidents()
         self.replica_drift = _ReplicaDrift(options["drift_tolerance"])
         self.replica_records = 0
@@ -708,6 +710,7 @@ class RankJudge:
         self.data_stalled.feed(records)
         self.epoch_order.feed(records)
         self.loss_mask_empty.feed(records)
+        self.frozen_weights.feed(records)
         self.system.feed(records)
         self.replica_drift.feed(records)
         self.measurements.feed(records)
@@ -790,6 +793,12 @@ class RankJudge:
         if config_hit is not None:
             incidents.append(config_hit)
         not_checked.extend(copy.deepcopy(self.resume_config.skipped))
+        frozen_hit = self.frozen_weights.result()
+        if frozen_hit is not None:
+            incidents.append(frozen_hit)
+        frozen_unrun = self.frozen_weights.not_checked_entry()
+        if frozen_unrun is not None:
+            not_checked.append(frozen_unrun)
         incidents.extend(self.activation.result())
         incidents.extend(self.attention.result(not_checked))
         non_finite_hit = self.non_finite.result()
@@ -841,6 +850,9 @@ class RankJudge:
         below = self.stalled.below_precision(options["below_precision"])
         if below is not None:
             rank_checks["stalled_weights"]["below_precision"] = below
+        frozen_cover = self.frozen_weights.coverage_block()
+        if frozen_cover is not None:
+            rank_checks[FROZEN_KIND]["coverage"] = frozen_cover
         return {
             "samples": samples, "incidents": incidents, "not_checked": not_checked, "rank_checks": rank_checks,
             "tensors": tensor_entries, "routers": routers, "expert_count": max(router_sizes.values(), default=0),

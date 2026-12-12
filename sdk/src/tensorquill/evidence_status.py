@@ -444,7 +444,7 @@ def _kinds_judged(checks: Any) -> dict[str, Any]:
 def judged_to_stop_words(judged: Mapping[Any, Any] | None) -> str | None:
     """What was judged of the ranks judged up to their capture's stop (a view's `judged_to_stop`: each rank's
     `through_step` and `incidents` on the steps it stored), or None for none: "rank 1's stored steps through step 7 were
-    judged, 4 of the 28 kinds read from step records checked: no incident", from the rank's own `kind_checks` of those
+    judged, 4 of the 30 kinds read from step records checked: no incident", from the rank's own `kind_checks` of those
     kinds (`kinds_checked`, `kinds`), as its report and its evidence both give them; with none
     checked, "nothing could be checked", never "no incident" (Dec 4, 2026; before, a stopped rank with no incident read
     only as one nothing is said of)."""
@@ -452,7 +452,7 @@ def judged_to_stop_words(judged: Mapping[Any, Any] | None) -> str | None:
         return None
 
     def parts(found: Any) -> tuple[str, str]:
-        """Through which step, and what was found: with the rank's own kinds checked, "N of the 28 kinds read from step
+        """Through which step, and what was found: with the rank's own kinds checked, "N of the 30 kinds read from step
         records checked: no incident" (0 checked: "nothing could be checked"); without them, the incidents found, if any, and that what was
         checked is not stated, never "no incident"."""
         found = found if isinstance(found, Mapping) else {}

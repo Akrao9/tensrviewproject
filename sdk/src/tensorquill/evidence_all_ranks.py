@@ -196,6 +196,8 @@ def _incident_identity(incident: Mapping[str, Any]) -> str:
         parts = [incident.get("scope"), incident.get("label_convention")]
     elif kind == "resume_config_mismatch":
         parts = []
+    elif kind == "frozen_weights_changed":
+        parts = [incident.get("since_step"), sorted(incident.get("parameters") or ())]
     elif kind == "hardware_errors":
         parts = sorted(incident.get("xid") or ())
     elif kind == "gpu_throttled":
@@ -1003,8 +1005,8 @@ def all_ranks_checked_line(evidence: Mapping[str, Any]) -> str | None:
     """The all-ranks summary's count line, or the line that says why there is no count; None
     for evidence that says neither (an older version wrote it).
 
-    `6 of 36 kinds checked on the 3 judged ranks of 4 (rank 3 not judged, so not counted), 1 of
-    them without enough history yet (grad_spike 5 of 13 records on rank 2), 30 not configured,
+    `6 of 38 kinds checked on the 3 judged ranks of 4 (rank 3 not judged, so not counted), 1 of
+    them without enough history yet (grad_spike 5 of 13 records on rank 2), 32 not configured,
     1 of them checked on some ranks only (stalled_weights on rank 0)`. A kind is counted as checked only when every judged rank
     checked it; ranks are named wherever the judged ranks differ, and the ranks that are not
     judged are named as not counted. A kind checked on some ranks only says so when those

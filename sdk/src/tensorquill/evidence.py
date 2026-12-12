@@ -8,7 +8,7 @@ spikes, drift and dead outputs, non-finite activations/gradients and cross-GPU
 parameter drift.
 
 Since Dec 6, 2026 most of the code lives in modules split from this one, each of which imports only
-modules before it in this order: `evidence_common`, `evidence_kinds`, `evidence_records`,
+modules before it in this order: `evidence_common`, `evidence_frozen`, `evidence_kinds`, `evidence_records`,
 `evidence_moe`, `evidence_steps`, `evidence_gradients`, `evidence_activations`, `evidence_trends`,
 `evidence_weights`, `evidence_liveness`, `evidence_thresholds`, `evidence_checks`,
 `evidence_status`, `evidence_replica`, `evidence_rank`, `evidence_all_ranks`, `evidence_watch`,
@@ -150,6 +150,7 @@ from .evidence_weights import (
     _StallTrack, _StalledWeights, _class_not_read, _held_as_16bit, _joined_evidence, _optimizer_evidence,
     detect_stalled_weights,
 )
+from .evidence_frozen import FROZEN_CHECK, FROZEN_KIND, FrozenWeightsChanged, frozen_input
 from .evidence_liveness import (
     STACK_ODD_SHARE, _STACK_CAVEATS, _STOPPED_STATES, _capture_stopped_keys, _capture_stopped_text,
     _check_other_sources, _frame_key, _library_file, _main_frames, _missing_counted, _missing_listed, _missing_omitted,

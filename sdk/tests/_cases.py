@@ -149,6 +149,39 @@ def cases() -> dict[str, list[dict]]:
         for s in range(5)
     ]
     out["resume config mismatch"] = resume_config_mismatch()
+    out["frozen weights changed"] = frozen_weights_changed()
+    return out
+
+
+def frozen_weights_changed() -> list[dict]:
+    """A frozen-parameter check every 2 steps as `init(frozen_check=True)` writes it: the baseline at step 1, a clean
+    comparison at 3, one tensor changed at a sampled position by step 5 and a second seen by its norm at step 7."""
+    limits = "a change is proven only at the sampled positions; elsewhere only a change of the norm is seen"
+    def check(step: int, compared: int, baselined: int, parameters: dict | None = None) -> dict:
+        entry = {"v": 1, "method": "sampled_positions_and_norm", "samples": 64, "every": 2, "watched": 2,
+                 "compared": compared, "baselined": baselined, "positions": 96 if compared else 0,
+                 "elements": 1056 if compared else 0, "changed": len(parameters or {}), "limits": limits}
+        if baselined:
+            entry["baselined_why"] = {"first baseline": baselined}
+        if parameters:
+            entry["parameters"] = parameters
+        return entry
+    out = []
+    for s in range(8):
+        r = {"schema_version": 1, "run_id": "frozen", "rank": 0, "attempt": 1, "step": s, "ts": float(s),
+             "grad_norm": wobble(s)}
+        if s == 1:
+            r["frozen_weights"] = check(s, 0, 2)
+        elif s == 3:
+            r["frozen_weights"] = check(s, 2, 0)
+        elif s == 5:
+            r["frozen_weights"] = check(s, 2, 0, {"backbone.0.weight": {
+                "since": 3, "positions_changed": 2, "positions_compared": 64, "norm_changed": True,
+                "first_position": 17, "max_abs_diff": 0.5}})
+        elif s == 7:
+            r["frozen_weights"] = check(s, 2, 0, {"backbone.2.bias": {
+                "since": 5, "positions_changed": 0, "positions_compared": 32, "norm_changed": True}})
+        out.append(r)
     return out
 
 

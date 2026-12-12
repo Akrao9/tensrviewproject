@@ -152,6 +152,13 @@ class DisabledSession:
     def flush(self) -> None:
         return None
 
+    def rebaseline_frozen(self, reason: str = "rebaselined") -> None:
+        return None
+
+    @contextlib.contextmanager
+    def frozen_change(self, reason: str) -> Iterator[None]:
+        yield
+
     def set_phase(self, phase: str = "train") -> None:
         return None
 
