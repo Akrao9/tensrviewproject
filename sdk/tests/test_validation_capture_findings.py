@@ -121,7 +121,7 @@ def test_a_loader_whose_batches_cannot_be_hashed_does_not_read_as_checked(tmp_pa
     assert not [i for i in evidence["incidents"] if i["kind"] == "data_stalled"]
     entry = next(n for n in evidence["not_checked"] if n.get("check") == "data_hash")
     assert entry["coverage"] == "partial" and entry["step"] == records[0]["step"] and "kinds" not in entry
-    assert "same_batch" in entry["reason"]
+    assert "same_batch" in entry["reason"] and "pass ids= to session.watch_loader" in entry["reason"]
     assert evidence["kind_checks"]["data_stalled"]["value"] == "checked"
     assert evidence["kind_checks"]["data_stalled"]["reasons_not_judged"] == ["same_batch"]
 

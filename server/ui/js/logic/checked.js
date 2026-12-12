@@ -39,6 +39,7 @@ export function clearStanding(options) {
 }
 
 const VALUE_WORDS = {
+  partial: "not judged whole",
   not_configured: "not configured",
   unavailable: "unavailable",
   insufficient: "not enough records yet",
@@ -48,6 +49,25 @@ function reasonOf(entry) {
   if (!entry || typeof entry !== "object") return "";
   for (const key of ["reason", "why", "detail"]) if (typeof entry[key] === "string" && entry[key]) return entry[key];
   if (typeof entry.needs === "string" && entry.needs) return "needs " + entry.needs;
+  return "";
+}
+
+const PARTIAL_KEYS = [
+  ["modules_not_judged", "layers", "modules"],
+  ["parameters_not_judged", "gradients", "parameters"],
+  ["routers_not_judged", "starve_traffic", "routers"],
+  ["reasons_not_judged", "data_hash", null],
+];
+
+export function partialReason(check, notChecked) {
+  if (!check || typeof check !== "object") return "";
+  for (const [key, from, noun] of PARTIAL_KEYS) {
+    const names = Array.isArray(check[key]) ? check[key].filter((name) => typeof name === "string" && name) : [];
+    if (!names.length) continue;
+    const entry = (Array.isArray(notChecked) ? notChecked : []).find((item) => item && item.check === from && reasonOf(item));
+    const what = noun ? noun + " " + names.join(", ") + " not judged" : names.join(", ") + " not looked for";
+    return "not judged whole (" + what + ")" + (entry ? ": " + reasonOf(entry) : "");
+  }
   return "";
 }
 
@@ -66,7 +86,9 @@ export function checkedParts(reports, incidents) {
     const checks = report.kind_checks && typeof report.kind_checks === "object" ? report.kind_checks : {};
     for (const [kind, check] of Object.entries(checks)) {
       const value = check && typeof check.value === "string" ? check.value : "unknown";
-      note(kind, rank, value, value === "checked" ? "" : reasonOf(check));
+      const part = value === "checked" ? partialReason(check, report.not_checked) : "";
+      if (part) note(kind, rank, "partial", part);
+      else note(kind, rank, value, value === "checked" ? "" : reasonOf(check));
     }
     for (const entry of Array.isArray(report.not_checked) ? report.not_checked : []) {
       for (const kind of Array.isArray(entry && entry.kinds) ? entry.kinds : []) note(kind, rank, "not_checked", reasonOf(entry));

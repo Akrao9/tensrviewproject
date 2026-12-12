@@ -127,7 +127,10 @@ class DataStalled:
             "coverage": "partial",
             "step": self.first_drawn,
             "reason": "no record that drew a batch carries a batch hash, so data_stalled could not see the same "
-                      "batch drawn again (same_batch); steps that drew no batch (no_batch) are still judged",
+                      "batch drawn again (same_batch); steps that drew no batch (no_batch) are still judged. To have it "
+                      "looked for, pass ids= to session.watch_loader (a function from a batch to its sample IDs; "
+                      "needed for an IterableDataset), or give the loader a sampler or batch_sampler that yields "
+                      "indices rather than a plain list",
         }
 
     def name_not_judged(self, checks: dict[str, dict[str, Any]], not_checked: Iterable[Mapping[str, Any]]) -> None:
