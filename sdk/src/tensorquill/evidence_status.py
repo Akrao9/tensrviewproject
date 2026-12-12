@@ -343,6 +343,7 @@ def _report_evidence(
         **({"not_checked": not_checked} if not_checked else {}),
         **({"skipped_updates": dict(found)} if isinstance(found := report.get("skipped_updates"), Mapping) else {}),
         **({"checkpoint_tensors": dict(served)} if isinstance(served := report.get("checkpoint_tensors"), Mapping) else {}),
+        **({"resume_config": dict(config)} if isinstance(config := report.get("resume_config"), Mapping) else {}),
         **({"head_trends": dict(heads)} if isinstance(heads := report.get("head_trends"), Mapping) and heads else {}),
         **({"moe_source": dict(source)} if isinstance(source := report.get("moe_source"), Mapping) and source else {}),
         **{name: dict(block) for name in MEASUREMENT_BLOCKS if isinstance(block := report.get(name), Mapping) and block},

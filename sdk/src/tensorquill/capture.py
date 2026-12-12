@@ -108,6 +108,7 @@ from .sink import (
 )
 from .system import SystemPart, SystemReadings
 from . import manifest as _manifest
+from . import resume_config as _resume_config
 from . import router_registry as _router_registry
 from .identity import BOUNDS as _BOUNDS
 from .tracker import LaunchRead, RunInfo, _placement, _world_size, resolve_run, tracker_labels
@@ -3271,7 +3272,8 @@ class Session:
             dataset_name=dataset_name,
         )
 
-    def checkpoint(self, state: Mapping[str, Any], *, event: str = "save", model_state: Any = None) -> None:
+    def checkpoint(self, state: Mapping[str, Any], *, event: str = "save", model_state: Any = None,
+                   path: str | Path | None = None, resume_config: Any = None, resume_allowed: Any = ()) -> None:
         """Record what a checkpoint holds: call it with the dict passed to `torch.save`
         (`event="save"`) or the one loaded to resume (`event="load"`, before the first step, or
         before the next step for a rollback inside the run).
@@ -3290,6 +3292,12 @@ class Session:
         (`model_state=state["model"]`), which says which entry is the model's; without it the
         entry is found by its key and its names. A save is not compared, and `model_state` is
         not read there.
+
+        `resume_config=` (opt-in; `tensorquill.training_config(...)` or a mapping of its fields) records the training
+        configuration for `resume_config_mismatch`: at a save it is written to a sidecar beside `path` (the file
+        the state was saved to), at a load the sidecar beside `path` is read and the saved configuration recorded
+        beside this one, for the judge to compare; `resume_allowed=` names fields changed on purpose
+        (`resume_config.py`). Without `resume_config=` nothing of this runs and no file is touched.
         """
         if self._closed_call("checkpoint()"):
             return
@@ -3307,6 +3315,8 @@ class Session:
             manifest["shares_live"] = live
         if identity:
             manifest["state_id"] = identity
+        if resume_config is not None:
+            self._resume_config(manifest, event, resume_config, path, resume_allowed)
         self._record_manifest(manifest, event)
 
     def _live_optimizers(self) -> list[Any]:
@@ -3321,7 +3331,8 @@ class Session:
             pass
         return found
 
-    def checkpoint_files(self, folder: str | Path, *, event: str = "save") -> None:
+    def checkpoint_files(self, folder: str | Path, *, event: str = "save", resume_config: Any = None,
+                         resume_allowed: Any = ()) -> None:
         """`checkpoint` for a checkpoint folder, as the Hugging Face `Trainer` and Accelerate's
         `save_state` write: the components are read from the file names (`optimizer.pt`,
         `scheduler.pt`, `scaler.pt`, `rng_state*.pth` or `random_states_*.pkl`, the model's
@@ -3334,7 +3345,7 @@ class Session:
         and the JSON header are read, never a tensor's bytes. A folder with only pickled weights
         (`.bin`, `.pt`) is not opened, and a header that cannot be trusted is refused: both read
         `{"state": "unavailable", "why": "folder"}`, a refusal with its reason. A save opens no
-        file."""
+        file. `resume_config=` and `resume_allowed=` are `checkpoint`'s, with the sidecar inside the folder."""
         if self._closed_call("checkpoint_files()"):
             return
         try:
@@ -3350,7 +3361,29 @@ class Session:
                 manifest["tensors"] = folder_tensor_coverage(folder, self._model, names)
             except Exception:  # noqa: BLE001  nothing here may stop the training
                 manifest["tensors"] = {**FOLDER_TENSORS, "why": "error"}
+        if resume_config is not None:
+            self._resume_config(manifest, event, resume_config, folder, resume_allowed)
         self._record_manifest(manifest, event)
+
+    def _resume_config(self, manifest: dict[str, Any], event: str, given: Any, target: Any, allowed: Any) -> None:
+        """`manifest["resume_config"]` for `checkpoint` and `checkpoint_files` (`resume_config.save_entry`,
+        `load_entry`). Never raises: a failure is recorded as a sidecar not written, or a load not compared."""
+        if event not in ("save", "load"):
+            return
+        try:
+            snapshot = _resume_config.as_snapshot(given)
+            rank = int(self.run.rank)
+            if event == "save":
+                manifest["resume_config"] = _resume_config.save_entry(
+                    snapshot, target, rank=rank, world_size=_world_size(), attempt=self.attempt,
+                    after_step=self._next_step - 1 if self._steps_committed else None)
+            else:
+                allow = [allowed] if isinstance(allowed, str) else list(allowed or ())
+                manifest["resume_config"] = _resume_config.load_entry(snapshot, target, rank=rank, allowed=allow)
+        except Exception:  # noqa: BLE001
+            manifest["resume_config"] = ({"v": _resume_config.CONFIG_VERSION, "sidecar": "failed"} if event == "save"
+                                         else {"v": _resume_config.CONFIG_VERSION, "state": "unavailable",
+                                               "why": "error"})
 
     def _record_manifest(self, manifest: dict[str, Any], event: str) -> None:
         if event not in ("save", "load"):

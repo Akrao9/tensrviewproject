@@ -18,6 +18,7 @@ import time
 from typing import Any, Iterable, Mapping
 
 from .evidence_system import describe_system
+from .resume_config_checks import describe as _describe_resume_config
 from .kind_support import proven_words
 from .evidence_common import (
     ACT_RECENT, ACT_WINDOW, ALL_RANKS_VIEW, AT_RISK_UNIT, ATTN_KINDS, FROM_A_STORES_REPORT, SPIKE_FACTOR, STALL_STEPS,
@@ -794,6 +795,8 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             f"Epoch {incident['epoch']} (from step {incident['step']}) draws its first {incident['batches_compared']}"
             f" batches in the same order as epoch {incident['previous_epoch']}{sampler}"
         )
+    if kind == "resume_config_mismatch":
+        return _describe_resume_config(incident)
     if kind == "loss_mask_empty":
         mbs = incident.get("microbatches") or ()
         mb_nums = [str(m["mb"]) for m in mbs if isinstance(m, Mapping) and "mb" in m]

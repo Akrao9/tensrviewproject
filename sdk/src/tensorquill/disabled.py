@@ -118,10 +118,12 @@ class DisabledSession:
         """`loader` itself: iterating it is iterating the loader."""
         return loader
 
-    def checkpoint(self, state: Mapping[str, Any], *, event: str = "save", model_state: Any = None) -> None:
+    def checkpoint(self, state: Mapping[str, Any], *, event: str = "save", model_state: Any = None,
+                   path: str | Path | None = None, resume_config: Any = None, resume_allowed: Any = ()) -> None:
         return None
 
-    def checkpoint_files(self, folder: str | Path, *, event: str = "save") -> None:
+    def checkpoint_files(self, folder: str | Path, *, event: str = "save", resume_config: Any = None,
+                         resume_allowed: Any = ()) -> None:
         return None
 
     def record_replica_spread(self, group_or_spread: Any = None) -> None:
