@@ -349,6 +349,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [The stalled-weights sentence names a dtype only when the record gives one for every trainable parameter](sdk-evidence/stalled-weights-dtype-named-only-when-known.md)
 - [The status is read at every poll, and a single look watches a status whose clock disagrees](sdk-evidence/watcher-reads-status-every-look.md)
 - [The watcher hands its records to _build_evidence as already identity-checked](sdk-evidence/watch-tail-checks-identity.md)
+- [The watcher knows the records judged before by a cursor into its tail, not by comparing them](sdk-evidence/watcher-cursor-into-tail.md)
 - [The watcher reads a .jsonl file again when it was rewritten in place, judged from the size and time of the handle it read through; store parts are read once](sdk-evidence/tail-reads-again-on-change.md)
 - [The watchers' looks run in a function of their own, called inside the try](sdk-evidence/watcher-looks-in-own-function.md)
 - [Top-k (k >= 3) overload is a diversity drop against the router's own past, not a fixed share threshold](sdk-evidence/moe-overload-diversity-drop.md)

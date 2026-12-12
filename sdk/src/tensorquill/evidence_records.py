@@ -804,7 +804,11 @@ class _Tail:
 
     A record whose identity is not valid (`MalformedRecordError`) is raised by `poll` once the records
     read before it in that poll are in `records` (Dec 4, 2026; before, they were dropped with it), so
-    the watcher can judge them and say that nothing from that line on is judged."""
+    the watcher can judge them and say that nothing from that line on is judged.
+
+    `ranks_read` and `attempts_read` (in the order each attempt first appears) are kept for the records
+    in `records` as they are read, and `restarts` counts the reads from the start, so a watcher reads
+    the ranks, the newest attempt and where it stopped without walking `records` (Dec 11, 2026)."""
 
     CHECKED_BYTES = 4096
 
@@ -826,10 +830,14 @@ class _Tail:
         self._lines = 0
         self._digest: Any = hashlib.sha256()
         self._stalled: tuple[int, ...] | None = None
+        self.ranks_read: set[int] = set()
+        self.attempts_read: dict[int, None] = {}
 
     def _restart(self) -> None:
         self.records = []
         self.scalars = []
+        self.ranks_read = set()
+        self.attempts_read = {}
         self._offset = 0
         self._seen = set()
         self._stats = {}
@@ -1061,12 +1069,21 @@ class _Tail:
         if self.rank is not None:
             new = [r for r in new if r.get("rank", 0) == self.rank]
         new, scalar_only = set_apart_scalars(new)
+        for record in new:
+            self.ranks_read.add(int(record.get("rank", 0)))
+            self.attempts_read.setdefault(_whole_attempt(record.get("attempt", 0)) or 0, None)
         self.records.extend(new)
         self.scalars.extend(scalar_only)
         refused, self._refusal = self._refusal, None
         if refused is not None:
             raise refused
         return bool(new) or restarted
+
+
+    def newest_attempt(self) -> int | None:
+        """`evidence_status.newest_attempt` of `records`, kept as they are read: the attempt that first
+        appears last, None for no record."""
+        return next(reversed(self.attempts_read), None)
 
 
 def _own_rank(source: Path) -> int | None:

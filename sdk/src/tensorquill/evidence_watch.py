@@ -32,7 +32,7 @@ from .evidence_thresholds import (
 from .evidence_checks import _unread_entry
 from .evidence_status import (
     REPORT_GRACE_SECONDS, _StatusAgeTracker, _detection, capture_stopped_in, _dropped_rows_said, _per_rank_run_state, _report_evidence,
-    _report_freshness, _status_clock, _watchdog_beside, newest_attempt, read_server_report, read_status_once,
+    _report_freshness, _status_clock, _watchdog_beside, read_server_report, read_status_once,
     read_watchdog,
 )
 from .evidence_rank import RankJudge, _BUILD_OPTIONS, _build_evidence
@@ -225,7 +225,11 @@ def watch(
     only the records that are new, as long as every record judged before is still judged, in its
     place, with the same options, and the judge can judge the new ones forward; otherwise every record
     is judged again (`_Incremental`; lane AD11, then lane 1 of the one-engine work). The evidence is
-    the same either way. Since lane 1 a late row of an attempt a later one replaced is judged again
+    the same either way. Since Dec 11, 2026 the records judged before are known by a cursor into the
+    watcher's `_Tail` (the tail, its restart count and how many of its records were fed,
+    `_Incremental.judge_tail`), not by comparing them, and the ranks and the newest attempt are kept by
+    the tail as it reads: a look after an ordinary append copies, compares and walks none of the
+    records judged before. Since lane 1 a late row of an attempt a later one replaced is judged again
     in full, where the base fed it to the states as a row that counted for nothing: about 0.73 s at
     the 650 records of the Granite capture (measured by the reviewer of lane 1, Nov 30, 2026). The `samples` handed to `on_update` are the ones kept for the next look: read
     them, do not change them in place.
@@ -317,8 +321,8 @@ def watch(
                 if len(dirs) > 1 or (dirs and isinstance(world_size, int) and world_size > 1):
                     picked_rank = default_rank
                     others_seen = {n for d in dirs if (n := rank_number(d.name)) is not None}
-                    others_seen |= {int(r.get("rank", 0)) for r in tail.records}
-                    if any(r.get("rank", 0) != picked_rank for r in tail.records):
+                    others_seen |= tail.ranks_read
+                    if tail.ranks_read - {picked_rank}:
                         emitted = None
                         emitted_grace = None
                         tail = _Tail(source, picked_rank)
@@ -380,7 +384,7 @@ def watch(
                 try:
                     grown = tail.poll()
                     if picked_rank is None and default_rank is not None:
-                        ranks_seen = {int(r.get("rank", 0)) for r in tail.records}
+                        ranks_seen = set(tail.ranks_read)
                         if len(ranks_seen) > 1:
                             picked_rank = default_rank
                             others_seen |= ranks_seen
@@ -413,8 +417,9 @@ def watch(
                 if not grown and seen == emitted:
                     continue
                 here = {**adopted, **thresholds}
+                judge = memo.judge_tail(tail, {**THRESHOLD_DEFAULTS, **here}) if memo is not None else None
                 evidence = _build_evidence(
-                    tail.records, memo, identity_checked=True,
+                    tail.records if judge is None else [], None, identity_checked=True, judge=judge,
                     **{"run_manifest": source, "records_file": source, **build_options, **here,
                        **({"watchdog": status_file} if status_file else {})},
                     unread_from=_unread_entry(refused) if refused is not None else None,
@@ -431,7 +436,7 @@ def watch(
                 evidence["watchdog"]["status_clock"] = dict(clock)
             judged = bool(report_look["report"].get("steps")) if report_look is not None else bool(tail.records)
             attempt = (_whole_attempt(report_look["report"].get("attempt")) if report_look is not None
-                       else newest_attempt(tail.records))
+                       else tail.newest_attempt())
             if report_look is not None and (block := _report_freshness(report_look, judged)) is not None:
                 evidence["freshness"] = block
             evidence["run_state"] = _per_rank_run_state(evidence, status, status_age, steps_judged=judged, attempt=attempt,
@@ -446,7 +451,7 @@ def watch(
                 on_update(evidence, written)
             if trigger is not None:
                 own = (_own_rank(folder) if report_look is not None
-                       else tail.records[0].get("rank", 0) if tail.records else picked_rank or 0)
+                       else min(tail.ranks_read) if tail.ranks_read else picked_rank or 0)
                 trigger.look(evidence, written, rank=own)
             if report_look is None and refused is not None:
                 raise refused
@@ -589,17 +594,68 @@ class _Incremental:
     - the judge's own reason for `"start_over"` (`RankJudge.why`): a row of an attempt that is
       not the newest, a row at or before a step judged, a step that is not a whole number.
 
-    The watcher's records are kept here for that comparison (`_Tail` holds the same objects); the
-    judge keeps no whole record. Each look's `samples` is a new list of the samples the judge keeps,
+    For `judge`, the records handed at the last look are kept here for that comparison; the judge keeps
+    no whole record. The watcher calls `judge_tail` instead, which keeps none and compares none. Each look's `samples` is a new list of the samples the judge keeps,
     which readers must not change in place.
     """
 
     def __init__(self) -> None:
         self.key: Any = None
         self.records: list[Mapping[str, Any]] = []
+        self.tail: Any = None
+        self.restarts = 0
+        self.consumed = 0
         self.path: tuple[str, Any] = ("full", "first look")
         self.texts: list[str] = []
         self.current: RankJudge | None = None
+
+    def judge_tail(self, tail: _Tail, options: Mapping[str, Any]) -> "RankJudge":
+        """The judge of `tail.records` with `options` (the six detector options, every one given), for
+        `watch`: `judge`'s rule, with the records judged before told by a cursor rather than compared.
+
+        The cursor is the tail itself, its `restarts` and how many of its records the judge was fed. While
+        the tail is the same, has not been read again from the start and holds at least those records,
+        the records after them are the new ones, and only they are handed to the judge kept
+        (`RankJudge.feed`, which copies each and checks its rank and run against the ones fed before):
+        no record judged before is copied, compared or read. Otherwise, or with other options, a judge
+        stopped by an error, or a judge that answers "start_over", a new judge is fed every record of the
+        tail, and `path` says why in `judge`'s words. An error out of a feed is raised; the judge it
+        stopped is kept, so the next look judges every record again.
+
+        Measured on an Apple M1 Pro (Python 3.12, shared with other work), Dec 11, 2026, a watcher over a
+        `.jsonl` file of 1,000, 10,000 and 50,000 records with one record appended a look: the look took
+        a median of 2.28, 15.78 and 88.97 ms before, with every record copied (1,009, 10,009 and 50,009) and
+        compared, and 0.67, 0.70 and 0.66 ms after, with the one new record fed and no other record copied,
+        compared or walked; with the command line's default rank, 2.27, 16.69 and 109.31 ms before and 0.64,
+        0.68 and 0.69 ms after. Encoding and writing the file took 0.23 to 0.73 ms a look in both."""
+        key = repr(sorted(options.items()))
+        records = tail.records
+        why = None
+        if self.current is None:
+            why = "first look"
+        elif self.current._error is not None:
+            why = "the judge stopped at an error"
+        elif key != self.key:
+            why = "thresholds or a whole-run fact changed"
+        elif tail is not self.tail or tail.restarts != self.restarts or len(records) < self.consumed:
+            why = "records judged before changed"
+        if why is None:
+            assert self.current is not None
+            new = records[self.consumed:]
+            if self.current.feed(new) == "ok":
+                self.path = ("incremental", len(new))
+            else:
+                why = self.current.why
+                if why == "a whole-run fact changed":
+                    why = "thresholds or a whole-run fact changed"
+        if why is not None:
+            self.current = RankJudge(**options)
+            self.texts = []
+            self.current.feed(records)
+            self.path = ("full", why)
+        self.key, self.records = key, []
+        self.tail, self.restarts, self.consumed = tail, tail.restarts, len(records)
+        return self.current
 
     def judge(self, records: list[dict[str, Any]], options: Mapping[str, Any]) -> "RankJudge":
         key = repr(sorted(options.items()))
@@ -629,6 +685,7 @@ class _Incremental:
             self.path = ("full", why)
         self.key = key
         self.records = list(records)
+        self.tail = None
         assert self.current is not None
         return self.current
 
