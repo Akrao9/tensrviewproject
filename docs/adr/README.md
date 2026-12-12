@@ -489,6 +489,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 - [A rank's capture_stopped is shown as the server's status wrote it](sdk-mcp/capture-stopped-as-written.md)
 - [A router's series asked for by name alone leaves out routed_tokens](sdk-mcp/router-series-default-columns.md)
+- [A series' index is kept with the records it was read from, and stands only while they are the very records read now](sdk-mcp/series-index-kept-with-the-records.md)
 - [A series is read from the records, and an evidence file's samples or flags are used only when they judged those same records](sdk-mcp/series-evidence-must-match-records.md)
 - [A series reads one run's records resolved across attempts as the detectors resolve them](sdk-mcp/series-records-resolved-as-detectors.md)
 - [A stall's lookup id is answered only when its episode is established, never with another stall's numbers](sdk-mcp/stall-lookup-identified-or-said.md)

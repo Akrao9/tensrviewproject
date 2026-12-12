@@ -11,6 +11,7 @@ must not import `mcp_server` or another `mcp_*` module: every other module of th
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -48,8 +49,26 @@ DATA_SCALARS = (
 )
 
 
+SERIES_KEPT = 8
+
+
 class ToolError(Exception):
     """A tool call that cannot be answered. Its text goes to the agent, and the server carries on."""
+
+
+class SeriesIndex:
+    """What `get_series` derives from one rank's records as `Source.rank_records` read them under one stamp, kept
+    beside those records and dropped with them when the stamp changes or another rank is read: the judge's
+    refusal of routers over every record (`refused`), each router's routing source and entropy scoring as the
+    records say them (`routers`), and at most `SERIES_KEPT` series, the least recently asked dropped first
+    (`series`). One worker thread answers the tool calls in turn, so nothing here is locked."""
+
+    __slots__ = ("refused", "routers", "series")
+
+    def __init__(self) -> None:
+        self.refused: tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None = None
+        self.routers: dict[str, tuple[Any, str | None]] = {}
+        self.series: OrderedDict[Any, Any] = OrderedDict()
 
 
 
@@ -279,9 +298,9 @@ class Source:
                 default_rank = _judged_rank(document)
         if kind == "capture":
             every, _ = self.capture(where)
-            ranks = sorted({_rank_of(r) for r in every})
-            picked = _pick_rank(rank, default_rank, ranks, f"the capture {where}")
             stamp: Any = self._capture_stamp(where)
+            ranks = self._keep(("ranks", where), stamp, lambda: sorted({_rank_of(r) for r in every}))
+            picked = _pick_rank(rank, default_rank, ranks, f"the capture {where}")
 
             def read() -> list[dict[str, Any]]:
                 return load_records(every, rank=picked, all_attempts=True, scalars=True)
@@ -305,7 +324,7 @@ class Source:
                 except Exception as error:
                     raise ToolError(f"rank {picked}'s stored parts under {where} could not be read ({error}).") from None
 
-        def index() -> tuple[list[dict[str, Any]], dict[str, dict[str, None]], list[dict[str, Any]]]:
+        def index() -> tuple[list[dict[str, Any]], dict[str, dict[str, None]], list[dict[str, Any]], SeriesIndex]:
             every = read()
             order = attempts_first_seen(every)
             records, scalar_only = set_apart_scalars(resolve_attempts(every))
@@ -323,13 +342,21 @@ class Source:
                 logged = record.get("scalars")
                 if isinstance(logged, Mapping):
                     names["scalar"].update(dict.fromkeys(str(n) for n in logged))
-            return records, names, scalar_only
+            return records, names, scalar_only, SeriesIndex()
 
-        records, names, scalar_only = self._keep(("records", where, picked), stamp, index)
+        records, names, scalar_only, _ = self._keep(("records", where, picked), stamp, index)
         origin = {"records": str(where), "rank": picked}
         if len(ranks) > 1:
             origin["ranks_here"] = _ranges(ranks)
         return records, names, origin, scalar_only
+
+    def series_index(self, records: list[dict[str, Any]]) -> SeriesIndex | None:
+        """The series index kept with `records` when they are the very list `rank_records` last gave for a rank
+        and still holds under its stamp; None for records from anywhere else, which are then read whole."""
+        for key, (_, value) in self._kept.items():
+            if isinstance(key, tuple) and key[0] == "records" and value[0] is records:
+                return value[3]
+        return None
 
     def _records_beside(self, path: Path, document: Mapping[str, Any]) -> Path | None:
         """Where an evidence file's step records are: `--records`, the capture the command line
