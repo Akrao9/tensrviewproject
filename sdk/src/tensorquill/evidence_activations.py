@@ -34,9 +34,19 @@ def layers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     return layers_not_read_entry(_Said("layers_not_read").feed(records))
 
 
+NEVER_READ = "no record carried its output: it was not called on any step recorded"
+
+
 def layers_not_read_entry(said: "_Said") -> dict[str, Any] | None:
-    """`layers_not_read_not_checked`'s entry from its state."""
-    first, read = said.first, said.read
+    """`layers_not_read_not_checked`'s entry from its state. A module named in `layers=` (`layers_named`) that
+    no record carried and the capture gave no reason for is named with NEVER_READ, at the step that said it
+    was named (validation finding, Dec 12, 2026). A module the capture chose itself (`"blocks"`, `"all"`) is
+    not listed there, as a model may hold a module it never calls (an unused head) for a normal reason."""
+    first = dict(said.first)
+    read = said.read
+    for name, step in said.named.items():
+        if name not in said.seen and name not in first:
+            first[name] = (step, NEVER_READ)
     if not first:
         return None
     names = sorted(first)

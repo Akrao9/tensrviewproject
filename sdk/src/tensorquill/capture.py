@@ -726,6 +726,8 @@ class Session:
 
         selected = plan.selected
         self.layer_names = [name for name, _ in selected]
+        by_name = layers is not None and not isinstance(layers, str) and not callable(layers)
+        self._layers_named = list(self.layer_names) if by_name else []
         modules = dict(model.named_modules())
         self._ddp_configs = [weakref.ref(m) for m in modules.values() if getattr(m, "ddp_config", None) is not None]
         self._routers = dict(plan.routers)
@@ -746,6 +748,7 @@ class Session:
         self._layer_traced: list[_Traced] = [_Traced() for _ in range(n_layers)]
         self._layers_ever_read: set[int] = set()
         self._layers_not_read_written: set[str] = set()
+        self._layers_named_written = False
         f32 = {"dtype": torch.float32, "device": self.device}
         self._act = torch.zeros(n_layers, _SEEN + 1, **f32)
         self._stat_idx = torch.arange(_SEEN + 1, dtype=torch.int64, device=self.device)
@@ -6007,6 +6010,9 @@ class Session:
             records[0]["moe_source"] = {name: dict(source) for name, source in moe_source.items()}
         if layers_not_read and records:
             records[0]["layers_not_read"] = dict(layers_not_read)
+        if records and self._layers_named and not self._layers_named_written:
+            self._layers_named_written = True
+            records[0]["layers_named"] = list(self._layers_named)
         if update_why and records:
             records[0]["update_not_read"] = dict(update_why)
         if grad_why and records:

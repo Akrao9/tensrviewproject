@@ -296,7 +296,8 @@ EVIDENCE_BLOCKS = ("skipped_updates", "skipped_updates_by_rank", "checkpoint_ten
                    *(f"{name}_by_rank" for name in MEASUREMENT_BLOCKS), "moe_source_by_rank")
 KIND_CHECK_KEYS = ("parameters_not_judged", "parameters_not_judged_by_rank", "modules_not_judged", "coverage",
                    "starting_state",
-                   "modules_not_judged_by_rank", "starting_state_by_rank")
+                   "modules_not_judged_by_rank", "starting_state_by_rank", "routers_not_judged",
+                   "routers_not_judged_by_rank", "reasons_not_judged", "reasons_not_judged_by_rank")
 _SKIPS = ("skipped_updates", "skipped_updates_by_rank")
 INCIDENT_BLOCKS = {
     "resume_incomplete": ("checkpoint_tensors", "checkpoint_tensors_by_rank"),

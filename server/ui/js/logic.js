@@ -25,7 +25,7 @@ export {
   incidentsNote, judgedFact, NOT_YET_TAKEN, runStanding, serverLines, serverStateSentence, verdictLines,
   verdictSentence,
 } from "./logic/verdict.js";
-export { checkedParts, checkedShapes, clearStanding, groupNotChecked } from "./logic/checked.js";
+export { checkedParts, checkedShapes, clearStanding, groupNotChecked, partialReason } from "./logic/checked.js";
 export {
   captionLastKnown, drawTroubleText, failureReport, freshnessWords, isLastKnownText, lastKnown, lastKnownAge, retimeLastKnown,
   retryDelay, troubleText,

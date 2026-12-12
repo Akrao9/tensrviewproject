@@ -81,7 +81,7 @@ _IDENTITY_KEYS = ("schema_version", "run_id", "rank", "attempt", "step")
 #: data, so they are neither compared nor listed as not compared. The evidence turns
 #: `moe_refused` and `update_not_read` into `not_checked` entries, which `compare`'s part 2
 #: shows; it has none for `grads_not_read` yet.
-_NOTE_KEYS = ("moe_refused", "update_not_read", "grads_not_read")
+_NOTE_KEYS = ("moe_refused", "update_not_read", "grads_not_read", "layers_named")
 #: Record keys that say how an observation was made, each a map from a module or router to what
 #: the capture said of it, once (DETECTOR_RULES_CONTRACT.md, part 7): `layers_not_read` (module to
 #: why it could not be read) and `moe_source` (router to its `form` and `point`). They are not
