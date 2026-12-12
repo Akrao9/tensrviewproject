@@ -229,7 +229,8 @@ def watch(
     watcher's `_Tail` (the tail, its restart count and how many of its records were fed,
     `_Incremental.judge_tail`), not by comparing them, and the ranks and the newest attempt are kept by
     the tail as it reads: a look after an ordinary append copies, compares and walks none of the
-    records judged before. Since lane 1 a late row of an attempt a later one replaced is judged again
+    records judged before. A watcher given `attempt_order` (whose records are put in that order before
+    they are judged) keeps comparing them, as `_Incremental.judge` does. Since lane 1 a late row of an attempt a later one replaced is judged again
     in full, where the base fed it to the states as a row that counted for nothing: about 0.73 s at
     the 650 records of the Granite capture (measured by the reviewer of lane 1, Nov 30, 2026). The `samples` handed to `on_update` are the ones kept for the next look: read
     them, do not change them in place.
@@ -417,9 +418,11 @@ def watch(
                 if not grown and seen == emitted:
                     continue
                 here = {**adopted, **thresholds}
-                judge = memo.judge_tail(tail, {**THRESHOLD_DEFAULTS, **here}) if memo is not None else None
+                judge = (memo.judge_tail(tail, {**THRESHOLD_DEFAULTS, **here})
+                         if memo is not None and not build_options.get("attempt_order") else None)
                 evidence = _build_evidence(
-                    tail.records if judge is None else [], None, identity_checked=True, judge=judge,
+                    tail.records if judge is None else [], memo if judge is None else None, identity_checked=True,
+                    judge=judge,
                     **{"run_manifest": source, "records_file": source, **build_options, **here,
                        **({"watchdog": status_file} if status_file else {})},
                     unread_from=_unread_entry(refused) if refused is not None else None,
@@ -622,12 +625,17 @@ class _Incremental:
         tail, and `path` says why in `judge`'s words. An error out of a feed is raised; the judge it
         stopped is kept, so the next look judges every record again.
 
-        Measured on an Apple M1 Pro (Python 3.12, shared with other work), Dec 11, 2026, a watcher over a
-        `.jsonl` file of 1,000, 10,000 and 50,000 records with one record appended a look: the look took
-        a median of 2.28, 15.78 and 88.97 ms before, with every record copied (1,009, 10,009 and 50,009) and
-        compared, and 0.67, 0.70 and 0.66 ms after, with the one new record fed and no other record copied,
-        compared or walked; with the command line's default rank, 2.27, 16.69 and 109.31 ms before and 0.64,
-        0.68 and 0.69 ms after. Encoding and writing the file took 0.23 to 0.73 ms a look in both."""
+        Measured on an Apple M1 Pro (16 GB, Python 3.12, shared with other work), Dec 11, 2026, a watcher
+        over a `.jsonl` file of 1,000, 10,000 and 50,000 records with one record appended a look (median of
+        nine looks, from the change to `on_update`). Records of a step number and a loss: 2.19, 15.36 and
+        87.90 ms before, every record copied and compared (1,009, 10,009 and 50,009 of each, counted in a
+        separate run), and 0.86, 0.70 and 0.80 ms after, with the one new record fed and no other copied,
+        compared or walked; with the command line's default rank 2.18, 15.97 and 93.08 ms before and 0.72,
+        0.68 and 0.73 after. Records of two MoE routers with gradients and activations (the MoE samples are
+        written into the file): 4.02, 34.78 and 165.36 ms before and 1.08, 6.23 and 32.39 ms after. The limit
+        is that what remains still grows with the run where the evidence does: the file's samples are joined
+        and written at every look (0.39, 3.45 and 20.87 ms of those looks) and the judge's samples list is
+        copied into each evidence (`RankJudge._ruled`)."""
         key = repr(sorted(options.items()))
         records = tail.records
         why = None

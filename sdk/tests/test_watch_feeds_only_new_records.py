@@ -283,3 +283,32 @@ def test_a_second_rank_under_the_default_rank_judges_the_default_rank_alone_agai
     ev.watch(path, tmp_path / "out.json", interval=0.0, polls=3, default_rank=0, trigger=Script())
     assert looks == [(True, ("full", "first look"), 60, 0), (True, ("full", "first look"), 60, 0),
                      (True, ("incremental", 10), 10, 0)]
+
+
+def test_a_watcher_given_the_attempts_order_judges_the_records_in_that_order(tmp_path, counted):
+    """`attempt_order` puts the records in the attempts' order before they are judged, which a cursor into
+    the file's order cannot follow: such a watcher keeps comparing the records, and its looks are
+    `build_evidence`'s with the same order."""
+    path = tmp_path / "run.jsonl"
+    order = {("inc", 0): [1, 2]}
+    changes = [
+        lambda: append(path, steps(100, 140, attempt=2) + steps(0, 130, attempt=1)),
+        lambda: append(path, steps(140, 150, attempt=2)),
+    ]
+    seen: list[bool] = []
+
+    class Script:
+        n = 0
+
+        def tick(self):
+            changes[self.n]()
+            self.n += 1
+
+        def look(self, evidence, written, rank=None):
+            full = ev.build_evidence(path, attempt_order=order)
+            seen.append(json.loads(_text(evidence)) == json.loads(_text(full)))
+
+    ev.watch(path, tmp_path / "out.json", interval=0.0, polls=2, trigger=Script(), attempt_order=order)
+    assert seen == [True, True]
+    assert ev.build_evidence(path, attempt_order=order)["samples"][-1]["step"] == 149
+    assert json.loads(_text(ev.build_evidence(path))) != json.loads(_text(ev.build_evidence(path, attempt_order=order)))
