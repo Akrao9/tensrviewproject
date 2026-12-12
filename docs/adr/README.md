@@ -443,6 +443,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 ## sdk-judge
 
+- [A look lists each rank's part names itself and orders only the parts it has not read, in the store reader's order](sdk-judge/look-orders-only-new-parts.md)
 - [A report keeps the two not_checked entries the retired Rust report always listed](sdk-judge/report-keeps-server-not-checked.md)
 - [A report the intake refuses as too large under the judge's own cap is trimmed once to half its size, then not retried until new records arrive](sdk-judge/report-413-trim-once-then-stop.md)
 - [Bounds on what one report or cross-rank object carries: the incident sentence and the activation compare stub](sdk-judge/report-size-bounds.md)

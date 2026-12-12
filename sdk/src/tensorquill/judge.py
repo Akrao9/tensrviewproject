@@ -27,6 +27,7 @@ a part is read, and `serve` says which extra to install when it is missing.
 from __future__ import annotations
 
 import copy
+import fnmatch
 import hashlib
 import http.client
 import json
@@ -1146,6 +1147,72 @@ def _read_records(part: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _part_listing(folder: Path, rank: int) -> set[str]:
+    """The names, relative to the rank's folder and joined by `/`, of the parts `evidence._parquet_parts(folder, rank)`
+    lists, unordered: every entry named `part-*.parquet` in the folder and in every folder under it, not entering a
+    link to a folder, nor a `rank=<n>` folder of another rank directly under it. Each folder is listed once with
+    `os.scandir`, and no name is made a path: a look compares these names with those it has read, and orders only
+    the new ones (`_in_part_order`). A folder under the rank's that cannot be listed is passed over, as pathlib's
+    walk passes it over; the rank's own folder raises.
+
+    Before Dec 11, 2026 each look ordered every part of every rank, finished or not, reading each rank's
+    `attempts.json`: an idle look over 200 finished runs of 2 ranks and 3 parts each took 140 ms, and over 20 runs of
+    2 ranks and 1,000 parts each 2.6 s, over the 2 s between looks (Apple M1 Pro, Python 3.12.3)."""
+    found: set[str] = set()
+    stack: list[tuple[str, str]] = [(os.fspath(folder), "")]
+    while stack:
+        directory, prefix = stack.pop()
+        try:
+            with os.scandir(directory) as entries:
+                listed = list(entries)
+        except OSError:
+            if not prefix:
+                raise
+            continue
+        for entry in listed:
+            if fnmatch.fnmatch(entry.name, "part-*.parquet"):
+                found.add(prefix + entry.name)
+            try:
+                inside = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                inside = False
+            if inside and (prefix or _ev.rank_number(entry.name) in (None, rank)):
+                stack.append((entry.path, prefix + entry.name + "/"))
+    return found
+
+
+def _in_part_order(folder: Path, found: list[tuple[Path, str]]) -> list[tuple[Path, str]]:
+    """These parts of the rank at `folder` (each with its name relative to it) in the order
+    `evidence._parquet_parts` gives them among all its parts: by the rank a `rank=<n>` folder on the way names, the
+    attempt's place in that rank folder's stored order (`attempts.json`, read once a call), and the first step and
+    name the part's name gives. Parts of one name in two folders of one attempt, which no server writes, are in
+    their listing's order there and in the order given here."""
+    if not found:
+        return []
+    orders: dict[Path, list[int] | None] = {}
+
+    def place(item: tuple[Path, str]) -> tuple[int, tuple[int, int], int, int, str]:
+        part, name = item
+        components = [folder.name, *name.split("/")[:-1]]
+        number, attempt, depth_of_rank = 0, 0, None
+        for depth, component in enumerate(components):
+            key, _, value = component.partition("=")
+            if key == "rank" and _ev.rank_number(component) is not None:
+                number, depth_of_rank = int(value), depth
+            elif key == "attempt" and (given := _ev._attempt_number(value)) is not None:
+                attempt = given
+        if depth_of_rank is None:
+            rank_folder = part.parent.parent if part.parent.name.startswith("attempt=") else part.parent
+        else:
+            rank_folder = folder.parent.joinpath(*components[: depth_of_rank + 1])
+        if rank_folder not in orders:
+            orders[rank_folder] = _ev.stored_attempt_order(rank_folder)[0]
+        match = _ev._PART_NAME.search(part.name)
+        return number, _ev._attempt_place(orders[rank_folder], attempt), 0, int(match.group(1)) if match else 0, part.name
+
+    return sorted(found, key=place)
+
+
 def _newest_of(folder: Path, names: Iterable[str]) -> tuple[int, int] | None:
     """The attempt and last step of the newest of these parts of a rank, by their names and the rank's stored order."""
     order = _ev.stored_attempt_order(folder)[0]
@@ -1327,14 +1394,15 @@ class Judge:
         self.remake.add(run)
 
     def _rank(self, run: str, rank: int, folder: Path) -> bool:
-        """Feed one rank its new parts and hand over its report. True when the rank got rows."""
+        """Feed one rank its new parts and hand over its report. True when the rank got rows. The rank's parts are
+        listed by name (`_part_listing`) and only those it has not read are ordered (`_in_part_order`), so a rank
+        with no new part, finished or not, has no part ordered, no `attempts.json` read and no part opened."""
         state = self.ranks.get((run, rank))
-        parts = _ev._parquet_parts(folder, rank)
-        names = [part.relative_to(folder).as_posix() for part in parts]
+        names = _part_listing(folder, rank)
         if state is None:
             state = self.ranks[(run, rank)] = _Rank()
             asked = {name: value for name, value in self.options.items() if value is not None}
-            look = _ev.read_server_report(folder, **asked) if self.looks == 0 and parts else None
+            look = _ev.read_server_report(folder, **asked) if self.looks == 0 and names else None
             if look is not None and look["state"] == "current":
                 state.skipped, state.skipped_at = set(names), tuple(look["stored"])
                 return False
@@ -1342,15 +1410,15 @@ class Judge:
             del state.bad[name]
         if state.waits_at is not None and state.waits_at not in names:
             state.waits_at = None
-        if not parts and state.judge is None:
+        if not names and state.judge is None:
             state.cross = state.cross or RankCross(rank)
             return False
         if state.skipped is not None:
-            if set(names) <= state.skipped:
+            if names <= state.skipped:
                 return False
             state.skipped = state.skipped_at = None
             state.cross, state.read = None, set()
-        new = [(part, name) for part, name in zip(parts, names) if name not in state.read]
+        new = _in_part_order(folder, [(folder / name, name) for name in names if name not in state.read])
         fed = False
         if new:
             if state.judge is None:
