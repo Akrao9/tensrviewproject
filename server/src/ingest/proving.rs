@@ -375,31 +375,57 @@ impl Spans {
         }
     }
 
-    /// The ids of the ranges `first <= key <= last`, in no set order.
-    fn covering(&self, key: i64) -> impl Iterator<Item = usize> + '_ {
+    /// The places of `by_first` a lookup of `key` visits: from the last range that starts at or before `key` back to
+    /// the first whose `reach` is below it.
+    fn walk(&self, key: i64) -> std::ops::Range<usize> {
         let end = self.by_first.partition_point(|(first, _, _)| *first <= key);
-        (0..end)
-            .rev()
-            .take_while(move |at| self.reach[*at] >= key)
-            .filter(move |at| self.by_first[*at].1 >= key)
-            .map(|at| self.by_first[at].2)
+        let start = self.reach[..end].partition_point(|most| *most < key);
+        start..end
+    }
+
+    /// The ids of the ranges `first <= key <= last`, in no set order, and how many ranges were visited to find them.
+    fn covering(&self, key: i64) -> (impl Iterator<Item = usize> + '_, usize) {
+        let walk = self.walk(key);
+        let visited = walk.len();
+        let found = self.by_first[walk]
+            .iter()
+            .filter(move |(_, last, _)| *last >= key)
+            .map(|(_, _, id)| *id);
+        (found, visited)
     }
 }
 
 /// An attempt's stored objects as its listing showed them, with those added since (`Ingest::ask_named`, a create)
 /// and those found gone taken out; kept with what finds them without visiting every one (decided Dec 11, 2026):
-/// their locations and file names as sets, and by family the ranges their names give (`Spans`, made again at the
-/// first lookup after a change). An object whose name gives no range is a candidate for every key of its family, as
-/// before. A batch of 1,000 rows at or below the watermark that no object holds, against 10,000 parts, took 6.7 s in
-/// a debug build on Apple silicon (Dec 11, 2026) with no store request, each row visiting every name twice; with the
-/// sets and ranges a row visits the names whose ranges cover its key.
+/// their locations and file names as sets, and by family the ranges their names give (`Spans`). An object added
+/// after the ranges were put in order waits in `added`, visited by every lookup, until there are more than
+/// `ADDED_AT_MOST` of them and the ranges are put in order again; an object taken out puts them in order again at the
+/// next lookup. An object whose name gives no range is a candidate for every key of its family, as before.
+///
+/// Measured on Dec 11, 2026 (`server/tests/ingest/proof/replay_scan.rs`, the names visited counted by a counter
+/// added for the run and taken out; a debug build on Apple silicon): a batch of 1,000 rows at or below the watermark
+/// against 10,000 parts visited 4,000,000 names before (each row that missed the two objects held visiting every
+/// listed object, and a row about to be told late every listed name again and every file the ledger names) and 100
+/// after in order, 9,950,000 and 995 in a random order, 30,000,000 and 0 for steps no object holds (6.96 s and 37 ms,
+/// with no store request), and against 10,000 parts the listing leaves out and the ledger names, 3,220,312 and 29,748
+/// in a random order, 10,592,000 and 36,000 for steps no object holds. The verdicts, offsets, findings and store
+/// requests were the same before and after. The count leaves out the ranges put in order again: once at the first
+/// lookup, once for each `ADDED_AT_MOST` objects added and once after each object taken out.
 #[derive(Default)]
 struct Listing {
     entries: Vec<Listed>,
     locations: HashSet<Path>,
     names: HashMap<String, usize>,
     spans: Option<[(Spans, Vec<usize>); 2]>,
+    added: Vec<usize>,
+    /// How many objects lookups have visited, the ranges walked, the objects whose name gives no range and those
+    /// in `added`, summed.
+    #[cfg(test)]
+    visited: u64,
 }
+
+/// How many objects added since the ranges were put in order a lookup visits before they are put in order again.
+const ADDED_AT_MOST: usize = 64;
 
 fn file_name(location: &Path) -> String {
     location.filename().unwrap_or_default().to_string()
@@ -433,7 +459,12 @@ impl Listing {
         if self.locations.insert(listed.location.clone()) {
             *self.names.entry(file_name(&listed.location)).or_default() += 1;
             self.entries.push(listed);
-            self.spans = None;
+            if self.spans.is_some() {
+                self.added.push(self.entries.len() - 1);
+                if self.added.len() > ADDED_AT_MOST {
+                    self.spans = None;
+                }
+            }
         }
     }
 
@@ -457,6 +488,9 @@ impl Listing {
     /// `(location, size)`, but those `skip` says to leave out.
     fn covering(&mut self, family: ObjectFamily, key: i64, skip: impl Fn(&Path) -> bool) -> Vec<(Path, Option<u64>)> {
         let entries = &self.entries;
+        if self.spans.is_none() {
+            self.added.clear();
+        }
         let spans = self.spans.get_or_insert_with(|| {
             let of = |wanted: ObjectFamily| {
                 let ranged = entries
@@ -476,7 +510,18 @@ impl Listing {
             [of(ObjectFamily::Part), of(ObjectFamily::Scalars)]
         });
         let (ranged, open) = &spans[family_at(family)];
-        let mut found: Vec<usize> = ranged.covering(key).chain(open.iter().copied()).collect();
+        let (found, walked) = ranged.covering(key);
+        let mut found: Vec<usize> = found.chain(open.iter().copied()).collect();
+        found.extend(self.added.iter().copied().filter(|at| {
+            let listed = &entries[*at];
+            listed.family == family && listed.range.is_none_or(|(first, last)| first <= key && key <= last)
+        }));
+        #[cfg(test)]
+        {
+            self.visited += (walked + open.len() + self.added.len()) as u64;
+        }
+        #[cfg(not(test))]
+        let _ = walked;
         found.sort_unstable();
         found
             .into_iter()
@@ -517,7 +562,7 @@ impl Named {
 
     /// The files of `family` whose range covers `key`, in name order.
     fn covering(&self, family: ObjectFamily, key: i64) -> Vec<&(String, ObjectFamily, i64, i64)> {
-        let mut found: Vec<usize> = self.spans[family_at(family)].covering(key).collect();
+        let mut found: Vec<usize> = self.spans[family_at(family)].covering(key).0.collect();
         found.sort_unstable();
         found.into_iter().map(|at| &self.files[at]).collect()
     }
@@ -2415,6 +2460,63 @@ mod tests {
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed % below
+        }
+    }
+
+    /// A lookup in a listing of 100, 1,000 and 10,000 parts of ranges that do not overlap visits at most two of them,
+    /// and with objects added since the ranges were put in order, at most those added more; a lookup of the ledger's
+    /// files visits at most two.
+    #[test]
+    fn a_lookup_visits_the_objects_near_its_key_and_not_every_one() {
+        for objects in [100i64, 1000, 10_000] {
+            let parts = |range: std::ops::Range<i64>| -> Vec<Listed> {
+                range
+                    .map(|at| Listed {
+                        location: Path::from(format!(
+                            "runs/r/rank=0/attempt=1/part-{:08}-{:08}.parquet",
+                            at * 10,
+                            at * 10 + 8
+                        )),
+                        family: ObjectFamily::Part,
+                        range: Some((at * 10, at * 10 + 8)),
+                        size: None,
+                    })
+                    .collect()
+            };
+            let mut listing = Listing::new(parts(0..objects));
+            let keys: Vec<i64> = (0..1000).map(|at| (at * 7919) % (objects * 10)).collect();
+            for key in &keys {
+                let found = listing.covering(ObjectFamily::Part, *key, |_| false);
+                assert_eq!(found.len(), usize::from(key % 10 != 9), "key {key}");
+            }
+            assert!(
+                listing.visited <= 2 * keys.len() as u64,
+                "{objects} parts: visited {}",
+                listing.visited
+            );
+            for added in parts(objects..objects + 10) {
+                listing.add(added);
+            }
+            listing.visited = 0;
+            for key in &keys {
+                listing.covering(ObjectFamily::Part, *key, |_| false);
+            }
+            assert!(
+                listing.visited <= 12 * keys.len() as u64,
+                "{objects} parts and 10 added: visited {}",
+                listing.visited
+            );
+            let named: HashMap<String, (ObjectFamily, i64, i64)> = (0..objects)
+                .map(|at| (format!("part-{at}"), (ObjectFamily::Part, at * 10, at * 10 + 8)))
+                .collect();
+            let named = Named::new(named);
+            for key in &keys {
+                assert!(named.spans[0].walk(*key).len() <= 2, "{objects} files, key {key}");
+                assert_eq!(
+                    named.covering(ObjectFamily::Part, *key).len(),
+                    usize::from(key % 10 != 9)
+                );
+            }
         }
     }
 
