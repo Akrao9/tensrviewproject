@@ -398,9 +398,12 @@ ALL_RANKS_VIEW = "all_ranks"
 def _rank_key(look: Mapping[str, Any]) -> tuple[Any, ...]:
     """What a look of one rank says that a reader of the file would want to know changed:
     the rank's state and which report it is looking at, not how far the store has grown
-    beside a report that is not current."""
+    beside a report that is not current. A report is told by its `revision` (`read_server_report`:
+    the SHA-256 of its text) as well as by its attempt, last step, steps and rebuilds, so one whose
+    thresholds or incidents changed with none of those is news too (Dec 11, 2026)."""
     report = look.get("report") or {}
-    return (look["state"], report.get("attempt"), report.get("last_step"), report.get("steps"), report.get("rebuilds"))
+    return (look["state"], report.get("attempt"), report.get("last_step"), report.get("steps"), report.get("rebuilds"),
+            look.get("revision"))
 
 
 def _rank_ranges(ranks: Iterable[int], limit: int | None = None) -> str:

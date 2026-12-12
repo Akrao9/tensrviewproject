@@ -13,6 +13,7 @@ Split from `evidence.py` on Dec 6, 2026, its code moved unchanged; `evidence.py`
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import math
 import os
 import threading
@@ -175,8 +176,11 @@ def read_server_report(
     those of the newest stored part, which are in the part's path, so no part is opened.
     An empty `incidents` list means "no incidents" only in a report that is current.
 
-    Returns `{"state", "reason", "stored", "report"}`: `stored` is `(attempt, last step)`
-    of the newest part or None, `report` the parsed file or None, and `state` one of
+    Returns `{"state", "reason", "stored", "report", "revision"}`: `stored` is `(attempt, last step)`
+    of the newest part or None, `report` the parsed file or None, `revision` the SHA-256 of the file's
+    text as read (None when no text was read or it is not complete JSON), which is how a watcher tells one report from another,
+    any byte of it changed (Dec 11, 2026: before, a report whose thresholds or incidents changed at
+    the same attempt, last step, steps and rebuilds read as the one already written), and `state` one of
 
     - `current`: the report covers every stored step, and no threshold given here differs
       from the one the server applied.
@@ -205,8 +209,11 @@ def read_server_report(
     stored, _, unknown = _newest_part(folder)
     order, attempt_order = stored_attempt_order(folder)
 
+    revision: str | None = None
+
     def result(state: str, reason: str, report: dict[str, Any] | None = None) -> dict[str, Any]:
-        return {"state": state, "reason": reason, "stored": stored, "report": report, "attempt_order": attempt_order}
+        return {"state": state, "reason": reason, "stored": stored, "report": report, "attempt_order": attempt_order,
+                "revision": revision}
 
     try:
         text = (folder / "incidents.json").read_text(encoding="utf-8")
@@ -222,6 +229,7 @@ def read_server_report(
         report = _json_loads(text)
     except ValueError:
         return result("unreadable", "incidents.json is not complete JSON")
+    revision = hashlib.sha256(text.encode("utf-8")).hexdigest()
     if (
         not isinstance(report, dict) or report.get("schema_version") != 1 or report.get("source") != "tensorquill-server"
         or not isinstance(report.get("incidents"), list) or _whole_attempt(report.get("attempt")) is None

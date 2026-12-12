@@ -31,7 +31,7 @@ from .evidence_thresholds import (
 )
 from .evidence_checks import _unread_entry
 from .evidence_status import (
-    REPORT_GRACE_SECONDS, _StatusAgeTracker, _detection, _dropped_rows_said, _per_rank_run_state, _report_evidence,
+    REPORT_GRACE_SECONDS, _StatusAgeTracker, _detection, capture_stopped_in, _dropped_rows_said, _per_rank_run_state, _report_evidence,
     _report_freshness, _status_clock, _watchdog_beside, newest_attempt, read_server_report, read_status_once,
     read_watchdog,
 )
@@ -48,6 +48,8 @@ def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) ->
         tuple(_missing_listed(status)) + _omitted_stamp(status),
         json.dumps(status.get("pauses", {}), sort_keys=True),
         status.get("recommended_silent_seconds"),
+        tuple(json.dumps(status.get(name), default=str) for name in _STATUS_SHOWN),
+        _not_stored_stamp(status),
         tuple(
             (r.get("rank"), r.get("state"), r.get("last_step"), r.get("severity"), r.get("phase"),
              r.get("attempt"), r.get("attempt_without_steps"))
@@ -56,6 +58,32 @@ def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) ->
         status_age is not None,
         tuple((r.get("rank"), stack_signature(r)) for r in ranks if r.get("stack")),
     )
+
+
+_STATUS_SHOWN = ("world_size", "silent_floor_seconds", "critical_seconds")
+
+_RANK_SAID = ("dropped_rows", "dropped_row_keys", "refused_batches", "refused_batch_keys", "rows_not_newer",
+              "late_steps_confirmed")
+
+
+def _not_stored_stamp(status: Mapping[str, Any] | None) -> tuple[Any, ...]:
+    """What each rank's entry in a status says of rows the server did not store (dropped for a null
+    key, batches refused, rows not newer) and of a capture stop, for the watchers' stamps: these reach
+    the evidence (`watchdog.dropped_rows` and the like, `capture_stopped`) and are news at once, also
+    inside the wait for a lagging report. A stop is stamped by its reason and step as every reader
+    takes them (`capture_stopped_in`), not by the entry itself, whose `seconds` grows at every write
+    of the status. Nothing for a status whose ranks say none of them, so a heartbeat, which moves only
+    the status's clocks, stays quiet."""
+    entries = status.get("ranks") if isinstance(status, Mapping) else None
+    said: list[Any] = []
+    for entry in entries if isinstance(entries, list) else ():
+        if isinstance(entry, Mapping) and any(name in entry for name in _RANK_SAID):
+            said.append((json.dumps(entry.get("rank"), default=str),
+                         json.dumps({name: entry[name] for name in _RANK_SAID if name in entry}, sort_keys=True,
+                                    default=str)))
+    if stopped := capture_stopped_in(status):
+        said.append(("capture_stopped", json.dumps(stopped, sort_keys=True, default=str)))
+    return tuple(said)
 
 
 def _omitted_stamp(status: Mapping[str, Any] | None) -> tuple[Any, ...]:
@@ -67,8 +95,9 @@ def _omitted_stamp(status: Mapping[str, Any] | None) -> tuple[Any, ...]:
 
 def _grace_alert_key(status: Mapping[str, Any] | None, status_age: float | None, other_stamp: Any) -> Any:
     """Status/external-source changes that should surface immediately during `--report-grace`:
-    stalls, silent/missing ranks, stopped/stale server status, and TrainCheck/FR updates, while
-    ignoring routine `last_step` bumps on a healthy status."""
+    stalls, silent/missing ranks, stopped/stale server status, TrainCheck/FR updates, and a rank's
+    rows not stored or capture stop (`_not_stored_stamp`), while ignoring routine `last_step` bumps
+    on a healthy status."""
     incidents = (
         status["incidents"]
         if status and isinstance(status.get("incidents"), list)
@@ -81,6 +110,7 @@ def _grace_alert_key(status: Mapping[str, Any] | None, status_age: float | None,
         json.dumps(incidents, sort_keys=True),
         status_age is not None,
         other_stamp,
+        _not_stored_stamp(status),
     )
 
 
@@ -163,6 +193,13 @@ def watch(
     something changed, the evidence file is replaced by rename. `polls` stops after that
     many looks, for scripts and tests; `on_update(evidence, path)` is called after each
     write. Returns the evidence path, or None if nothing was ever written.
+
+    What counts as a change (Dec 11, 2026): a report is told from another by any byte of its text
+    (`read_server_report`'s `revision`), so a report whose thresholds or incidents changed at the same
+    last step is written; the status by what `_status_stamp` takes of it, which includes each rank's
+    rows not stored (`dropped_rows`, `refused_batches`, `rows_not_newer`) and its capture stop by reason
+    and step, and leaves out its clocks, so a heartbeat writes nothing; a local file by its records and
+    by the lines left out, so a line that is not JSON appended alone is counted in the file at once.
 
     For a rank's folder in a server's store, the incidents are taken from the report the
     server keeps there (`incidents.json`) and from its status, and no part is read, as long
@@ -253,6 +290,7 @@ def watch(
     waiting_since: float | None = None
     was_current = False
     last_current_report: dict[str, Any] | None = None
+    last_current_revision: str | None = None
     emitted: Any = None
     emitted_grace: Any = None
     status_clock = _StatusAgeTracker()
@@ -260,7 +298,7 @@ def watch(
     told_absent: list[int] | None = None
     def run_looks() -> None:
         nonlocal done, picked_rank, others_seen, emitted, emitted_grace, tail, memo, folder, waiting_since, was_current
-        nonlocal last_current_report, adopted, told_absent, written
+        nonlocal last_current_report, last_current_revision, adopted, told_absent, written
         while polls is None or done < polls:
             if done:
                 time.sleep(interval)
@@ -307,7 +345,7 @@ def watch(
                     adopted = {n: v for n, v in applied_thresholds(look["report"]).items() if n not in thresholds}
                 if look["state"] == "current":
                     waiting_since, was_current = None, True
-                    last_current_report = look["report"]
+                    last_current_report, last_current_revision = look["report"], look.get("revision")
                     report_look = look
                 elif look["state"] in ("missing", "behind", "unreadable") and was_current and last_current_report is not None:
                     waiting_since = time.monotonic() if waiting_since is None else waiting_since
@@ -316,7 +354,7 @@ def watch(
                             pass
                         else:
                             in_grace = True
-                            report_look = {**look, "report": last_current_report}
+                            report_look = {**look, "report": last_current_report, "revision": last_current_revision}
                     elif look["state"] == "behind":
                         look["state"] = "stale"
             grace_key = _grace_alert_key(status, status_age, other_stamp)
@@ -329,6 +367,7 @@ def watch(
                     report.get("last_step"),
                     report.get("steps"),
                     report.get("rebuilds"),
+                    report_look.get("revision"),
                     stamp,
                     other_stamp,
                 )
@@ -358,8 +397,8 @@ def watch(
                         raise
                     refused, grown = error, True
                 ended = read_end_marker(source) if is_records_path(source) else None
-                seen = ("python", look and look["state"], stamp, other_stamp, ended and ended["state"],
-                        json.dumps(adopted, sort_keys=True, default=str))
+                seen = ("python", look and look["state"], look and look.get("revision"), stamp, other_stamp,
+                        ended and ended["state"], json.dumps(adopted, sort_keys=True, default=str), tail.left_out)
                 if not tail.records and refused is None:
                     present = sorted(others_seen - {picked_rank})
                     if rank is None and picked_rank is not None and present and present != told_absent:
@@ -437,8 +476,9 @@ def watch_all_ranks(
     Each look reads, for every rank, its `incidents.json` and the name of its newest part, and
     the run's `watchdog.json`: nothing else, so a look of 64 ranks stays cheap, and no part is
     opened and no detector run here, in any state. The file is replaced by rename, and only
-    when something changed: a rank's report (attempt, last step, steps, rebuilds), a rank's
-    state, the ranks present, or the status. A rank whose report was current and is then behind,
+    when something changed: a rank's report (any byte of it, by its `revision`; since Dec 11, 2026, before
+    which only its attempt, last step, steps and rebuilds counted), a rank's state, the ranks present, or
+    the status (`_status_stamp`: not its clocks, so a heartbeat writes nothing). A rank whose report was current and is then behind,
     missing or unreadable is waited for `report_grace` seconds from that moment, as one rank's
     watcher waits, and reads as its last current report meanwhile; behind for longer, it is
     `stale`. The evidence is `{"view": "all_ranks", ...}`, not
