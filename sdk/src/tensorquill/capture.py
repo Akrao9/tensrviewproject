@@ -141,6 +141,10 @@ from .capture_options import (
     _check_given_optimizers, _select_replica_params, _beat_interval, _compress_form, _min_free_bytes,
     _ownership, _holds_shard_view, _ddp_config_verdict,
 )
+from .capture_frozen import (
+    FROZEN_SAMPLES, _META as _FROZEN_META, check_options as _frozen_options, enabled as _frozen_enabled,
+    record_entry as _frozen_record, start as _frozen_start,
+)
 
 SCHEMA_VERSION = 1
 SCALARS_SCHEMA_VERSION = 2
@@ -658,9 +662,12 @@ class Session:
         token_entropy: bool = False,
         replica_probe: bool = False,
         optimizers: Any = None,
+        frozen_check: Any = False,
+        frozen_samples: int = FROZEN_SAMPLES,
         _plan: _Plan | None = None,
         _beat_seconds: float | None = None,
     ) -> None:
+        _frozen_options(frozen_check, frozen_samples)
         plan = _plan if _plan is not None else _plan_session(
             model, every=every, layers=layers, routers=routers, grads=grads, weights=weights,
             replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
@@ -709,6 +716,7 @@ class Session:
             (name, weakref.ref(p)) for name, p in everything if id(p) not in recorded
         ]
         self._frozen_ids = {id(p) for _, p in everything if id(p) not in recorded}
+        self._frozen_watch: Any = None
         replicas = plan.replicas
         self._replica_params = [p for _, p in replicas]
         self.replica_names = [name for name, _ in replicas]
@@ -1007,6 +1015,8 @@ class Session:
         except BaseException:
             _undo(undo)
             raise
+        if _frozen_enabled(frozen_check):
+            self._frozen_watch = _frozen_start(model, frozen_check, frozen_samples, weight_every or WEIGHT_EVERY, _warn)
         _close_at_exit(self)
 
     def _install(
@@ -4047,6 +4057,8 @@ class Session:
         self._ring_lr.append(self._pending_lr)
         self._ring_ts.append(time.time())
         self._pending_lr = None
+        if self._frozen_watch is not None:
+            self._pending_amp = self._frozen_watch.step_end(self._steps_committed + 1, current, self._pending_amp)
         if caller_skipped is not None:
             self._pending_amp = {**self._pending_amp, _CALLER_SKIPPED: caller_skipped}
         self._ring_amp.append(self._pending_amp)
@@ -4201,6 +4213,30 @@ class Session:
             if hooked:
                 torch._foreach_zero_(hooked)
                 _restore_versions(hooked, versions)
+
+    def rebaseline_frozen(self, reason: str = "rebaselined") -> None:
+        """Declare that the frozen parameters were changed on purpose (`frozen_check=`): each watched tensor takes a
+        new baseline at the next weight check, whose record says `declared: <reason>`, and the interval before it is
+        not judged. For a restore or a merge made in a way the check does not see by itself (`load_state_dict`, a
+        dtype or device change, a replaced parameter and unfreezing it see themselves). Nothing without the check."""
+        watch = self._frozen_watch
+        if watch is not None:
+            watch.rebaseline(f"declared: {reason}")
+
+    @contextlib.contextmanager
+    def frozen_change(self, reason: str) -> Iterator[None]:
+        """`with session.frozen_change("adapter merge"):` around code that changes frozen parameters on purpose (a
+        LoRA merge and unmerge, generation with merged weights): a weight check inside the block compares nothing and
+        its record says `declared`, and after it every watched tensor takes a new baseline (`rebaseline_frozen`).
+        Nothing without the check (`frozen_check=`)."""
+        watch = self._frozen_watch
+        if watch is not None:
+            watch.begin_declared(str(reason))
+        try:
+            yield
+        finally:
+            if watch is not None:
+                watch.end_declared(str(reason))
 
     def flush(self) -> None:
         """Move the ring to the CPU and queue it for the sink, with the scalar-only records logged
@@ -5863,6 +5899,8 @@ class Session:
                         record["step_skipped_part"] = {"skipped": part, "of": of}
                 if by_caller and not by_scaler and "step_skipped" in amp and not amp.get(_SCALER_LATE):
                     record["scaler_applied"] = True
+                if _FROZEN_META in amp:
+                    record["frozen_weights"] = _frozen_record(amp)
             if scalars is not None and scalars[i]:
                 record["scalars"] = scalars[i]
             if waits is not None and waits[i] is not None:
@@ -6385,6 +6423,8 @@ def init(
     compress: str | None = None,
     min_free_bytes: int | None = DEFAULT_MIN_FREE_BYTES,
     token_entropy: bool = False,
+    frozen_check: bool | str | Sequence[str] = False,
+    frozen_samples: int = FROZEN_SAMPLES,
     enabled: bool | None = None,
     quiet: bool | None = None,
     role: str | None = None,
@@ -6694,6 +6734,20 @@ def init(
             one the registry refused, or the model's class when it found none). Each refusal is said once and
             written under `token_entropy_refused`, and the kind reads it as not checked. With no router named,
             `init` refuses `token_entropy=True` with a `ValueError`.
+        frozen_check: also check that parameters expected to stay frozen keep their values (`frozen_weights` on
+            each weight check's record, judged as `frozen_weights_changed`). Off by default. True watches every
+            parameter that requires no gradient at `init`; a name or a list of `fnmatch` patterns watches those
+            of them it matches. At each weight check (`weights=`'s cadence, every 50 steps when weight checks are
+            off) it compares `frozen_samples` positions of each watched tensor bit for bit, and its float64 norm,
+            with a baseline kept on the device (about 1.5 KB a tensor at 64 samples; no copy of a tensor), with no
+            host read. A change is proven at the sampled positions only; one elsewhere is seen when it moves the
+            norm. `Session.rebaseline_frozen(reason)` and `with session.frozen_change(reason):` declare an
+            intended change (an adapter merge, a restore); `load_state_dict`, a dtype or device change, a
+            replaced parameter and unfreezing take a new baseline by themselves. Sharded parameters (FSDP, DTensor)
+            are refused, not gathered. `capture_frozen.py` has the method, its limits and its cost. Anything but
+            True, False, a non-empty string or a list of them raises before anything changes.
+        frozen_samples: the positions compared per watched tensor (default 64, from 1 to 4096; every element of a
+            smaller tensor).
         enabled: False turns capture off for this session: `init` returns a `DisabledSession`, which has every
             public method and attribute of `Session` and does nothing, and it puts no hook on the model or the
             optimizers, makes no file or folder, starts no thread and opens no stream. Under a process group of
@@ -6731,6 +6785,7 @@ def init(
             why = "enabled=False" if enabled is False else f"{_environment.DISABLED_ENV} is set"
             _tell(f"TensorQuill: capture is off for this session ({why}): nothing is recorded.")
         return session
+    _frozen_options(frozen_check, frozen_samples)
     if not isinstance(pinned_flush, bool):
         raise ValueError(f"pinned_flush must be True or False, not {pinned_flush!r}")
     if isinstance(routers, str) and routers != "auto":
@@ -6852,6 +6907,8 @@ def init(
             pinned_flush=pinned_flush,
             min_free_bytes=min_free_bytes,
             token_entropy=token_entropy,
+            frozen_check=frozen_check,
+            frozen_samples=frozen_samples,
             _plan=plan,
             _beat_seconds=heartbeat_seconds,
         )

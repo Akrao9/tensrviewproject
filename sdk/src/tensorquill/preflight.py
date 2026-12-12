@@ -27,8 +27,8 @@ no file and never raises: a check that raises reads `not_checked` with what it r
 a model wrapped by DistributedDataParallel or FSDP is read as given, as `init` reads it, so router names carry the
 wrapper's prefix (`module.`).
 
-Imports torch, the standard library, `capture_options.py`, `capture_routers.py`, `manifest.py` and
-`router_registry.py`; `evidence_replica.py` inside the one check that reads it.
+Imports torch, the standard library, `capture_options.py`, `capture_routers.py`, `capture_frozen.py`, `manifest.py`
+and `router_registry.py`; `evidence_replica.py` inside the one check that reads it.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ from .capture_options import (
     _auto_routers, _ddp_config_verdict, _holds_shard_view, _ownership, _sharded,
 )
 from .capture_routers import Router, _auto_refusal, _check_router, _entropy_refusal
+from .capture_frozen import FROZEN_SAMPLES, FrozenWatch, check_options as _frozen_options, enabled as _frozen_enabled
 
 INVARIANT = "invariant"
 OBSERVATION = "observation"
@@ -269,6 +270,52 @@ def _router_checks(m: _Model, routers: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _frozen_checks(m: _Model, optimizers: Any, frozen_check: Any) -> list[dict[str, Any]]:
+    """What `init(frozen_check=...)` would watch (`frozen_check_scope`: the tensors, the refused names with their
+    reasons and the patterns that matched nothing, planned by `capture_frozen.FrozenWatch` with no hook and no device
+    work), and the frozen parameters an optimizer given holds (`frozen_held_by_optimizer`): PyTorch's optimizers
+    leave a parameter without a gradient as it is, so this is an observation, but an optimizer that decays or moves a
+    parameter without one, or one built before a freeze and stepped after an unfreeze, changes it."""
+    _frozen_options(frozen_check, FROZEN_SAMPLES)
+    out: list[dict[str, Any]] = []
+    if _frozen_enabled(frozen_check):
+        plan = FrozenWatch(m.module, frozen_check, FROZEN_SAMPLES, 1, lambda _: None, _sharded(m.module))
+        watched = [e.name for e in plan.entries]
+        aliases = sum(len(e.aliases) for e in plan.entries)
+        if plan.off is not None:
+            out.append(_finding("frozen_check_scope", OBSERVATION, FOUND,
+                                f"frozen_check= would be unavailable: {plan.off}", list(plan.refused)))
+        elif plan.refused or plan.unmatched:
+            parts = [f"{name}: {why}" for name, why in plan.refused.items()]
+            parts += [f"the pattern {p!r} matches no parameter name" for p in plan.unmatched]
+            out.append(_finding("frozen_check_scope", OBSERVATION, FOUND,
+                                f"{len(watched)} frozen tensor{'s' if len(watched) != 1 else ''} would be watched; "
+                                "not watched: " + "; ".join(parts), [*plan.refused, *plan.unmatched]))
+        else:
+            out.append(_finding("frozen_check_scope", OBSERVATION, OK,
+                                f"{len(watched)} frozen tensor{'s' if len(watched) != 1 else ''} would be watched"
+                                + (f" ({aliases} more names share their storage)" if aliases else "")
+                                + f", {FROZEN_SAMPLES} positions and the norm each", watched))
+    given = _optimizer_list(optimizers)
+    if isinstance(given, str):
+        out.append(_finding("frozen_held_by_optimizer", OBSERVATION, NOT_CHECKED,
+                            f"{given}; which frozen parameters an optimizer holds cannot be told"))
+        return out
+    frozen = {id(p): name for name, p in m.module.named_parameters() if not p.requires_grad}
+    held = sorted({frozen[id(p)] for o in given if _param_groups(o) is not None
+                   for g in o.param_groups for p in g["params"] if id(p) in frozen})
+    if held:
+        out.append(_finding("frozen_held_by_optimizer", OBSERVATION, FOUND,
+                            f"{len(held)} frozen parameter{'s' if len(held) != 1 else ''} an optimizer given holds: "
+                            "PyTorch's optimizers leave one without a gradient as it is, but weight decay or momentum "
+                            "applied without a gradient, or a later unfreeze, would change it (frozen_check= sees that)",
+                            held))
+    else:
+        out.append(_finding("frozen_held_by_optimizer", OBSERVATION, OK,
+                            "no optimizer given holds a frozen parameter"))
+    return out
+
+
 def _numerical_settings(_: _Model, __: Any) -> dict[str, Any]:
     """The numerical settings as `init` records them, and what the replica judge's rule says they promise:
     bit-identical replicas only with deterministic algorithms on, not warn-only, and cudnn.benchmark off."""
@@ -304,12 +351,14 @@ _CHECKS: tuple[tuple[str, str, Callable[..., Any]], ...] = (
 )
 
 
-def scan(model: nn.Module, optimizers: Any = None, *, routers: Any = None) -> list[dict[str, Any]]:
+def scan(model: nn.Module, optimizers: Any = None, *, routers: Any = None, frozen_check: Any = None
+         ) -> list[dict[str, Any]]:
     """The pre-flight findings for `model` (and `optimizers`: one optimizer, or a list or tuple of them; and
     `routers`: `"auto"` or a mapping as `init` takes them), in a fixed order: `init_before_compile`,
     `optimizer_ownership`, `optimizer_holds_model_parameters`, `optimizer_holds_other_tensors`, `sharding`,
     `parameters_on_meta`, `weights_compared_exactly`, `numerical_settings`, then, with `routers`,
-    `router_readable` and `router_token_entropy`. See the module's docstring. Never raises."""
+    `router_readable` and `router_token_entropy`, then, with `frozen_check` (as `init` takes it),
+    `frozen_check_scope` and `frozen_held_by_optimizer`. See the module's docstring. Never raises."""
     findings: list[dict[str, Any]] = []
     try:
         if not isinstance(model, nn.Module):
@@ -329,4 +378,9 @@ def scan(model: nn.Module, optimizers: Any = None, *, routers: Any = None) -> li
             findings.extend(_router_checks(m, routers))
         except Exception as error:  # noqa: BLE001
             findings.append(_finding("router_readable", OBSERVATION, NOT_CHECKED, _raised(error)))
+        if frozen_check is not None:
+            try:
+                findings.extend(_frozen_checks(m, optimizers, frozen_check))
+            except Exception as error:  # noqa: BLE001
+                findings.append(_finding("frozen_check_scope", OBSERVATION, NOT_CHECKED, _raised(error)))
     return findings

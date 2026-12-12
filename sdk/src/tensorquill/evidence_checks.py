@@ -17,6 +17,7 @@ from typing import Any, Iterable, Mapping
 from .flight_rows import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead
 from .identity import MalformedRecordError
 from .data_checks import CHANGES_LISTED, _hash as _batch_hash, _int as _data_int, has_loss_mask_stats
+from .evidence_frozen import frozen_input
 from .evidence_system import _number as _finite
 from .evidence_common import (
     STARVE_WINDOW, UNREAD_SPREAD_STEPS_KEPT, UPDATE_WINDOW, _carried, _gradient_key, _held_spread_table,
@@ -348,6 +349,7 @@ class _InputCounts:
             counts["data_hash"] += isinstance(data, Mapping) and _batch_hash(data) is not None and (
                 _data_int(data.get("batches")) or 0) > 0
             counts["data_loss_mask"] += has_loss_mask_stats(data)
+            counts["frozen_check"] += frozen_input(record)
             counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None
             counts["layers"] += layers
             probe = record.get("probe")

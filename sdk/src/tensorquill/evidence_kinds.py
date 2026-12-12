@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from .data_checks import DATA_STALL_STEPS
+from .evidence_frozen import FROZEN_RECORDS_NEEDED
 from .evidence_system import INPUT_WINDOW, MEMORY_GROWTH_READINGS, SYSTEM_KINDS
 from .evidence_common import (
     ACT_DRIFT_NEEDS, ACT_MIN_HISTORY, ACT_RECENT, ACT_WINDOW, ATTN_KINDS, ATTN_MIN_HISTORY, ATTN_SUSTAIN,
@@ -24,6 +25,7 @@ SERVER_KINDS = (
     "moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights", "repeated_steps",
     "loss_scale_trouble", "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "data_stalled", "epoch_order_repeated",
     "loss_mask_empty",
+    "frozen_weights_changed",
     "activation_spike", "activation_drift", "dead_activations", *ATTN_KINDS, "non_finite", "replica_drift",
     *SYSTEM_KINDS, "routing_entropy_collapse",
 )
@@ -42,6 +44,7 @@ INCIDENT_CLASSES: dict[str, str] = {
     "data_stalled": "invariant",
     "epoch_order_repeated": "invariant",
     "loss_mask_empty": "invariant",
+    "frozen_weights_changed": "invariant",
     "duplicate_batches": "invariant",
     "activation_spike": "anomaly",
     "activation_drift": "anomaly",
@@ -105,6 +108,7 @@ INPUT_NEEDS: dict[str, str] = {
     "data": "data (session.watch_loader)",
     "data_hash": "data with a batch hash (session.watch_loader; ids= for an IterableDataset)",
     "data_loss_mask": "data with token and loss-mask counts (batch_stats=True)",
+    "frozen_check": "frozen_weights (frozen_check=)",
     "checkpoint": "checkpoint, or grad_scale (scaler=)",
     "layers": "layers (full capture)",
     "attention": "probe with attention (probe=)",
@@ -119,7 +123,7 @@ KIND_INPUTS: dict[str, str] = {
     "moe_imbalance": "moe", "starved_experts": "moe", "grad_spike": "grad_total",
     "update_spike": "update", "stalled_weights": "weight_check", "repeated_steps": "steps", "loss_scale_trouble": "loss_scale", "resume_lr_change": "lr",
     "resume_data_mismatch": "data_hash", "resume_incomplete": "checkpoint", "data_stalled": "data",
-    "epoch_order_repeated": "data_hash", "loss_mask_empty": "data_loss_mask", "activation_spike": "layers", "activation_drift": "layers",
+    "epoch_order_repeated": "data_hash", "loss_mask_empty": "data_loss_mask", "frozen_weights_changed": "frozen_check", "activation_spike": "layers", "activation_drift": "layers",
     "dead_activations": "layers", "attention_collapse": "attention", "attention_uniform": "attention",
     "attention_logit_growth": "attention", "non_finite": "numbers", "replica_drift": "replica_spread",
     "memory_growth": "cuda", "memory_pressure": "cuda", "allocator_retries": "cuda", "hardware_errors": "nvml",
@@ -139,6 +143,7 @@ RECORDS_NEEDED: dict[str, int] = {
     "data_stalled": DATA_STALL_STEPS + 1,
     "epoch_order_repeated": 4,
     "loss_mask_empty": 1,
+    "frozen_weights_changed": FROZEN_RECORDS_NEEDED,
     "activation_spike": ACT_MIN_HISTORY + 1,
     "activation_drift": ACT_DRIFT_NEEDS,
     "dead_activations": ACT_WINDOW + ACT_RECENT,
@@ -160,6 +165,7 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
     "resume_data": ("resume_data_mismatch",),
     "resume_state": ("resume_incomplete",),
     "loss_mask_coverage": ("loss_mask_empty",),
+    "frozen_weights": ("frozen_weights_changed",),
     "attention": ATTN_KINDS,
     "probe": ATTN_KINDS,
     "update_size": ("update_spike",),
@@ -169,7 +175,7 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
 COLUMN_KINDS: dict[str, tuple[str, ...]] = {
     "extra_json": ("moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
                    "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
-                   "non_finite", "routing_entropy_collapse", "replica_activation_mismatch"),
+                   "non_finite", "routing_entropy_collapse", "replica_activation_mismatch", "frozen_weights_changed"),
     "probe_json": ATTN_KINDS,
     "data_json": ("resume_data_mismatch", "data_stalled", "epoch_order_repeated", "loss_mask_empty"),
     "checkpoint_json": ("resume_incomplete", "resume_lr_change"),

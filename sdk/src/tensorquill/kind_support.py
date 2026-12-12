@@ -99,6 +99,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
         ),
     ),
     "loss_mask_empty": ("untested", "", ()),
+    "frozen_weights_changed": ("untested", "", ()),
     "duplicate_batches": (
         "cpu",
         "multi_host_check.py row 8 plants one batch drawn by two ranks and exits 1 unless the incident names them; every row passed in three runs, Gloo on CPU in Docker containers",

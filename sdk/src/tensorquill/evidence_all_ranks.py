@@ -194,6 +194,8 @@ def _incident_identity(incident: Mapping[str, Any]) -> str:
         parts = [incident.get("epoch")]
     elif kind == "loss_mask_empty":
         parts = [incident.get("scope"), incident.get("label_convention")]
+    elif kind == "frozen_weights_changed":
+        parts = [incident.get("since_step"), sorted(incident.get("parameters") or ())]
     elif kind == "hardware_errors":
         parts = sorted(incident.get("xid") or ())
     elif kind == "gpu_throttled":
