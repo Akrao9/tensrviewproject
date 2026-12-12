@@ -86,9 +86,9 @@ def test_with_no_count_the_run_state_and_the_folders_are_as_before():
 def test_with_no_count_the_stamps_are_as_before():
     status = _status([2, 3], world=4)
     stamp = evidence._status_stamp(status, None)
-    assert stamp[1] == (2, 3) and len(stamp) == 7
+    assert stamp[1] == (2, 3) and len(stamp) == 9
     key = evidence._grace_alert_key(status, None, None)
-    assert key[1] == (2, 3) and len(key) == 5
+    assert key[1] == (2, 3) and len(key) == 6
 
 
 def test_with_no_count_the_text_is_as_before():

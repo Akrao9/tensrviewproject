@@ -48,8 +48,6 @@ def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) ->
         tuple(_missing_listed(status)) + _omitted_stamp(status),
         json.dumps(status.get("pauses", {}), sort_keys=True),
         status.get("recommended_silent_seconds"),
-        tuple(json.dumps(status.get(name), default=str) for name in _STATUS_SHOWN),
-        _not_stored_stamp(status),
         tuple(
             (r.get("rank"), r.get("state"), r.get("last_step"), r.get("severity"), r.get("phase"),
              r.get("attempt"), r.get("attempt_without_steps"))
@@ -57,6 +55,8 @@ def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) ->
         ),
         status_age is not None,
         tuple((r.get("rank"), stack_signature(r)) for r in ranks if r.get("stack")),
+        tuple(json.dumps(status.get(name), default=str) for name in _STATUS_SHOWN),
+        _not_stored_stamp(status),
     )
 
 
