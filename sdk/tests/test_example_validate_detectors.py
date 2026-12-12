@@ -141,7 +141,7 @@ def test_a_liveness_negative_fails_when_a_rank_read_stopped_whatever_the_inciden
 
 
 FAKE_SEEDED = '''
-import argparse, json, sys
+import argparse, json, os, sys
 from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("--toy", action="store_true")
@@ -156,10 +156,11 @@ with (args.out / "summary.jsonl").open("a") as handle:
         handle.write(json.dumps({"row": row, "kind": "data_stalled", "case": case, "case_type": "positive",
                                  "expected": {"outcome": "detected"}, "actual": {}, "status": status,
                                  "detail": "fake", "seed": args.seed}) + "\\n")
+sys.exit(int(os.environ.get("FAKE_SEEDED_EXIT", "0")))
 '''
 
 
-def test_the_other_lanes_rows_are_read_into_the_matrix_or_not_run(vd, tmp_path):
+def test_the_other_lanes_rows_are_read_into_the_matrix_or_not_run(vd, tmp_path, monkeypatch):
     absent = tmp_path / "absent"
     vd.main(["--case", "11-seeded-kinds", "--seeds", "1", "--out", str(absent), "--seeded-kinds",
              str(tmp_path / "missing.py")])
@@ -175,6 +176,11 @@ def test_the_other_lanes_rows_are_read_into_the_matrix_or_not_run(vd, tmp_path):
         ("11-sk-a.positive", 2, "PASS"), ("11-sk-a.control", 2, "FAIL"), ("11-sk-a.odd", 2, "INCONCLUSIVE")]
     assert all(e["row"] == "11" and e["scored_by"] == "seeded_kinds.py" for e in entries)
     assert code == vd.EXIT_FAIL
+    monkeypatch.setenv("FAKE_SEEDED_EXIT", "9")
+    died = tmp_path / "died"
+    vd.main(["--case", "11-seeded-kinds", "--seeds", "1", "--out", str(died), "--seeded-kinds", str(script)])
+    last = json.loads((died / "summary.json").read_text())["entries"][-1]
+    assert (last["case"], last["status"], last["actual"]) == ("11-sk-exit", "FAIL", 9)
 
 
 def test_selection_exit_status_and_arguments(vd, cases, tmp_path, capsys):

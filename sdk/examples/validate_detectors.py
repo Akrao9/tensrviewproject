@@ -1170,6 +1170,14 @@ def external_entries(case: dict[str, Any], outcome: dict[str, Any], seed: int, w
             "proof": case["proof"], "command": outcome.get("command"), "platform": row.get("platform") or where,
             "seed": row.get("seed", seed), "artifact": outcome.get("artifact"), "scored_by": "seeded_kinds.py",
         })
+    if outcome.get("exit_code") not in (0, 1, 3):
+        entries.append({
+            "row": case["row"], "kind": case["kind"], "case": f"{case['row']}-sk-exit", "type": "external",
+            "expected": "exit 0, 1 or 3", "actual": outcome.get("exit_code"), "status": FAIL,
+            "reason": f"seeded_kinds.py exited {outcome.get('exit_code')} after {len(outcome['rows'])} summary rows; cases after them may be missing (see script.log)",
+            "proof": case["proof"], "command": outcome.get("command"), "platform": where, "seed": seed,
+            "artifact": outcome.get("artifact"), "scored_by": "validate_detectors.py",
+        })
     return entries
 
 
