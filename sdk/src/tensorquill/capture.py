@@ -76,7 +76,7 @@ from .distributed import (
     name_v1_seed,
     unwrap_local,
 )
-from .flight import _without_traceback
+from .flight_errors import _without_traceback
 from .probe import (
     ProbeState,
     find_head,
