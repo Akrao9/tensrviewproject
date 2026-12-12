@@ -5,8 +5,8 @@ a path, so a tool argument cannot point the server at another part of the disk.
 Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorquill.mcp_server` still gives every name
 defined here.
 
-Imports: the standard library and, of the package, `compare`, `identity`, `runs`, `mcp_source` and `mcp_render`. It
-must not import `mcp_server`, `mcp_tools` or `mcp_protocol`, which import it.
+Imports: the standard library and, of the package, `compare`, `identity`, `runs_listing`, `mcp_source` and `mcp_render`.
+It must not import `mcp_server`, `mcp_tools` or `mcp_protocol`, which import it.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from . import compare as _compare
-from . import runs as _runs
+from . import runs_listing as _runs_listing
 from .identity import MalformedRecordError
 from .mcp_source import ToolError, Source, _integer
 from .mcp_render import _dropped_shown
@@ -44,7 +44,7 @@ def list_runs(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]:
     project = _text_argument(arguments, "project")
     limit = _integer(arguments, "limit", minimum=1, maximum=MAX_RUNS) or DEFAULT_RUNS
     try:
-        rows = _runs.list_runs(folder, None)
+        rows = _runs_listing.list_runs(folder, None)
     except (OSError, ValueError) as error:
         raise ToolError(f"the runs at {folder} cannot be listed ({error}).") from None
     projects: dict[str, int] = {}

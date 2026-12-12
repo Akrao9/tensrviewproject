@@ -17,6 +17,7 @@ from tensorquill import divergence as dv
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
 from tensorquill import runs as runs_module
+from tensorquill import runs_find
 
 from _reader_helpers import _capture, call
 
@@ -228,7 +229,7 @@ def test_a_run_that_is_found_reads_nothing_more(tmp_path, monkeypatch):
     write(folder / "a.rank0.jsonl", [record("a", s) for s in range(45)])
     write(folder / "b.rank0.jsonl", [record("b", s) for s in range(45)])
     looked: list[str] = []
-    monkeypatch.setattr(runs_module, "files_holding_run", lambda source, wanted: looked.append(wanted) or [])
+    monkeypatch.setattr(runs_find, "files_holding_run", lambda source, wanted: looked.append(wanted) or [])
     tensorquill.compare_runs("a", "b", source=folder, paths=False)
     assert looked == []
     with pytest.raises(runs_module.RunLookupError, match="no run with the ID or name 'c'"):

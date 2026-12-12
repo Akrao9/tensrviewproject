@@ -99,7 +99,7 @@ def _files_at(path: Path) -> list[_File]:
     """The records files at `path` (a records file, or a folder that holds them), as the run listing finds them
     (`runs.discover_runs`: the run ID from the file's name, or from its first record for a file named otherwise; the
     rank likewise). A server's store in the folder is not read: this sends local files only."""
-    from .runs import discover_runs
+    from .runs_find import discover_runs
 
     if not path.exists():
         raise _UsageError(f"no records file at {path}: it does not exist")

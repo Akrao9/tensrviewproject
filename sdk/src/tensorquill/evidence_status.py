@@ -24,7 +24,7 @@ from typing import Any, Iterable, Mapping
 from . import manifest as _manifest
 from .jsontext import loads as _json_loads
 from .identity import MAX_EXPECTED_RANKS
-from .runs import rows_not_newer_note
+from .runs_not_stored import rows_not_newer_note
 from .evidence_common import SPIKE_SUSTAIN, _rank_ranges
 from .evidence_kinds import INCIDENT_CLASSES, KIND_CHECK_VALUES, KIND_INPUTS, SERVER_KINDS, incident_class, with_classes
 from .evidence_records import (
@@ -1224,7 +1224,7 @@ def _dropped_rows_said(status: Mapping[str, Any] | None) -> dict[str, Any]:
     above one it had kept for their attempt, with `late_steps_confirmed` where the status has it,
     the ranks as ranges, and the page's sentence (`rows_not_newer_note`). Never added to the rows
     dropped."""
-    from .runs import dropped_rows, refused_batches
+    from .runs_not_stored import dropped_rows, refused_batches
 
     said: dict[str, Any] = {}
     found = dropped_rows(status)
@@ -1252,7 +1252,7 @@ def _rank_dropped_rows_said(status: Mapping[str, Any] | None, rank: Any) -> dict
     it for the batches the server refused whole from this rank, on the same terms as there, and
     `{"rows_not_newer": ...}` for this rank's rows not stored because their step was not newer
     (WAVE_AE_CONTRACT.md, section 6), without ranges."""
-    from .runs import dropped_rows, refused_batches
+    from .runs_not_stored import dropped_rows, refused_batches
 
     entries = status.get("ranks") if isinstance(status, Mapping) else None
     if not isinstance(rank, int) or not isinstance(entries, list):

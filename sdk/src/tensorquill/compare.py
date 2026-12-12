@@ -88,7 +88,10 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from . import manifest as _manifest
-from . import runs as _runs
+from . import runs_find as _runs_find
+from . import runs_not_stored as _runs_not_stored
+from . import runs_ranks as _runs_ranks
+from . import runs_rows as _runs_rows
 from .jsontext import loads as _json_loads
 from .identity import MalformedRecordError
 from .evidence_rank import judged_rank, rank_conflict
@@ -198,13 +201,13 @@ def _open_local(run: Mapping[str, Any], rank: int | None) -> dict[str, Any]:
     if others:
         number = min(others)
         names = [p.name for p in ([files[number]] if number in files else []) + list(others[number])]
-        raise _runs.RunLookupError(
+        raise _runs_find.RunLookupError(
             f"run {run['run_id']}: rank {number} was written by two processes at once, each in a file of its own "
             f"({', '.join(names)}), so its records are not one rank's and are not compared. Give each process its "
             "own rank (start it under torchrun or srun, or set RANK and WORLD_SIZE) or its own run_id="
         )
     if not files:
-        raise _runs.RunLookupError(f"run {run['run_id']} has a manifest and no records yet: nothing to compare")
+        raise _runs_find.RunLookupError(f"run {run['run_id']} has a manifest and no records yet: nothing to compare")
     key = rank if rank is not None and rank in files else min(files)
     path = files[key]
     records, unfinished = _read_local(path)
@@ -222,7 +225,7 @@ def _open_local(run: Mapping[str, Any], rank: int | None) -> dict[str, Any]:
     if extra:
         own, order_said = _across_files(per_file, [path.name, *(more.name for more in extra)])
     if not own:
-        raise _runs.RunLookupError(f"run {run['run_id']} has no whole record in {path} yet: nothing to compare")
+        raise _runs_find.RunLookupError(f"run {run['run_id']} has no whole record in {path} yet: nothing to compare")
     held = sorted({_rank_of(r) for r in own})
     ranks = sorted(set(files) | set(held))
     if rank is None and (len(ranks) > 1 or _world_over_cap(run.get("manifest"))
@@ -230,7 +233,7 @@ def _open_local(run: Mapping[str, Any], rank: int | None) -> dict[str, Any]:
         return _open_local_all_ranks(run, files, path, records, unfinished)
     picked = rank if rank in held else held[0] if held and (rank is None or len(ranks) == 1) else None
     if picked is None:
-        raise _runs.RunLookupError(f"run {run['run_id']} has no rank {rank} here: it has rank{'s' if len(ranks) != 1 else ''} "
+        raise _runs_find.RunLookupError(f"run {run['run_id']} has no rank {rank} here: it has rank{'s' if len(ranks) != 1 else ''} "
                                    f"{', '.join(map(str, ranks))}")
     records = [r for r in own if _rank_of(r) == picked]
     ended = read_end_marker(path)
@@ -306,7 +309,7 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
             seen.setdefault(number, set()).update(keys)
     if not by_rank:
         names = ", ".join(sorted({p.name for p in files.values()}))
-        raise _runs.RunLookupError(f"run {run['run_id']} has no whole record in any of its files ({names}) yet: nothing to compare")
+        raise _runs_find.RunLookupError(f"run {run['run_id']} has no whole record in any of its files ({names}) yet: nothing to compare")
     unknown: dict[int, str] = {}
     for number in sorted(n for n in files if n not in by_rank):
         holds = sorted(held_in.get(str(files[number])) or ())
@@ -371,13 +374,14 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
     folder = Path(run["path"])
     folders = _discover_rank_folders(folder)
     if not folders:
-        raise _runs.RunLookupError(f"run {run['run_id']} at {folder} has no rank=<n> folder yet: nothing to compare")
+        raise _runs_find.RunLookupError(
+            f"run {run['run_id']} at {folder} has no rank=<n> folder yet: nothing to compare")
     expected = _ranks_without_folder(folders, read_watchdog(folder / "watchdog.json")) if rank is None else {}
     if rank is None and len(folders) + len(expected) > 1:
         return _open_store_all_ranks(run, folder, folders, read_parts)
     picked = rank if rank in folders else min(folders) if rank is None or len(folders) == 1 else None
     if picked is None:
-        raise _runs.RunLookupError(f"run {run['run_id']} has no rank {rank}: its store holds ranks "
+        raise _runs_find.RunLookupError(f"run {run['run_id']} has no rank {rank}: its store holds ranks "
                                    f"{', '.join(map(str, sorted(folders)))}")
     look = read_server_report(folders[picked])
     earlier = _earlier_attempt_reason(folder, folders, picked) if look["state"] == "current" else None
@@ -388,7 +392,7 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
         last = look["report"].get("last_step")
         judged = "the server's report (incidents.json), with the thresholds the server applied; no part was read"
     elif not read_parts:
-        raise _runs.RunLookupError(
+        raise _runs_find.RunLookupError(
             f"run {run['run_id']} rank {picked} has no current report from its server: it is {look['state']} "
             f"({look['reason']}). Nothing current to compare without reading its parts and judging them here, which "
             f"`python -m tensorquill compare` does")
@@ -500,7 +504,7 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
                for entry in view.get("ranks") or () if entry.get("rank") in view.get("unknown_ranks", ())}
     stale = [n for n in view.get("unknown_ranks") or () if n in folders]
     if not view.get("judged_ranks") and not (read_parts and stale):
-        raise _runs.RunLookupError(
+        raise _runs_find.RunLookupError(
             f"run {run['run_id']} has no rank with a current report from its server ("
             + "; ".join(f"rank {n} {why}" for n, why in sorted(reasons.items())[:4])
             + "). Nothing current to compare without reading its parts and judging them here, which "
@@ -571,16 +575,17 @@ def _open_evidence_file(path: Path, rank: int | None) -> dict[str, Any]:
     try:
         evidence = _json_loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        raise _runs.RunLookupError(f"{path} cannot be read as an evidence file ({error})") from None
+        raise _runs_find.RunLookupError(f"{path} cannot be read as an evidence file ({error})") from None
     if isinstance(evidence, dict) and evidence.get("view") == "all_ranks" and isinstance(evidence.get("incident_groups"), list):
         if rank is not None:
-            raise _runs.RunLookupError(f"{path} is an all-ranks view; to read rank {rank} alone, give the run folder")
+            raise _runs_find.RunLookupError(
+                f"{path} is an all-ranks view; to read rank {rank} alone, give the run folder")
         return _open_all_ranks_file(path, evidence)
     if not isinstance(evidence, dict) or "incidents" not in evidence:
-        raise _runs.RunLookupError(f"{path} is not one rank's evidence or an all-ranks view")
+        raise _runs_find.RunLookupError(f"{path} is not one rank's evidence or an all-ranks view")
     own, note = judged_rank(evidence), rank_conflict(evidence)
     if rank is not None and own is not None and own != rank:
-        raise _runs.RunLookupError(f"{path} is rank {own}'s evidence, not rank {rank}'s")
+        raise _runs_find.RunLookupError(f"{path} is rank {own}'s evidence, not rank {rank}'s")
     run_id = evidence.get("run_id")
     block = evidence.get("run") if isinstance(evidence.get("run"), Mapping) else None
     return {
@@ -625,29 +630,29 @@ def open_run(wanted: str | Path, source: str | Path | None = None, project: str 
     `read_parts=False` refuses a run in a store whose report is not current, where the parts
     would otherwise be opened and judged here.
     """
-    source = Path(source) if source is not None else Path(_runs.DEFAULT_SOURCE)
+    source = Path(source) if source is not None else Path(_runs_find.DEFAULT_SOURCE)
     run: dict[str, Any] | None = None
     lookup_error: Exception | None = None
     if isinstance(wanted, str):
         try:
-            run = _runs.find_run(source, wanted, project)
+            run = _runs_find.find_run(source, wanted, project)
         except FileNotFoundError as error:
-            lookup_error = _runs.RunLookupError(str(error))
-        except _runs.AmbiguousRunName:
+            lookup_error = _runs_find.RunLookupError(str(error))
+        except _runs_find.AmbiguousRunName:
             raise
-        except _runs.RunLookupError as error:
+        except _runs_find.RunLookupError as error:
             lookup_error = error
     if run is None:
         path = Path(wanted)
         if not paths or not path.exists():
             if lookup_error is not None:
                 raise _held_among_several(source, wanted, lookup_error)
-            raise _runs.RunLookupError(f"{path} does not exist")
+            raise _runs_find.RunLookupError(f"{path} does not exist")
         if path.is_file() and not is_records_path(path):
             return _open_evidence_file(path, rank)
-        found = _runs.discover_runs(path)
+        found = _runs_find.discover_runs(path)
         if len(found) != 1:
-            raise _runs.RunLookupError(
+            raise _runs_find.RunLookupError(
                 f"{path} holds {len(found)} runs; name one by its ID or name with source={str(path)!r}")
         run = found[0]
     opened = _open_local(run, rank) if run["source"] == "local" else _open_store(run, rank, read_parts)
@@ -666,14 +671,14 @@ def _held_among_several(source: Path, wanted: Any, error: Exception) -> Exceptio
     """A run that was not found by its ID, and a file at `source` that holds that ID among the
     records of several runs: the error names the file and the IDs it holds (WAVE_AE_CONTRACT.md,
     section 5; the file's run is listed as `several_run_ids`). Otherwise `error` as it is."""
-    if not isinstance(wanted, str) or isinstance(error, _runs.AmbiguousRunName):
+    if not isinstance(wanted, str) or isinstance(error, _runs_find.AmbiguousRunName):
         return error
-    held = _runs.files_holding_run(source, wanted)
+    held = _runs_find.files_holding_run(source, wanted)
     if not held:
         return error
-    said = "; ".join(f"{Path(item['path']).name} holds, for {_runs._rank_list(item['ranks'])}, the records of runs "
-                     f"{_runs._run_ids_text(item['run_ids'])}" for item in held)
-    return _runs.RunLookupError(
+    said = "; ".join(f"{Path(item['path']).name} holds, for {_runs_ranks._rank_list(item['ranks'])}, the records "
+                     f"of runs {_runs_ranks._run_ids_text(item['run_ids'])}" for item in held)
+    return _runs_find.RunLookupError(
         f"{error}. {wanted!r} is in a file that holds more than one run's records: {said}. Its rows are not read as one "
         "run: give each run's records in a file of its own"
     )
@@ -689,7 +694,7 @@ def _store_dropped(folder: Path, rank: int | None) -> dict[str, Any] | None:
     from .evidence_status import read_watchdog
 
     try:
-        dropped = _runs.dropped_rows(read_watchdog(folder / "watchdog.json"))
+        dropped = _runs_not_stored.dropped_rows(read_watchdog(folder / "watchdog.json"))
     except (OSError, ValueError):
         return None
     if dropped is None or rank is None:
@@ -698,8 +703,9 @@ def _store_dropped(folder: Path, rank: int | None) -> dict[str, Any] | None:
     if not mine:
         return None
     (item,) = mine
-    note = (_runs.DROPPED_ROWS_NOTE_WITH_VERSIONS if _runs.UNSUPPORTED_VERSION_KEY in (item.get("by_key") or {})
-            else _runs.DROPPED_ROWS_NOTE)
+    note = (_runs_not_stored.DROPPED_ROWS_NOTE_WITH_VERSIONS
+            if _runs_not_stored.UNSUPPORTED_VERSION_KEY in (item.get("by_key") or {})
+            else _runs_not_stored.DROPPED_ROWS_NOTE)
     return {"rows": item["rows"], **({"by_key": item["by_key"]} if item.get("by_key") else {}), "ranks": mine,
             "upper_bound": True, "note": note}
 
@@ -712,7 +718,7 @@ def _store_refused(folder: Path, rank: int | None) -> dict[str, Any] | None:
     from .evidence_status import read_watchdog
 
     try:
-        refused = _runs.refused_batches(read_watchdog(folder / "watchdog.json"))
+        refused = _runs_not_stored.refused_batches(read_watchdog(folder / "watchdog.json"))
     except (OSError, ValueError):
         return None
     if refused is None or rank is None:
@@ -734,7 +740,7 @@ def _store_not_newer(folder: Path, rank: int | None) -> dict[str, Any] | None:
     from .evidence_status import read_watchdog
 
     try:
-        found = _runs.rows_not_newer(read_watchdog(folder / "watchdog.json"))
+        found = _runs_not_stored.rows_not_newer(read_watchdog(folder / "watchdog.json"))
     except (OSError, ValueError):
         return None
     if found is None or rank is None:
@@ -745,7 +751,7 @@ def _store_not_newer(folder: Path, rank: int | None) -> dict[str, Any] | None:
     (item,) = mine
     late = item.get("late_steps_confirmed", 0)
     return {"rows": item["rows"], **({"late_steps_confirmed": late} if late else {}), "ranks": mine,
-            "includes_replays": True, "note": _runs.rows_not_newer_note(item["rows"], late)}
+            "includes_replays": True, "note": _runs_not_stored.rows_not_newer_note(item["rows"], late)}
 
 
 
@@ -1506,14 +1512,14 @@ def compare_runs(*runs: str | Path, source: str | Path | None = None, project: s
     several runs, or fewer than two runs.
     """
     if len(runs) < 2:
-        raise _runs.RunLookupError("compare needs at least two runs")
+        raise _runs_find.RunLookupError("compare needs at least two runs")
     with _ev_budget():
         opened = [open_run(wanted, source, project, rank, paths=paths, read_parts=read_parts) for wanted in runs]
     seen: dict[tuple[str, str], int] = {}
     for index, run in enumerate(opened):
         key = (str(run["run_id"]), run["read_from"]["path"])
         if key in seen:
-            raise _runs.RunLookupError(
+            raise _runs_find.RunLookupError(
                 f"{runs[seen[key]]!r} and {runs[index]!r} are the same run ({run['run_id']}): nothing to compare")
         seen[key] = index
     labels = _labels(len(opened))
@@ -1533,7 +1539,7 @@ def compare_runs(*runs: str | Path, source: str | Path | None = None, project: s
             **({"dropped_rows": run["dropped_rows"]} if run.get("dropped_rows") else {}),
             **({"refused_batches": run["refused_batches"]} if run.get("refused_batches") else {}),
             **({"rows_not_newer": run["rows_not_newer"]} if run.get("rows_not_newer") else {}),
-            **({"status_clock": clock} if (clock := _runs._status_clock_cell(run["evidence"])) else {}),
+            **({"status_clock": clock} if (clock := _runs_rows._status_clock_cell(run["evidence"])) else {}),
         } for label, wanted, run in zip(labels, runs, opened)],
         "setup": compare_setup(opened, labels),
         "checked": compare_checked(opened, labels),
@@ -1635,11 +1641,11 @@ def summary_text(result: Mapping[str, Any]) -> str:
             + (" (a line that is not whole was left out: the run may still be going)" if read.get("unfinished_lines_left_out") else "")
         )
         if run.get("dropped_rows"):
-            lines.append(f"      {run['label']}: {_runs._dropped_text(run['dropped_rows'])}")
+            lines.append(f"      {run['label']}: {_runs_not_stored._dropped_text(run['dropped_rows'])}")
         if run.get("refused_batches"):
-            lines.append(f"      {run['label']}: {_runs._refused_text(run['refused_batches'])}")
+            lines.append(f"      {run['label']}: {_runs_not_stored._refused_text(run['refused_batches'])}")
         if run.get("rows_not_newer"):
-            lines.append(f"      {run['label']}: {_runs._not_newer_text(run['rows_not_newer'])}")
+            lines.append(f"      {run['label']}: {_runs_not_stored._not_newer_text(run['rows_not_newer'])}")
         if isinstance(run.get("status_clock"), Mapping):
             lines.append(f"      {run['label']}: {run['status_clock'].get('detail')}")
 
@@ -1761,9 +1767,9 @@ def main(argv: list[str]) -> None:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("runs", nargs="+", metavar="RUN", help="a run ID or name at --source, or a path "
                         "(a .jsonl capture, a run folder of a server's store, or one rank's evidence.json)")
-    parser.add_argument("--source", type=Path, default=Path(_runs.DEFAULT_SOURCE),
+    parser.add_argument("--source", type=Path, default=Path(_runs_find.DEFAULT_SOURCE),
                         help=f"where IDs and names are looked up: a folder of local files or a server's store "
-                        f"(default: {_runs.DEFAULT_SOURCE})")
+                        f"(default: {_runs_find.DEFAULT_SOURCE})")
     parser.add_argument("--project", help="look a name up in this project only")
     parser.add_argument("--rank", type=int, help="read this one rank of every run (default: every rank)")
     parser.add_argument("-o", "--output", type=Path, default=Path(DEFAULT_OUTPUT),

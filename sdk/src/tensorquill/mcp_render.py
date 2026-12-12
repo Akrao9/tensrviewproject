@@ -8,8 +8,9 @@ Divided out of `mcp_server.py` on Dec 6, 2026, moved without a change: `tensorqu
 defined here.
 
 Imports: the standard library and, of the package, `evidence_common`, `evidence_kinds`, `evidence_checks`,
-`evidence_status`, `evidence_all_ranks`, `evidence_summary`, `kind_support`, `runs` and `mcp_source`. It must not import
-`mcp_server` or a module of tools (`mcp_incidents`, `mcp_series`, `mcp_status`, `mcp_other_runs`), which import it.
+`evidence_status`, `evidence_all_ranks`, `evidence_summary`, `kind_support`, `runs_not_stored` and `mcp_source`. It must
+not import `mcp_server` or a module of tools (`mcp_incidents`, `mcp_series`, `mcp_status`, `mcp_other_runs`), which
+import it.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import math
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from . import runs as _runs
+from . import runs_not_stored as _runs_not_stored
 from .kind_support import PROVEN_WORDS, proven
 from .evidence_common import NO_PEER_WORDS
 from .evidence_status import capture_stopped_words, _stop_reason, judged_to_stop_words, read_watchdog
@@ -216,7 +217,7 @@ def _dropped(opened: Mapping[str, Any]) -> dict[str, Any] | None:
     acknowledgement is counted again."""
     if opened["source"].get("kind") != "store":
         return None
-    return _runs.dropped_rows(read_watchdog(Path(opened["source"]["path"]) / "watchdog.json"))
+    return _runs_not_stored.dropped_rows(read_watchdog(Path(opened["source"]["path"]) / "watchdog.json"))
 
 
 def _refused(opened: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -226,7 +227,7 @@ def _refused(opened: Mapping[str, Any]) -> dict[str, Any] | None:
     count of batches, never added to `_dropped`'s rows (lane AB5, Nov 20, 2026)."""
     if opened["source"].get("kind") != "store":
         return None
-    return _runs.refused_batches(read_watchdog(Path(opened["source"]["path"]) / "watchdog.json"))
+    return _runs_not_stored.refused_batches(read_watchdog(Path(opened["source"]["path"]) / "watchdog.json"))
 
 
 def _not_newer(opened: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -237,7 +238,7 @@ def _not_newer(opened: Mapping[str, Any]) -> dict[str, Any] | None:
     answer of such a run is as before. Never added to `_dropped`'s rows."""
     if opened["source"].get("kind") != "store":
         return None
-    return _runs.rows_not_newer(read_watchdog(Path(opened["source"]["path"]) / "watchdog.json"))
+    return _runs_not_stored.rows_not_newer(read_watchdog(Path(opened["source"]["path"]) / "watchdog.json"))
 
 
 def _rank_not_newer(found: Mapping[str, Any] | None, rank: int) -> dict[str, Any] | None:
@@ -246,7 +247,7 @@ def _rank_not_newer(found: Mapping[str, Any] | None, rank: int) -> dict[str, Any
     mine = _rank_dropped(found, rank)
     if mine is None:
         return None
-    return {**mine, "note": _runs.rows_not_newer_note(mine["rows"], mine.get("late_steps_confirmed", 0))}
+    return {**mine, "note": _runs_not_stored.rows_not_newer_note(mine["rows"], mine.get("late_steps_confirmed", 0))}
 
 
 def _capture_stopped(opened: Mapping[str, Any]) -> dict[int, dict[str, Any]]:
