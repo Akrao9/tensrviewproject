@@ -394,6 +394,51 @@ def test_the_mcp_view_names_the_changed_fields():
     assert _where(incident)["fields"] == ["grad_accum", "global_batch_size"]
 
 
+def test_a_scheduler_created_again_instead_of_restored_is_resume_lr_change_not_a_configuration_difference():
+    """A scheduler made anew at a resume instead of restored keeps its policy, warm-up, total steps and configured rate,
+    so the configuration is the same; what changed is the scheduled rate of the step, which `resume_lr_change` judges.
+    Live objects on both sides: a warm-up and linear decay schedule stepped ten times and saved, then a fresh one over
+    the restored optimizer, which starts the warm-up again. The first attempt ran on past the save, so the rate of the
+    resumed steps has one to be compared with."""
+    torch.manual_seed(0)
+    settings = dict(grad_accum=4, micro_batch_size=8, data_parallel_size=1)
+    model = nn.Linear(4, 4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    def schedule(step):
+        return min(1.0, (step + 1) / 5) * max(0.0, 1 - step / 40)
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
+    rates = []
+    for step in range(14):
+        model(torch.randn(2, 4)).sum().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        rates.append(optimizer.param_groups[0]["lr"])
+        scheduler.step()
+        if step == 9:
+            saved = rc.training_config(optimizer, scheduler, model, **settings)
+            state = copy.deepcopy(optimizer.state_dict())
+    model2 = nn.Linear(4, 4)
+    optimizer2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
+    optimizer2.load_state_dict(state)
+    scheduler2 = torch.optim.lr_scheduler.LambdaLR(optimizer2, schedule)
+    current = rc.training_config(optimizer2, scheduler2, model2, **settings)
+    assert rc.compare(saved["fields"], current["fields"])["differences"] == []
+    resumed_rates = []
+    for _ in range(10):
+        resumed_rates.append(optimizer2.param_groups[0]["lr"])
+        scheduler2.step()
+    records = [_row(s, 1, lr=[rates[s]]) for s in range(14)]
+    records[9]["checkpoint"] = _save(saved)
+    resumed = [_row(10 + i, 2, lr=[resumed_rates[i]]) for i in range(10)]
+    resumed[0]["checkpoint"] = _load(saved, current)
+    evidence = tensorquill.build_evidence(records + resumed)
+    kinds = [i["kind"] for i in evidence["incidents"]]
+    assert "resume_lr_change" in kinds and KIND not in kinds, kinds
+    assert evidence["kind_checks"][KIND]["value"] == "checked"
+    assert evidence["resume_config"]["loads"][0]["state"] == "matched"
+
+
 def test_the_summary_names_the_fields():
     summary = ev.incident_summary(tensorquill.build_evidence(run_records({"grad_accum": 8})))
     assert "grad_accum 4 -> 8" in summary and "checkpoint saved after step 9" in summary
