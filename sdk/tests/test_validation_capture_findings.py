@@ -83,6 +83,13 @@ def test_a_module_the_capture_chose_itself_and_never_called_is_not_listed(tmp_pa
     assert evidence["run_state"]["state"] == "healthy"
 
 
+def test_modules_named_in_any_collection_are_written_once_in_the_capture_s_order(tmp_path):
+    records, _ = capture(tmp_path, TwoBranches(), 2, capture="full", layers=("unused", "used"))
+    assert records[0]["layers_named"] == ["unused", "used"]
+    records, _ = capture(tmp_path, TwoBranches(), 2, capture="full", layers=iter(["used", "unused"]))
+    assert records[0]["layers_named"] == ["used", "unused"]
+
+
 def test_a_module_called_on_a_later_step_is_not_named(tmp_path):
     model = TwoBranches()
     calls = {"n": 0}
@@ -196,3 +203,41 @@ def test_the_three_entries_hold_the_prefix_rule_and_read_back_from_a_judge_repor
         for size in (1, 2, 5):
             assert _feed_all(records, size)[0] == want, (name, size)
         assert _j5(tmp_path / "report" / name.replace(" ", "-"), records) == [], name
+
+
+def test_the_run_and_the_mcp_answer_carry_what_a_rank_did_not_judge(tmp_path):
+    """The all-ranks view's `kind_checks` gives the union of the ranks' `routers_not_judged` and `reasons_not_judged`
+    with each rank's list where they differ, and an MCP answer passes both keys on (`KIND_CHECK_KEYS`)."""
+    import json
+
+    from tensorquill import evidence as ev
+    from tensorquill.mcp_protocol import handle_line
+    from tensorquill.mcp_source import Source
+
+    checks = {rank: {kind: {"value": "checked", "enough_history": True} for kind in ev.SERVER_KINDS} for rank in (0, 1)}
+    checks[0]["starved_experts"]["routers_not_judged"] = ["low"]
+    checks[1]["data_stalled"]["reasons_not_judged"] = ["same_batch"]
+    others = ev.other_kind_checks(status=None, status_expected=False, not_checked=[], flight_recorder=False,
+                                  traincheck=False)
+    run = ev.run_kind_checks(checks, others, memory={}, status=None)
+    assert run["starved_experts"]["routers_not_judged"] == ["low"]
+    assert run["starved_experts"]["routers_not_judged_by_rank"] == {"0": ["low"]}
+    assert run["data_stalled"]["reasons_not_judged"] == ["same_batch"]
+    path = tmp_path / "starve.rank0.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in _starve_records(False)), encoding="utf-8")
+    line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "list_incidents", "arguments": {}}}).encode()
+    answer = json.loads(json.loads(handle_line(Source(path), line))["result"]["content"][0]["text"])
+    assert answer["kind_checks"]["starved_experts"]["routers_not_judged"] == ["low"]
+    assert any(n["check"] == "starve_traffic" for n in answer["not_checked"])
+
+
+def test_compare_does_not_list_the_named_modules_as_a_series_not_compared(tmp_path):
+    from tensorquill.divergence import first_divergence
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    named, _ = capture(tmp_path / "a", TwoBranches(), 3, capture="full", layers=["used", "unused"])
+    blocks, _ = capture(tmp_path / "b", TwoBranches(), 3, capture="full", layers="blocks")
+    left_out = first_divergence(named, blocks).get("left_out") or {}
+    assert "layers_named" not in (left_out.get("not_compared") or [])

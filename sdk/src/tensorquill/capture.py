@@ -716,8 +716,8 @@ class Session:
 
         selected = plan.selected
         self.layer_names = [name for name, _ in selected]
-        asked = set(layers) if isinstance(layers, (list, tuple)) else set()
-        self._layers_named = [name for name in self.layer_names if name in asked]
+        by_name = layers is not None and not isinstance(layers, str) and not callable(layers)
+        self._layers_named = list(self.layer_names) if by_name else []
         modules = dict(model.named_modules())
         self._ddp_configs = [weakref.ref(m) for m in modules.values() if getattr(m, "ddp_config", None) is not None]
         self._routers = dict(plan.routers)
