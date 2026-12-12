@@ -1,0 +1,2196 @@
+{
+ "written": "2026-12-12",
+ "baseline": "eb7f98b65f47c5f07a56206d04fde4d0ee6bf67f",
+ "about": "Predeclared cases of validate_detectors.py: each case's plan and its expected outcome, derived from the rule text and the plant, written before any case was run. expect is the ground truth for the plant; rule_prediction, where present, is what the rule text predicts when it differs or is uncertain. Not to be edited after a campaign to make a case pass.",
+ "seeds": [
+  1,
+  2
+ ],
+ "rules": {
+  "03 grad_spike": {
+   "enabled_by": "full capture (default when no routers are given): grads every step",
+   "source": "evidence_gradients.detect_grad_spikes, evidence_common SPIKE_*",
+   "thresholds": {
+    "SPIKE_FACTOR": 5,
+    "SPIKE_WINDOW": 50,
+    "SPIKE_MIN_HISTORY": 10,
+    "SPIKE_SUSTAIN": 3
+   },
+   "units": "training-step records",
+   "eligibility": "a record with a finite total (clip_grad_norm, the pre-clip norm, when the run clips; else grad_norm) and not step_skipped; per-parameter norms are read after clipping",
+   "rule": "total >= 5 x median of the previous <= 50 totals once 10 exist (dated at that record); or one parameter >= 5 x its own median (excursions kept out) for 3 records in a row, dated at the first",
+   "readers": "build_evidence on a rank file, --watch, judge report, all-ranks view"
+  },
+  "04 update_spike": {
+   "enabled_by": "init(updates=True)",
+   "source": "evidence_gradients.detect_update_spikes",
+   "thresholds": {
+    "UPDATE_WINDOW": 100,
+    "UPDATE_ALPHA": 0.05
+   },
+   "units": "pairs of judged records (records_needed 102)",
+   "eligibility": "update_rms and a finite total; not step_skipped; same attempt; shared parameters; not split across several clip calls",
+   "rule": "R = largest update_rms over shared parameters; change = |R - R_before|; rise = max(0, total - total_before); after 100 changes, flagged when rise > 0 and change > mean(last 100 unflagged changes) / (0.05 sqrt(rise)) (Altenbernd et al. eq. 13)",
+   "readers": "as grad_spike"
+  },
+  "05 stalled_weights": {
+   "enabled_by": "full capture weight check (weights=, every 50 by default)",
+   "source": "evidence_weights.detect_stalled_weights",
+   "thresholds": {
+    "STALL_STEPS": 3,
+    "below_precision": "shown (default) | incident"
+   },
+   "units": "weight checks",
+   "eligibility": "weights_unchanged (exact float64 norm equality with the previous check) and a finite, non-zero gradient for the parameter",
+   "rule": "listed unchanged on 3 checks in a row while its gradient is finite and above 0; dated at the third check; a 16-bit stall goes to kind_checks.stalled_weights.below_precision unless below_precision=\"incident\"; a resume restarts streaks",
+   "readers": "as grad_spike"
+  },
+  "06 activation_spike": {
+   "enabled_by": "full capture layers (\"blocks\")",
+   "source": "evidence_activations.detect_activation_anomalies",
+   "thresholds": {
+    "ACT_SPIKE_FACTOR": 5,
+    "ACT_WINDOW": 50,
+    "ACT_MIN_HISTORY": 10
+   },
+   "units": "records of the module",
+   "eligibility": "finite std, abs_max and zero_frac of the module; abs_max is the largest over a step's microbatches, std the last microbatch's",
+   "rule": "abs_max or std >= 5 x its median over the last 50 records once 10 exist; first module in forward order leads",
+   "readers": "as grad_spike"
+  },
+  "10 duplicate_batches": {
+   "enabled_by": "session.watch_loader on every rank, and the judge beside a server",
+   "source": "data_checks.detect_duplicate_batches, judge.py",
+   "thresholds": {
+    "DUPLICATE_WINDOW": 4096
+   },
+   "units": "hashed steps",
+   "eligibility": "two or more ranks with batch hashes of one kind",
+   "rule": "at one step, ranks with different data_rank (rank number when not recorded) drew the same batch hash; dated at the first such step",
+   "readers": "the server's watchdog.json status (judge), all-ranks view of a store; local files read not_configured"
+  },
+  "12 resume_lr_change": {
+   "enabled_by": "lr recorded (always with an optimizer)",
+   "source": "evidence_steps._ResumeLr",
+   "thresholds": {
+    "RESUME_LR_TOLERANCE": 0.000001
+   },
+   "units": "the first step of a later attempt",
+   "eligibility": "a later attempt starting after the run's first step, with lr on both sides",
+   "rule": "same_step: any difference at the resume step; extrapolated (history ends before it): only a reset to the run's first rate, other differences to not_checked; an observation",
+   "readers": "as grad_spike"
+  },
+  "13 resume_data_mismatch": {
+   "enabled_by": "watch_loader (batch hash)",
+   "source": "data_checks.ResumeState, _compare_data",
+   "thresholds": {},
+   "units": "the first step of a later attempt",
+   "eligibility": "batch hashes before and at the resume, of one kind",
+   "rule": "the resumed batch differs from the one the history drew at that step: repeated / skipped / differs; no hash at the resume (with data earlier) goes to not_checked; an observation",
+   "readers": "as grad_spike"
+  },
+  "14 resume_incomplete": {
+   "enabled_by": "session.checkpoint (save and load) or a scaler",
+   "source": "data_checks._state_findings, _optimizer_findings, _tensor_findings",
+   "thresholds": {
+    "SCHEDULER_SLACK": 1
+   },
+   "units": "the first step of a later attempt, or a load inside one",
+   "eligibility": "a checkpoint manifest, an optimizer snapshot or a loss scale",
+   "rule": "components missing (model, optimizer, scheduler when lr varies, scaler when seen, rng, data), optimizer empty / step_reset / not_loaded, scheduler position, missing_tensors / shape_differs; an observation",
+   "readers": "as grad_spike"
+  },
+  "15 moe_imbalance": {
+   "enabled_by": "routers=",
+   "source": "evidence_moe._MoeSamples, _RouterStarts",
+   "thresholds": {
+    "OVERLOAD_THRESHOLD": 0.35,
+    "DIVERSITY_DROP": 0.6,
+    "OVERLOAD_JUMP": 0.25,
+    "OVERLOAD_MIN_HISTORY": 10,
+    "OVERLOAD_WINDOW": 50,
+    "MOE_START_GRACE": 10
+   },
+   "units": "records of the router",
+   "eligibility": "router counts with tokens above 0",
+   "rule": "top_k < 3: an expert's share > max(0.35, 1.5/n, 1/n + 3 sqrt(p(1-p)/assignments)); top_k >= 3: diversity < 0.6 x its median and an expert's share up >= 0.25; dead experts when significant; one flagged sample raises it (a router flagged from step 0 waits MOE_START_GRACE samples)",
+   "readers": "as grad_spike"
+  },
+  "17 routing_entropy_collapse": {
+   "enabled_by": "init(token_entropy=True) and routers=",
+   "source": "evidence_moe._RoutingEntropy",
+   "thresholds": {
+    "ENTROPY_COLLAPSE_RATIO": 0.5,
+    "ENTROPY_WINDOW": 50,
+    "ENTROPY_MIN_HISTORY": 10,
+    "ENTROPY_SUSTAIN": 3,
+    "ENTROPY_GAP": 10
+   },
+   "units": "judged records of the router",
+   "eligibility": "a mean entropy over tokens from logits (not probabilities), router size >= 2",
+   "rule": "share = H / ln n <= 0.5 x median of the last 50 unflagged shares once 10 exist, 3 judged records in a row, dated at the first",
+   "readers": "as grad_spike"
+  },
+  "18 replica_drift": {
+   "enabled_by": "replica_group (and replica_every)",
+   "source": "evidence_replica.compare_replicas",
+   "thresholds": {
+    "DRIFT_TOLERANCE": 0.000001
+   },
+   "units": "scheduled observation steps",
+   "eligibility": "every rank of the group observed at the step",
+   "rule": "norm, sum or projection spread across ranks > 1e-6 raises replica_drift for that step and parameter; signature-only differences are evidence; attribution needs three or more ranks",
+   "readers": "all-ranks view (local files) and the server's replica object"
+  },
+  "19 rank_silent": {
+   "enabled_by": "endpoint= (a server with its watchdog)",
+   "source": "server/src/watchdog.rs, evidence_liveness.detect_watchdog_incidents",
+   "thresholds": {
+    "--silent-seconds": 300,
+    "--silent-factor": 5,
+    "--pause-seconds": 1800,
+    "--start-seconds": 1800
+   },
+   "units": "seconds since the rank's last stored step",
+   "eligibility": "a server receiving the ranks' streams and heartbeats",
+   "rule": "a rank with no new step for max(silent_seconds, factor x its usual interval) while others progress; eval/checkpoint phases are pauses up to pause_seconds; a rank with no batch yet is starting",
+   "readers": "watchdog.json, all-ranks view of a store, MCP, page"
+  },
+  "20 collective_hang": {
+   "enabled_by": "the CLI given --flight-recorder <dumps>",
+   "source": "collectives.analyze_flight_recorder, flight_recorder_incident",
+   "thresholds": {},
+   "units": "collectives by sequence id",
+   "eligibility": "every rank's dump",
+   "rule": "a collective some ranks entered and others never did: missing_ranks; ranks that issued different collectives: collective_desync; every rank entered and none finished: the network",
+   "readers": "python -m tensorquill <capture> --flight-recorder <dir> only"
+  }
+ },
+ "cases": [
+  {
+   "id": "03-pos-total",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "grad_scale": {
+     "100": {
+      "blocks.1.lin.weight": 1000
+     }
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {
+    "parameters_include": [
+     "blocks.1.lin.weight"
+    ],
+    "first_parameter": "blocks.1.lin.weight"
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "The seeded parameter holds a sizeable share of the total gradient norm (one of five weight matrices of similar size); x1000 on it moves the unclipped total far past SPIKE_FACTOR (5) times its median over the previous SPIKE_WINDOW (50) records, so the total rule fires on the record of step 100 itself, and the parameter, at 1000 times its own median, is named first."
+  },
+  {
+   "id": "03-pos-total-clipped",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "clip": 1,
+    "grad_scale": {
+     "100": {
+      "blocks.1.lin.weight": 1000
+     }
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {},
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Clipping at 1.0: the rule reads the total from clip_grad_norm, the norm before clipping, so the x1000 total crosses at step 100 as in the unclipped arm. Per-parameter norms are read after clipping, so whether the seeded parameter is listed depends on how far clipping scaled it, which the rule text does not fix: location is recorded, not required."
+  },
+  {
+   "id": "03-pos-param-sustained",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "grad_scale_from": {
+     "blocks.0.lin.bias": [
+      100,
+      20
+     ]
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {
+    "parameters_include": [
+     "blocks.0.lin.bias"
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "A bias holds a small share of the total norm, so x20 from step 100 on leaves the total under 5x its median, while the bias stays at 20 times its own median on every step: the parameter rule (SPIKE_SUSTAIN = 3 records in a row) establishes it at step 102 and dates it at the first, step 100. Should the total cross too, it crosses at 100 and names the bias (x20 is above 5)."
+  },
+  {
+   "id": "03-pos-param-sustained-clipped",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "clip": 1,
+    "grad_scale_from": {
+     "blocks.0.lin.bias": [
+      100,
+      20
+     ]
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {
+    "parameters_include": [
+     "blocks.0.lin.bias"
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "With clipping the per-parameter norms are post-clip: the bias x20 raises the pre-clip total by a factor t (about 2 or less for a small share), so post-clip the bias reads about 20/t of its usual post-clip value, still above 5, on every step from 100: the parameter rule dates it at 100."
+  },
+  {
+   "id": "03-control",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Same model, data and seed, nothing planted."
+  },
+  {
+   "id": "03-boundary-x3",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "loss_scale": {
+     "100": 3
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Every gradient x3 for one step (a normal transient): the total is 3 times its own natural value, under 5 times the median unless that step is naturally 1.67 times the median."
+  },
+  {
+   "id": "03-boundary-x10",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "loss_scale": {
+     "100": 10
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {},
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Every gradient x10 for one step: the total crosses 5x its median unless that step is naturally under half the median."
+  },
+  {
+   "id": "03-missing-unread",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "grads": 3,
+    "weights": false,
+    "grad_scale": {
+     "100": {
+      "blocks.1.lin.weight": 1000
+     }
+    }
+   },
+   "expect": "clean",
+   "unread_at": 100,
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "grads=3 records gradient norms on steps where (step + 1) % 3 == 0; step 100 is not one, so its record carries grad_norm null and the rule judges nothing there. The planted spike is invisible by configuration: no incident, and the record must say null, not 0."
+  },
+  {
+   "id": "03-missing-history",
+   "row": "03",
+   "kind": "grad_spike",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 60,
+    "grad_scale": {
+     "5": {
+      "blocks.1.lin.weight": 1000
+     }
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "A x1000 spike at step 5, before SPIKE_MIN_HISTORY (10) totals exist: no baseline, no incident. The run is long enough (60) for the check itself to have enough history afterwards."
+  },
+  {
+   "id": "04-pos-grad",
+   "row": "04",
+   "kind": "update_spike",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "updates": true,
+    "grad_scale": {
+     "150": {
+      "blocks.1.lin.weight": 10000
+     }
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 150
+   },
+   "location": {
+    "first_parameter": "blocks.1.lin.weight"
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "x10000 on one weight gradient at step 150 (after the first UPDATE_WINDOW = 100 changes): AdamW's update for that parameter jumps to a few learning rates (m_hat/sqrt(v_hat) near sqrt(10)), far above the mean step-to-step change, and the total gradient norm rises enormously, which lowers the threshold baseline/(0.05 sqrt(rise)). Flagged at 150, the seeded parameter moving most."
+  },
+  {
+   "id": "04-pos-lr",
+   "row": "04",
+   "kind": "update_spike",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "updates": true,
+    "lr_scale": {
+     "150": 100
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 150
+   },
+   "location": {},
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "rule_prediction": "conditional_grad_rise",
+   "derivation": "An abnormal applied update with normal gradients: every group's learning rate x100 for step 150 only, so update_rms (lr * m_hat / (sqrt(v_hat) + eps)) is 100 times its usual size while the gradients are untouched. Ground truth: an abnormal update, so an incident is expected. The rule text (eq. 13) flags only when rise > 0, the total gradient norm at 150 above the one at 149: with unplanted gradients that is a coin flip per seed. Where it did not rise, the rule cannot flag: a miss there is a FINDING of the rule design, recorded with the rise."
+  },
+  {
+   "id": "04-confounder-large-grad",
+   "row": "04",
+   "kind": "update_spike",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "updates": true,
+    "loss_scale": {
+     "150": 10000
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 150
+   },
+   "location": {},
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Every gradient x10000 for one step, unclipped: Adam bounds the update (m_hat/sqrt(v_hat) about sqrt(10) at such a step), yet that bounded jump of a few learning rates is still large against the mean step-to-step change, and the rise is enormous: the rule pairs them and flags at 150. Listed to contrast with the clipped arm."
+  },
+  {
+   "id": "04-confounder-large-grad-clipped",
+   "row": "04",
+   "kind": "update_spike",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "updates": true,
+    "clip": 1,
+    "loss_scale": {
+     "150": 10000
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "rule_prediction": "uncertain",
+   "derivation": "A large gradient with a bounded update: every gradient x10000 at step 150, clipped to norm 1 before AdamW, so the update the optimizer applies is of normal size. Ground truth: no abnormal update, so no update_spike is expected. The rule reads the pre-clip total, whose rise is enormous, so its threshold falls to about baseline/5; an ordinary step-to-step change can exceed it, in which case the rule reports a bounded update as a spike: a FINDING, not tuned away."
+  },
+  {
+   "id": "04-control",
+   "row": "04",
+   "kind": "update_spike",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "updates": true
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Nothing planted, 200 steps: 199 compared pairs, 99 judged after the first 100."
+  },
+  {
+   "id": "04-missing-disabled",
+   "row": "04",
+   "kind": "update_spike",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "updates": false,
+    "lr_scale": {
+     "150": 100
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "not_configured"
+    ]
+   },
+   "derivation": "updates=False: no update_rms is recorded, so the check reads not_configured and nothing is raised; the planted x100 update is not seen and must not be called checked."
+  },
+  {
+   "id": "04-missing-history",
+   "row": "04",
+   "kind": "update_spike",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 80,
+    "updates": true,
+    "lr_scale": {
+     "60": 100
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": false
+   },
+   "derivation": "The x100 update at step 60 falls inside the first UPDATE_WINDOW (100) changes, which are not judged: no incident, and the check must say enough_history false (79 records of 102 needed)."
+  },
+  {
+   "id": "05-pos-fp32",
+   "row": "05",
+   "kind": "stalled_weights",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "weights": 10,
+    "freeze": {
+     "param": "blocks.2.lin.weight",
+     "from": 100,
+     "to": null
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "stall_check": {
+     "freeze_step": 100,
+     "checks": 3,
+     "slack_checks": 1
+    }
+   },
+   "location": {
+    "parameters_include": [
+     "blocks.2.lin.weight"
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "blocks.2.lin.weight (float32) is put in its own AdamW group with lr 0 from step 100 (weight decay is scaled by lr, so it does not move), while its gradient stays finite and non-zero. A weight check (every 10 steps, at steps where (step + 1) % 10 == 0) lists it unchanged once the check before it is at or after step 99; the third such check in a row is the onset (STALL_STEPS = 3). Window: that check, or one check later."
+  },
+  {
+   "id": "05-control",
+   "row": "05",
+   "kind": "stalled_weights",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "weights": 10
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Every parameter updated every step."
+  },
+  {
+   "id": "05-boundary-two-checks",
+   "row": "05",
+   "kind": "stalled_weights",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "weights": 10,
+    "freeze": {
+     "param": "blocks.2.lin.weight",
+     "from": 100,
+     "to": 120
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "lr 0 for steps 100 to 119 only: the checks at 109 and 119 find it unchanged, the one at 129 finds it changed: two in a row, one short of STALL_STEPS."
+  },
+  {
+   "id": "05-bf16-default",
+   "row": "05",
+   "kind": "stalled_weights",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 120,
+    "weights": 10,
+    "dtype": "bfloat16",
+    "lr": 1e-7
+   },
+   "expect": "clean",
+   "below_precision_listed": true,
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Weights held in bfloat16 with lr 1e-7: an AdamW update of about 1e-7 is far below the bfloat16 spacing of these weights, so it rounds away and every parameter reads unchanged from the first comparable check. With below_precision=\"shown\" (the default) such a stall is listed under kind_checks.stalled_weights.below_precision and is not an incident."
+  },
+  {
+   "id": "05-bf16-incident",
+   "row": "05",
+   "kind": "stalled_weights",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 120,
+    "weights": 10,
+    "dtype": "bfloat16",
+    "lr": 1e-7,
+    "below_precision": "incident"
+   },
+   "expect": "incident",
+   "window": {
+    "from": 0,
+    "to": 119
+   },
+   "location": {},
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "The same records judged with below_precision=\"incident\": every 16-bit stall is judged as before the option, so the stall is an incident from the third unchanged check."
+  },
+  {
+   "id": "05-missing-disabled",
+   "row": "05",
+   "kind": "stalled_weights",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 200,
+    "weights": false,
+    "freeze": {
+     "param": "blocks.2.lin.weight",
+     "from": 100,
+     "to": null
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "not_configured",
+     "unavailable"
+    ]
+   },
+   "derivation": "weights=False: no weight check, no weights_unchanged, so the check cannot run: not_configured (or unavailable), never checked-clean, and no incident."
+  },
+  {
+   "id": "06-pos",
+   "row": "06",
+   "kind": "activation_spike",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "act": {
+     "module": "blocks.1",
+     "from": 100,
+     "to": 101,
+     "factor": 20
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {
+    "first_module": "blocks.1"
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "A forward hook registered before init multiplies blocks.1's output by 20 at step 100 only: abs_max and std of blocks.1 are 20 times their medians over the last ACT_WINDOW (50) records, above ACT_SPIKE_FACTOR (5). Later blocks see it through the residual stream too, but the first module in forward order leads the list."
+  },
+  {
+   "id": "06-control",
+   "row": "06",
+   "kind": "activation_spike",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Nothing planted."
+  },
+  {
+   "id": "06-confounder-stable-high",
+   "row": "06",
+   "kind": "activation_spike",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "act": {
+     "module": "blocks.1",
+     "from": 0,
+     "to": 160,
+     "factor": 20
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "blocks.1's output x20 on every step from step 0: a stable high-magnitude block, whose own median is already high, so no record is 5 times it."
+  },
+  {
+   "id": "06-boundary-x3",
+   "row": "06",
+   "kind": "activation_spike",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "act": {
+     "module": "blocks.1",
+     "from": 100,
+     "to": 101,
+     "factor": 3
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "x3 for one step: under ACT_SPIKE_FACTOR (5) unless that step's natural value is 1.67 times the median."
+  },
+  {
+   "id": "06-microbatch-peak",
+   "row": "06",
+   "kind": "activation_spike",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "micro": 4,
+    "act": {
+     "module": "blocks.1",
+     "from": 100,
+     "to": 101,
+     "factor": 20,
+     "microbatch": 1
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {
+    "first_module": "blocks.1",
+    "stat": "abs_max"
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Four microbatches a step; only the second of step 100 is scaled x20. The capture keeps a block's abs_max as the largest over the step's microbatches and its std from the last one (README, \"A record holds the training forwards of its step only\"), so the peak survives in abs_max and the spike is found on abs_max, not std."
+  },
+  {
+   "id": "06-missing-layers",
+   "row": "06",
+   "kind": "activation_spike",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 160,
+    "layers": [],
+    "act": {
+     "module": "blocks.1",
+     "from": 100,
+     "to": 101,
+     "factor": 20
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "not_configured"
+    ]
+   },
+   "derivation": "layers=(): no activation statistics, so the check reads not_configured and the x20 spike is not seen."
+  },
+  {
+   "id": "06-missing-history",
+   "row": "06",
+   "kind": "activation_spike",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "dense",
+   "plan": {
+    "steps": 60,
+    "act": {
+     "module": "blocks.1",
+     "from": 5,
+     "to": 6,
+     "factor": 20
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "The x20 spike at step 5 comes before ACT_MIN_HISTORY (10) records of the module: no baseline, no incident."
+  },
+  {
+   "id": "10-pos",
+   "row": "10",
+   "kind": "duplicate_batches",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "ranks_data",
+   "plan": {
+    "ranks": 2,
+    "steps": 24,
+    "sampler": "shared_random"
+   },
+   "expect": "incident",
+   "window": {
+    "at": 0
+   },
+   "location": {
+    "ranks": [
+     0,
+     1
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Two data-parallel ranks each build a shuffled DataLoader from the same generator seed and no DistributedSampler (a loader not split by rank): every step both draw the same batch. No data_rank is recorded, so each rank's own number stands in and the two are different shares: the judge beside the server finds the duplicate at the first common hashed step, 0, naming ranks 0 and 1."
+  },
+  {
+   "id": "10-control",
+   "row": "10",
+   "kind": "duplicate_batches",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "ranks_data",
+   "plan": {
+    "ranks": 2,
+    "steps": 24,
+    "sampler": "distributed"
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "ranks_compared": [
+    0,
+    1
+   ],
+   "derivation": "DistributedSampler(num_replicas=2, rank=r): disjoint batches, data_rank 0 and 1."
+  },
+  {
+   "id": "10-confounder-tp",
+   "row": "10",
+   "kind": "duplicate_batches",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "ranks_data",
+   "plan": {
+    "ranks": 2,
+    "steps": 24,
+    "sampler": "tensor_parallel"
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "ranks_compared": [
+    0,
+    1
+   ],
+   "derivation": "Both ranks read one share on purpose (a tensor-parallel pair): DistributedSampler(num_replicas=1, rank=0) on each, so both record data_rank 0 and draw the same batches, which are meant to match."
+  },
+  {
+   "id": "10-late-rank",
+   "row": "10",
+   "kind": "duplicate_batches",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "ranks_data",
+   "plan": {
+    "ranks": 2,
+    "steps": 24,
+    "sampler": "shared_random",
+    "stop_rank": 1,
+    "stop_after": 5
+   },
+   "expect": "incident",
+   "window": {
+    "at": 0
+   },
+   "location": {
+    "ranks": [
+     0,
+     1
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "As the positive, but rank 1 stops after step 5 while rank 0 trains on: the ranks are compared on the steps both have, so the duplicate is still at 0 on ranks 0 and 1."
+  },
+  {
+   "id": "10-missing-hashes",
+   "row": "10",
+   "kind": "duplicate_batches",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "ranks_data",
+   "plan": {
+    "ranks": 2,
+    "steps": 24,
+    "sampler": "shared_random",
+    "watch": false
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "not_configured",
+     "unavailable"
+    ]
+   },
+   "derivation": "The same duplicated loaders, read without watch_loader: no batch hash, so nothing can be compared. The check must not read checked."
+  },
+  {
+   "id": "12-pos-seeded-kinds",
+   "row": "12",
+   "kind": "resume_lr_change",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "external_seeded_kinds",
+   "plan": {
+    "case": "resume_lr_change"
+   },
+   "expect": "incident",
+   "window": {
+    "from": null,
+    "to": null
+   },
+   "location": {},
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Owned by the lane that wrote seeded_kinds.py (a weights-only resume restarts warmup); called by case name, scored from its verdict file."
+  },
+  {
+   "id": "12-control-restored",
+   "row": "12",
+   "kind": "resume_lr_change",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "resume",
+   "plan": {
+    "save_after": 59,
+    "stop_after": 79,
+    "resume": "full"
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Warmup (20 steps) then cosine decay, two param groups; the second attempt restores model, optimizer and scheduler and resumes at 60. The history has step 60 (the first attempt ran to 79), so the same-step comparison applies and the restored rates are equal."
+  },
+  {
+   "id": "12-confounder-extrapolated",
+   "row": "12",
+   "kind": "resume_lr_change",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "resume",
+   "plan": {
+    "save_after": 59,
+    "stop_after": 59,
+    "resume": "full"
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "A hard stop right at the save (the first attempt ends at 59) and a correct resume at 60: the history lacks step 60, so the rule extrapolates the recent slope; a schedule that decays normally stays within half a slope step of it, and nothing is reported."
+  },
+  {
+   "id": "12-pos-group",
+   "row": "12",
+   "kind": "resume_lr_change",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "resume",
+   "plan": {
+    "save_after": 59,
+    "stop_after": 79,
+    "resume": "full",
+    "group_scale": {
+     "1": 0.5
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 60
+   },
+   "location": {
+    "attempt": "resumed",
+    "groups_changed": [
+     1
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Full restore, then the second group's rate is halved by mistake: the same-step comparison at 60 finds group 1 differing and group 0 equal, in the resumed attempt."
+  },
+  {
+   "id": "12-legit-restart",
+   "row": "12",
+   "kind": "resume_lr_change",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "resume",
+   "plan": {
+    "save_after": 59,
+    "stop_after": 79,
+    "resume": "full",
+    "group_scale": {
+     "0": 0.5,
+     "1": 0.5
+    }
+   },
+   "expect": "observation",
+   "window": {
+    "at": 60
+   },
+   "location": {
+    "attempt": "resumed",
+    "groups_changed": [
+     0,
+     1
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "A deliberate new peak rate on resume (both groups x0.5). A record cannot carry intent: the rule reports it as an observation (its note says so), which is the documented behaviour, not a false positive."
+  },
+  {
+   "id": "12-missing-extrapolated",
+   "row": "12",
+   "kind": "resume_lr_change",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "resume",
+   "plan": {
+    "save_after": 59,
+    "stop_after": 59,
+    "resume": "full",
+    "group_scale": {
+     "0": 0.5,
+     "1": 0.5
+    }
+   },
+   "expect": "not_checked",
+   "not_checked": {
+    "check": "resume_lr",
+    "reason_contains": "cannot be compared at the same step"
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Insufficient history: the first attempt ended at the save, so step 60 is not in the history, and the resumed rate (x0.5) is neither the extrapolated one nor the run's first rate. The rule cannot tell a schedule change from a fault there and lists the resume under not_checked with its numbers, raising nothing."
+  },
+  {
+   "id": "12-pos-extrapolated-reset",
+   "row": "12",
+   "kind": "resume_lr_change",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "resume",
+   "plan": {
+    "save_after": 59,
+    "stop_after": 59,
+    "resume": "weights_only"
+   },
+   "expect": "incident",
+   "window": {
+    "at": 60
+   },
+   "location": {
+    "attempt": "resumed"
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "History ends at the save and the resume loads weights only, so warmup starts again at the first rate: on the extrapolated basis the rule reports exactly this case (equals_first_lr)."
+  },
+  {
+   "id": "13-pos",
+   "row": "13",
+   "kind": "resume_data_mismatch",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "bad"
+   },
+   "expect": "incident",
+   "window": {
+    "at": 14
+   },
+   "location": {
+    "finding": "repeated",
+    "matched_step": 12
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "data_checkpoint_check.py --case bad: saved after 13 (middle of epoch 2), resumed at 14 from the start of epoch 2 without set_epoch, so step 14 draws the batch step 12 drew: repeated, matched at 12."
+  },
+  {
+   "id": "13-control",
+   "row": "13",
+   "kind": "resume_data_mismatch",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "good"
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "--case good: saved at the end of epoch 1 with the sampler epoch, resumed at 12 in epoch 2 with set_epoch: the resumed batch is the one the history drew at 12."
+  },
+  {
+   "id": "13-altered-order",
+   "row": "13",
+   "kind": "resume_data_mismatch",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "reorder"
+   },
+   "expect": "incident",
+   "window": {
+    "at": 12
+   },
+   "location": {
+    "finding_in": [
+     "differs",
+     "skipped",
+     "repeated"
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "As --case good, but the resumed sampler is set to the wrong epoch (epoch 3 instead of 2): the batch drawn at 12 is not the one the history drew there."
+  },
+  {
+   "id": "13-missing-no-data",
+   "row": "13",
+   "kind": "resume_data_mismatch",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "nodata"
+   },
+   "expect": "not_checked",
+   "not_checked": {
+    "check": "resume_data",
+    "reason_contains": "no batch hash recorded at the first step of the resumed attempt"
+   },
+   "kind_check": {
+    "value": [
+     "checked",
+     "unavailable"
+    ]
+   },
+   "derivation": "As --case bad, but the resumed attempt does not use watch_loader: there is no batch hash at the resume step, so the resume is listed under not_checked with that reason and nothing is raised."
+  },
+  {
+   "id": "14-pos",
+   "row": "14",
+   "kind": "resume_incomplete",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "bad"
+   },
+   "expect": "incident",
+   "window": {
+    "at": 14
+   },
+   "location": {
+    "findings_include": [
+     [
+      "optimizer",
+      "empty"
+     ],
+     [
+      "rng",
+      "missing"
+     ],
+     [
+      "data",
+      "missing"
+     ]
+    ],
+    "inside_load": {
+     "step": 20,
+     "tensors": [
+      "bias"
+     ]
+    }
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "--case bad: the resume forgets optimizer.load_state_dict (empty optimizer after the step) and the checkpoint holds no RNG state or data position; the load inside the attempt at 20 leaves out bias."
+  },
+  {
+   "id": "14-control",
+   "row": "14",
+   "kind": "resume_incomplete",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "good"
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "--case good restores model, optimizer, RNG and sampler epoch."
+  },
+  {
+   "id": "14-shape",
+   "row": "14",
+   "kind": "resume_incomplete",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "shape"
+   },
+   "expect": "incident",
+   "window": {
+    "at": 20
+   },
+   "location": {
+    "findings_include": [
+     [
+      "model",
+      "shape_differs"
+     ]
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "As --case good, but the load inside the attempt at step 20 is of a checkpoint whose weight has another shape ([1, 5] for [1, 4]), given as model_state: the tensor comparison lists it under shape_differs."
+  },
+  {
+   "id": "14-weights-only",
+   "row": "14",
+   "kind": "resume_incomplete",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "weights"
+   },
+   "expect": "observation",
+   "window": {
+    "at": 12
+   },
+   "location": {
+    "findings_include": [
+     [
+      "optimizer",
+      "missing"
+     ]
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "An intentional weights-only resume: the checkpoint holds the model alone and is recorded as such. The rule cannot read intent; it lists the optimizer (and RNG and data position) as missing, and the incident is an observation by its note. Expected: reported, as an observation."
+  },
+  {
+   "id": "14-missing-no-checkpoint",
+   "row": "14",
+   "kind": "resume_incomplete",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "data_checkpoint",
+   "plan": {
+    "case": "unrecorded"
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "not_configured",
+     "unavailable"
+    ]
+   },
+   "derivation": "A resume with nothing recorded about the checkpoint (no session.checkpoint call, no scaler): what was restored cannot be inspected, so the check must read not_configured or unavailable, never checked-clean."
+  },
+  {
+   "id": "15-pos",
+   "row": "15",
+   "kind": "moe_imbalance",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2,
+    "skew": {
+     "from": 100,
+     "expert": 2,
+     "bias": 8
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {
+    "router": "gate",
+    "experts_include": [
+     3
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Top-2 of 8 (the share rule): from step 100 the gate's bias for expert index 2 (expert 3 as the rule numbers them) is raised by 8, so nearly every token picks it: its share of the step's assignments approaches 0.5, above max(0.35, 1.5/8, 1/8 + 3 sqrt(1/8 * 7/8 / 512)) = 0.35. One flagged step raises it: dated 100, router gate, expert 3 overloaded."
+  },
+  {
+   "id": "15-control",
+   "row": "15",
+   "kind": "moe_imbalance",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Balanced top-2 routing at random initialisation."
+  },
+  {
+   "id": "15-control-topk4",
+   "row": "15",
+   "kind": "moe_imbalance",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 4
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Top-4 of 8, which the diversity-drop rule judges (top_k >= 3); balanced routing: no drop of diversity below 0.6 of its median."
+  },
+  {
+   "id": "15-boundary-small-tokens",
+   "row": "15",
+   "kind": "moe_imbalance",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2,
+    "batch": 1,
+    "seq": 8
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "One sequence of 8 tokens a step: 16 assignments, so the share threshold is max(0.35, 0.1875, 0.125 + 3 sqrt(0.125 * 0.875 / 16)) = 0.373; healthy routing flags only when one expert is in the top 2 of 6 or more of the 8 tokens. Ground truth: no imbalance. A flag here is reported as a false positive of small token counts."
+  },
+  {
+   "id": "15-missing-routers",
+   "row": "15",
+   "kind": "moe_imbalance",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2,
+    "routers": false,
+    "skew": {
+     "from": 100,
+     "expert": 2,
+     "bias": 8
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "not_configured"
+    ]
+   },
+   "derivation": "No routers given to init: no counts, not_configured, the skew unseen."
+  },
+  {
+   "id": "17-pos",
+   "row": "17",
+   "kind": "routing_entropy_collapse",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2,
+    "token_entropy": true,
+    "sharpen": {
+     "from": 100,
+     "factor": 8
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "at": 100
+   },
+   "location": {
+    "router": "gate"
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "also_clean": [
+    "moe_imbalance"
+   ],
+   "derivation": "From step 100 the gate's weight and bias are multiplied by 8: each token's logits scale, so its top-2 experts (and the expert counts) are unchanged while its routing distribution sharpens. The share H/ln 8 falls well under ENTROPY_COLLAPSE_RATIO (0.5) times its baseline on every record from 100; the third in a row confirms it at 102, dated 100. The counts stay as balanced as before, so moe_imbalance is expected clean (checked separately)."
+  },
+  {
+   "id": "17-control",
+   "row": "17",
+   "kind": "routing_entropy_collapse",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2,
+    "token_entropy": true
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Normal routing, nothing planted."
+  },
+  {
+   "id": "17-confounder-stable-low",
+   "row": "17",
+   "kind": "routing_entropy_collapse",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2,
+    "token_entropy": true,
+    "sharpen": {
+     "from": 0,
+     "factor": 8
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ],
+    "enough_history": true
+   },
+   "derivation": "Sharpened by 8 from step 0: the entropy is low and stable, its baseline is low too, and nothing falls to half of it."
+  },
+  {
+   "id": "17-missing-probabilities",
+   "row": "17",
+   "kind": "routing_entropy_collapse",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2,
+    "token_entropy": true,
+    "gate_softmax": true,
+    "sharpen": {
+     "from": 100,
+     "factor": 8
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "unavailable"
+    ]
+   },
+   "derivation": "The router module returns probabilities (softmax inside it), not logits: the capture refuses its token entropy (\"its output reads as probabilities\"), so the check reads unavailable and the planted collapse is not judged."
+  },
+  {
+   "id": "17-missing-option",
+   "row": "17",
+   "kind": "routing_entropy_collapse",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "moe",
+   "plan": {
+    "steps": 200,
+    "top_k": 2,
+    "token_entropy": false,
+    "sharpen": {
+     "from": 100,
+     "factor": 8
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "not_configured"
+    ]
+   },
+   "derivation": "token_entropy=False: not_configured."
+  },
+  {
+   "id": "18-pos-3ranks",
+   "row": "18",
+   "kind": "replica_drift",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "replica",
+   "plan": {
+    "nproc": 3,
+    "args": []
+   },
+   "expect": "incident",
+   "window": {
+    "steps": [
+     1,
+     3,
+     5
+    ]
+   },
+   "location": {
+    "drift_params": {
+     "1": [
+      "0.weight"
+     ],
+     "3": [
+      "1.weight"
+     ],
+     "5": [
+      "1.weight"
+     ]
+    },
+    "outliers": {
+     "1": [
+      2
+     ],
+     "3": [
+      1
+     ],
+     "5": [
+      2
+     ]
+    }
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "replica_check.py's default plants on 3 Gloo ranks (control arm: every rank reset to one base each step): add on rank 2 at step 1 (0.weight), neg on rank 1 at step 3 (1.weight), swap on rank 2 at step 5 (1.weight). Each moves the norm, the sum or the projection beyond DRIFT_TOLERANCE (1e-6) between ranks, so each raises replica_drift on that step and parameter alone, and with three ranks the fingerprints attribute it to the planted rank. Scored from compare_replicas over the three rank files, not from the script's line."
+  },
+  {
+   "id": "18-bits-only",
+   "row": "18",
+   "kind": "replica_drift",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "replica",
+   "plan": {
+    "nproc": 3,
+    "args": []
+   },
+   "shares_run_with": "18-pos-3ranks",
+   "expect": "clean_steps",
+   "steps": [
+    2,
+    4
+   ],
+   "signatures_differ": {
+    "2": [
+     "0.bias"
+    ],
+    "4": [
+     "0.weight"
+    ]
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "The same run's two bits-only plants: ulp on 0.bias at step 2 (one element moved by one unit in the last place, a spread near 1e-9) and negzero on 0.weight at step 4 (0.0 made -0.0, spread 0). Fingerprints agree within 1e-6, so no replica_drift is raised on those steps; the signatures (fold64-v1) differ on exactly the planted parameter and are shown as evidence."
+  },
+  {
+   "id": "18-control-clean-steps",
+   "row": "18",
+   "kind": "replica_drift",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "replica",
+   "plan": {
+    "nproc": 3,
+    "args": []
+   },
+   "shares_run_with": "18-pos-3ranks",
+   "expect": "clean_steps",
+   "steps": [
+    0,
+    6,
+    7
+   ],
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "The same run's steps with no plant: every rank holds the base, nothing is raised."
+  },
+  {
+   "id": "18-control-learning",
+   "row": "18",
+   "kind": "replica_drift",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "replica",
+   "plan": {
+    "nproc": 3,
+    "args": [
+     "--arm",
+     "learning",
+     "--steps",
+     "12"
+    ]
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "--arm learning: real DDP training (SGD, lr 0.05), each rank on a batch of its own, gradients averaged: the replicas stay equal and nothing is raised."
+  },
+  {
+   "id": "18-two-ranks",
+   "row": "18",
+   "kind": "replica_drift",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "replica",
+   "plan": {
+    "nproc": 2,
+    "args": []
+   },
+   "expect": "incident",
+   "window": {
+    "steps": [
+     1,
+     3,
+     5
+    ]
+   },
+   "location": {
+    "attribution": "two_ranks"
+   },
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Two ranks: the default plants (rank 1 is the last rank) still make the two ranks disagree, so replica_drift is raised on the same steps, but two ranks cannot say which one is the outlier: attribution inconclusive, why two_ranks, naming no rank."
+  },
+  {
+   "id": "18-missing-rank",
+   "row": "18",
+   "kind": "replica_drift",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "replica",
+   "plan": {
+    "nproc": 3,
+    "args": [
+     "--hold-rank",
+     "2",
+     "--release",
+     "never",
+     "--hold-from",
+     "2"
+    ]
+   },
+   "expect": "insufficient",
+   "steps_from": 2,
+   "missing_rank": 2,
+   "kind_check": {
+    "value": [
+     "checked",
+     "unavailable"
+    ]
+   },
+   "derivation": "Rank 2 trains on but its records from step 2 on are held back and never released: those steps cannot be compared on every rank and read insufficient naming rank 2; nothing is raised for them, though rank 2's plant at step 5 is there."
+  },
+  {
+   "id": "18-sharded",
+   "row": "18",
+   "kind": "replica_drift",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "blocked",
+   "plan": {},
+   "expect": "blocked",
+   "blocked": {
+    "why": "sharded exclusions need FSDP or tensor parallel across at least two CUDA devices; the GPU machine has one",
+    "command": "torchrun --nproc-per-node 2 sdk/examples/fsdp_check.py --out runs/fsdp-replica (two GPUs)",
+    "minutes": 15
+   },
+   "derivation": "Sharded parameters must be excluded from the replica comparison rather than compared as replicas."
+  },
+  {
+   "id": "19-pos",
+   "row": "19",
+   "kind": "rank_silent",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "silent",
+   "plan": {
+    "ranks": 2,
+    "steps": 120,
+    "step_seconds": 0.05,
+    "silent_seconds": 2,
+    "stall": {
+     "rank": 1,
+     "at": 30,
+     "seconds": 8
+    }
+   },
+   "expect": "incident",
+   "window": {
+    "during": "stall"
+   },
+   "location": {
+    "ranks": [
+     1
+    ],
+    "assessment": "suspected_hang"
+   },
+   "recovers": true,
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Two ranks stream live to a server started by `python -m tensorquill serve` with --silent-seconds 2 and --silent-factor 0. At step 30 rank 1 stops stepping for 8 s while its process lives (its heartbeat thread goes on) and rank 0 advances: once 2 s pass with no new step from rank 1, the watchdog reports it silent and the status raises rank_silent naming rank 1, a suspected hang (its stream is open). When it steps again the incident leaves the status (recovery)."
+  },
+  {
+   "id": "19-control",
+   "row": "19",
+   "kind": "rank_silent",
+   "type": "control",
+   "proof": "pipeline",
+   "runner": "silent",
+   "plan": {
+    "ranks": 2,
+    "steps": 120,
+    "step_seconds": 0.05,
+    "silent_seconds": 2
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Both ranks step every 0.05 s to the end and close: never silent."
+  },
+  {
+   "id": "19-confounder-eval",
+   "row": "19",
+   "kind": "rank_silent",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "silent",
+   "plan": {
+    "ranks": 2,
+    "steps": 120,
+    "step_seconds": 0.05,
+    "silent_seconds": 2,
+    "phase": {
+     "rank": 1,
+     "at": 30,
+     "seconds": 6,
+     "name": "eval"
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Rank 1 spends 6 s in session.phase(\"eval\") (its heartbeat says so): a pause the server tolerates up to --pause-seconds (60 here), not silence."
+  },
+  {
+   "id": "19-confounder-checkpoint",
+   "row": "19",
+   "kind": "rank_silent",
+   "type": "confounder",
+   "proof": "pipeline",
+   "runner": "silent",
+   "plan": {
+    "ranks": 2,
+    "steps": 120,
+    "step_seconds": 0.05,
+    "silent_seconds": 2,
+    "phase": {
+     "rank": 1,
+     "at": 30,
+     "seconds": 6,
+     "name": "checkpoint"
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "The same with session.phase(\"checkpoint\")."
+  },
+  {
+   "id": "19-late-arrival",
+   "row": "19",
+   "kind": "rank_silent",
+   "type": "boundary",
+   "proof": "pipeline",
+   "runner": "silent",
+   "plan": {
+    "ranks": 2,
+    "steps": 120,
+    "step_seconds": 0.05,
+    "silent_seconds": 2,
+    "late": {
+     "rank": 1,
+     "seconds": 4
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "checked"
+    ]
+   },
+   "derivation": "Rank 1 starts 4 s after rank 0 (a slow start): a rank that has stored no batch is starting for --start-seconds (20 here), not silent."
+  },
+  {
+   "id": "19-missing-no-server",
+   "row": "19",
+   "kind": "rank_silent",
+   "type": "missing",
+   "proof": "pipeline",
+   "runner": "silent",
+   "plan": {
+    "ranks": 2,
+    "steps": 120,
+    "step_seconds": 0.05,
+    "silent_seconds": 2,
+    "server": false,
+    "stall": {
+     "rank": 1,
+     "at": 30,
+     "seconds": 4
+    }
+   },
+   "expect": "clean",
+   "kind_check": {
+    "value": [
+     "not_configured",
+     "unavailable"
+    ]
+   },
+   "derivation": "The same stall with local files only: no server watchdog, so liveness is not judged; the check must not read checked."
+  },
+  {
+   "id": "20-pos-cpu",
+   "row": "20",
+   "kind": "collective_hang",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "flight_recorder",
+   "plan": {
+    "args": [
+     "--cpu"
+    ]
+   },
+   "expect": "inconclusive_on_cpu",
+   "derivation": "flight_recorder_hang_check.py --cpu: 3 Gloo ranks, rank 1 skips the all_reduce of step 5. Its docstring: on torch 2.15 PyTorch's own analyzer cannot read Gloo's dumps, so the run is NOT PROVEN (exit 3). Predeclared INCONCLUSIVE on CPU; a collective_hang naming rank 1 is the expected verdict where the dumps can be read."
+  },
+  {
+   "id": "20-pos-gpu",
+   "row": "20",
+   "kind": "collective_hang",
+   "type": "positive",
+   "proof": "pipeline",
+   "runner": "blocked",
+   "plan": {},
+   "expect": "blocked",
+   "blocked": {
+    "why": "needs two or more CUDA devices with NCCL; the GPU machine has one",
+    "command": "python sdk/examples/flight_recorder_hang_check.py --out runs/fr-hang --nproc 2",
+    "minutes": 5
+   },
+   "derivation": "The NCCL run with dumps on timeout."
+  },
+  {
+   "id": "20-control-completed",
+   "row": "20",
+   "kind": "collective_hang",
+   "type": "control",
+   "proof": "rule",
+   "runner": "pytest",
+   "plan": {
+    "test": "tests/test_collectives.py::test_a_healthy_dump_and_a_partial_dump"
+   },
+   "expect": "pytest_pass",
+   "derivation": "Rule arithmetic only, on dumps written by the test (completed collectives and an incomplete dump): the existing unit test's own assertions."
+  },
+  {
+   "id": "20-desync",
+   "row": "20",
+   "kind": "collective_hang",
+   "type": "confounder",
+   "proof": "rule",
+   "runner": "pytest",
+   "plan": {
+    "test": "tests/test_collectives.py::test_ranks_that_issued_different_collectives_are_a_desync"
+   },
+   "expect": "pytest_pass",
+   "derivation": "Rule arithmetic only, on dumps written by the test (ranks that issued different collectives): the existing unit test's own assertions."
+  },
+  {
+   "id": "20-pos-rule",
+   "row": "20",
+   "kind": "collective_hang",
+   "type": "positive",
+   "proof": "rule",
+   "runner": "pytest",
+   "plan": {
+    "test": "tests/test_collectives.py::test_a_rank_that_never_entered_a_collective_is_the_hang_s_culprit"
+   },
+   "expect": "pytest_pass",
+   "derivation": "Rule arithmetic only, on dumps written by the test (a rank that never entered): the existing unit test's own assertions."
+  },
+  {
+   "id": "20-network",
+   "row": "20",
+   "kind": "collective_hang",
+   "type": "positive",
+   "proof": "rule",
+   "runner": "pytest",
+   "plan": {
+    "test": "tests/test_collectives.py::test_every_rank_entering_but_not_finishing_points_at_the_network_not_one_rank"
+   },
+   "expect": "pytest_pass",
+   "derivation": "Rule arithmetic only, on dumps written by the test (every rank entered, none finished): the existing unit test's own assertions."
+  },
+  {
+   "id": "20-wrapped",
+   "row": "20",
+   "kind": "collective_hang",
+   "type": "confounder",
+   "proof": "rule",
+   "runner": "pytest",
+   "plan": {
+    "test": "tests/test_collectives.py::test_a_wrapped_buffer_is_not_mistaken_for_a_hang"
+   },
+   "expect": "pytest_pass",
+   "derivation": "Rule arithmetic only, on dumps written by the test (a wrapped ring buffer): the existing unit test's own assertions."
+  }
+ ]
+}
