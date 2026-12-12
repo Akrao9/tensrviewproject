@@ -396,6 +396,11 @@ def _over_range(rows: list[tuple[int, dict[str, Any]]], column: str) -> dict[str
 
 
 def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dict[str, Any]], bool] = lambda _: True) -> dict[str, Any]:
+    """One series over a step range, as the tool answers it. A reply that `fits` refuses is shown again with
+    twice the stride until it fits or holds one point; what does not depend on the stride (the range's summary
+    of each column, the router's refusal, routing, scoring and first flagged step) is computed once before that,
+    so only the steps and values shown are built again. Before Dec 11, 2026 a reply cut from 128 points to 8
+    computed the whole range's summary, median included, five times."""
     name = arguments.get("name")
     if not isinstance(name, str) or not name:
         raise ToolError("`name` is required: a layer (module), parameter, router, logged scalar, or the probe's head or"
@@ -532,37 +537,41 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
             + (f" {compact_note}" if compact_note is not None and held is None else "")
         )
     stride = math.ceil(len(inside) / max_points)
+    head: dict[str, Any] = {
+        "name": name, "kind": kind, **origin,
+        "recorded": {"first_step": first, "last_step": last, "steps": len(rows)},
+        "range": {"start": inside[0][0], "end": inside[-1][0], "steps": len(inside)},
+    }
+    over_range = {column: _over_range(inside, column) for column in columns if column != "largest_expert"}
+    tail: dict[str, Any] = {}
+    if kind == "router":
+        tail["experts_are_numbered_from"] = 1
+        if (refused := _router_refused(name, refusals, evidence)) is not None:
+            tail["refused"] = refused
+        said = next((r["moe_source"] for r in (records if held is not None else ())
+                     if isinstance(r.get("moe_source"), Mapping) and name in r["moe_source"]),
+                    (evidence or {}).get("moe_source"))
+        tail.update(_routing(said, [name]))
+        scoring = _entropy_scoring(records if held is not None else (), name)
+        if scoring is not None:
+            tail["token_entropy_scoring"] = scoring
+        flagged = [step for step, point in inside if point.get("overloaded") or point.get("dead")]
+        if flagged:
+            tail["first_flagged_step"] = flagged[0]
+    if compact_note is not None:
+        tail["compact"] = compact_note
+    if other_note is not None:
+        tail["evidence_file"] = other_note
+    if also:
+        tail["also"] = (f"{name!r} is also the name of {' and of '.join(map(_a, also))} of the probe: pass "
+                        + " or ".join(f"kind={k!r}" for k in also) + " for that series")
     while True:
         shown = inside[::stride]
         answer: dict[str, Any] = {
-            "name": name, "kind": kind, **origin,
-            "recorded": {"first_step": first, "last_step": last, "steps": len(rows)},
-            "range": {"start": inside[0][0], "end": inside[-1][0], "steps": len(inside)},
-            "stride": stride, "points": len(shown), "steps": [step for step, _ in shown],
+            **head, "stride": stride, "points": len(shown), "steps": [step for step, _ in shown],
             "values": {column: [_strict_number(point.get(column)) for _, point in shown] for column in columns},
-            "over_range": {column: _over_range(inside, column) for column in columns if column != "largest_expert"},
+            "over_range": over_range, **tail,
         }
-        if kind == "router":
-            answer["experts_are_numbered_from"] = 1
-            if (refused := _router_refused(name, refusals, evidence)) is not None:
-                answer["refused"] = refused
-            said = next((r["moe_source"] for r in (records if held is not None else ())
-                         if isinstance(r.get("moe_source"), Mapping) and name in r["moe_source"]),
-                        (evidence or {}).get("moe_source"))
-            answer.update(_routing(said, [name]))
-            scoring = _entropy_scoring(records if held is not None else (), name)
-            if scoring is not None:
-                answer["token_entropy_scoring"] = scoring
-            flagged = [step for step, point in inside if point.get("overloaded") or point.get("dead")]
-            if flagged:
-                answer["first_flagged_step"] = flagged[0]
-        if compact_note is not None:
-            answer["compact"] = compact_note
-        if other_note is not None:
-            answer["evidence_file"] = other_note
-        if also:
-            answer["also"] = (f"{name!r} is also the name of {' and of '.join(map(_a, also))} of the probe: pass "
-                              + " or ".join(f"kind={k!r}" for k in also) + " for that series")
         if stride > 1:
             answer["note"] = (
                 f"every {stride}th recorded step is shown; over_range covers every recorded step in the range, so a"
