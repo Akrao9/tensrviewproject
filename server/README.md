@@ -211,6 +211,13 @@ The run's `watchdog.json` says, for each rank, whether it is making progress: `a
 `paused`, `silent`, `unresponsive`, `reconnecting`, `lost`, `finished`, or `capture_stopped`
 (capture stopped while training went on: neither a hang nor finished).
 
+A rank that declared a pause (a heartbeat naming a phase other than `train`, from `session.phase`) reads `paused` while
+its heartbeats go on, up to `--pause-seconds` (or for as long as its work counter moves). When the pause ends, its
+silence clock starts again (since Dec 12, 2026): it reads `silent` `--silent-seconds` (or its own longer threshold)
+after the pause ended with no new stored step, and its severity is counted from then too. Before, the clock ran from
+the last step stored before the pause, so a pause longer than the threshold was followed by a `silent` reading until
+the next batch landed.
+
 A rank reads `reconnecting` for `--silent-seconds` after its stream drops without ending, and `lost`
 after that. A stream drops when its sender closes or resets its connection (a killed process), and when the
 sender went away and closed nothing (a host cut off from the network or powered off, a process stopped whole):
