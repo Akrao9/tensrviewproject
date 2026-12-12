@@ -246,6 +246,14 @@ def test_a_positive_case_fails_when_its_rule_reports_nothing_or_reports_late(tmp
         assert status in (sk.FAILED, sk.INCONCLUSIVE), (name, status)
 
 
+@pytest.mark.xfail(strict=True, reason="validation finding, Dec 12, 2026: a starvation window with fewer than "
+                                       "STARVE_MIN_EXPECTED expected tokens is passed over and the check reads checked")
+def test_a_router_with_too_little_traffic_to_judge_starvation_does_not_read_as_checked(tmp_path):
+    run_main(tmp_path / "out", "--case", "starved_experts.low_traffic")
+    row = summary_rows(tmp_path / "out")["starved_experts.low_traffic"]
+    assert row["actual"]["check"]["value"] != "checked"
+
+
 def made_arm(incidents, checks, facts):
     return sk.Arm(Path("x.jsonl"), [], {"incidents": incidents, "kind_checks": checks}, facts)
 

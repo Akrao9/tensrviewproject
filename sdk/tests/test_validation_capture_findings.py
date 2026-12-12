@@ -8,6 +8,9 @@ is then removed.
   not in each parameter's own norm.
 - A module named in `layers=` that is never called is named nowhere: no row, no `layers_not_read`, no
   `modules_not_judged`, because the note is made only by a hook that ran and could not read.
+- A loader whose `batch_sampler` is a plain list records no `batch_hash`, and `data_stalled` still reads `checked` with
+  no `not_checked` entry, though its `same_batch` half could not look: the same batch drawn on every step is passed as
+  healthy.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import tensorquill
 
 OVERFLOW = "a finite gradient norm whose squares overflow float32 is recorded as inf (validation finding, Dec 12, 2026)"
 NEVER_CALLED = "a captured module never called is named nowhere (validation finding, Dec 12, 2026)"
+UNHASHED = "a list batch_sampler records no hash and data_stalled reads checked (validation finding, Dec 12, 2026)"
 
 
 def capture(tmp_path, model, steps, **options):
@@ -63,3 +67,25 @@ def test_a_captured_module_never_called_is_named_as_not_judged(tmp_path):
     entry = next((n for n in evidence.get("not_checked", []) if n.get("check") == "layers"), {})
     assert "unused" in entry.get("modules", [])
     assert "unused" in evidence["kind_checks"]["dead_activations"].get("modules_not_judged", [])
+
+
+@pytest.mark.xfail(strict=True, reason=UNHASHED)
+def test_a_loader_whose_batches_cannot_be_hashed_does_not_read_as_checked(tmp_path):
+    model = torch.nn.Linear(64, 1)
+    rows = torch.utils.data.TensorDataset(torch.randn(8, 64))
+    loader = torch.utils.data.DataLoader(rows, batch_sampler=[[0, 1]] * 8)
+    path = tmp_path / "run.jsonl"
+    session = tensorquill.init(model, run_id="unhashed", sink=tensorquill.JsonlSink(path), every=1,
+                               heartbeat_seconds=None, stack_seconds=None)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+    with session:
+        for (batch,) in session.watch_loader(loader):
+            optimizer.zero_grad()
+            model(batch).sum().backward()
+            optimizer.step()
+    records = tensorquill.load_records(path)
+    assert [r["data"].get("batches") for r in records] == [1] * 8
+    evidence = tensorquill.build_evidence(records)
+    found = [i for i in evidence["incidents"] if i["kind"] == "data_stalled"]
+    disclosed = [n for n in evidence.get("not_checked", []) if "data_stalled" in (n.get("kinds") or [])]
+    assert found or disclosed or evidence["kind_checks"]["data_stalled"]["value"] != "checked"
