@@ -11,12 +11,16 @@ here as regression tests:
   `checked` though its `same_batch` half could not look. `DataStalled.not_checked_entry` now lists a `data_hash`
   entry with coverage `partial`; the kind stays `checked` for its `no_batch` half.
 
-Still a limit, held as a strict expected failure (a fix is in the gradient-norm path and needs a timing run):
+Still limits, held as strict expected failures (a fix is in the per-step path and needs a timing run):
 
 - A float32 gradient whose norm is finite but whose sum of squares overflows float32 (4096 values of 1e18: norm
   6.4e19, squares 4.1e39) is recorded as `inf` by the per-parameter norm (`_foreach_norm` in float32), and
   `non_finite` names it, though no value is infinite. BUG-04 fixed the same overflow in the total (`_add_square`),
   not in each parameter's own norm.
+- On CUDA only, a layer output whose finite values spread past float32's squares (N * s**2 above 3.4e38: 4096 values
+  of +-1e18) has its std recorded as `inf`, because CUDA's `torch.std_mean` accumulates in float32; the CPU reads
+  it finite. Measured on an RTX PRO 6000 Blackwell (PyTorch 2.15.0+cu132, Dec 12, 2026): the largest finite spread
+  is sqrt(3.4e38 / N), 2.9e17 at N = 4096, 1.8e16 at 2**20 and 4.7e15 at 15,728,640.
 """
 
 from __future__ import annotations
@@ -53,6 +57,53 @@ def test_a_gradient_norm_beyond_float32_squares_is_recorded_finite(tmp_path):
     norm = float(records[-1]["grad_norms"]["weight"])
     assert math.isfinite(norm) and abs(norm / (1e18 * 64) - 1) < 1e-3
     assert not [i for i in evidence["incidents"] if i["kind"] == "non_finite"]
+
+
+STD_OVERFLOW = ("on CUDA torch.std_mean accumulates in float32, so the std of 4096 finite values of +-1e18 is recorded as "
+                "inf (validation finding, Dec 12, 2026; RTX PRO 6000 Blackwell, PyTorch 2.15.0+cu132)")
+
+
+class Wide(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * 1.0
+
+
+class WithWide(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = torch.nn.Linear(64, 1)
+        self.wide = Wide()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.wide(torch.tensor([1e18, -1e18], device=x.device).repeat(2048))
+        return self.lin(x)
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=[
+        pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device: the overflow is CUDA's own"),
+        pytest.mark.xfail(strict=True, reason=STD_OVERFLOW)]),
+])
+def test_a_layer_whose_finite_output_spreads_past_float32_squares_has_a_finite_std(tmp_path, device):
+    """A layer output of 4096 finite values of +-1e18 (N * s**2 = 4.1e39, past float32's 3.4e38). On the CPU the std
+    is read finite, 1e18; on CUDA it is recorded as inf and raises non_finite, the documented limit (sdk/README.md,
+    "Two limits of non_finite"), held here as a strict expected failure so a fix is seen."""
+    model = WithWide().to(device)
+    path = tmp_path / "run.jsonl"
+    session = tensorquill.init(model, run_id="wide", sink=tensorquill.JsonlSink(path), every=1, capture="full",
+                               layers=["wide"], heartbeat_seconds=None, stack_seconds=None)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+    with session:
+        for _ in range(2):
+            optimizer.zero_grad()
+            model(torch.randn(2, 64, device=device)).sum().backward()
+            optimizer.step()
+    records = tensorquill.load_records(path)
+    stats = records[-1]["layers"]["wide"]
+    assert math.isfinite(stats["std"]) and abs(stats["std"] / 1e18 - 1) < 1e-3, stats
+    assert stats["abs_max"] == pytest.approx(1e18, rel=1e-6)
+    assert not [i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "non_finite"]
 
 
 class TwoBranches(torch.nn.Module):

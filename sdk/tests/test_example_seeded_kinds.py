@@ -154,11 +154,7 @@ def test_an_output_hook_changes_the_output_only_while_on_and_reaches_a_later_hoo
 
 
 
-KNOWN_FINDINGS = {
-    "non_finite.neginf_activation": "torch.std_mean's running mean turns one -inf into NaN, so no record keeps the sign",
-    "non_finite.reduction_overflow_gradient": "a float32 gradient norm whose squares overflow (4096 values of 1e18) is "
-                                              "recorded as inf and raises non_finite on finite values",
-}
+KNOWN_FINDINGS = {case for case, (devices, _) in sk.KNOWN_LIMITS.items() if "cpu" in devices}
 SUMMARY_KEYS = {"row", "kind", "case", "case_type", "expected", "actual", "status", "command", "platform", "seed"}
 
 
@@ -183,6 +179,7 @@ def test_validation_exits_1_for_its_known_findings_and_runs_every_case(validatio
 def test_each_validation_case_meets_its_expectation_on_the_cpu(validation, case):
     row = validation["rows"][case]
     assert row["status"] == (sk.FAILED if case in KNOWN_FINDINGS else sk.PASSED), row
+    assert row.get("known_limit") == (sk.KNOWN_LIMITS[case][1] if case in KNOWN_FINDINGS else None), row
     assert SUMMARY_KEYS <= set(row) and row["row"] == sk.ROW_OF[row["kind"]] and row["seed"] == 0
 
 
@@ -278,3 +275,16 @@ def test_score_reads_a_clean_case_without_history_as_inconclusive():
     assert sk.score(spec, made_arm([], short, {"seed": 150}))[0] == sk.INCONCLUSIVE
     missing = sk.SPEC_BY_CASE["activation_drift.short_history"]
     assert sk.score(missing, made_arm([], short, {"seed": 60}))[0] == sk.PASSED
+
+
+def test_the_known_limits_name_the_devices_they_hold_on():
+    """The validation runs of Dec 12, 2026: the two non_finite limits hold on every device, and the activation std
+    that overflows float32 holds on CUDA only (measured on an RTX PRO 6000 Blackwell, PyTorch 2.15.0+cu132: CUDA's
+    `torch.std_mean` accumulates in float32, the CPU's does not), so its CPU row passes and its CUDA row stays a FAIL
+    with the limit named beside it."""
+    assert set(sk.KNOWN_LIMITS) == {"non_finite.neginf_activation", "non_finite.reduction_overflow_gradient",
+                                    "non_finite.reduction_overflow_activation"}
+    assert sk.KNOWN_LIMITS["non_finite.reduction_overflow_activation"][0] == ("cuda",)
+    assert all(sk.KNOWN_LIMITS[case][0] == ("cpu", "cuda") for case in KNOWN_FINDINGS)
+    assert set(sk.KNOWN_LIMITS) <= set(sk.SPEC_BY_CASE)
+    assert sk.SPEC_BY_CASE["non_finite.reduction_overflow_activation"].expect == "clean"

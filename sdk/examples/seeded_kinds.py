@@ -1131,6 +1131,21 @@ SPECS: list[Spec] = [
          "evidence_checks: starved_experts needs STARVE_WINDOW records", {"seed": 0, "after": STARVE_WINDOW - 10}),
 ]
 SPEC_BY_CASE = {spec.case: spec for spec in SPECS}
+KNOWN_LIMITS: dict[str, tuple[tuple[str, ...], str]] = {
+    "non_finite.neginf_activation": (
+        ("cpu", "cuda"),
+        "documented limit (sdk/README.md, 'Two limits of non_finite'): torch.std_mean turns an infinity in a layer's "
+        "output into a NaN mean, so no record keeps its sign"),
+    "non_finite.reduction_overflow_gradient": (
+        ("cpu", "cuda"),
+        "documented limit (sdk/README.md, 'Two limits of non_finite'): a parameter's gradient norm is summed in float32 "
+        "from its squares, so a finite norm above about 1.8e19 is recorded as inf"),
+    "non_finite.reduction_overflow_activation": (
+        ("cuda",),
+        "documented limit on CUDA (sdk/README.md, 'Two limits of non_finite'): torch.std_mean accumulates in float32 "
+        "there, so the std of N finite values of spread s overflows once N * s**2 passes 3.4e38 (4096 values of 1e18 "
+        "give 4.1e39); the CPU accumulates in float64 and reads it finite"),
+}
 
 
 class SideProbe(torch.nn.Module):
@@ -1769,6 +1784,9 @@ def run_validation(spec: Spec, args, device, batches, out: Path, platform: str, 
     row = {"row": ROW_OF[spec.kind], "kind": spec.kind, "case": spec.case, "case_type": spec.case_type,
            "expected": expected, "actual": actual, "status": status, "detail": text, "command": command,
            "platform": platform, "seed": args.seed, "capture": "real", "toy": bool(args.toy)}
+    limit = KNOWN_LIMITS.get(spec.case)
+    if limit is not None and device.type in limit[0]:
+        row["known_limit"] = limit[1]
     with (out / "summary.jsonl").open("a") as handle:
         handle.write(json.dumps(row, default=str) + "\n")
     return row
@@ -1866,14 +1884,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--- {spec.case} ({spec.case_type}, expected {spec.expect}) ---", flush=True)
         row = run_validation(spec, args, device, batches, args.out, platform, command)
         rows.append(row)
-        print(f"{row['status']}: {spec.case}: {row['detail']}", flush=True)
+        print(f"{row['status']}: {spec.case}: {row['detail']}" + (f" [{row['known_limit']}]" if "known_limit" in row else ""),
+              flush=True)
         print("SUMMARY " + json.dumps({k: row[k] for k in ("row", "kind", "case", "case_type", "status", "seed")}), flush=True)
     states = [v.state for v in verdicts] + [
         {PASSED: PASS, FAILED: FAIL}.get(row["status"], NOT_PROVEN) for row in rows]
     for verdict in verdicts:
         print(f"{verdict.state:10} {verdict.case}")
     for row in rows:
-        print(f"{row['status']:12} {row['case']}")
+        print(f"{row['status']:12} {row['case']}" + ("  (documented limit on this device)" if "known_limit" in row else ""))
     if FAIL in states:
         return EXIT[FAIL]
     if NOT_PROVEN in states:
