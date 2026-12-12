@@ -174,7 +174,7 @@ AGREE_VERDICT = {
         ["gpu_throttled", "hardware_errors", "repeated_steps"]),
     "data: a stall beside an oversized sampler_epoch": ("unhealthy", [("data_stalled", 1)], [], [],
         ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
-    "data: an oversized batch_hash is no hash": ("degraded", [], ["data_hash"], [], ["data_stalled", "repeated_steps"]),
+    "data: an oversized batch_hash is no hash": ("healthy", [], [], [], ["data_stalled", "repeated_steps"]),
     "probe: an attention collapse beside oversized logits": ("unhealthy", [("attention_collapse", 6)], [], [],
         ["attention_collapse", "attention_logit_growth", "attention_uniform", "repeated_steps"]),
     "probe: head numbers beside an oversized one": ("healthy", [], [], [], ["repeated_steps"]),

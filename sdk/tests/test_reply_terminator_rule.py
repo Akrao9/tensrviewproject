@@ -227,15 +227,18 @@ def sft_batch(mask_terminator=False, all_masked=False):
     return {"input_ids": ids, "attention_mask": attention, "assistant_masks": reply, "labels": labels}
 
 
-def train(tmp_path, plan, *, spec=None, name="run", batch_stats=True, accumulate=2):
-    """Trains `TinyLM` on CPU for `len(plan) // accumulate` steps; `plan` is one batch a microbatch."""
+def train(tmp_path, plan, *, spec=None, name="run", batch_stats=True, accumulate=2, indexed=False):
+    """Trains `TinyLM` on CPU for `len(plan) // accumulate` steps; `plan` is one batch a microbatch. With `indexed`,
+    `plan` is watched through a map-style `DataLoader` (`batch_size=None`), whose sampler gives each batch's index,
+    so the steps carry a `batch_hash`; a plain list watched as it is gives none."""
     torch.manual_seed(0)
     model = TinyLM()
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     path = tmp_path / f"{name}.jsonl"
     session = tensorquill.init(model, run_id=name, sink=tensorquill.JsonlSink(path), every=1,
                                heartbeat_seconds=None, stack_seconds=None)
-    loader = session.watch_loader(plan, batch_stats=batch_stats, reply_endings=spec)
+    source = torch.utils.data.DataLoader(plan, batch_size=None) if indexed else plan
+    loader = session.watch_loader(source, batch_stats=batch_stats, reply_endings=spec)
     for index, batch in enumerate(loader):
         (loss_of(model, batch) / accumulate).backward()
         if (index + 1) % accumulate == 0:
@@ -260,7 +263,11 @@ def test_a_plain_loop_finds_the_masked_terminator_at_its_step_and_microbatch(tmp
 
 
 def test_the_healthy_twin_stays_clean(tmp_path):
-    _, records = train(tmp_path, [sft_batch() for _ in range(6)], spec=SPEC)
+    """The twin is watched through a map-style loader, an index source: `watch_loader` over a plain list records no
+    `batch_hash`, so `data_stalled`'s `same_batch` half truly cannot look there and the run reads degraded with a
+    `data_hash` entry (join, Dec 12, 2026), which is not this rule's to hide."""
+    _, records = train(tmp_path, [sft_batch() for _ in range(6)], spec=SPEC, indexed=True)
+    assert all(r["data"].get("batch_hash") for r in records)
     evidence = tensorquill.build_evidence(records)
     assert not hits(evidence) and not entries(evidence)
     assert evidence["kind_checks"][KIND]["value"] == "checked"

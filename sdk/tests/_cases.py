@@ -154,7 +154,7 @@ def cases() -> dict[str, list[dict]]:
         {
             "run_id": "reply-ending", "rank": 0, "attempt": 1, "step": s, "ts": float(s),
             "data": {
-                "batches": 2, "epoch": 0,
+                "batches": 2, "batch_hash": f"v2:{0xa11ce + s:016x}", "epoch": 0,
                 "reply_endings": {
                     "policy": "require", "boundary": "reply_start", "reply_start": [[5, 6]], "shift": "model",
                     "terminators": [2, 7], "ignore_index": -100, "counted": 2, "unread": 0, "replies": 4,

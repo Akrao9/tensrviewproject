@@ -10,6 +10,11 @@ here as regression tests:
 - A loader that records no `batch_hash` (a `batch_sampler` that is a plain list) left `data_stalled` reading
   `checked` though its `same_batch` half could not look. `DataStalled.not_checked_entry` now lists a `data_hash`
   entry with coverage `partial`; the kind stays `checked` for its `no_batch` half.
+- Narrowed on Dec 12, 2026 (join): the `data_hash` entry, which degrades the run, is raised only where the loader
+  was watched (records that carry `epoch`: `session.watch_loader` and the Hugging Face callback) and `same_batch`
+  could not look. A plain loop that notes batches with `session.data(batch=...)` and no indices, to count labels or
+  reply endings, never asked for batch identity: its run is not degraded, and `data_stalled`'s own entry still
+  says `reasons_not_judged: ["same_batch"]`, which the CLI summary prints.
 
 Still limits, held as strict expected failures (a fix is in the per-step path and needs a timing run):
 
@@ -175,6 +180,69 @@ def test_a_loader_whose_batches_cannot_be_hashed_does_not_read_as_checked(tmp_pa
     assert "same_batch" in entry["reason"] and "pass ids= to session.watch_loader" in entry["reason"]
     assert evidence["kind_checks"]["data_stalled"]["value"] == "checked"
     assert evidence["kind_checks"]["data_stalled"]["reasons_not_judged"] == ["same_batch"]
+    assert evidence["run_state"]["state"] == "degraded"
+
+
+def _watched_run(tmp_path, name, loop):
+    model = torch.nn.Linear(64, 1)
+    path = tmp_path / f"{name}.jsonl"
+    session = tensorquill.init(model, run_id=name, sink=tensorquill.JsonlSink(path), every=1,
+                               heartbeat_seconds=None, stack_seconds=None)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+    with session:
+        for batch in loop(session):
+            optimizer.zero_grad()
+            model(batch).sum().backward()
+            optimizer.step()
+    return tensorquill.load_records(path)
+
+
+class _Stream(torch.utils.data.IterableDataset):
+    def __iter__(self):
+        for _ in range(8):
+            yield torch.randn(64)
+
+
+def test_an_iterable_dataset_watched_without_ids_gets_the_data_hash_entry(tmp_path):
+    records = _watched_run(tmp_path, "stream", lambda s: s.watch_loader(torch.utils.data.DataLoader(_Stream(), batch_size=2)))
+    assert all(r["data"]["batches"] == 1 and "batch_hash" not in r["data"] for r in records)
+    evidence = tensorquill.build_evidence(records)
+    assert [n["check"] for n in evidence["not_checked"]] == ["data_hash"]
+    assert evidence["kind_checks"]["data_stalled"]["reasons_not_judged"] == ["same_batch"]
+    assert evidence["run_state"]["state"] == "degraded"
+
+
+def test_a_plain_loop_noting_batches_without_indices_is_not_degraded_and_says_same_batch_was_not_looked_for(tmp_path):
+    def loop(session):
+        for _ in range(6):
+            batch = torch.randn(2, 64)
+            session.data(batch={"input_ids": torch.ones(2, 8, dtype=torch.long), "labels": torch.ones(2, 8, dtype=torch.long)})
+            yield batch
+    records = _watched_run(tmp_path, "plain", loop)
+    assert all(r["data"]["batches"] == 1 and "batch_hash" not in r["data"] and "epoch" not in r["data"] for r in records)
+    evidence = tensorquill.build_evidence(records)
+    assert not [n for n in evidence.get("not_checked", []) if n.get("check") == "data_hash"]
+    assert evidence["run_state"]["state"] == "healthy"
+    check = evidence["kind_checks"]["data_stalled"]
+    assert check["value"] == "checked" and check["reasons_not_judged"] == ["same_batch"]
+    summary = tensorquill.incident_summary(evidence)
+    assert "data_stalled checked in part: same_batch not looked for" in summary
+    from tensorquill.mcp_render import KIND_CHECK_KEYS
+    assert "reasons_not_judged" in KIND_CHECK_KEYS
+
+
+def test_a_plain_loop_noting_indices_gets_neither_the_entry_nor_the_reason(tmp_path):
+    def loop(session):
+        for index in range(6):
+            session.data([index])
+            yield torch.randn(2, 64)
+    records = _watched_run(tmp_path, "indexed", loop)
+    assert all(r["data"].get("batch_hash") for r in records)
+    evidence = tensorquill.build_evidence(records)
+    assert not [n for n in evidence.get("not_checked", []) if n.get("check") == "data_hash"]
+    assert "reasons_not_judged" not in evidence["kind_checks"]["data_stalled"]
+    assert evidence["run_state"]["state"] == "healthy"
+    assert "checked in part" not in tensorquill.incident_summary(evidence)
 
 
 def test_a_hashed_loader_and_a_loader_that_drew_nothing_get_no_data_hash_entry(tmp_path):
@@ -193,6 +261,7 @@ def test_a_hashed_loader_and_a_loader_that_drew_nothing_get_no_data_hash_entry(t
     records = tensorquill.load_records(path)
     assert all(r["data"].get("batch_hash") for r in records)
     assert not [n for n in tensorquill.build_evidence(records).get("not_checked", []) if n.get("check") == "data_hash"]
+    assert "reasons_not_judged" not in tensorquill.build_evidence(records)["kind_checks"]["data_stalled"]
     nothing = [{"step": s, "data": {"batches": 0}} for s in range(4)]
     assert not [n for n in tensorquill.build_evidence(nothing).get("not_checked", []) if n.get("check") == "data_hash"]
 

@@ -1014,6 +1014,22 @@ def run_compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
     return f"{head}: not known, as {found.get('reason') or 'a rank has no number'}{rest}."
 
 
+def partial_reason_lines(evidence: Mapping[str, Any], entries: Iterable[Mapping[str, Any]] = ()) -> list[str]:
+    """The line that says `data_stalled` was judged in part when its entry carries `reasons_not_judged` and no
+    `data_hash` entry of `not_checked` (the run's, or a rank's in `entries`) says so already: a plain loop that noted
+    batches with no indices, which is not degraded for it (join, Dec 12, 2026)."""
+    check = (evidence.get("kind_checks") or {}).get("data_stalled")
+    reasons = check.get("reasons_not_judged") if isinstance(check, Mapping) else None
+    if not isinstance(reasons, list) or not reasons:
+        return []
+    said = [*(evidence.get("not_checked") or ()), *entries]
+    if any(isinstance(item, Mapping) and item.get("check") == "data_hash" for item in said):
+        return []
+    return [f"data_stalled checked in part: {', '.join(map(str, reasons))} not looked for, since no record that drew a"
+            " batch carries a batch hash (pass the batch's indices to session.data, or watch the loader with"
+            " session.watch_loader, to have it looked for)"]
+
+
 def incident_summary(evidence: Mapping[str, Any]) -> str:
     """Human- and agent-readable summary matching the bake-off's text document format.
 
@@ -1082,6 +1098,7 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
         for item in evidence.get("not_checked", ())
         if item["check"] != "resume_lr"
     ]
+    notes += partial_reason_lines(evidence)
     notes += _source_lines(evidence)
     applied = thresholds_line(evidence)
     if applied:
@@ -1301,6 +1318,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     ]
     lines += [f"Not checked {_on_ranks(ranks)} ({item.get('check')}): {item.get('reason')}"
               for item, ranks in rank_not_checked(evidence) if item.get("check") != "resume_lr"]
+    lines += partial_reason_lines(evidence, [item for item, _ in rank_not_checked(evidence)])
     lines += _source_lines(evidence)
     applied = thresholds_line(evidence)
     if applied:

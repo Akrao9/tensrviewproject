@@ -99,19 +99,26 @@ class DataStalled:
     tells nothing. `same_batch` needs the hashes; `no_batch` only the count.
 
     The state, fed records in step order: the stretch so far and the hash before; the incident once
-    found, after which nothing more is read. Also the first step that drew a batch and whether any
-    such step carried a hash, for `not_checked_entry`."""
+    found, after which nothing more is read. Also the first step that drew a batch, whether any
+    such step carried a hash and whether any carried `epoch` (the loader was watched), for `not_checked_entry`
+    and `name_not_judged`."""
 
-    __slots__ = ("run", "first", "reason", "previous", "found", "first_drawn", "hashed")
+    __slots__ = ("run", "first", "reason", "previous", "found", "first_drawn", "hashed", "watched")
 
     def __init__(self) -> None:
         self.run, self.first, self.reason, self.previous = 0, 0, "", None
         self.found: dict[str, Any] | None = None
         self.first_drawn: int | None = None
         self.hashed = False
+        self.watched = False
 
     def result(self) -> dict[str, Any] | None:
         return dict(self.found) if self.found is not None else None
+
+    def unhashed(self) -> bool:
+        """Whether steps drew batches, no record of them carried a `batch_hash` and no incident was found: the
+        `same_batch` half had nothing to compare."""
+        return self.found is None and self.first_drawn is not None and not self.hashed
 
     def not_checked_entry(self) -> dict[str, Any] | None:
         """The `data_hash` entry of `not_checked` (validation finding, Dec 12, 2026): steps drew batches and no
@@ -119,8 +126,14 @@ class DataStalled:
         that draws the same batch again (`same_batch`) could not be seen. Coverage `partial` and no `kinds`, as
         the `layers` entry with some module read: `data_stalled` stays `checked`, since steps that drew no batch
         (`no_batch`) are still judged. None once an incident is found, or when a step drew no batch at all or
-        carried a hash."""
-        if self.found is not None or self.first_drawn is None or self.hashed:
+        carried a hash.
+
+        Raised only where the loader was watched: some record that drew a batch carries `epoch`, which
+        `session.watch_loader` and the Hugging Face callback always write (and `session.data(epoch=...)` when given).
+        A plain loop that notes batches with `session.data(batch=...)` and no indices, to count labels or reply
+        endings, did not ask for batch identity, so its run is not degraded (narrowed in the join, Dec 12, 2026);
+        `name_not_judged` still says `same_batch` was not looked for on the kind's own entry."""
+        if not self.unhashed() or not self.watched:
             return None
         return {
             "check": "data_hash",
@@ -134,12 +147,14 @@ class DataStalled:
         }
 
     def name_not_judged(self, checks: dict[str, dict[str, Any]], not_checked: Iterable[Mapping[str, Any]]) -> None:
-        """Name the stall the `data_hash` entry of `not_checked` says was not looked for on the `data_stalled` entry
-        of `checks`, as `reasons_not_judged` (`["same_batch"]`), when the kind is not itself `unavailable`, as
+        """Name the stall that was not looked for on the `data_stalled` entry of `checks`, as `reasons_not_judged`
+        (`["same_batch"]`), when the kind is not itself `unavailable` and either the `data_hash` entry of
+        `not_checked` is there or no record that drew a batch carried a hash (a plain loop, which gets no entry), as
         `modules_not_judged` names an activation kind's modules."""
         check = checks.get("data_stalled")
         if (isinstance(check, dict) and check.get("value") != "unavailable"
-                and any(isinstance(item, Mapping) and item.get("check") == "data_hash" for item in not_checked)):
+                and (self.unhashed()
+                     or any(isinstance(item, Mapping) and item.get("check") == "data_hash" for item in not_checked))):
             check["reasons_not_judged"] = ["same_batch"]
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "DataStalled":
@@ -156,6 +171,7 @@ class DataStalled:
                 if self.first_drawn is None:
                     self.first_drawn = int(record["step"])
                 self.hashed = self.hashed or digest is not None
+                self.watched = self.watched or "epoch" in data
             if digest is not None and previous is not None and hash_kind(digest) != hash_kind(previous):
                 digest = None
             if batches == 0:
