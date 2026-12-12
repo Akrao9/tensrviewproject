@@ -276,3 +276,23 @@ def test_the_spec_records_its_policy_and_no_data():
     assert block == {"policy": "require", "boundary": "reply_mask", "mask_key": "assistant_masks", "shift": "model",
                      "terminators": [EOS], "ignore_index": -100}
     assert ReplyEndings([EOT, EOS], sequence_end=True).describe()["policy"] == "observe"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_counting_a_cuda_batch_makes_no_host_wait_and_matches_the_cpu_counts():
+    spec = ReplyEndings([EOS, EOT], reply_start=[START, ASSISTANT], require=True, pad_token_id=PAD)
+    ids = torch.tensor([[START, USER, 10, EOT, START, ASSISTANT, 11, 12, EOT, PAD],
+                        [START, ASSISTANT, 13, EOS, START, ASSISTANT, 14, EOT, PAD, PAD]])
+    labels = torch.where(ids == EOT, torch.full_like(ids, I), ids)
+    cpu = {"input_ids": ids, "attention_mask": (ids != PAD).long(), "labels": labels}
+    gpu = {key: value.cuda() for key, value in cpu.items()}
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        got = reply_ending_counts(gpu, spec, defer_device=True)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert got["unavailable"] is None
+    assert all(value.device.type == "cuda" and value.dim() == 0 for value in got["counts"].values())
+    moved = {field: int(value) for field, value in got["counts"].items()}
+    assert moved == reply_ending_counts(cpu, spec)["counts"]

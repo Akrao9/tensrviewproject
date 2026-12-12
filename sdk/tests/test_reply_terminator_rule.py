@@ -77,6 +77,7 @@ def test_a_masked_terminator_under_the_require_policy_is_an_invariant_at_its_fir
     assert (hit["masked"], hit["eligible"], hit["supervised"], hit["first_microbatch"]) == (1, 2, 1, 1)
     assert (hit["total_masked"], hit["total_eligible"]) == (2, 4)
     assert hit["policy"] == "require" and hit["boundary"] == "reply_mask" and hit["terminators"] == [EOS]
+    assert hit["source"] == "data.reply_endings" and hit["reason"].startswith("1 of 2 replies with trained content at step 2")
     assert evidence["kind_checks"][KIND]["value"] == "checked"
     assert not entries(evidence)
 
@@ -367,3 +368,20 @@ def test_counts_kept_on_the_device_are_moved_at_the_flush_and_equal_the_counts_r
     deferred, at_once = run("deferred", "always"), run("at-once", False)
     assert deferred == at_once and [b["masked"] for b in deferred] == [0, 2, 0, 0]
     assert all(isinstance(b[field], int) for b in deferred for field in COUNT_FIELDS)
+
+
+def test_the_all_ranks_view_groups_the_same_masked_terminator_on_every_rank():
+    from tensorquill.evidence_all_ranks import _incident_identity
+
+    def judged(rank, masked, step=2):
+        records = [{**r, "rank": rank} for r in (clean(0), clean(1), masked_rec(step, masked), clean(3))]
+        [hit] = hits(tensorquill.build_evidence(records))
+        return hit
+
+    def masked_rec(step, count):
+        return rec(step, block(masked=count, supervised=4 - count, first_masked_mb=1, masked_mbs=[1]))
+
+    first, second = judged(0, 1), judged(1, 2)
+    assert first["rank"] != second["rank"] and first["masked"] != second["masked"]
+    assert _incident_identity(first) == _incident_identity(second)
+    assert _incident_identity(judged(1, 1, step=1)) != _incident_identity(first)

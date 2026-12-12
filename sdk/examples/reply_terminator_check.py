@@ -1,8 +1,8 @@
 """Row 29's masked reply terminator, caught on a plain PyTorch loop, beside a run that trains it.
 
 A tiny language model is trained on chat-shaped batches (a user turn, then an assistant reply that ends on an
-end-of-turn token), two microbatches an optimizer step, through `session.watch_loader(..., reply_endings=...)`. Each
-batch carries `input_ids`, `attention_mask`, `labels` (Hugging Face's convention: the model shifts them) and the
+end-of-turn token), two microbatches an optimizer step. Each batch is moved to the device and then noted with
+`session.data(index, batch=batch, reply_endings=...)`, so its counts are made where the batch is. Each batch carries `input_ids`, `attention_mask`, `labels` (Hugging Face's convention: the model shifts them) and the
 template's `assistant_masks`. The record keeps only counts, never a token.
 
 - `--case healthy`: every reply's terminator is a loss target; under `require=True` the kind reads `checked` with no
@@ -15,8 +15,8 @@ template's `assistant_masks`. The record keeps only counts, never a token.
 - `--case unread`: the batches lack the declared mask key; the kind reads `unavailable` with
   `reply_endings_unread`, and training goes on.
 
-Prints a PASS or FAIL line per case and exits 1 if any fails. `--device cuda` runs the same on a GPU, where the counts
-stay on the device until the step's flush.
+Prints a PASS or FAIL line per case and exits 1 if any fails. With `--device cuda` the counts are made on the GPU and
+stay there, as 0-d tensors, until the step's flush moves them with the step's other batch counts.
 
     python examples/reply_terminator_check.py --case all --out runs/reply-terminator
 """
@@ -97,9 +97,9 @@ def run(case: str, out: Path, device: str) -> dict[str, Any]:
     path = out / f"reply-{case}.rank0.jsonl"
     session = tensorquill.init(model, run_id=f"reply-{case}", sink=tensorquill.JsonlSink(path), every=1,
                                heartbeat_seconds=None, stack_seconds=None)
-    loader = session.watch_loader(plan(case), reply_endings=spec)
-    for n, batch in enumerate(loader):
+    for n, batch in enumerate(plan(case)):
         batch = {key: value.to(device) for key, value in batch.items()}
+        session.data([n], batch=batch, reply_endings=spec)
         (loss_of(model, batch) / ACCUMULATE).backward()
         if n % ACCUMULATE == ACCUMULATE - 1:
             optimizer.step()

@@ -4,7 +4,7 @@ Status: accepted. Recorded Dec 10, 2026 from the comments of the files below, wh
 
 ## Context
 
-The all-ranks view carries `kind_checks` with one entry for each incident kind (36 today, `INCIDENT_CLASSES`), with the same three values and the same `enough_history` as one rank's evidence, so `checked_counts`, `kinds_by_value` and `kind_history` read it as they read a rank's.
+The all-ranks view carries `kind_checks` with one entry for each incident kind (37 today, `INCIDENT_CLASSES`), with the same three values and the same `enough_history` as one rank's evidence, so `checked_counts`, `kinds_by_value` and `kind_history` read it as they read a rank's.
 
 ## Decision
 

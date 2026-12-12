@@ -7,7 +7,8 @@ terminator masked in any microbatch of an accumulated step is that step's, and t
 
 - Under the declared policy `require` (`ReplyEndings(..., require=True)`), the first step with a masked terminator is
   the incident, an invariant, with the counts that step had (masked, eligible as the denominator, supervised), the
-  first microbatch, the rank, the attempt and the policy; later affected steps extend it (`through_step`,
+  first microbatch, the rank, the attempt, the policy, its `source` (`data.reply_endings`) and a `reason`; later
+  affected steps extend it (`through_step`,
   `steps_affected`, `total_masked` and `total_eligible` over the affected steps).
 - Under `observe` (no policy declared) a masked terminator is an observation: the `not_checked` entry
   `reply_terminator_policy` says how many and from which step, and the kind reads `unavailable`, since whether the
@@ -157,6 +158,13 @@ class ReplyTerminatorMasked:
             incident["terminators"] = [t for t in terms if _count(t) is not None][:16]
         incident["total_masked"] = counts["masked"]
         incident["total_eligible"] = counts["eligible"]
+        incident["source"] = "data.reply_endings"
+        where = f" (microbatch {first})" if first is not None else ""
+        incident["reason"] = (
+            f"{counts['masked']} of {counts['eligible']} replies with trained content at step {step}{where} ended on a "
+            f"declared terminator that was not a loss target at the position the loss uses (shift "
+            f"{incident.get('shift', 'unknown')}, boundary {incident.get('boundary', 'unknown')}), under the declared "
+            "policy require")
         self.found = incident
 
     def _observation(self, block: Mapping[str, Any], counts: Mapping[str, Any], step: int) -> None:

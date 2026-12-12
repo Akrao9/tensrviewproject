@@ -229,6 +229,7 @@ export const tests = {
       const spec = L.seriesFor({ kind, step: 1 });
       if (!spec.none && !spec.kind) throw new Error(kind + ": neither a series nor why not");
     }
+    equal(L.seriesFor({ kind: "reply_terminator_masked", step: 1 }), L.seriesFor({ kind: "loss_mask_empty", step: 1 }));
   },
 
 "the series of the readings in the records' own fields, each in its own unit"() {

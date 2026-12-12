@@ -44,9 +44,12 @@ terminator; `missing`, one closed earlier with none; `pad_only`, one whose only 
 no reply (prompt only). No token id, label or text is kept: the record holds the counts, the declared policy and the
 microbatches where a terminator was masked.
 
-**Cost and safety.** The counts are reductions over the batch's tensors on their device (`torch.isin`, `cumsum`,
-`cummax`, comparisons and sums); under `defer_device` a device's counts stay 0-d tensors until the flush moves them
-with the step's other batch counts, so no host wait is added to the step. It runs on the training thread where the
+**Cost and safety.** The counts are reductions over the batch's tensors on their device (comparisons with the
+declared ids as Python numbers, `cumsum`, `cummax`, `gather` and sums; no tensor is copied from the host); under
+`defer_device` a device's counts stay 0-d tensors until the flush moves them with the step's other batch counts, and
+`test_counting_a_cuda_batch_makes_no_host_wait_and_matches_the_cpu_counts` holds that no host wait is made under
+`torch.cuda.set_sync_debug_mode("error")`. That test has not run on a GPU yet, and the cost per batch is not
+measured. It runs on the training thread where the
 batch is noted, never in a hook. `reply_ending_counts` never raises: what cannot be read comes back as
 `{"counts": None, "unavailable": reason}`, and an error inside names its type only, never its message.
 
@@ -221,6 +224,15 @@ def _left(x: torch.Tensor, fill: Any) -> torch.Tensor:
     return torch.cat([x[:, 1:], torch.full_like(x[:, :1], fill)], dim=1)
 
 
+def _any_of(ids: torch.Tensor, values: Iterable[int]) -> torch.Tensor:
+    """Where `ids` holds any of `values`, by comparison with each value as a Python number: no host-to-device copy,
+    so no wait on the device's queue."""
+    out = torch.zeros_like(ids, dtype=torch.bool)
+    for value in values:
+        out |= ids == value
+    return out
+
+
 def _last_at(mark: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     """For each position, the index of the last marked position at or before it, or -1."""
     return torch.cummax(torch.where(mark, idx, torch.full_like(idx, -1)), dim=1).values
@@ -258,8 +270,7 @@ def _count(batch: Any, spec: ReplyEndings, *, pad_token_id: int | None, defer_de
         if width == 0 or rows == 0:
             zero = torch.zeros((), dtype=torch.int64, device=device)
             return _finish({field: zero for field in COUNT_FIELDS}, defer_device)
-        terms = torch.tensor(spec.terminators, dtype=ids.dtype, device=device)
-        is_term = torch.isin(ids, terms)
+        is_term = _any_of(ids, spec.terminators)
         idx = torch.arange(width, device=device).expand(rows, width)
 
         positions = _tensor(batch, "position_ids")
@@ -279,7 +290,7 @@ def _count(batch: Any, spec: ReplyEndings, *, pad_token_id: int | None, defer_de
             real = _rows(attention, shape, "attention_mask") != 0
         else:
             pad_ids = [pad] if pad is not None else list(spec.terminators)
-            pad_like = torch.isin(ids, torch.tensor(pad_ids, dtype=ids.dtype, device=device))
+            pad_like = _any_of(ids, pad_ids)
             if positions is not None:
                 segment = torch.cumsum(seq_start.to(torch.int64), dim=1)
                 content = torch.zeros((rows, width + 1), dtype=torch.int64, device=device)
@@ -327,10 +338,12 @@ def _count(batch: Any, spec: ReplyEndings, *, pad_token_id: int | None, defer_de
                 size = len(header)
                 if size > width:
                     continue
-                wanted = torch.tensor(header, dtype=ids.dtype, device=device)
-                match = (ids.unfold(1, size, 1) == wanted).all(dim=-1)
+                windows = ids.unfold(1, size, 1)
+                match = torch.ones_like(windows[..., 0], dtype=torch.bool)
+                for offset, value in enumerate(header):
+                    match &= windows[..., offset] == value
                 header_end[:, size - 1:] |= match
-            turn = torch.isin(ids, torch.tensor(spec.turn_start, dtype=ids.dtype, device=device)) | seq_start
+            turn = _any_of(ids, spec.turn_start) | seq_start
             opened = _right(_last_at(header_end, idx), -1)
             closed = _right(_last_at(is_term & real, idx), -1)
             span = (opened >= 0) & (opened > closed) & (_last_at(turn, idx) <= opened) & real
