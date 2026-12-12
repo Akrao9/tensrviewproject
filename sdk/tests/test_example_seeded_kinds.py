@@ -198,7 +198,8 @@ def test_list_prints_every_case_with_its_expected_outcome(capsys):
     assert sk.main(["--list"]) == 0
     listed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [item["case"] for item in listed] == [spec.case for spec in sk.SPECS]
-    assert all(item["expect"] in ("detected", "clean", "not_enough_history", "not_configured") for item in listed)
+    assert all(item["expect"] in ("detected", "clean", "not_enough_history", "not_configured", "not_checked")
+               for item in listed)
 
 
 def test_the_starved_experts_row_runs_without_transformers(tmp_path):
@@ -206,6 +207,12 @@ def test_the_starved_experts_row_runs_without_transformers(tmp_path):
     rows = summary_rows(tmp_path / "out")
     assert code == 0, text[-3000:]
     assert {r["status"] for r in rows.values()} == {sk.PASSED} and len(rows) == 6
+
+
+def test_every_row_has_a_missing_case_that_does_not_expect_a_plain_clean_verdict():
+    for kind in sk.ROW_OF:
+        expects = {s.expect for s in sk.SPECS if s.kind == kind and s.case_type == "missing"}
+        assert expects - {"clean"}, kind
 
 
 FIRST_POSITIVE = {kind: next(s.case for s in sk.SPECS if s.kind == kind and s.case_type == "positive") for kind in sk.ROW_OF}

@@ -953,7 +953,7 @@ PASSED, FAILED, BLOCKED, NOT_RUN, INCONCLUSIVE = "PASS", "FAIL", "BLOCKED", "NOT
 class Spec:
     """One validation case, its expected outcome fixed from the rule's source before it runs.
 
-    - `expect`: `detected` (the kind's incident, dated inside `window`, offsets from the seeded step, naming the
+    - `expect`: `not_checked` (no incident, and a `not_checked` entry of check `fields["check"]` at the seeded step), `detected` (the kind's incident, dated inside `window`, offsets from the seeded step, naming the
       planted `where` and holding `fields`), `clean` (no incident of the kind and its check looked with enough history),
       `not_enough_history` (no incident, the check `checked` without enough records) or `not_configured` (no
       incident, the check neither `checked` nor fed).
@@ -1054,6 +1054,9 @@ SPECS: list[Spec] = [
     Spec("dead_activations.rise_below_threshold", "boundary", "clean", "act",
          "evidence_activations: a rise of 0.2 is below ACT_DEAD_RISE (0.25)",
          {"target": "mlp.up_proj", "plant": "dead", "value": 0.2}),
+    Spec("dead_activations.short_history", "missing", "not_enough_history", "act",
+         "evidence_activations: the dead-output baseline is taken at ACT_WINDOW + ACT_RECENT records; RECORDS_NEEDED",
+         {"target": "mlp.up_proj", "plant": "ramp_dead", "seed": 30, "after": 20}),
     Spec("dead_activations.never_called", "missing", "clean", "act",
          "capture layers_not_read and evidence_activations.name_modules_not_judged: a module never called is "
          "named as not judged, never read as zeros",
@@ -1105,6 +1108,10 @@ SPECS: list[Spec] = [
          "evidence_steps._ResumeLr compares only with earlier attempts the records hold; with the first attempt's "
          "records lost the resume is not seen (a limitation, not a verdict)",
          {"variant": "lost_first"}),
+    Spec("resume_lr_change.cannot_compare", "missing", "not_checked", "resume",
+         "evidence_steps._ResumeLr: history ending before the resume step and a resumed rate that differs but is not "
+         "the first rate goes to not_checked (check resume_lr) with its numbers, never an incident",
+         {"variant": "lost_steps_changed"}, fields={"check": "resume_lr"}),
     Spec("starved_experts.positive", "positive", "detected", "starve",
          "evidence_moe._StarvedMarks: window share below STARVE_RATIO of even over STARVE_WINDOW samples",
          {}, (0, STARVE_WINDOW), True),
@@ -1465,13 +1472,15 @@ def grouped_adamw(model: torch.nn.Module, args, device: torch.device) -> torch.o
 
 def run_resume(args, device, batches, out, spec: Spec) -> Arm:
     """`resume_lr_change` cases with two parameter groups: a first attempt saves after step seed - 1 and runs on (or
-    stops there, `decay_lost`: a hard kill); the second resumes with everything restored (`full`, `decay_lost`), a
+    stops there, `decay_lost`: a hard kill); the second resumes with everything restored (`full`, `decay_lost`; `lost_steps_changed`, after a hard kill at the save, with
+    every group's rate halved for the resume step), a
     fresh optimizer and scheduler (`weights_only`), everything restored and group 1 set back to the warmup's first rate
     for the resume step (`one_group`), a fresh start numbered from 0 (`restart_zero`), or everything restored with the
     first attempt's records lost (`lost_first`). `decay_lost` uses a linear decay instead of the warmup."""
     variant = spec.options["variant"]
     seed = spec_seed(args, spec, SEED_STEPS["resume_lr_change"])
     decay = variant == "decay_lost"
+    short = variant in ("decay_lost", "lost_steps_changed")
 
     def schedule_of(optimizer):
         if decay:
@@ -1487,7 +1496,7 @@ def run_resume(args, device, batches, out, spec: Spec) -> Arm:
     path, session = open_session(model, spec.case, "arm", first_out, {"seed_step": seed, "variant": variant},
                                  capture="full")
     with session:
-        for step in range(seed if decay else seed + RESUME_PAST):
+        for step in range(seed if short else seed + RESUME_PAST):
             lm_step(model, optimizer, batches[step], session)
             schedule.step()
             if step == seed - 1:
@@ -1500,11 +1509,14 @@ def run_resume(args, device, batches, out, spec: Spec) -> Arm:
     schedule = schedule_of(optimizer)
     if variant != "restart_zero":
         model.load_state_dict(saved["model"])
-    if variant in ("full", "decay_lost", "one_group", "lost_first"):
+    if variant in ("full", "decay_lost", "one_group", "lost_first", "lost_steps_changed"):
         optimizer.load_state_dict(saved["optimizer"])
         schedule.load_state_dict(saved["scheduler"])
     if variant == "one_group":
         optimizer.param_groups[1]["lr"] = 2 * args.lr / WARMUP
+    if variant == "lost_steps_changed":
+        for group in optimizer.param_groups:
+            group["lr"] = group["lr"] / 2
     del saved
     start = 0 if variant == "restart_zero" else seed
     path, session = open_session(model, spec.case, "arm", out, {"seed_step": seed, "variant": variant},
@@ -1671,6 +1683,9 @@ def score(spec: Spec, arm: Arm) -> tuple[str, dict[str, Any], str]:
         "other_kinds": sorted({i.get("kind") for i in arm.evidence.get("incidents", []) if i.get("kind") != kind}),
         "seed_step": seed,
     }
+    if hit is not None and kind == "non_finite":
+        actual["incident"]["layers"] = hit.get("layers", [])[:5]
+        actual["incident"]["gradients"] = hit.get("gradients", [])[:5]
     if hit is not None and kind == "resume_lr_change":
         actual["incident"]["basis"] = (hit.get("changes") or [{}])[0].get("basis")
     also = also_check(spec.also, arm, spec) if spec.also else (True, "")
@@ -1708,6 +1723,11 @@ def score(spec: Spec, arm: Arm) -> tuple[str, dict[str, Any], str]:
     if spec.expect == "not_enough_history":
         ok = check.get("value") == "checked" and check.get("enough_history") is False
         return (PASSED if ok else FAILED), actual, f"no incident; check {said(check)}"
+    if spec.expect == "not_checked":
+        entries = [n for n in arm.evidence.get("not_checked", []) if n.get("check") == spec.fields["check"]
+                   and n.get("step") == seed]
+        actual["not_checked"] = entries[:2]
+        return (PASSED if entries else FAILED), actual, f"no incident; not_checked {entries[:1]}"
     ok = check.get("value") in ("not_configured", "unavailable")
     return (PASSED if ok else FAILED), actual, f"no incident; check {said(check)}"
 
