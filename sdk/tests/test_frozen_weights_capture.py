@@ -753,3 +753,46 @@ def test_on_cuda_the_check_adds_no_synchronizing_call_to_the_training_thread(tmp
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
     verdict = json.loads((tmp_path / "verdict.json").read_text())
     assert all(c["ok"] and c["training_thread_syncs"] == [] for c in verdict["cases"])
+
+
+class RealSize(nn.Module):
+    """Frozen matrices of a language model's sizes (2.4 million and 0.9 million values) and a trainable head."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wide = nn.ModuleList([nn.Linear(960, 2560, bias=False) for _ in range(6)])
+        self.square = nn.ModuleList([nn.Linear(960, 960, bias=False) for _ in range(6)])
+        self.head = nn.Linear(16, 1)
+        for group in (self.wide, self.square):
+            for p in group.parameters():
+                p.requires_grad_(False)
+
+    def forward(self, x):
+        return self.head(x).pow(2).mean()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device on this machine")
+def test_on_cuda_unchanged_frozen_matrices_of_real_size_keep_their_norms_bits(tmp_path):
+    """A frozen tensor nobody wrote to is never reported: the baseline's norm and each check's are taken by the same
+    routine. Found on an RTX PRO 6000 Blackwell on Dec 13, 2026 (PyTorch 2.15.0): SmolLM2-360M with half its blocks
+    frozen raised frozen_weights_changed at the second check on 18 of 144 tensors, no sampled position changed, because
+    the baseline came from torch.linalg.vector_norm and the checks from torch._foreach_norm, which sum a tensor of
+    millions of values in another order on CUDA and so differ in the last bits. The lane's tensors of a few thousand
+    values agreed in both."""
+    torch.manual_seed(0)
+    model = RealSize().cuda()
+    path = tmp_path / "wide.jsonl"
+    session = tensorquill.init(model, run_id="wide", capture="full", every=4, weights=2, frozen_check=True,
+                               sink=tensorquill.JsonlSink(path))
+    optimizer = torch.optim.AdamW(model.head.parameters(), lr=1e-2)
+    for _ in range(12):
+        optimizer.zero_grad()
+        model(torch.randn(8, 16, device="cuda")).backward()
+        optimizer.step()
+    session.close()
+    records = tensorquill.load_records(path)
+    rows = [r["frozen_weights"] for r in frozen_rows(records)]
+    assert len(rows) == 6 and all(f["compared"] == 12 for f in rows[1:])
+    assert [f["changed"] for f in rows[1:]] == [0] * 5
+    evidence = tensorquill.build_evidence(records)
+    assert incident_of(evidence) is None and evidence["kind_checks"][KIND]["value"] == "checked"

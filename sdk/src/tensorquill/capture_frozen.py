@@ -535,7 +535,7 @@ class FrozenWatch:
         e.norm = None
         if data.is_floating_point():
             try:
-                e.norm = torch.linalg.vector_norm(data, 2, dtype=_float_dtype(data.device)).reshape(())
+                e.norm = next(iter(_norms([data], _float_dtype(data.device)))).reshape(())
             except Exception:  # noqa: BLE001
                 e.norm = None
         e.since = step
