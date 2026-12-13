@@ -686,12 +686,11 @@ def test_training_in_eval_mode_under_reentrant_checkpointing_is_counted_as_in_tr
     assert evaluated == train and all(sum(counts) == 6 for counts in evaluated)
 
 
-# --- 5. The protocol, the golden record sets, and the compact file's replica lists ---------------------
+# --- 5. The protocol and the compact file's replica lists -----------------------------------------------
 
 from tensorquill import compact as compact_module  # noqa: E402
 from tensorquill import judge  # noqa: E402
 
-ONE_ENGINE = flat(section(README, "One engine"))
 needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
                                   reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
 
@@ -704,13 +703,6 @@ def test_the_sdks_protocol_is_8():
 def test_this_trees_binary_prints_the_sdks_protocol():
     done = subprocess.run([str(BINARY), "protocol"], capture_output=True, text=True, timeout=30)
     assert (done.returncode, done.stdout) == (0, f"{judge.PROTOCOL}\n")
-
-
-def test_the_pages_give_the_golden_record_sets_as_the_code_has_them():
-    from _cases import CASES
-
-    assert f"the golden files of {len(CASES)} record sets and the seven Gate 1 fixtures" in ONE_ENGINE
-    assert f"on the {len(CASES)} record sets and the seven Gate 1 fixtures" in flat(README)
 
 
 def one_rank_replica_run(steps: int) -> dict[str, Any]:

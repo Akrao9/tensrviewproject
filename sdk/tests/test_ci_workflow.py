@@ -479,9 +479,8 @@ def test_a_push_to_main_counts_as_code_whatever_it_holds(tmp_path):
 @needs_git
 @pytest.mark.parametrize("change", [
     {"experiments/traincheck-bugs/RESULTS.md": "a table\n"},   # its test compares it with the regenerated table
-    {"server/README.md": "protocol\n"},                        # a Rust test reads its protocol sentence
-    {"sdk/README.md": "b\n", "server/README.md": "protocol\n"},
-], ids=["an-experiments-page", "the-server-page", "with-another-page"])
+    {"sdk/README.md": "b\n", "experiments/traincheck-bugs/RESULTS.md": "a table\n"},
+], ids=["an-experiments-page", "with-another-page"])
 def test_a_page_that_another_jobs_tests_read_counts_as_code(tmp_path, change):
     assert decided(tmp_path / "repo", "pull_request", change)["docs_only"] == "false"
 

@@ -40,7 +40,7 @@ defaults:
 # - A push to main or to a gate/ branch always counts as code: on main the commit before it may never have been
 #   tested, and a gate/ branch is pushed so that the required check is made by a push, not a run started by hand.
 # - A change of documents only, in a pull request or a run started by hand (every file the tip changes ends in .md,
-#   and none is under experiments/ or is server/README.md, which other jobs' tests read): only the docs job runs, the tests that read
+#   and none is under experiments/, which other jobs' tests read): only the docs job runs, the tests that read
 #   the pages, on one Python. The tip is compared with the pull request's base or, for a run started by hand, with
 #   where the branch left origin/main. Where that cannot be told (a run on main itself, a base not in the clone)
 #   the change counts as code.
@@ -186,9 +186,8 @@ jobs:
 
           def is_page(name):
               """A document the docs job's tests hold. A .md file that other jobs' tests read counts as code:
-              the experiments' result pages (their tests compare them with regenerated tables) and server/README.md
-              (a Rust test reads its protocol sentence)."""
-              return name.endswith(".md") and not name.startswith("experiments/") and name != "server/README.md"
+              the experiments' result pages (their tests compare them with regenerated tables)."""
+              return name.endswith(".md") and not name.startswith("experiments/")
 
 
           files = None if full else changed()

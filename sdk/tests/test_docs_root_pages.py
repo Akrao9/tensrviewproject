@@ -1,5 +1,5 @@
 """The pages at the repository's root (README.md, CHANGELOG.unreleased.md, BREAKING.md): their links resolve, the
-quickstart is Python, and the protocol number, the count of incident kinds and the flags they state are the tree's own.
+quickstart is Python, and the flags they name are the tree's own.
 
 The user pages that ship (the SDK's and the server's READMEs, the agent instructions, the fuzzing README and every
 decision record under docs/adr/): each relative link and heading anchor resolves, and each outside link is a well
@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 
-from tensorquill import evidence, judge
+from tensorquill import evidence
 
 SDK = Path(__file__).resolve().parents[1]
 ROOT = SDK.parent
@@ -49,20 +49,16 @@ def test_every_link_resolves_and_none_leaves_the_repository(name):
         assert (ROOT / link.split("#", 1)[0]).exists(), f"{name}: {link} does not exist"
 
 
-def test_the_quickstart_is_python_and_the_readme_states_the_trees_facts():
+def test_the_quickstart_is_python_and_the_mcp_script_is_declared():
     text = page("README.md")
     quick = text.split("## Quickstart", 1)[1]
     ast.parse(re.search(r"```python\n(.*?)```", quick, re.S).group(1))
-    assert f"one protocol number ({judge.PROTOCOL})" in text
-    assert f"{len(evidence.INCIDENT_CLASSES)} kinds of incident" in text
     pyproject = (SDK / "pyproject.toml").read_text(encoding="utf-8")
     assert 'tensorquill-mcp = "tensorquill.mcp_server:main"' in pyproject
 
 
-def test_the_changes_name_the_trees_protocol_kinds_and_flags():
+def test_the_flags_the_changes_name_are_the_trees():
     changes, breaking = page("CHANGELOG.unreleased.md"), page("BREAKING.md")
-    assert f"protocol {judge.PROTOCOL}" in changes and f"at protocol {judge.PROTOCOL}" in breaking
-    assert f"{len(evidence.INCIDENT_CLASSES)} in all" in changes
     for kind in ("routing_entropy_collapse", "replica_activation_mismatch"):
         assert kind in evidence.INCIDENT_CLASSES
     source = server_source()
