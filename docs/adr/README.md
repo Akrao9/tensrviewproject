@@ -368,7 +368,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [kind_checks gives every kind one of three values, with enough_history beside checked](sdk-evidence/kind-checks-three-values.md)
 - [loss_scale_trouble reports only a long run of skips or a scale below 1 (first guesses)](sdk-evidence/loss-scale-rule.md)
 - [memory_growth has no rate per step when its readings are at one repeated step](sdk-evidence/memory-growth-no-rate-at-one-step.md)
-- [moe_imbalance judges a router's step only when it holds at least 9 (experts - 1) assignments](sdk-evidence/moe-imbalance-traffic-floor.md)
+- [moe_imbalance passes over a top-1 or top-2 router's step only when it is too small for the normal picture and uniform routing crosses its threshold too often](sdk-evidence/moe-imbalance-traffic-floor.md)
 - [moe_source: a reader says "dispatched" only when the point says so](sdk-evidence/moe-source-words.md)
 - [ranks_unknown lists at most 1,000 ranks, as the server does](sdk-evidence/listed-ranks-match-server.md)
 - [records_needed: one definition for every kind, a floor and not a promise](sdk-evidence/records-needed-floor.md)

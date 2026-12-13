@@ -205,7 +205,8 @@ def test_a_router_only_capture_reads_healthy_and_lists_what_it_cannot_show():
 
 
 def test_a_real_router_only_capture_has_no_weight_or_activation_check_and_full_capture_has(toy_moe):
-    """32 tokens a step: the toy's 4 experts need 27 assignments a step for `moe_imbalance` to judge it."""
+    """32 tokens a step: with 4 experts at top-1 `moe_imbalance` judges every step from 27 assignments
+    (`evidence_moe.imbalance_step_judged`)."""
     sink = tensorquill.MemorySink()
     with tensorquill.init(toy_moe, sink=sink, every=2, routers={"router": 4}):
         train(toy_moe, 6, batch=32)

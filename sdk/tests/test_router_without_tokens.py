@@ -10,7 +10,6 @@ writes, carry the same entry to the all-ranks view and the MCP tools with the ra
 
 from __future__ import annotations
 
-import copy
 import json
 import time
 from pathlib import Path
@@ -21,18 +20,7 @@ from tensorquill import evidence as ev
 from tensorquill import evidence_moe, evidence_rank
 from tensorquill import mcp_server
 
-def _above_the_traffic_floor(cases: dict) -> dict:
-    """The frozen cases with every expert count doubled. Their routers route 32 assignments a step over 8 experts, under
-    the 63 that `moe_imbalance` needs to judge a step since Dec 13, 2026 (`evidence_moe.imbalance_assignments_needed`);
-    doubled, each share is the same and the kinds are judged as the cases' `expected` and `today` say."""
-    out = copy.deepcopy(cases)
-    for case in out.values():
-        for record in case["given"]["records"]:
-            record["moe"] = {name: [2 * count for count in counts] for name, counts in record["moe"].items()}
-    return out
-
-
-CASES = _above_the_traffic_floor(json.loads((Path(__file__).parent / "fixtures" / "wave_af" / "cases_ag.json").read_text())["cases"])
+CASES = json.loads((Path(__file__).parent / "fixtures" / "wave_af" / "cases_ag.json").read_text())["cases"]
 NAMES = sorted(CASES)
 KINDS = ["moe_imbalance", "starved_experts"]
 

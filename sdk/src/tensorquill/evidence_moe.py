@@ -11,6 +11,7 @@ import `evidence`, nor a module after it in the order `evidence.py`'s docstring 
 from __future__ import annotations
 
 import copy
+import functools
 import math
 from collections import deque
 from typing import Any, Iterable, Mapping
@@ -42,28 +43,73 @@ def effective_overload_threshold(
     return max(base_threshold, 1.5 * mean_share, mean_share + 3.0 * se_share)
 
 
-def imbalance_assignments_needed(n_experts: int) -> int:
-    """The fewest assignments a router's step must hold for `moe_imbalance` to judge it: `9 * (n_experts - 1)`
-    (since Dec 13, 2026; validation finding of Dec 12, 2026, case 15-boundary-small-tokens).
+UNIFORM_CROSSING_LIMIT = math.erfc(3.0 / math.sqrt(2.0)) / 2.0
 
-    Every rule of the kind reads a step's expert shares against the spread uniform routing gives them, and bounds
-    that spread at the mean plus three standard deviations (`effective_overload_threshold`, and the collapse
-    threshold of `_MoeSamples`). With `A` assignments and `p = 1 / n_experts`, an expert's count has mean `A p`
-    and standard deviation `sqrt(A p (1 - p))`. The bound describes that count only where its mean is at least
-    three standard deviations above zero, `A p >= 3 sqrt(A p (1 - p))`, that is `A >= 9 (1 - p) / p =
-    9 (n_experts - 1)`: below it the count is cut at zero and its upper tail is far heavier than three standard
-    deviations say. For 8 experts that is 63 assignments: a step of 32 tokens at top-2 is judged, one of 8 tokens
-    (16 assignments) is not. A simulation of uniform top-2 routing over 8 experts on CPU (Dec 12, 2026; 20,000
-    steps each) flagged about 3% of steps at 8 and at 16 assignments, 0.02% at 32 and none at 64 or more. It is 279
-    assignments for 32 experts and 1,143 for 128. A router of one expert needs none."""
-    return 9 * (n_experts - 1) if n_experts > 1 else 0
+
+@functools.lru_cache(maxsize=4096)
+def uniform_crossing_chance(n_experts: int, top_k: int, assignments: int, threshold: float) -> float:
+    """The chance that a router of `n_experts` routing `assignments // top_k` tokens at random, each to `top_k`
+    distinct experts, gives some expert a share of the assignments above `threshold`: `n_experts` times the exact
+    binomial tail of one expert's count (`Binomial(tokens, top_k / n_experts)` at or above the first count over
+    `threshold * assignments`), at most 1.
+
+    `moe_imbalance`'s share threshold for a top-1 or top-2 router (`effective_overload_threshold`) is an even share
+    plus three standard deviations, or more: it claims uniform routing crosses it on at most 0.135% of steps
+    (`UNIFORM_CROSSING_LIMIT`, the normal tail at three standard deviations). With few assignments an expert's count
+    is far from normal and that claim fails (`imbalance_step_judged`, since Dec 13, 2026). The largest count where it
+    is above the limit, at the default threshold: with 8 experts 28 assignments at top-2 (26 is within it) and 37 at
+    top-1; with 16 experts 16 and 19; with 32 experts 10 and 14; with 64 or 128 experts 8; with 256 experts 4 and 5;
+    with 2 experts at top-1, 41; with 4 experts at top-2 none, and at top-1 154, as its threshold there is only 1.5
+    times an even share. With 8 experts at top-2 and 16 assignments (one sequence of 8 tokens) the chance is 3.4%. Measured with the rule before this change on CPU (Dec 13, 2026; 2,000 to 20,000
+    uniformly routed steps each): about 3% of steps flagged at 8 or 16 assignments with 8 experts at top-2, and 0.0 to
+    0.22% at the first counts within the limit (8 experts at top-2 and top-1, 4, 16 and 32 at top-1); with 32, 64 and 128
+    experts no step was flagged at 34, 70 and 142 assignments or more. A threshold no expert can pass (a share
+    over 1 / top_k) gives 0."""
+    tokens = assignments // top_k if top_k > 0 else 0
+    if n_experts <= 1 or tokens <= 0:
+        return 0.0
+    first = math.floor(threshold * assignments) + 1
+    if first > tokens:
+        return 0.0
+    pick = top_k / n_experts
+    if pick >= 1.0:
+        return 1.0
+    log_pick, log_rest, log_all = math.log(pick), math.log1p(-pick), math.lgamma(tokens + 1)
+    tail = 0.0
+    for count in range(first, tokens + 1):
+        term = math.exp(log_all - math.lgamma(count + 1) - math.lgamma(tokens - count + 1)
+                        + count * log_pick + (tokens - count) * log_rest)
+        tail += term
+        if term <= tail * 1e-16:
+            break
+    return min(1.0, n_experts * tail)
+
+
+def imbalance_step_judged(n_experts: int, top_k: int, assignments: int, threshold: float) -> bool:
+    """Whether `moe_imbalance` judges a router's step (since Dec 13, 2026). A top-k router of three or more is always
+    judged: its rule reads a drop against the router's own past, not a share against uniform routing. A top-1 or
+    top-2 router's step is passed over only when both say its threshold, an even share plus three standard deviations
+    or more, cannot mean what it claims:
+
+    - the step holds fewer than `9 * (n_experts - 1)` assignments, where an expert's mean count under uniform routing
+      is less than three of its standard deviations above zero (`A p < 3 sqrt(A p (1 - p))` with `p = 1 / n`), so
+      the normal picture the threshold is built on does not hold: 63 assignments for 8 experts, 279 for 32;
+    - and, exactly, uniform routing would put some expert over the threshold more often than the 0.135% that three
+      standard deviations claim (`uniform_crossing_chance`).
+
+    The second keeps the steps of a router of many experts whose threshold is the flat 0.35, far above the spread:
+    with 32, 64 and 128 experts the rule flagged no uniformly routed step at 34, 70 and 142 assignments or more
+    (CPU, Dec 13, 2026), all under `9 * (n_experts - 1)`."""
+    if top_k > 2 or assignments >= 9 * (n_experts - 1):
+        return True
+    return uniform_crossing_chance(n_experts, top_k, assignments, threshold) <= UNIFORM_CROSSING_LIMIT
 
 
 IMBALANCE_TRAFFIC_CHECK = "imbalance_traffic"
 
 
 def _traffic_low(sample: Mapping[str, Any]) -> bool:
-    """Whether `moe_imbalance` passed over this sample for its traffic (`imbalance_assignments_needed`)."""
+    """Whether `moe_imbalance` passed over this sample for its traffic (`uniform_crossing_chance`)."""
     rule = sample.get("overload_rule")
     return isinstance(rule, Mapping) and rule.get("rule") == "traffic"
 
@@ -862,28 +908,37 @@ class _MoeSamples:
         self.judged: dict[str, int] = {}
 
     def traffic_entry(self) -> dict[str, Any] | None:
-        """The `imbalance_traffic` entry of `not_checked` (since Dec 13, 2026): each router with a step whose
-        assignments were fewer than `imbalance_assignments_needed`, with how many such steps (`steps_not_judged`),
-        the floor (`assignments_needed`) and the first such step, so `moe_imbalance` is never read as judged clean
-        there. With no step of any router judged, the entry names the kind, which reads `unavailable`; while some
-        step was judged, coverage is `partial`, the kind stays `checked` and its entry names the routers
-        (`routers_not_judged`), as `starve_traffic` does for `starved_experts`. None when every step was judged."""
+        """The `imbalance_traffic` entry of `not_checked` (since Dec 13, 2026): each top-1 or top-2 router with a step
+        whose share threshold uniform routing would cross more often than the threshold claims
+        (`uniform_crossing_chance` above `UNIFORM_CROSSING_LIMIT`, which happens only with few assignments), with how
+        many such steps (`steps_not_judged`), the fewest and most assignments among them (`assignments`) and the
+        first such step, so `moe_imbalance` is never read as judged clean there. With no step of any router judged,
+        the entry names the kind, which reads `unavailable`; while some step was judged, coverage is `partial`, the
+        kind stays `checked` and its entry names the routers (`routers_not_judged`), as `starve_traffic` does for
+        `starved_experts`. Any entry makes the run `degraded`, as every `not_checked` entry does, even for one short
+        step. None when every step was judged."""
         names = sorted(self.low)
         if not names:
             return None
         read = any(self.judged.values())
+
+        def routed(name: str) -> str:
+            fewest, most = self.low[name][2], self.low[name][3]
+            return f"{fewest} assignments" if fewest == most else f"{fewest} to {most} assignments"
+
         return {
             "check": IMBALANCE_TRAFFIC_CHECK,
             "coverage": "partial" if read else "none",
             **({} if read else {"kinds": ["moe_imbalance"]}),
             "routers": names,
             "steps_not_judged": {name: self.low[name][0] for name in names},
-            "assignments_needed": {name: self.low[name][2] for name in names},
+            "assignments": {name: [self.low[name][2], self.low[name][3]] for name in names},
             "step": min(self.low[name][1] for name in names),
             "reason": "; ".join(
                 f"router {name}: {self.low[name][0]} of {self.low[name][0] + self.judged.get(name, 0)} recorded steps"
-                f" routed fewer than {self.low[name][2]} assignments, too few for an expert's share to be told from"
-                " uniform routing, so imbalance was not judged on them" for name in names),
+                f" routed too few assignments ({routed(name)}) for an expert's share to be told from uniform routing:"
+                " uniform routing would cross the share threshold more often than the 0.135% its three standard"
+                " deviations claim, so imbalance was not judged on them" for name in names),
         }
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -913,24 +968,27 @@ class _MoeSamples:
                     missing = sum(counts) <= 0
                 n_experts = len(counts)
                 tokens = sum(counts)
-                needed = imbalance_assignments_needed(n_experts)
+                k = router_top_k.get(router_name, 1)
+                share_threshold = effective_overload_threshold(n_experts, tokens, overload_threshold) \
+                    if not missing and tokens > 0 else 0.0
                 if missing or tokens <= 0:
                     diversity: float | None = None
                     overloaded: list[int] = []
                     dead: list[int] = []
-                elif tokens < needed:
+                elif not imbalance_step_judged(n_experts, k, tokens, share_threshold):
                     recorded = _recorded_diversity(moe_stats.get(router_name))
                     diversity = recorded if recorded is not None else _diversity_from_counts(counts, n_experts)
                     overloaded, dead = [], []
-                    rule = {"rule": "traffic", "assignments": tokens, "needed": needed}
-                    low = self.low.setdefault(str(router_name), [0, step, needed])
+                    rule = {"rule": "traffic", "threshold": share_threshold,
+                            "chance": uniform_crossing_chance(n_experts, k, tokens, share_threshold)}
+                    low = self.low.setdefault(str(router_name), [0, step, tokens, tokens])
                     low[0] += 1
+                    low[2], low[3] = min(low[2], tokens), max(low[3], tokens)
                 else:
                     self.judged[str(router_name)] = self.judged.get(str(router_name), 0) + 1
                     shares = [c / tokens for c in counts]
                     recorded = _recorded_diversity(moe_stats.get(router_name))
                     diversity = recorded if recorded is not None else _diversity_from_counts(counts, n_experts)
-                    k = router_top_k.get(router_name, 1)
                     window = history[router_name]
                     if k >= 3:
                         overloaded = _jump_overloaded(counts, k, diversity, window)

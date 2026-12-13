@@ -6,11 +6,12 @@ each held here on the smallest records that show it.
   gradient norm did. Before, it needed the total gradient norm to rise (Altenbernd et al. eq. 13), so an applied update
   100 times too large on a step whose gradient norm fell was flagged one step late, and a large gradient clipped before
   the optimizer, whose applied update stayed of normal size, lowered the threshold and was flagged.
-- `moe_imbalance` judges a router's step only when it holds at least 9 (n - 1) assignments for n experts (Dec 13,
-  2026), the count at which the mean of an expert's count under uniform routing is three standard deviations above
-  zero, so that the rule's mean-plus-three-sigma bound describes its spread. Below that the step is not judged and
-  `not_checked` says so (`imbalance_traffic`). Before, at 16 assignments a step (one sequence of 8 tokens, top-2 of 8
-  experts) one expert chosen by 6 of the 8 tokens, common under healthy routing, raised it.
+- `moe_imbalance` passes over a top-1 or top-2 router's step (Dec 13, 2026) only when it holds fewer than
+  9 (n - 1) assignments for n experts, where the normal picture its mean-plus-three-sigma threshold is built on does not
+  hold, and uniform routing would put some expert over that threshold on more than the 0.135% of steps three standard
+  deviations claim (the exact binomial tail of one expert's count, times the experts). `not_checked` says so
+  (`imbalance_traffic`). Before, at 16 assignments a step (one sequence of 8 tokens, top-2 of 8 experts) one expert
+  chosen by 6 of the 8 tokens, common under healthy routing, raised it.
 - `resume_incomplete` read checked, with enough history, from the optimizer snapshot alone when nothing else about the
   checkpoint was recorded; fixed Dec 12, 2026: such a resume is listed under `not_checked` (the tests below).
 """
@@ -83,14 +84,35 @@ def _routed(counts_by_router, steps=40):
              "moe_top_k": {name: 2 for name in counts_by_router}} for step in range(steps)]
 
 
-def test_the_traffic_floor_is_nine_times_one_less_than_the_experts():
-    from tensorquill.evidence_moe import imbalance_assignments_needed
+def test_the_chance_is_the_exact_binomial_tail_at_the_threshold_times_the_experts():
+    from tensorquill.evidence_moe import UNIFORM_CROSSING_LIMIT, effective_overload_threshold, uniform_crossing_chance
 
-    assert [imbalance_assignments_needed(n) for n in (1, 2, 4, 8, 32, 128)] == [0, 9, 27, 63, 279, 1143]
-    for n in (2, 4, 8, 32, 128):
-        needed, p = imbalance_assignments_needed(n), 1 / n
-        assert needed * p >= 3 * math.sqrt(needed * p * (1 - p)) - 1e-9
-        assert (needed - 1) * p < 3 * math.sqrt((needed - 1) * p * (1 - p))
+    assert math.isclose(UNIFORM_CROSSING_LIMIT, 0.0013498980316301)
+
+    def by_hand(n, k, assignments):
+        tokens, pick = assignments // k, k / n
+        first = math.floor(effective_overload_threshold(n, assignments) * assignments) + 1
+        tail = sum(math.comb(tokens, c) * pick ** c * (1 - pick) ** (tokens - c) for c in range(first, tokens + 1))
+        return min(1.0, n * tail)
+
+    for n, k, assignments in ((8, 2, 16), (8, 2, 32), (8, 1, 37), (8, 1, 38), (4, 1, 20), (32, 1, 14), (128, 1, 142)):
+        got = uniform_crossing_chance(n, k, assignments, effective_overload_threshold(n, assignments))
+        assert math.isclose(got, by_hand(n, k, assignments), rel_tol=1e-9, abs_tol=1e-300), (n, k, assignments)
+    over = lambda n, k, a: uniform_crossing_chance(n, k, a, effective_overload_threshold(n, a)) > UNIFORM_CROSSING_LIMIT  # noqa: E731
+    assert over(8, 2, 16) and not over(8, 2, 32) and over(8, 1, 37) and not over(8, 1, 38)
+    assert not over(128, 1, 142) and not over(32, 2, 64)
+    assert uniform_crossing_chance(2, 2, 10, 0.75) == 0.0
+
+
+def test_a_step_is_passed_over_only_below_nine_times_one_less_than_the_experts_and_with_the_chance_over_the_limit():
+    from tensorquill.evidence_moe import effective_overload_threshold, imbalance_step_judged, uniform_crossing_chance
+
+    judged = lambda n, k, a: imbalance_step_judged(n, k, a, effective_overload_threshold(n, a))  # noqa: E731
+    assert not judged(8, 2, 16) and judged(8, 2, 32) and not judged(8, 1, 37) and judged(8, 1, 38)
+    assert uniform_crossing_chance(4, 1, 100, effective_overload_threshold(4, 100)) > 0.0013499
+    assert judged(4, 1, 100) and judged(4, 1, 27) and not judged(4, 1, 26)
+    assert judged(128, 1, 142) and judged(256, 2, 64)
+    assert judged(8, 3, 3) and judged(64, 8, 8)
 
 
 def test_a_router_with_too_few_assignments_a_step_is_not_judged():
@@ -101,8 +123,8 @@ def test_a_router_with_too_few_assignments_a_step_is_not_judged():
     assert evidence["kind_checks"]["moe_imbalance"]["value"] == "unavailable"
     [entry] = [n for n in evidence["not_checked"] if n["check"] == "imbalance_traffic"]
     assert (entry["coverage"], entry["kinds"], entry["routers"], entry["step"]) == ("none", ["moe_imbalance"], ["gate"], 0)
-    assert entry["steps_not_judged"] == {"gate": 40} and entry["assignments_needed"] == {"gate": 63}
-    assert "fewer than 63 assignments" in entry["reason"]
+    assert entry["steps_not_judged"] == {"gate": 40} and entry["assignments"] == {"gate": [16, 16]}
+    assert "too few assignments (16 assignments)" in entry["reason"] and "0.135%" in entry["reason"]
     assert evidence["run_state"]["state"] == "degraded"
 
 

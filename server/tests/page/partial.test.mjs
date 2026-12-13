@@ -19,8 +19,8 @@ const STARVE_PARTIAL = { check: "starve_traffic", coverage: "partial", routers: 
 const STARVE_NONE = { ...STARVE_PARTIAL, coverage: "none", kinds: ["starved_experts"] };
 const GRADIENTS = { check: "gradients", parameters: ["w"], reason: "gradient not read: w" };
 const IMBALANCE_PARTIAL = { check: "imbalance_traffic", coverage: "partial", routers: ["low"], step: 0,
-  steps_not_judged: { low: 40 }, assignments_needed: { low: 63 },
-  reason: "router low: 40 of 40 recorded steps routed fewer than 63 assignments, too few for an expert's share to be told from uniform routing, so imbalance was not judged on them" };
+  steps_not_judged: { low: 40 }, assignments: { low: [16, 16] },
+  reason: "router low: 40 of 40 recorded steps routed too few assignments (16 assignments) for an expert's share to be told from uniform routing: uniform routing would cross the share threshold more often than the 0.135% its three standard deviations claim, so imbalance was not judged on them" };
 const IMBALANCE_NONE = { ...IMBALANCE_PARTIAL, coverage: "none", kinds: ["moe_imbalance"] };
 
 const CASES = {

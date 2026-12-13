@@ -308,7 +308,8 @@ def test_part_1_lists_each_setup_field_and_config_key_that_differs_and_leaves_ou
 
 def toy_run(path: Path, run_id: str, steps: int, capture: str, **labels) -> Path:
     """A run of the toy MoE model, the same model and batches every time, with the capture
-    mode's own settings: 32 tokens a step, above the 27 assignments its 4 experts need for `moe_imbalance`."""
+    mode's own settings: 32 tokens a step, above the 27 assignments from which `moe_imbalance` judges every step
+    of its 4 experts at top-1."""
     from conftest import ToyMoE
 
     torch.manual_seed(0)
