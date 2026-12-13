@@ -143,7 +143,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "resume_config_mismatch": (
         "gpu",
-        "resume_config_check.py saves a checkpoint and its configuration sidecar in one process, loads it in a second and exits 1 unless the detected case raises the incident at the resumed step naming the changed fields, the healthy case reads checked with none and the unavailable case reads unavailable; it ran on the CPU of an Apple M1 Pro on Dec 12, 2026, and with --device cuda it exited 0 on an RTX PRO 6000 Blackwell at the lane commit 952823f5 the same day, whose change is in main; it has not run on a GPU at a commit of main",
+        "resume_config_check.py saves a checkpoint and its configuration sidecar in one process, loads it in a second and exits 1 unless the detected case raises the incident at the resumed step naming the changed fields, the healthy case reads checked with none and the unavailable case reads unavailable; it ran on the CPU of an Apple M1 Pro on Dec 12, 2026, and with --device cuda it exited 0 on an RTX PRO 6000 Blackwell at the lane commit 952823f5 the same day, whose change is in main; it had not run on a GPU at a commit of main until Dec 13, 2026, when the same command exited 0 on an L40S at 4fbcc4cc",
         (
             ("sdk/examples/resume_config_check.py", "problems.append(\"expected the incident at step 8 naming grad_accum and global_batch_size\")"),
             ("sdk/examples/resume_config_check.py", "return 1 if any(r[\"problems\"] for r in results) else 0"),
@@ -152,7 +152,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "frozen_weights_changed": (
         "gpu",
-        "frozen_weights_check.py changes one watched frozen parameter and exits 1 unless that case raises frozen_weights_changed, the healthy case reads checked with none and the sharded case reads unavailable; all three read as expected under Inductor in BF16 on an RTX PRO 6000 Blackwell on Dec 13, 2026, on a working tree holding the baseline-norm fix that is on main as 79de98d4, not at a commit of main",
+        "frozen_weights_check.py changes one watched frozen parameter and exits 1 unless that case raises frozen_weights_changed, the healthy case reads checked with none and the sharded case reads unavailable; all three read as expected under Inductor in BF16 on an RTX PRO 6000 Blackwell on Dec 13, 2026, on a working tree holding the baseline-norm fix that is on main as 79de98d4, not at a commit of main, and again on an L40S at the commit 4fbcc4cc the same day",
         (
             ("sdk/examples/frozen_weights_check.py", "print(f\"{case['case']}: {'ok' if case['ok'] else 'FAILED'} (kind {case['kind']}, run {case['run_state']})\""),
             ("GPU_RUN_SHEET.md", "`frozen_weights_check.py --device cuda --dtype bfloat16 --compile inductor` read its three cases as expected on an RTX PRO 6000 Blackwell on Dec 13, 2026"),
