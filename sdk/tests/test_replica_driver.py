@@ -551,10 +551,13 @@ def _stand_in_compare_replicas(records, *, tolerance=1e-6, attempt_order=None):
     server's, in `watchdog.json`); and, since lane AB4, section 4a's `attribution` when it has an
     entry, from `test_replica_attribution_contract.attribution`, as the reader gives it once lane AB1
     builds D1. test_replica_driver_bits_only_plants.py holds it equal to the real one (red until that merge)."""
+    records = list(records)
+    if not records:
+        return {"steps": [], "replica_drift": []}
     if len({r.get("run_id") for r in records}) > 1:
         raise ValueError("records of more than one run")
-    out = reference(list(records), tolerance)
-    entries = attribution(list(records), tolerance)
+    out = reference(records, tolerance)
+    entries = attribution(records, tolerance)
     if entries:
         out["attribution"] = entries
     return out
@@ -662,6 +665,24 @@ def test_no_step_waits_while_a_rank_is_held():
     short[2]["steps_done"] = 7
     assert "7 of 10" in proof.check_no_wait(short, plan)[0]
     assert "no report" in proof.check_no_wait({0: steady[0], 1: steady[1]}, plan)[0]
+
+
+def test_no_wait_excludes_only_the_measured_sleep():
+    plan = _plan(3, "--hold-rank", "2", "--steps", "10", "--step-seconds", "0.3")
+    reports = {r: {"steps_done": 10, "durations": [0.31] * 10, "sleep_durations": [0.3] * 10}
+               for r in plan.group}
+    reports[1]["durations"][4] = 1.0
+    reports[1]["sleep_durations"][4] = 0.99
+    assert proof.check_no_wait(reports, plan) == []
+    reports[1]["sleep_durations"][4] = 0.3
+    [failure] = proof.check_no_wait(reports, plan)
+    assert "rank 1 step 4" in failure and "0.700" in failure
+    reports[1]["sleep_durations"][4] = 0.99
+    reports[1]["sleep_durations"][5] = 1.0
+    assert "invalid timing" in proof.check_no_wait(reports, plan)[0]
+    reports[1]["sleep_durations"][5] = 0.3
+    reports[1]["sleep_durations"].pop()
+    assert "incomplete step timings" in proof.check_no_wait(reports, plan)[0]
 
 
 # --- The sink ----------------------------------------------------------------------------------------
@@ -812,6 +833,7 @@ def _simulate(tmp_path: Path, plan: proof.Plan, *, hold: bool = True, block_on_h
     reader = _stand_in_compare_replicas if plan.mode == "files" else None
     observer = proof.Observer(plan, work, run_id, progress, lambda: sinks[0].launch, reader)
     durations = {rank: [] for rank in plan.group}
+    sleep_durations = []
     server = (FakeServer(work, plan.store, run_id, plan.world, server_interval or plan.interval)
               if plan.mode == "server" else None)
     if server:
@@ -822,7 +844,9 @@ def _simulate(tmp_path: Path, plan: proof.Plan, *, hold: bool = True, block_on_h
             started = time.perf_counter()
             for rank in plan.group:
                 sinks[rank].write([_record(plan, rank, step, run_id=run_id)])
+            sleep_started = time.perf_counter()
             time.sleep(plan.step_seconds)
+            sleep_durations.append(time.perf_counter() - sleep_started)
             if block_on_hold and step == plan.hold_from:
                 held = sinks[plan.hold_rank]
                 while held.holding and time.perf_counter() - started < plan.step_seconds + plan.wait_slack + 0.2:
@@ -840,7 +864,8 @@ def _simulate(tmp_path: Path, plan: proof.Plan, *, hold: bool = True, block_on_h
             sink.stop()
         observer.stop()
     observer.look()
-    reports = {rank: {"rank": rank, "steps_done": plan.steps, "durations": durations[rank], **sinks[rank].report()}
+    reports = {rank: {"rank": rank, "steps_done": plan.steps, "durations": durations[rank],
+                      "sleep_durations": sleep_durations, **sinks[rank].report()}
                for rank in plan.group}
     launch = sinks[0].launch
     records = proof.run_records(work, run_id, plan.world)
@@ -1001,6 +1026,10 @@ def test_the_driver_trains_to_its_end_under_torchrun(tmp_path, world):
                      "--step-seconds", "0.2", "--look-seconds", "0.2")
     reports = [json.loads(p.read_text()) for p in sorted(tmp_path.glob("*/done.rank*.json"))]
     assert [r["steps_done"] for r in reports] == [16] * world, done.stdout + done.stderr
+    for report in reports:
+        assert len(report["sleep_durations"]) == 16
+        timings = zip(report["sleep_durations"], report["durations"], strict=True)
+        assert all(0 < sleep <= total for sleep, total in timings)
     [verdict] = [json.loads(p.read_text()) for p in tmp_path.glob("*/verdict.json")]
     if READER is None:
         assert verdict["code"] == proof.EXIT_NOT_PROVEN and "NOT PROVEN" in done.stdout, done.stdout + done.stderr

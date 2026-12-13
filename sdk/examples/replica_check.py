@@ -34,6 +34,10 @@ in the driver's own sink (`replica_proof.ProofSink`), never in the SDK:
 - `--release never` (a rank that never reports): the steps stay `insufficient` naming R, nothing is
   raised for them, and training runs to its end on every rank.
 
+Server mode initializes Arrow conversion before training. Each rank's done file records the
+whole step and the actual pacing sleep in seconds. The no-wait check charges everything before
+that sleep, including DDP and session.step(), to training.
+
 Which rank a planted step names (contract section 4a, D1), from the result's `attribution` key: in
 files mode the top-level key of what `tensorquill.evidence:compare_replicas` returns, in server mode
 the same key in the `replica` object of `watchdog.json`. With two ranks the default plants are two
@@ -264,6 +268,10 @@ def _run(plan: proof.Plan, trace: _Trace) -> int:
             print(f"replica_check.py: {problem}", file=sys.stderr)
             return proof.EXIT_USAGE
         trace.folder = work
+        if plan.mode == "server":
+            import pyarrow as pa
+
+            pa.array([0], type=pa.int64())
         model = proof.build_model(device)
         base = proof.base_values(model)
         proof.reset_and_plant(model, base, ())  # both arms start from one base on every rank
@@ -289,6 +297,7 @@ def _run(plan: proof.Plan, trace: _Trace) -> int:
             observer.start()
 
         durations: list[float] = []
+        sleep_durations: list[float] = []
         trace.reached(f"training {plan.steps} steps in run {run_id}")
         with tensorquill.init(
             model, run_id=run_id, sink=sink, every=1, auto_step=False, replica_group=dist.group.WORLD,
@@ -310,15 +319,19 @@ def _run(plan: proof.Plan, trace: _Trace) -> int:
                 else:
                     proof.reset_and_plant(model, base, plan.plants_at(step, rank))
                 session.step(step)
+                trained = finished = time.perf_counter()
                 if plan.step_seconds:
                     time.sleep(plan.step_seconds)
-                durations.append(time.perf_counter() - started)
+                    finished = time.perf_counter()
+                durations.append(finished - started)
+                sleep_durations.append(finished - trained)
                 progress.step = step
             trace.reached(f"trained {len(durations)} steps; closing the session")
         trace.reached("session closed")
         sink.stop()
         _fingerprint_time(model, device, rank)
-        done = {"rank": rank, "steps_done": len(durations), "durations": durations, **sink.report()}
+        done = {"rank": rank, "steps_done": len(durations), "durations": durations,
+                "sleep_durations": sleep_durations, **sink.report()}
         if learning:
             done["weights"] = weights
         _write_json(work / f"done.rank{rank}.json", done)

@@ -28,6 +28,7 @@ import copy
 import json
 import math
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -500,12 +501,42 @@ from test_replica_attribution_contract import attribution
 
 
 def with_attribution(records, *, tolerance=1e-6, attempt_order=None):
+    records = list(records)
     out = compare_replicas(records, tolerance=tolerance)
-    entries = attribution(list(records), tolerance)
+    if not records:
+        return out
+    entries = attribution(records, tolerance)
     if entries:
         out["attribution"] = entries
     return out
 '''
+
+
+@pytest.mark.parametrize("reader_kind", ["reference", "torchrun"])
+def test_stand_in_can_poll_before_the_first_rank_record(tmp_path, monkeypatch, reader_kind):
+    reader = _stand_in_compare_replicas
+    if reader_kind == "torchrun":
+        module = tmp_path / "d1_stand_in.py"
+        module.write_text(_STAND_IN)
+        monkeypatch.setattr(sys, "path", sys.path.copy())
+        reader = runpy.run_path(str(module))["with_attribution"]
+
+    plan = _plan(3, "--steps", "8")
+    observer = proof.Observer(plan, tmp_path, "sim", proof.Progress(), lambda: LAUNCH, reader)
+    assert observer.look(), observer.log.errors
+    assert observer.log.as_result() == compare_replicas([])
+
+    records = _records(plan)
+    for rank in plan.group:
+        proof.rank_file(tmp_path, "sim", rank).write_text(
+            "".join(json.dumps(r) + "\n" for r in records if r["rank"] == rank)
+        )
+    assert observer.look(), observer.log.errors
+    assert not observer.log.errors
+    assert observer.log.attribution
+    assert proof.check_attribution(observer.log.as_result(), plan, LAUNCH, records)[0] == []
+    with pytest.raises(ValueError):
+        reader(records + [{**records[0], "run_id": "other"}])
 
 
 def _real_reader_attributes() -> bool:

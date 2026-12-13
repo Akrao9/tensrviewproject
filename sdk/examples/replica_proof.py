@@ -317,7 +317,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--latency-margin", type=float, default=1.0,
                    help="seconds allowed above one look or status interval before the clock fails")
     p.add_argument("--wait-slack", type=float, default=0.5,
-                   help="seconds a training step may take above --step-seconds while a rank is held")
+                   help="seconds a training step may take excluding the measured pacing sleep while a rank is held")
     p.add_argument("--endpoint", help="server mode: the server's grpc:// address")
     p.add_argument("--store", type=Path, help="server mode: the server's --store folder (on this host)")
     p.add_argument("--reader", default=DEFAULT_READER, help="files mode: the reader, as module:function")
@@ -861,7 +861,7 @@ def check_history(log: VerdictLog, plan: Plan, launch: str | None, held: Mapping
 
 def check_no_wait(reports: Mapping[int, Mapping[str, Any]], plan: Plan) -> list[str]:
     """Training ran to its end on every rank, and while a rank was held no step on any rank took
-    more than `--wait-slack` above its own sleep."""
+    more than `--wait-slack` outside its own pacing sleep."""
     failures: list[str] = []
     for rank in plan.group:
         report = reports.get(rank)
@@ -873,10 +873,18 @@ def check_no_wait(reports: Mapping[int, Mapping[str, Any]], plan: Plan) -> list[
         if plan.hold_rank is None:
             continue
         durations = report.get("durations") or []
+        sleeps = report.get("sleep_durations")
+        if len(durations) != plan.steps or (sleeps is not None and len(sleeps) != len(durations)):
+            failures.append(f"rank {rank} left incomplete step timings")
+            continue
         for step, took in enumerate(durations):
-            if step >= plan.hold_from and took - plan.step_seconds > plan.wait_slack:
-                failures.append(f"rank {rank} step {step} took {took:.3f} s, {took - plan.step_seconds:.3f} s above"
-                                f" its sleep (allowed {plan.wait_slack} s) while rank {plan.hold_rank} was held")
+            slept = plan.step_seconds if sleeps is None else sleeps[step]
+            if not math.isfinite(took) or (sleeps is not None and not 0 <= slept <= took):
+                failures.append(f"rank {rank} step {step} has invalid timing")
+            elif step >= plan.hold_from and took - slept > plan.wait_slack:
+                failures.append(f"rank {rank} step {step} took {took:.3f} s, {took - slept:.3f} s outside"
+                                f" its {slept:.3f} s sleep (allowed {plan.wait_slack} s)"
+                                f" while rank {plan.hold_rank} was held")
     return failures
 
 
