@@ -143,7 +143,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "resume_config_mismatch": (
         "gpu",
-        "resume_config_check.py saves a checkpoint and its configuration sidecar in one process, loads it in a second and exits 1 unless the detected case raises the incident at the resumed step naming the changed fields, the healthy case reads checked with none and the unavailable case reads unavailable; it ran on the CPU of an Apple M1 Pro on Dec 12, 2026, and with --device cuda it exited 0 on an RTX PRO 6000 Blackwell at the lane commit 952823f5 the same day, whose change is in main",
+        "resume_config_check.py saves a checkpoint and its configuration sidecar in one process, loads it in a second and exits 1 unless the detected case raises the incident at the resumed step naming the changed fields, the healthy case reads checked with none and the unavailable case reads unavailable; it ran on the CPU of an Apple M1 Pro on Dec 12, 2026, and with --device cuda it exited 0 on an RTX PRO 6000 Blackwell at the lane commit 952823f5 the same day, whose change is in main; it has not run on a GPU at a commit of main",
         (
             ("sdk/examples/resume_config_check.py", "problems.append(\"expected the incident at step 8 naming grad_accum and global_batch_size\")"),
             ("sdk/examples/resume_config_check.py", "return 1 if any(r[\"problems\"] for r in results) else 0"),
@@ -152,7 +152,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "frozen_weights_changed": (
         "gpu",
-        "frozen_weights_check.py changes one watched frozen parameter and exits 1 unless that case raises frozen_weights_changed, the healthy case reads checked with none and the sharded case reads unavailable; all three read as expected under Inductor in BF16 on an RTX PRO 6000 Blackwell on Dec 13, 2026, on the tree of the baseline-norm fix that is on main as 79de98d4",
+        "frozen_weights_check.py changes one watched frozen parameter and exits 1 unless that case raises frozen_weights_changed, the healthy case reads checked with none and the sharded case reads unavailable; all three read as expected under Inductor in BF16 on an RTX PRO 6000 Blackwell on Dec 13, 2026, on a working tree holding the baseline-norm fix that is on main as 79de98d4, not at a commit of main",
         (
             ("sdk/examples/frozen_weights_check.py", "print(f\"{case['case']}: {'ok' if case['ok'] else 'FAILED'} (kind {case['kind']}, run {case['run_state']})\""),
             ("GPU_RUN_SHEET.md", "`frozen_weights_check.py --device cuda --dtype bfloat16 --compile inductor` read its three cases as expected on an RTX PRO 6000 Blackwell on Dec 13, 2026"),
@@ -184,7 +184,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "activation_drift": (
         "gpu",
-        "seeded_kinds.py --case activation_drift plants the fault at a known step in a real training run and exits 1 unless the planted arm reports activation_drift inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). The default plant is in the middle block's mlp.down_proj; planted at the block's output instead, the drift is found but named first in a later block on CUDA, and that case fails there",
+        "seeded_kinds.py --case activation_drift plants the fault at a known step in a real training run and exits 1 unless the planted arm reports activation_drift inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). The default plant is in the middle block's mlp.down_proj; planted at the block's output instead, as the case first was (it failed its first GPU pass at 490bb986), the drift is found but named first in a later block on CUDA, and that case fails there",
         (
             ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
             ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
@@ -241,7 +241,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "memory_growth": (
         "gpu",
-        "seeded_kinds.py --case memory_growth plants the fault at a known step in a real training run and exits 1 unless the planted arm reports memory_growth inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). On the CPU the case reads not proven: the CUDA allocator has no readings there",
+        "seeded_kinds.py --case memory_growth plants the fault at a known step in a real training run and exits 1 unless the planted arm reports memory_growth inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16), where the case judges by the incident's step; judged otherwise, it failed its first GPU pass at 490bb986. On the CPU the case reads not proven: the CUDA allocator has no readings there",
         (
             ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
             ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),

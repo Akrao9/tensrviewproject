@@ -1,4 +1,4 @@
-# activation_drift is "untested": the dense outlier runs showed it, but no check asserts it
+# activation_drift was "untested" until a check asserted it (superseded Dec 13, 2026): the dense outlier runs showed it, but no check asserted it
 
 Status: superseded on Dec 13, 2026 (see "What replaced it" below). It was accepted, recorded Dec 10, 2026 from the comments of the files below, which were then deleted; corrected the same day.
 
