@@ -308,7 +308,7 @@ def test_part_1_lists_each_setup_field_and_config_key_that_differs_and_leaves_ou
 
 def toy_run(path: Path, run_id: str, steps: int, capture: str, **labels) -> Path:
     """A run of the toy MoE model, the same model and batches every time, with the capture
-    mode's own settings."""
+    mode's own settings: 32 tokens a step, above the 27 assignments its 4 experts need for `moe_imbalance`."""
     from conftest import ToyMoE
 
     torch.manual_seed(0)
@@ -318,7 +318,7 @@ def toy_run(path: Path, run_id: str, steps: int, capture: str, **labels) -> Path
                           sink=tensorquill.JsonlSink(path), **labels):
         for _ in range(steps):
             optimizer.zero_grad()
-            model(torch.randn(16, 8)).pow(2).mean().backward()
+            model(torch.randn(32, 8)).pow(2).mean().backward()
             optimizer.step()
     return path
 

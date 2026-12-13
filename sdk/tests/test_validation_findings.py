@@ -1,4 +1,4 @@
-"""Detector rules changed after the CPU validation campaign of Dec 12, 2026 (`examples/validate_detectors.py`),
+"""Three detector rules changed after the CPU validation campaign of Dec 12, 2026 (`examples/validate_detectors.py`),
 each held here on the smallest records that show it.
 
 - `update_spike` is about the update that was applied (Dec 13, 2026): it flags a step whose largest RMS update grew
@@ -6,9 +6,11 @@ each held here on the smallest records that show it.
   gradient norm did. Before, it needed the total gradient norm to rise (Altenbernd et al. eq. 13), so an applied update
   100 times too large on a step whose gradient norm fell was flagged one step late, and a large gradient clipped before
   the optimizer, whose applied update stayed of normal size, lowered the threshold and was flagged.
-- `moe_imbalance` judges each step alone: at 16 assignments a step (one sequence of 8 tokens, top-2 of 8 experts) the
-  share threshold is 0.373, and one expert chosen by 6 of the 8 tokens (0.375), common under healthy routing over a
-  few hundred steps, raises it.
+- `moe_imbalance` judges a router's step only when it holds at least 9 (n - 1) assignments for n experts (Dec 13,
+  2026), the count at which the mean of an expert's count under uniform routing is three standard deviations above
+  zero, so that the rule's mean-plus-three-sigma bound describes its spread. Below that the step is not judged and
+  `not_checked` says so (`imbalance_traffic`). Before, at 16 assignments a step (one sequence of 8 tokens, top-2 of 8
+  experts) one expert chosen by 6 of the 8 tokens, common under healthy routing, raised it.
 - `resume_incomplete` read checked, with enough history, from the optimizer snapshot alone when nothing else about the
   checkpoint was recorded; fixed Dec 12, 2026: such a resume is listed under `not_checked` (the tests below).
 """
@@ -76,15 +78,96 @@ def test_a_clipped_large_gradient_with_a_bounded_update_is_grad_spike_alone():
     assert evidence["kind_checks"]["update_spike"]["value"] == "checked"
 
 
-def test_one_healthy_step_of_sixteen_assignments_raises_moe_imbalance():
-    balanced = [2, 2, 2, 2, 2, 2, 2, 2]
-    records = [{"step": step, "rank": 0, "attempt": 0, "moe": {"gate": list(balanced)}, "moe_top_k": {"gate": 2}}
-               for step in range(40)]
+def _routed(counts_by_router, steps=40):
+    return [{"step": step, "rank": 0, "attempt": 0, "moe": {name: list(counts) for name, counts in counts_by_router.items()},
+             "moe_top_k": {name: 2 for name in counts_by_router}} for step in range(steps)]
+
+
+def test_the_traffic_floor_is_nine_times_one_less_than_the_experts():
+    from tensorquill.evidence_moe import imbalance_assignments_needed
+
+    assert [imbalance_assignments_needed(n) for n in (1, 2, 4, 8, 32, 128)] == [0, 9, 27, 63, 279, 1143]
+    for n in (2, 4, 8, 32, 128):
+        needed, p = imbalance_assignments_needed(n), 1 / n
+        assert needed * p >= 3 * math.sqrt(needed * p * (1 - p)) - 1e-9
+        assert (needed - 1) * p < 3 * math.sqrt((needed - 1) * p * (1 - p))
+
+
+def test_a_router_with_too_few_assignments_a_step_is_not_judged():
+    records = _routed({"gate": [2, 2, 2, 2, 2, 2, 2, 2]})
     records[20]["moe"]["gate"] = [2, 1, 6, 1, 2, 1, 2, 1]
     evidence = tensorquill.build_evidence(records)
+    assert not [i for i in evidence["incidents"] if i["kind"] == "moe_imbalance"]
+    assert evidence["kind_checks"]["moe_imbalance"]["value"] == "unavailable"
+    [entry] = [n for n in evidence["not_checked"] if n["check"] == "imbalance_traffic"]
+    assert (entry["coverage"], entry["kinds"], entry["routers"], entry["step"]) == ("none", ["moe_imbalance"], ["gate"], 0)
+    assert entry["steps_not_judged"] == {"gate": 40} and entry["assignments_needed"] == {"gate": 63}
+    assert "fewer than 63 assignments" in entry["reason"]
+    assert evidence["run_state"]["state"] == "degraded"
+
+
+def test_a_low_router_beside_a_judged_one_is_named_and_the_judged_one_still_raises():
+    records = _routed({"low": [2, 2, 2, 2, 2, 2, 2, 2], "big": [80, 80, 80, 80, 80, 80, 80, 80]})
+    for record in records[20:]:
+        record["moe"]["big"] = [400, 40, 40, 40, 40, 40, 40, 0]
+    evidence = tensorquill.build_evidence(records)
     [found] = [i for i in evidence["incidents"] if i["kind"] == "moe_imbalance"]
-    assert (found["step"], found["router"], found["overloaded"]) == (20, "gate", [3])
-    assert tensorquill.effective_overload_threshold(8, 16) < 6 / 16
+    assert (found["step"], found["router"], found["overloaded"]) == (20, "big", [1])
+    check = evidence["kind_checks"]["moe_imbalance"]
+    assert check["value"] == "checked" and check["routers_not_judged"] == ["low"]
+    [entry] = [n for n in evidence["not_checked"] if n["check"] == "imbalance_traffic"]
+    assert entry["coverage"] == "partial" and "kinds" not in entry and entry["routers"] == ["low"]
+
+
+def test_a_router_below_the_floor_on_some_steps_is_named_with_their_count():
+    records = _routed({"gate": [10, 10, 10, 10, 10, 10, 10, 10]})
+    for record in records[30:33]:
+        record["moe"]["gate"] = [1, 1, 1, 1, 1, 1, 1, 1]
+    evidence = tensorquill.build_evidence(records)
+    [entry] = [n for n in evidence["not_checked"] if n["check"] == "imbalance_traffic"]
+    assert (entry["coverage"], entry["step"], entry["steps_not_judged"]) == ("partial", 30, {"gate": 3})
+    assert evidence["kind_checks"]["moe_imbalance"]["routers_not_judged"] == ["gate"]
+
+
+def test_the_traffic_entry_is_running_state():
+    from tensorquill.evidence import RankJudge
+
+    records = _routed({"low": [2, 2, 2, 2, 2, 2, 2, 2], "big": [80, 80, 80, 80, 80, 80, 80, 80]})
+    for record in records[25:]:
+        record["moe"]["low"] = [20, 20, 20, 20, 20, 20, 20, 20]
+    judge = RankJudge()
+    for start in range(0, 40, 7):
+        assert judge.feed(records[start:start + 7]) == "ok"
+    whole = tensorquill.build_evidence(records)
+    built = judge.evidence()
+    assert [n for n in built["not_checked"] if n["check"] == "imbalance_traffic"] == \
+        [n for n in whole["not_checked"] if n["check"] == "imbalance_traffic"]
+    assert built["kind_checks"]["moe_imbalance"] == whole["kind_checks"]["moe_imbalance"]
+
+
+def test_the_run_view_names_the_routers_moe_imbalance_did_not_judge_on_a_rank():
+    from tensorquill import evidence as ev
+
+    checks = {rank: {kind: {"value": "checked", "enough_history": True} for kind in ev.SERVER_KINDS} for rank in (0, 1)}
+    checks[0]["moe_imbalance"]["routers_not_judged"] = ["low"]
+    others = ev.other_kind_checks(status=None, status_expected=False, not_checked=[], flight_recorder=False,
+                                  traincheck=False)
+    run = ev.run_kind_checks(checks, others, memory={}, status=None)
+    assert run["moe_imbalance"]["routers_not_judged"] == ["low"]
+    assert run["moe_imbalance"]["routers_not_judged_by_rank"] == {"0": ["low"]}
+
+
+def test_the_traffic_entry_holds_the_prefix_rule_and_reads_back_from_a_judge_report(tmp_path):
+    from test_judge_report import _j5
+    from test_rank_judge import _hold_the_prefix_rule
+
+    alone = _routed({"gate": [2, 2, 2, 2, 2, 2, 2, 2]})
+    beside = _routed({"low": [2, 2, 2, 2, 2, 2, 2, 2], "big": [80, 80, 80, 80, 80, 80, 80, 80]})
+    for record in beside[20:]:
+        record["moe"]["big"] = [400, 40, 40, 40, 40, 40, 40, 0]
+    for name, records in (("alone", alone), ("beside", beside)):
+        assert _hold_the_prefix_rule(name, records) > 0
+        assert _j5(tmp_path / name, records) == [], name
 
 
 def _resumed_records(first_checkpoint):

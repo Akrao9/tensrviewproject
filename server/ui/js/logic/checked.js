@@ -59,11 +59,15 @@ const PARTIAL_KEYS = [
   ["reasons_not_judged", "data_hash", null],
 ];
 
-export function partialReason(check, notChecked) {
+const PARTIAL_SOURCE_OF_KIND = { moe_imbalance: { routers_not_judged: "imbalance_traffic" } };
+
+export function partialReason(check, notChecked, kind) {
   if (!check || typeof check !== "object") return "";
-  for (const [key, from, noun] of PARTIAL_KEYS) {
+  for (const [key, shared, noun] of PARTIAL_KEYS) {
     const names = Array.isArray(check[key]) ? check[key].filter((name) => typeof name === "string" && name) : [];
     if (!names.length) continue;
+    const own = Object.prototype.hasOwnProperty.call(PARTIAL_SOURCE_OF_KIND, kind) ? PARTIAL_SOURCE_OF_KIND[kind] : null;
+    const from = own && own[key] ? own[key] : shared;
     const entry = (Array.isArray(notChecked) ? notChecked : []).find((item) => item && item.check === from && reasonOf(item));
     const what = noun ? noun + " " + names.join(", ") + " not judged" : names.join(", ") + " not looked for";
     return "not judged whole (" + what + ")" + (entry ? ": " + reasonOf(entry) : "");
@@ -86,7 +90,7 @@ export function checkedParts(reports, incidents) {
     const checks = report.kind_checks && typeof report.kind_checks === "object" ? report.kind_checks : {};
     for (const [kind, check] of Object.entries(checks)) {
       const value = check && typeof check.value === "string" ? check.value : "unknown";
-      const part = value === "checked" ? partialReason(check, report.not_checked) : "";
+      const part = value === "checked" ? partialReason(check, report.not_checked, kind) : "";
       if (part) note(kind, rank, "partial", part);
       else note(kind, rank, value, value === "checked" ? "" : reasonOf(check));
     }

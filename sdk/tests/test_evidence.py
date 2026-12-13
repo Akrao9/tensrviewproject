@@ -11,7 +11,7 @@ def test_build_evidence_detects_moe_collapse_and_formats_table(toy_moe):
     session = tensorquill.init(
         toy_moe, run_id="moe-test", sink=sink, every=1, routers={"router": 4}, auto_step=False
     )
-    # Step 10: balanced routing (1 token per expert)
+    # Step 10: balanced routing (8 tokens per expert)
     with torch.no_grad():
         toy_moe.inp.weight.copy_(torch.eye(8))
         toy_moe.inp.bias.zero_()
@@ -20,6 +20,7 @@ def test_build_evidence_detects_moe_collapse_and_formats_table(toy_moe):
         toy_moe.router.proj.bias.zero_()
     x0 = torch.zeros(4, 8)
     x0[:4, :4] = torch.eye(4)
+    x0 = x0.repeat(8, 1)
     toy_moe(x0).sum().backward()
     session.step(10)
 

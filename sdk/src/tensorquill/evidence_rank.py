@@ -822,6 +822,9 @@ class RankJudge:
         low_traffic = self.starved.entry()
         if low_traffic is not None:
             not_checked.append(low_traffic)
+        low_imbalance = self.moe.traffic_entry()
+        if low_imbalance is not None:
+            not_checked.append(low_imbalance)
         entropy_unread = self.entropy.entry()
         if entropy_unread is not None:
             not_checked.append(entropy_unread)

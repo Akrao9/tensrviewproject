@@ -205,9 +205,10 @@ def test_a_router_only_capture_reads_healthy_and_lists_what_it_cannot_show():
 
 
 def test_a_real_router_only_capture_has_no_weight_or_activation_check_and_full_capture_has(toy_moe):
+    """32 tokens a step: the toy's 4 experts need 27 assignments a step for `moe_imbalance` to judge it."""
     sink = tensorquill.MemorySink()
     with tensorquill.init(toy_moe, sink=sink, every=2, routers={"router": 4}):
-        train(toy_moe, 6)
+        train(toy_moe, 6, batch=32)
     found = values(tensorquill.build_evidence(sink.records))
     assert found["moe_imbalance"] == "checked" and found["repeated_steps"] == "checked"
     assert all(found[kind] == "not_configured" for kind in WEIGHTS_AND_ACTIVATIONS), found
@@ -215,7 +216,7 @@ def test_a_real_router_only_capture_has_no_weight_or_activation_check_and_full_c
 
     full = tensorquill.MemorySink()
     with tensorquill.init(toy_moe, sink=full, every=2, routers={"router": 4}, capture="full", weights=2):
-        train(toy_moe, 6)
+        train(toy_moe, 6, batch=32)
     found = values(tensorquill.build_evidence(full.records))
     assert all(found[kind] == "checked" for kind in (*WEIGHTS_AND_ACTIVATIONS, "grad_spike", "non_finite")), found
 

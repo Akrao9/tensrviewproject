@@ -42,6 +42,32 @@ def effective_overload_threshold(
     return max(base_threshold, 1.5 * mean_share, mean_share + 3.0 * se_share)
 
 
+def imbalance_assignments_needed(n_experts: int) -> int:
+    """The fewest assignments a router's step must hold for `moe_imbalance` to judge it: `9 * (n_experts - 1)`
+    (since Dec 13, 2026; validation finding of Dec 12, 2026, case 15-boundary-small-tokens).
+
+    Every rule of the kind reads a step's expert shares against the spread uniform routing gives them, and bounds
+    that spread at the mean plus three standard deviations (`effective_overload_threshold`, and the collapse
+    threshold of `_MoeSamples`). With `A` assignments and `p = 1 / n_experts`, an expert's count has mean `A p`
+    and standard deviation `sqrt(A p (1 - p))`. The bound describes that count only where its mean is at least
+    three standard deviations above zero, `A p >= 3 sqrt(A p (1 - p))`, that is `A >= 9 (1 - p) / p =
+    9 (n_experts - 1)`: below it the count is cut at zero and its upper tail is far heavier than three standard
+    deviations say. For 8 experts that is 63 assignments: a step of 32 tokens at top-2 is judged, one of 8 tokens
+    (16 assignments) is not. A simulation of uniform top-2 routing over 8 experts on CPU (Dec 12, 2026; 20,000
+    steps each) flagged about 3% of steps at 8 and at 16 assignments, 0.02% at 32 and none at 64 or more. It is 279
+    assignments for 32 experts and 1,143 for 128. A router of one expert needs none."""
+    return 9 * (n_experts - 1) if n_experts > 1 else 0
+
+
+IMBALANCE_TRAFFIC_CHECK = "imbalance_traffic"
+
+
+def _traffic_low(sample: Mapping[str, Any]) -> bool:
+    """Whether `moe_imbalance` passed over this sample for its traffic (`imbalance_assignments_needed`)."""
+    rule = sample.get("overload_rule")
+    return isinstance(rule, Mapping) and rule.get("rule") == "traffic"
+
+
 def _dead_experts_significant(
     n_experts: int,
     routed_tokens: int,
@@ -61,13 +87,16 @@ def _dead_experts_significant(
 
 def name_routers_not_judged(checks: dict[str, dict[str, Any]], not_checked: Iterable[Mapping[str, Any]]) -> None:
     """Name the routers a `starve_traffic` entry of `not_checked` with coverage "partial" lists on the
-    `starved_experts` entry of `checks`, as `routers_not_judged`, when the kind is not itself `unavailable`, as
-    `modules_not_judged` names an activation kind's modules."""
-    names = sorted({str(name) for item in not_checked if isinstance(item, Mapping) and item.get("check") == "starve_traffic"
-                    and item.get("coverage") == "partial" for name in item.get("routers") or ()})
-    check = checks.get("starved_experts")
-    if names and isinstance(check, dict) and check.get("value") != "unavailable":
-        check["routers_not_judged"] = names
+    `starved_experts` entry of `checks`, and those an `imbalance_traffic` entry lists on the `moe_imbalance`
+    entry, as `routers_not_judged`, when the kind is not itself `unavailable`, as `modules_not_judged` names an
+    activation kind's modules."""
+    items = [item for item in not_checked if isinstance(item, Mapping)]
+    for kind, name in (("starved_experts", "starve_traffic"), ("moe_imbalance", IMBALANCE_TRAFFIC_CHECK)):
+        names = sorted({str(router) for item in items if item.get("check") == name and item.get("coverage") == "partial"
+                        for router in item.get("routers") or ()})
+        check = checks.get(kind)
+        if names and isinstance(check, dict) and check.get("value") != "unavailable":
+            check["routers_not_judged"] = names
 
 
 def _mark_starved(samples: list[dict[str, Any]], window: int, ratio: float) -> None:
@@ -829,6 +858,33 @@ class _MoeSamples:
         self.keep = True
         self.flagged = 0
         self.last_flagged: int | None = None
+        self.low: dict[str, list[int]] = {}
+        self.judged: dict[str, int] = {}
+
+    def traffic_entry(self) -> dict[str, Any] | None:
+        """The `imbalance_traffic` entry of `not_checked` (since Dec 13, 2026): each router with a step whose
+        assignments were fewer than `imbalance_assignments_needed`, with how many such steps (`steps_not_judged`),
+        the floor (`assignments_needed`) and the first such step, so `moe_imbalance` is never read as judged clean
+        there. With no step of any router judged, the entry names the kind, which reads `unavailable`; while some
+        step was judged, coverage is `partial`, the kind stays `checked` and its entry names the routers
+        (`routers_not_judged`), as `starve_traffic` does for `starved_experts`. None when every step was judged."""
+        names = sorted(self.low)
+        if not names:
+            return None
+        read = any(self.judged.values())
+        return {
+            "check": IMBALANCE_TRAFFIC_CHECK,
+            "coverage": "partial" if read else "none",
+            **({} if read else {"kinds": ["moe_imbalance"]}),
+            "routers": names,
+            "steps_not_judged": {name: self.low[name][0] for name in names},
+            "assignments_needed": {name: self.low[name][2] for name in names},
+            "step": min(self.low[name][1] for name in names),
+            "reason": "; ".join(
+                f"router {name}: {self.low[name][0]} of {self.low[name][0] + self.judged.get(name, 0)} recorded steps"
+                f" routed fewer than {self.low[name][2]} assignments, too few for an expert's share to be told from"
+                " uniform routing, so imbalance was not judged on them" for name in names),
+        }
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """Make the samples of `records`, keep them, and return them."""
@@ -857,11 +913,20 @@ class _MoeSamples:
                     missing = sum(counts) <= 0
                 n_experts = len(counts)
                 tokens = sum(counts)
+                needed = imbalance_assignments_needed(n_experts)
                 if missing or tokens <= 0:
                     diversity: float | None = None
                     overloaded: list[int] = []
                     dead: list[int] = []
+                elif tokens < needed:
+                    recorded = _recorded_diversity(moe_stats.get(router_name))
+                    diversity = recorded if recorded is not None else _diversity_from_counts(counts, n_experts)
+                    overloaded, dead = [], []
+                    rule = {"rule": "traffic", "assignments": tokens, "needed": needed}
+                    low = self.low.setdefault(str(router_name), [0, step, needed])
+                    low[0] += 1
                 else:
+                    self.judged[str(router_name)] = self.judged.get(str(router_name), 0) + 1
                     shares = [c / tokens for c in counts]
                     recorded = _recorded_diversity(moe_stats.get(router_name))
                     diversity = recorded if recorded is not None else _diversity_from_counts(counts, n_experts)
@@ -954,7 +1019,8 @@ class _RouterStarts:
     def feed(self, samples: Iterable[Mapping[str, Any]]) -> None:
         routers = self.routers
         for sample in samples:
-            if not (isinstance(sample, Mapping) and not sample.get("missing") and sample.get("routed_tokens", 0) > 0):
+            if not (isinstance(sample, Mapping) and not sample.get("missing") and sample.get("routed_tokens", 0) > 0) \
+                    or _traffic_low(sample):
                 continue
             state = routers.get(sample.get("layer"))
             if state is None:

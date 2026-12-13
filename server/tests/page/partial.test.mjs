@@ -18,12 +18,17 @@ const STARVE_PARTIAL = { check: "starve_traffic", coverage: "partial", routers: 
   reason: "router low: every window of 50 steps expected fewer than 100 tokens an expert, so starvation was not judged" };
 const STARVE_NONE = { ...STARVE_PARTIAL, coverage: "none", kinds: ["starved_experts"] };
 const GRADIENTS = { check: "gradients", parameters: ["w"], reason: "gradient not read: w" };
+const IMBALANCE_PARTIAL = { check: "imbalance_traffic", coverage: "partial", routers: ["low"], step: 0,
+  steps_not_judged: { low: 40 }, assignments_needed: { low: 63 },
+  reason: "router low: 40 of 40 recorded steps routed fewer than 63 assignments, too few for an expert's share to be told from uniform routing, so imbalance was not judged on them" };
+const IMBALANCE_NONE = { ...IMBALANCE_PARTIAL, coverage: "none", kinds: ["moe_imbalance"] };
 
 const CASES = {
   modules_not_judged: { kind: "dead_activations", check: { value: "checked", modules_not_judged: ["unused"] }, entry: LAYERS, words: "modules unused not judged" },
   routers_not_judged: { kind: "starved_experts", check: { value: "checked", routers_not_judged: ["low"] }, entry: STARVE_PARTIAL, words: "routers low not judged" },
   reasons_not_judged: { kind: "data_stalled", check: { value: "checked", reasons_not_judged: ["same_batch"] }, entry: DATA_HASH, words: "same_batch not looked for" },
   parameters_not_judged: { kind: "stalled_weights", check: { value: "checked", parameters_not_judged: ["w"] }, entry: GRADIENTS, words: "parameters w not judged" },
+  imbalance_routers_not_judged: { kind: "moe_imbalance", check: { value: "checked", routers_not_judged: ["low"] }, entry: IMBALANCE_PARTIAL, words: "routers low not judged" },
 };
 
 function report(rank, kind, check, entry) {
@@ -55,6 +60,18 @@ export const tests = {
     equal(parts.notChecked, [{ kind: "starved_experts", reason: STARVE_NONE.reason, value: "not_checked", ranks: null }]);
   },
 
+  "each kind that names routers not judged reads the reason of its own entry"() {
+    const both = { rank: 0, kind_checks: { starved_experts: { value: "checked", routers_not_judged: ["low"] }, moe_imbalance: { value: "checked", routers_not_judged: ["low"] } },
+      not_checked: [STARVE_PARTIAL, IMBALANCE_PARTIAL] };
+    const parts = L.checkedParts([both], []);
+    equal(parts.clear, []);
+    equal(parts.notChecked.map((entry) => [entry.kind, entry.reason]), [
+      ["moe_imbalance", "not judged whole (routers low not judged): " + IMBALANCE_PARTIAL.reason],
+      ["starved_experts", "not judged whole (routers low not judged): " + STARVE_PARTIAL.reason],
+    ]);
+    equal(L.partialReason({ value: "checked", routers_not_judged: ["low"] }, [STARVE_PARTIAL], "moe_imbalance"), "not judged whole (routers low not judged)");
+  },
+
   "a partial key with no entry beside it still keeps the kind out of the clear list"() {
     const parts = L.checkedParts([{ rank: 0, kind_checks: { data_stalled: { value: "checked", reasons_not_judged: ["same_batch"] } } }], []);
     equal(parts.clear, []);
@@ -71,6 +88,8 @@ export const tests = {
       layers: [CASES.modules_not_judged, ["layers"]],
       starve_traffic_partial: [CASES.routers_not_judged, ["starve_traffic"]],
       starve_traffic_none: [{ kind: "starved_experts", check: { value: "unavailable", reason: STARVE_NONE.reason }, entry: STARVE_NONE }, ["starve_traffic"]],
+      imbalance_traffic_partial: [CASES.imbalance_routers_not_judged, ["imbalance_traffic"]],
+      imbalance_traffic_none: [{ kind: "moe_imbalance", check: { value: "unavailable", reason: IMBALANCE_NONE.reason }, entry: IMBALANCE_NONE }, ["imbalance_traffic"]],
     };
     for (const [name, [item, checks]] of Object.entries(runs)) {
       const status = degraded(checks);

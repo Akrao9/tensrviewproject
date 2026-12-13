@@ -279,12 +279,14 @@ def test_a_starvation_window_under_the_traffic_floor_names_its_router_by_the_exi
     entry = next(n for n in alone["not_checked"] if n["check"] == "starve_traffic")
     assert entry["routers"] == ["low"] and entry["coverage"] == "none" and entry["step"] == 49
     assert alone["kind_checks"]["starved_experts"]["value"] == "unavailable"
-    assert alone["kind_checks"]["moe_imbalance"]["value"] == "checked"
+    assert alone["kind_checks"]["moe_imbalance"]["value"] == "unavailable"
+    assert alone["kind_checks"]["moe_imbalance"]["check"] == "imbalance_traffic"
     beside = tensorquill.build_evidence(_starve_records(False))
     entry = next(n for n in beside["not_checked"] if n["check"] == "starve_traffic")
     assert entry["routers"] == ["low"] and entry["coverage"] == "partial" and "kinds" not in entry
     assert beside["kind_checks"]["starved_experts"]["value"] == "checked"
     assert beside["kind_checks"]["starved_experts"]["routers_not_judged"] == ["low"]
+    assert beside["kind_checks"]["moe_imbalance"]["routers_not_judged"] == ["low"]
     short = tensorquill.build_evidence(_starve_records(True)[:49])
     assert not [n for n in short.get("not_checked", []) if n["check"] == "starve_traffic"]
 

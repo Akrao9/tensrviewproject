@@ -33,6 +33,7 @@ from tensorquill.capture import Router
 from tensorquill.sink import JsonlSink, MemorySink
 
 from _reader_helpers import flat, section
+from test_router_without_tokens import _above_the_traffic_floor
 
 SDK = Path(__file__).resolve().parents[1]
 REPO = SDK.parent
@@ -373,7 +374,7 @@ from tensorquill import flight  # noqa: E402
 from tensorquill import identity  # noqa: E402
 from tensorquill import runs as runs_module  # noqa: E402
 
-AG_CASES = json.loads((FIXTURES / "wave_af" / "cases_ag.json").read_text())["cases"]
+AG_CASES = _above_the_traffic_floor(json.loads((FIXTURES / "wave_af" / "cases_ag.json").read_text())["cases"])
 BINARY = find_binary()
 NEW = flat(section(README, "Records that cannot be placed, every rank's keys, and routers with no tokens"))
 

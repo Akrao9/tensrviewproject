@@ -205,7 +205,7 @@ def _with_every_column(count: int = 12) -> list[dict]:
     for s in range(count):
         out.append({"schema_version": 1, "run_id": RUN, "rank": 0, "attempt": 1, "step": s, "grad_norm": 1.0,
                     "layers": {"blocks.0": {"abs_max": 1.0, "mean": 0.0, "std": 0.5, "zero_frac": 0.0}},
-                    "moe": {"r": [5, 4, 6, 5]}, "moe_stats": {"r": {"routed_tokens": 20, "diversity": 0.9}},
+                    "moe": {"r": [50, 40, 60, 50]}, "moe_stats": {"r": {"routed_tokens": 200, "diversity": 0.9}},
                     "probe": {"attention": {"a.0": {"entropy_share": [0.6], "max_logit": [2.0]}}},
                     "data": {"batches": 1, "batch_hash": f"h{s}"}, "checkpoint": {"save": {"after_step": s}},
                     "system": {"cuda": {"allocated": 100, "total": 1000}, "nvml": {"throttle": []}},
