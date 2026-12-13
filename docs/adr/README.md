@@ -207,6 +207,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 ## sdk-collectives
 
+- [A Flight Recorder dump with no recording is no evidence, and a rank without a usable dump is unknown](sdk-collectives/empty-dumps-are-no-evidence.md)
 - [How PyTorch's Flight Recorder analyzer is run and read: rank order, its errors, the ring buffers' edge, and its report lines](sdk-collectives/flight-recorder-analysis-rules.md)
 - [The Flight Recorder analyzer's messages are taken by a per-thread logger filter, never by swapping sys.stdout or sys.stderr](sdk-collectives/flight-recorder-messages-taken-per-thread.md)
 
@@ -250,6 +251,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 ## sdk-distributed
 
+- [A parameter whose local value is a shard is left out of the replica comparison](sdk-distributed/replica-shards-left-out.md)
 - [An explicit replica gather first exchanges a fixed-shape row so every rank gathers or skips alike and none waits alone](sdk-distributed/replica-explicit-gather-alike.md)
 - [Replica fingerprints are computed in float64 chunks, on the CPU for MPS, grouped by device and dtype for the fused norm](sdk-distributed/fingerprint-float64-chunks.md)
 - [The per-rank replica observation uses no collective and no store; its fold64-v1 signature uses SplitMix64 constants](sdk-distributed/replica-observation-per-rank.md)

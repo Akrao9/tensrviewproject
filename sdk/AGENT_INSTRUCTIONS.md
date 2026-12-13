@@ -228,7 +228,7 @@ These are healthy causes, or causes outside what TensorQuill sees, that look lik
 - **A fault that vanishes under full capture is not gone.** Instrumentation changes timing and load; in published cases it lowered error rates on faulty GPUs and stopped 4 of 20 bugs reproducing (Zheng et al., Ma et al., OpGuard).
 - **A rerun tells hardware from data and code only with the same seed and the same data order.** A faulty GPU spiked at different steps on each rerun from one checkpoint, or not at all (Zheng et al.); a data spike showed under one data order and not another (OLMo 2). One team reports that a deterministic rerun usually shows a faulty node within 1,000 seconds and rarely after 10,000 (Elsen et al.).
 - The same team's opinion, passed on as an opinion: a modern transformer going from fine to NaN in one step almost never happens without a hardware problem (Elsen et al.). Say it is an opinion if you use it.
-- **Under full sharding alone the drift check has nothing to compare.** With FSDP full shard or ZeRO stage 3 no parameter is held twice; with hybrid sharding the check covers the replicated dimension only.
+- **Under full sharding alone the drift check has nothing to compare.** With FSDP full shard or ZeRO stage 3 no parameter is held twice; with hybrid sharding the check covers the replicated dimension only. A parameter whose local value is a shard is left out and named in the observation's `unread` list ("the local shard is not known to be replicated across this group"); a step with every parameter left out reads not compared. That is not a clean comparison: do not report the replicas as agreeing.
 
 **Stalls and hangs.**
 

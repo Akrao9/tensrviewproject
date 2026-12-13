@@ -1,4 +1,7 @@
-"""Replica coverage must depend on placement even when every local shape agrees."""
+"""Replica coverage must depend on placement even when every local shape agrees.
+
+The two-rank case builds real FSDP2 shards on the CPU without running their forward pass, which PyTorch 2.6 cannot
+do there, and plants its drift in a real replica whose local shape equals the bias shard's."""
 
 from __future__ import annotations
 
@@ -48,10 +51,8 @@ def _worker(out: Path):
         model = nn.Linear(4, 4)
         fully_shard(model, mesh=mesh)
         for case in ("shards", "mixed"):
-            # PyTorch 2.6 can create CPU shards but cannot run their forward pass.
             train = case == "shards" and hasattr(torch.cpu.Stream, "record_event")
             if case == "mixed":
-                # Intentionally corrupt a real replica. Its local shape matches the bias shard.
                 value = torch.full((2,), float(rank + 1))
                 model.extra = nn.Parameter(DTensor.from_local(value, mesh, [Replicate()], run_check=False))
             session = tensorquill.init(
