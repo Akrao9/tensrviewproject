@@ -174,7 +174,8 @@ def test_the_summary_names_each_class_once():
                               {"kind": "something_new", "step": 7}], "samples": [], "layer_count": 0}
     lines = tensorquill.incident_summary(evidence).splitlines()
     # Under each incident, how its kind's rule has been proven; none for a kind this version does not know.
-    assert lines[1] == "  Rule proven: not yet tried on a planted failure." and lines[3] == lines[1]
+    assert lines[1] == "  Rule proven: not yet tried on a planted failure."
+    assert lines[3] == "  Rule proven: caught a planted failure on a GPU run."
     assert lines[5] == ("By class: invariant non_finite; observation gpu_throttled; unclassified something_new"
                         " (observations claim no failure and do not make the run unhealthy)")
     assert "By class" not in tensorquill.incident_summary({"incidents": [], "samples": []})

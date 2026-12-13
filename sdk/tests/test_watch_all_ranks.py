@@ -237,7 +237,7 @@ def test_identical_incidents_on_every_rank_are_one_group_that_names_the_ranks(tm
         "1 distinct incident on 4 of 4 ranks; every rank's report from tensorquill-server is current through step 59.",
         "Common to all 4 judged ranks (0-3):",
         "  - NaN or Inf at step 30 in blk2",
-        "    Rule proven: not yet tried on a planted failure.",
+        "    Rule proven: caught a planted failure on a GPU run.",
         "Compute at risk: not available from a store's report.",
         "By class: invariant non_finite",
     ]
@@ -310,9 +310,9 @@ def test_the_same_kind_at_the_same_step_naming_different_things_is_two_groups(tm
     assert without_count(summary)[1:] == [
         "Only on some ranks:",
         "  - ranks 0-2 (3 of 4): NaN or Inf at step 30 in blk2",
-        "    Rule proven: not yet tried on a planted failure.",
+        "    Rule proven: caught a planted failure on a GPU run.",
         "  - rank 3 only: NaN or Inf at step 30 in blk3",
-        "    Rule proven: not yet tried on a planted failure.",
+        "    Rule proven: caught a planted failure on a GPU run.",
         "Compute at risk: not available from a store's report.",
         "By class: invariant non_finite",
     ]
@@ -1012,7 +1012,7 @@ def test_when_every_rank_has_a_different_incident_the_summary_is_still_a_few_lin
     assert len(lines) == 1 + 1 + 2 * ev.SUMMARY_PARTIAL_LINES + 1 + 1 + 1 + 1 == 22
     assert lines[0] == "64 distinct incidents on 64 of 64 ranks; every rank's report from tensorquill-server is current through step 1999."
     assert lines[2] == "  - rank 0 only: NaN or Inf at step 100 in blk0" and lines[16] == "  - rank 7 only: NaN or Inf at step 107 in blk7"
-    assert lines[3] == lines[17] == "    Rule proven: not yet tried on a planted failure."
+    assert lines[3] == lines[17] == "    Rule proven: caught a planted failure on a GPU run."
     assert lines[18] == "  - and 56 more distinct incidents on other ranks (non_finite x56); see incident_groups in the evidence file"
     assert lines[19] == "Compute at risk: not available from a store's report."
     assert lines[20] == "By class: invariant non_finite"
