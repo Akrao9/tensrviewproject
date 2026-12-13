@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 _LOGGER_NAME = "Flight Recorder"
+_NO_COLLECTIVES = "no usable Flight Recorder collectives"
 
 _lock = threading.Lock()
 _taking: dict[int, list[str]] = {}
@@ -136,6 +137,13 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
     except (AssertionError, EOFError, OSError, ValueError, pickle.UnpicklingError) as error:
         raise ValueError(f"no readable Flight Recorder dumps in {directory}: {error}") from error
     details = dict(sorted(details.items(), key=_by_rank))
+    if not any(d["entries"] for d in details.values()):
+        ranks = [d["rank"] for d in details.values()]
+        raise ValueError(f"{_NO_COLLECTIVES} in {directory} (empty traces for ranks {ranks})")
+    usable = {name: d for name, d in details.items() if d["entries"] or d["pg_config"]}
+    if len(usable) != len(details):
+        details = usable
+        version = str(next(iter(details.values()))["version"])
 
     with _messages_of_this_thread(FlightRecorderLogger().logger) as messages:
         try:
@@ -146,6 +154,8 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
                 f" ({type(error).__name__}: {error}); they are not read"
             ) from error
 
+    if not db.collectives:
+        raise ValueError(f"{_NO_COLLECTIVES} in {directory} after PyTorch analysis")
     dumped = sorted(int(d["rank"]) for d in details.values())
     members: dict[str, set[int]] = {}
     for membership in db.memberships:
@@ -220,7 +230,8 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
     kind, first = problems[0]
     expected = sorted(int(r) for r in first.expected_ranks)
     group = group_of(first, expected)
-    missing = sorted(int(r) for r in (first.missing_ranks or ()))
+    missing = sorted(int(r) for r in (first.missing_ranks or ()) if int(r) in dumped)
+    unknown = set(expected) - set(dumped)
     blocks: list[list[str]] = []
     for message in messages:
         if "sequence number:" in message or not blocks:
@@ -240,7 +251,7 @@ def analyze_flight_recorder(trace_dir: str | Path, *, prefix: str | None = None)
         "state": str(first.collective_state),
         "expected_ranks": expected,
         "missing_ranks": missing,
-        "all_ranks_entered": not missing,
+        "all_ranks_entered": False if missing else None if unknown else True,
         "buffer_start": edge.get(str(first.group_id), 0),
         "mismatch": culprit,
     }

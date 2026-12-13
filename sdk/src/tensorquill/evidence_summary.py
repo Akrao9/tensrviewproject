@@ -692,6 +692,14 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
                 f" The first of {incident['problems']} problem{'s' if incident['problems'] != 1 else ''} in the"
                 f" Flight Recorder dumps, after step {incident['step']}{partial}"
             )
+        unknown = sorted(set(incident.get("expected_ranks", ())) - set(incident["dumped_ranks"]))
+        if unknown and not incident["missing_ranks"]:
+            ranks = ", ".join(map(str, unknown))
+            return (
+                f"Collective hang at {where} after step {incident['step']} (state {incident['state']}). "
+                f"Without a usable dump from rank{'s' if len(unknown) != 1 else ''} {ranks}, "
+                "whether every rank entered the collective is unknown."
+            )
         if incident["missing_ranks"]:
             return (
                 f"Collective hang at {where}: at dump time rank{'s' if len(incident['missing_ranks']) != 1 else ''}"

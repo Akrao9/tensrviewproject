@@ -33,7 +33,10 @@ passes only when TensorQuill's evidence lists `collective_hang` with
 
 How the dumps are written, from the installed torch 2.15 and the sibling `pytorch` source:
 
-- `--dump on-timeout` (the default with NCCL, the GPU run): PyTorch's own trigger. The driver sets
+- `--dump on-request` (default) with NCCL: each rank requests its active backend's recorder
+  once the hang is established. PyTorch 2.15 can resolve "nccl" to nccl2, whose FlightRecorderHook
+  has its own recorder. The legacy NCCL writer can return an empty pickle on those jobs.
+- `--dump on-timeout` with NCCL: PyTorch's own trigger. The driver sets
   `TORCH_FR_BUFFER_SIZE`, `TORCH_FR_DUMP_TEMP_FILE=<dumps>/fr_trace_rank_` and their former names
   `TORCH_NCCL_TRACE_BUFFER_SIZE`, `TORCH_NCCL_DEBUG_INFO_TEMP_FILE`, with `TORCH_NCCL_ENABLE_MONITORING=1`,
   `TORCH_NCCL_DUMP_ON_TIMEOUT=1` and `TORCH_FR_DUMP_ON_TIMEOUT=1`, and gives the process group a short
@@ -95,24 +98,34 @@ def _touch(path: Path, document: dict | None = None) -> None:
     os.replace(scratch, path)
 
 
+def _recorder_backend(group: Any, device: Any) -> str:
+    """The device backend owns the recorder. The group alias can be 'nccl' for nccl2."""
+    if device.type == "cpu":
+        return "gloo"
+    name = getattr(group._get_backend(device), "name", None)
+    return name() if name is not None else "nccl"  # older PyTorch has only legacy NCCL
+
+
 def _dump_on_request(work: Path, rank: int, backend: str) -> None:
-    """Wait for the driver's `dump-now` file, then have PyTorch write this rank's dump."""
+    """Request this rank's actual recorder, including the rank outside the collective."""
     import torch
 
     while not (work / "dump-now").exists():
         time.sleep(0.05)
     try:
-        if backend == "gloo":
-            # PyTorch's own writer, to <TORCH_FR_DUMP_TEMP_FILE><rank>; the GIL is released inside.
-            torch._C._distributed_c10d._dump_fr_trace_file(rank)
+        writer = torch._C._distributed_c10d
+        if backend == "nccl":
+            # Legacy ProcessGroupNCCL owns its own CUDA recorder.
+            data = writer._dump_nccl_trace()
+            Path(os.environ["TORCH_FR_DUMP_TEMP_FILE"] + str(rank)).write_bytes(data)
+        elif backend == "gloo":
+            writer._dump_fr_trace_file(rank)
         else:
-            # NCCL: the same pickle PyTorch's watchdog writes, written to the same name.
-            data = torch._C._distributed_c10d._dump_nccl_trace()
-            target = Path(os.environ["TORCH_FR_DUMP_TEMP_FILE"] + str(rank))
-            target.write_bytes(data)
-        _touch(work / f"dumped.rank{rank}.json", {"rank": rank, "at": time.time()})
+            writer._dump_fr_trace_file(rank, backend=backend)
+        _touch(work / f"dumped.rank{rank}.json", {"rank": rank, "backend": backend, "at": time.time()})
     except Exception as error:  # noqa: BLE001  said to the driver, which decides
-        _touch(work / f"dump-failed.rank{rank}.json", {"rank": rank, "error": f"{type(error).__name__}: {error}"})
+        _touch(work / f"dump-failed.rank{rank}.json",
+               {"rank": rank, "backend": backend, "error": f"{type(error).__name__}: {error}"})
 
 
 def worker(args: argparse.Namespace) -> None:
@@ -132,7 +145,8 @@ def worker(args: argparse.Namespace) -> None:
         device = torch.device("cpu")
     dist.init_process_group(args.backend, timeout=timedelta(seconds=args.pg_timeout))
     if args.dump == "on-request":
-        threading.Thread(target=_dump_on_request, args=(work, rank, args.backend), daemon=True).start()
+        backend = _recorder_backend(dist.group.WORLD, device)
+        threading.Thread(target=_dump_on_request, args=(work, rank, backend), daemon=True).start()
 
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 1)).to(device)
@@ -238,14 +252,25 @@ def _check(plan: dict[str, Any], evidence: dict[str, Any]) -> tuple[list[str], l
     whether that rank entered the collective: on constructed dumps without the skipped rank's file it
     lists no missing rank at all (`test_a_rank_with_no_dump_is_not_taken_for_the_rank_at_fault`). So the
     answer is judged only when every rank of the job dumped."""
+    from tensorquill.collectives import _NO_COLLECTIVES
+
+    for entry in evidence.get("not_checked", []):
+        if entry.get("check") == "flight_recorder":
+            reason = entry.get("reason", "")
+            if reason.startswith(_NO_COLLECTIVES):
+                return [], [reason], None
+            return [f"TensorQuill did not check the dumps: {reason}"], [], None
     hangs = [i for i in evidence.get("incidents", []) if i.get("kind") == "collective_hang"]
     if not hangs:
+        dumped = evidence.get("flight_recorder", {}).get("dumped_ranks")
+        if dumped is not None and (absent := sorted(set(range(plan["nproc"])) - set(dumped))):
+            return [], [f"ranks {absent} have no usable dump"], None
         kinds = sorted({str(i.get("kind")) for i in evidence.get("incidents", [])})
         return [f"no collective_hang in the evidence (incidents: {kinds or 'none'})"], [], None
     hit = hangs[0]
     absent = sorted(set(range(plan["nproc"])) - set(hit.get("dumped_ranks") or []))
     if absent:
-        return [], [f"ranks {absent} wrote no dump, so whether they entered the collective cannot be read from the "
+        return [], [f"ranks {absent} have no usable dump, so whether they entered the collective cannot be read from the "
                     f"dumps (missing_ranks {hit.get('missing_ranks')})"], hit
     failures = []
     if hit.get("collective") != plan["collective"]:
@@ -266,7 +291,7 @@ def drive(args: argparse.Namespace) -> int:
     import torch
 
     backend = "gloo" if args.cpu else "nccl"
-    dump = args.dump or ("on-request" if backend == "gloo" else "on-timeout")
+    dump = args.dump or "on-request"
     if backend == "nccl":
         if not torch.cuda.is_available() or torch.cuda.device_count() < args.nproc:
             print(f"flight_recorder_hang_check: needs {args.nproc} CUDA devices for NCCL "
@@ -362,6 +387,7 @@ def drive(args: argparse.Namespace) -> int:
         "hang_seconds_before_end": None if hang_at is None else round(time.time() - hang_at, 1),
         "ended_by": ended_by, "elapsed_seconds": round(elapsed, 1), "worker_pids": pids, **ending,
         "dump_files": dump_files,
+        "requested_recorders": [_read(work / f"dumped.rank{r}.json") for r in markers("dumped")],
         "dump_failures": [_read(work / f"dump-failed.rank{r}.json") for r in markers("dump-failed")],
     })
     lines = [f"hang established: {hang_at is not None} (rank {args.skip_rank} skipped, ranks {waiting} entered)",
@@ -407,17 +433,14 @@ def drive(args: argparse.Namespace) -> int:
                             "analyzer reads")
         else:
             result["not_checked"] = [n for n in evidence.get("not_checked", []) if n.get("check") == "flight_recorder"]
-            if result["not_checked"]:
-                failures.append(f"TensorQuill did not check the dumps: {result['not_checked'][0].get('reason')}")
-            else:
-                found, unjudged, hit = _check(plan, evidence)
-                result["incident"] = hit
-                failures.extend(found)
-                not_proven.extend(unjudged)
-                if hit:
-                    lines.append(f"TensorQuill: collective_hang on {hit.get('collective')} seq {hit.get('collective_seq_id')}, "
-                                 f"missing (at fault) {hit.get('missing_ranks')}, expected {hit.get('expected_ranks')}, "
-                                 f"step {hit.get('step')}")
+            found, unjudged, hit = _check(plan, evidence)
+            result["incident"] = hit
+            failures.extend(found)
+            not_proven.extend(unjudged)
+            if hit:
+                lines.append(f"TensorQuill: collective_hang on {hit.get('collective')} seq {hit.get('collective_seq_id')}, "
+                             f"missing (at fault) {hit.get('missing_ranks')}, expected {hit.get('expected_ranks')}, "
+                             f"step {hit.get('step')}")
     status = FAIL if failures else NOT_PROVEN if not_proven else PASS
     result.update({"status": {PASS: "PASS", FAIL: "FAIL", NOT_PROVEN: "NOT PROVEN"}[status],
                    "failures": failures, "not_proven": not_proven})
@@ -442,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-step", type=int, default=5)
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--dump", choices=("on-timeout", "on-request"),
-                        help="who triggers the dump (default: on-timeout with NCCL, on-request with Gloo)")
+                        help="who triggers the dump (default: on-request, use on-timeout for the NCCL watchdog)")
     parser.add_argument("--pg-timeout", type=float,
                         help="process group timeout, s (default: 60 with on-timeout, 3600 with on-request)")
     parser.add_argument("--bound", type=float, help="the external timeout, s (default: pg timeout + dump wait + 60, "

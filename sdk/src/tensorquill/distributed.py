@@ -148,9 +148,40 @@ _UNREAD = (
     "it is not a dense tensor",
     "reading it raised an error",
     "the drift check's gather cannot run on this rank's replica group",
+    "the local shard is not known to be replicated across this group",
 )
 _RAISED = _UNREAD.index("reading it raised an error") + 1
-_NOT_GATHERED = len(_UNREAD)
+_NOT_GATHERED = _UNREAD.index("the drift check's gather cannot run on this rank's replica group") + 1
+_SHARD = len(_UNREAD)
+
+
+def _replica_exclusions(params: Sequence[torch.Tensor], ranks: Sequence[int] | None) -> frozenset[int]:
+    """Indices whose local values cannot be compared. Inspect placement before unwrapping.
+
+    In a hybrid mesh ranks may vary along replica axes only. Keep every slot, including
+    excluded ones, so an explicit gather has the same shape even if one rank declines a row.
+    """
+    def comparable(p: torch.Tensor) -> bool:
+        try:
+            if DTensor is None or not isinstance(p, DTensor):
+                return not (getattr(p, "_fsdp_flattened", False) is True or getattr(p, "_is_flat_param", False) is True)
+            mesh = p.device_mesh
+            coord, grid = mesh.get_coordinate(), mesh.mesh
+            if not ranks or coord is None or grid.device.type != "cpu" or len(p.placements) != grid.ndim:
+                return False
+            axes: list[int | slice] = []
+            for axis, placement in enumerate(p.placements):
+                if placement.is_replicate():
+                    axes.append(slice(None))
+                elif placement.is_shard():
+                    axes.append(coord[axis])
+                else:
+                    return False
+            return set(ranks).issubset(grid[tuple(axes)].reshape(-1).tolist())
+        except Exception:  # noqa: BLE001  missing layout metadata cannot interrupt a gather
+            return False
+
+    return frozenset(i for i, p in enumerate(params) if not comparable(p))
 
 
 def _unread_code(p: torch.Tensor) -> int:
@@ -188,6 +219,7 @@ def _fingerprint_table(
     projection: bool,
     device: torch.device | None = None,
     seeds: Sequence[int] | None = None,
+    excluded: frozenset[int] = frozenset(),
 ) -> tuple[torch.Tensor, list[str | None]]:
     """What `_spread_and_unread` gathers: `[n_params, width + 1]` float64 on `device`, each
     parameter's fingerprints (`parameter_fingerprints`, the same values, `width` 3 or 2) and then
@@ -206,7 +238,7 @@ def _fingerprint_table(
     explicit gather has it. The observation passes `name-v1` seeds (`name_v1_seed`)."""
     local = [unwrap_local(p) for p in params]
     width = FINGERPRINT_WIDTH if projection else 2
-    codes = [_unread_code(p) for p in local]
+    codes = [_SHARD if i in excluded else _unread_code(p) for i, p in enumerate(local)]
     reasons: list[str | None] = [_UNREAD[code - 1] if code else None for code in codes]
     if device is None:
         device = next(
@@ -448,7 +480,8 @@ def _spread_and_unread(
         spread = torch.zeros(n, width, dtype=F64, device=device)
         unread = torch.full((n,), float(_NOT_GATHERED), dtype=F64, device=device)
         return spread, unread, [f"the drift check's gather cannot run: {why}"] * n
-    table, reasons = _fingerprint_table(params, projection=projection, device=device)
+    excluded = _replica_exclusions(params, group_ranks(group)[0])
+    table, reasons = _fingerprint_table(params, projection=projection, device=device, excluded=excluded)
     out = [torch.empty_like(table) for _ in range(dist.get_world_size(group))]
     dist.all_gather(out, table, group=group)
     gathered = torch.stack(out)
@@ -642,7 +675,8 @@ def group_ranks(group: object) -> tuple[list[int] | None, str | None]:
 
 @torch.no_grad()
 def _observation_table(
-    params: Sequence[torch.Tensor], seeds: Sequence[int], *, projection: bool, device: torch.device
+    params: Sequence[torch.Tensor], seeds: Sequence[int], *, projection: bool, device: torch.device,
+    excluded: frozenset[int] = frozenset(),
 ) -> tuple[torch.Tensor, torch.Tensor, list[str | None], list[tuple[list[int], str]]]:
     """This rank's observation of `params`, all on `device` with no transfer to the host and no
     collective: the `[n, width + 1]` fingerprint table of `_fingerprint_table` (seeded by
@@ -652,7 +686,7 @@ def _observation_table(
     row gets the code of a raised read, so it is in the record's `unread`, never in `params`
     without a signature. Never raises for a parameter."""
     local = [unwrap_local(p) for p in params]
-    table, reasons = _fingerprint_table(local, projection=projection, device=device, seeds=seeds)
+    table, reasons = _fingerprint_table(local, projection=projection, device=device, seeds=seeds, excluded=excluded)
     width = table.shape[1] - 1
     metas = [(list(p.shape), dtype_name(p.dtype)) for p in local]
     sums = torch.zeros(len(local), dtype=torch.int64, device=device)

@@ -69,6 +69,7 @@ from .distributed import (
     PROJECTION_NAME,
     SIGNATURE_NAME,
     _observation_table,
+    _replica_exclusions,
     _spread_and_unread,
     _reason_code,
     _unread_reason,
@@ -809,6 +810,8 @@ class Session:
                     "could not say which ranks it is to be compared with. The explicit calls are unchanged.",
                     stacklevel=4,
                 )
+        self._obs_excluded = (_replica_exclusions(self._replica_params, self._obs_group)
+                              if self._obs_group else frozenset())
         self._spread_scope: list[int] | None = None
         self._ring_scope: list[list[int] | None] = []
         self.launch: str | None = run.launch if run.rank == 0 or run.launch_source is None else None
@@ -2256,6 +2259,7 @@ class Session:
             table, sums, reasons, metas = _observation_table(
                 [self._replica_params[i] for i in idx], [self._obs_seeds[i] for i in idx],
                 projection=self._replica_projection, device=device,
+                excluded=frozenset(j for j, i in enumerate(idx) if i in self._obs_excluded),
             )
             width = table.shape[1] - 1
             if width != seen["width"]:
@@ -3563,7 +3567,8 @@ class Session:
                 self._ring_obs = torch.zeros(self.every, n, FINGERPRINT_WIDTH + 1, dtype=torch.float64, device=device)
                 self._ring_obs_sig = torch.zeros(self.every, n, dtype=torch.int64, device=device)
             table, sums, reasons, metas = _observation_table(
-                self._replica_params, self._obs_seeds, projection=self._replica_projection, device=device
+                self._replica_params, self._obs_seeds, projection=self._replica_projection, device=device,
+                excluded=self._obs_excluded,
             )
             width = table.shape[1] - 1
             self._ring_obs[row].zero_()

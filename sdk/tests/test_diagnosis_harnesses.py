@@ -46,6 +46,29 @@ def _alive(pid: int) -> bool:
 # --- the bounded Flight Recorder hang ------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("backend", ["nccl", "nccl2"])
+def test_request_uses_the_device_recorder_even_with_the_nccl_group_alias(tmp_path, monkeypatch, backend):
+    from types import SimpleNamespace
+
+    import torch
+
+    group = SimpleNamespace(name=lambda: "nccl", _get_backend=lambda device: SimpleNamespace(name=lambda: backend))
+    calls = []
+    writer = SimpleNamespace(
+        _dump_nccl_trace=lambda: b"legacy",
+        _dump_fr_trace_file=lambda rank, **kw: calls.append((rank, kw)),
+    )
+    monkeypatch.setattr(torch._C, "_distributed_c10d", writer)
+    monkeypatch.setenv("TORCH_FR_DUMP_TEMP_FILE", str(tmp_path / frc.PREFIX))
+    (tmp_path / "dump-now").touch()
+    frc._dump_on_request(tmp_path, 1, frc._recorder_backend(group, torch.device("cuda", 1)))
+    assert json.loads((tmp_path / "dumped.rank1.json").read_text())["backend"] == backend
+    if backend == "nccl2":
+        assert calls == [(1, {"backend": "nccl2"})]
+    else:
+        assert (tmp_path / f"{frc.PREFIX}1").read_bytes() == b"legacy"
+
+
 def test_the_hang_is_real_bounded_and_every_process_is_gone(tmp_path):
     out = tmp_path / "fr"
     # Run again on a new port when its torchrun found the port taken (`_ports`).
@@ -134,8 +157,58 @@ def test_a_rank_with_no_dump_is_not_taken_for_the_rank_at_fault(tmp_path):
     _constructed_dumps(tmp_path / "dumps", skip_rank=1, skip_step=5, absent=(1,))
     incident = flight_recorder_incident(analyze_flight_recorder(tmp_path / "dumps", prefix=frc.PREFIX), step=3)
     assert incident["dumped_ranks"] == [0, 2] and incident["missing_ranks"] != [1]
+    assert incident["all_ranks_entered"] is None
+    import tensorquill
+
+    summary = tensorquill.incident_summary({"incidents": [incident], "samples": [], "layer_count": 0,
+                                            "expert_count": 0, "router_names": []})
+    assert "Without a usable dump from rank 1" in summary and "every rank had entered" not in summary
     failures, unjudged, _ = frc._check(_plan(), {"incidents": [incident]})
-    assert failures == [] and "ranks [1] wrote no dump" in unjudged[0]
+    assert failures == [] and "ranks [1] have no usable dump" in unjudged[0]
+
+
+def _blank_recorder(path):
+    doc = {"version": "2.10", "pg_config": {}, "pg_status": {}, "entries": []}
+    path.write_bytes(pickle.dumps(doc, protocol=2))
+
+
+@pytest.mark.parametrize("blank", [0, 1])
+def test_blank_rank_preserves_the_same_hang_as_an_absent_rank(tmp_path, blank):
+    pytest.importorskip("torch.distributed.flight_recorder.components.builder")
+    import tensorquill
+    from tensorquill.collectives import analyze_flight_recorder
+
+    dumps = tmp_path / "dumps"
+    _constructed_dumps(dumps, skip_rank=blank, skip_step=5, world=2, absent=(blank,))
+    partial = analyze_flight_recorder(dumps, prefix=frc.PREFIX)
+    _blank_recorder(dumps / f"{frc.PREFIX}{blank}")
+    assert analyze_flight_recorder(dumps, prefix=frc.PREFIX) == partial
+    records = [{"step": step, "run_id": "hang", "rank": 1 - blank, "grad_norm": 1.0} for step in range(4)]
+    evidence = tensorquill.build_evidence(records, flight_recorder=dumps, flight_recorder_prefix=frc.PREFIX)
+    plan = _plan(nproc=2, skip_rank=blank, waiting_ranks=[1 - blank])
+    failures, unjudged, hit = frc._check(plan, evidence)
+    assert not failures and unjudged
+    assert hit["collective"] == "all_reduce" and hit["collective_seq_id"] == 6
+    assert hit["incomplete_dumps"] and hit["dumped_ranks"] == [1 - blank]
+    assert hit["missing_ranks"] == [] and hit["all_ranks_entered"] is None
+
+
+def test_empty_recorder_cannot_prove_health_or_identify_a_missing_rank(tmp_path):
+    pytest.importorskip("torch.distributed.flight_recorder.components.builder")
+    import tensorquill
+
+    dumps = tmp_path / "dumps"
+    dumps.mkdir()
+    for rank in (0, 1):
+        _blank_recorder(dumps / f"{frc.PREFIX}{rank}")
+    records = [{"step": step, "run_id": "hang", "rank": 0, "grad_norm": 1.0} for step in range(4)]
+    evidence = tensorquill.build_evidence(records, flight_recorder=dumps, flight_recorder_prefix=frc.PREFIX)
+    assert evidence["run_state"]["state"] == "degraded"
+    assert evidence["kind_checks"]["collective_hang"]["value"] == "unavailable"
+    assert evidence["kind_checks"]["collective_desync"]["value"] == "unavailable"
+    assert not evidence["incidents"]
+    failures, unjudged, hit = frc._check(_plan(nproc=2, waiting_ranks=[0]), evidence)
+    assert failures == [] and hit is None and "empty traces" in unjudged[0]
 
 
 def test_the_hang_driver_refuses_a_plan_it_cannot_judge(tmp_path):
