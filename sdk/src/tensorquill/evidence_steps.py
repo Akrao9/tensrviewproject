@@ -10,6 +10,7 @@ import `evidence`, nor a module after it in the order `evidence.py`'s docstring 
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Iterable, Mapping
 
 from .evidence_system import _number as _finite
@@ -415,8 +416,98 @@ class _SkippedUpdates:
                 **({"non_finite_gradients": kept} if kept is not None else {})}
 
 
+SUMMED_STATS = ("mean", "std")
+LAYER_OVERFLOW_CHECK = "layer_overflow"
+FLOAT32_MAX = 3.4028234663852886e38
+OVERFLOW_PEAK = {"mean": FLOAT32_MAX / 2.0**63, "std": 0.5 * math.sqrt(FLOAT32_MAX / 2.0**63)}
+
+
+def overflowed_stats(stats: Mapping[str, Any]) -> list[str]:
+    """The statistics of one layer's record that overflowed on finite values: `mean` and `std` (SUMMED_STATS, summed
+    in float32 by `torch.std_mean` on CUDA and Apple MPS) when not finite while `abs_max`, the largest magnitude of the
+    same output, is a finite number at least OVERFLOW_PEAK for that statistic (FIX-overflow, Dec 13, 2026).
+
+    A NaN or an infinity in the output makes `abs_max` NaN or infinite, so a finite one proves every value was finite.
+    The peak bound is the arithmetic of a float32 sum over at most 2**63 values: a mean's sum reaches float32's largest
+    value only if `abs_max` is at least 3.4e38 / 2**63 (3.7e19), and a spread's sum of squared deviations, each at
+    most (2 * abs_max)**2, only if `abs_max` is at least half of sqrt(3.4e38 / 2**63) (3.0e9). Below it a statistic
+    that is not finite cannot be an overflow and is raised. Measured on an Apple M1 Pro (PyTorch 2.15.0): 4,096 values
+    of 1e35 give a std of 0 and a mean of inf on MPS, and 4,096 values of +-1e18 a mean of 0 and a std of inf."""
+    peak = stats.get("abs_max")
+    if isinstance(peak, bool) or not isinstance(peak, (int, float)) or _is_non_finite(peak):
+        return []
+    return [name for name in SUMMED_STATS if _is_non_finite(stats.get(name)) and abs(peak) >= OVERFLOW_PEAK[name]]
+
+
+def _non_finite_layers(record: Mapping[str, Any]) -> list[str]:
+    """The layers of a record that held a NaN or an infinity: a statistic not finite that is not one
+    `overflowed_stats` excuses."""
+    bad = []
+    for name, stats in layer_entries(record):
+        excused = overflowed_stats(stats)
+        if any(_is_non_finite(v) for key, v in stats.items() if key not in excused):
+            bad.append(name)
+    return bad
+
+
+class _LayerOverflow:
+    """The `layer_overflow` entry of `not_checked`: the layers whose `mean` or `std` overflowed on finite values
+    (`overflowed_stats`), each with the first step, the statistics and the `abs_max` (the finite peak) at that step,
+    and how many records held one and the last step that did. The statistic is not judged there by the activation
+    rules (they read only finite values) and is no `non_finite` value. The state: one entry per layer and two
+    numbers, fed in step order like `_NonFinite`."""
+
+    __slots__ = ("first", "steps", "last")
+
+    def __init__(self) -> None:
+        self.first: dict[str, dict[str, Any]] = {}
+        self.steps = 0
+        self.last: Any = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> None:
+        for record in records:
+            hit = False
+            for name, stats in layer_entries(record):
+                names = overflowed_stats(stats)
+                if not names:
+                    continue
+                hit = True
+                if name not in self.first:
+                    self.first[name] = {"step": record["step"], "stats": names, "abs_max": stats["abs_max"]}
+            if hit:
+                self.steps += 1
+                self.last = record["step"]
+
+    def entry(self) -> dict[str, Any] | None:
+        if not self.first:
+            return None
+        names = sorted(self.first)
+        said = "; ".join(f"{name}: {' and '.join(self.first[name]['stats'])} at step {self.first[name]['step']}"
+                         f" (abs_max {self.first[name]['abs_max']:.4g})" for name in names)
+        return {
+            "check": LAYER_OVERFLOW_CHECK,
+            "coverage": "partial",
+            "modules": names,
+            "step": min(self.first[name]["step"] for name in names),
+            "steps": self.steps,
+            "last_step": self.last,
+            "overflowed": copy.deepcopy(self.first),
+            "reason": "a statistic summed in float32 overflowed on finite values (its abs_max, the largest magnitude"
+                      " of the output, was finite), so it reads inf or nan, is not judged there and is no non_finite"
+                      " value: " + said,
+        }
+
+
 class _NonFinite:
-    """The `non_finite` rule: the first step where a layer statistic or gradient norm is NaN or Inf.
+    """The `non_finite` rule: the first step where a value of a layer's output or a gradient norm is NaN or Inf. A
+    layer's `mean` or `std` that overflowed on finite values (`overflowed_stats`) is not one; `_LayerOverflow`
+    names it.
+
+    A known false incident remains, on every device: a gradient norm is summed in float32 from its squares, so a
+    finite gradient whose squares sum past 3.4e38 (a norm above about 1.8e19, such as 4,096 values of 1e18) is
+    recorded as inf and raises this rule though no value is NaN or infinite. Such an incident names the parameter
+    under `gradients` and no layer, with the loss and every `abs_max` finite. A float64 sum on CUDA cost +0.75%
+    [+0.56%, +0.90%] of step time (SmolLM2-360M, RTX PRO 6000 Blackwell, Dec 13, 2026) and was not taken.
 
     On a skipped update (`step_skipped`, whoever reported it), Inf or NaN gradients are what
     the skip is for, so only activations are checked there: a layer statistic that is not
@@ -437,11 +528,7 @@ class _NonFinite:
         if self.found is not None:
             return
         for record in records:
-            bad_layers = [
-                name
-                for name, stats in layer_entries(record)
-                if any(_is_non_finite(v) for v in stats.values())
-            ]
+            bad_layers = _non_finite_layers(record)
             bad_grads = [] if record.get("step_skipped") else _non_finite_gradients(record)
             if bad_layers or bad_grads:
                 self.found = {

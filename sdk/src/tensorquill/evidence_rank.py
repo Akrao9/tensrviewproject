@@ -42,7 +42,7 @@ from .evidence_moe import (
     refused_routers_entry, routers_not_read_entry,
 )
 from .evidence_steps import (
-    _LossScale, _NonFinite, _RepeatedSteps, _ResumeLr, _SkippedUpdates, _lr_values, resume_lr_incident,
+    _LayerOverflow, _LossScale, _NonFinite, _RepeatedSteps, _ResumeLr, _SkippedUpdates, _lr_values, resume_lr_incident,
 )
 from .evidence_gradients import (
     _GradSpikes, _UpdateSpikes, grads_not_read_entry, name_gradients_not_judged, update_not_read_entry,
@@ -433,6 +433,7 @@ class RankJudge:
         self.grad = _GradSpikes(self._grad_key)
         self.activation = _ActivationAnomalies()
         self.non_finite = _NonFinite()
+        self.layer_overflow = _LayerOverflow()
         self.inputs = _InputCounts(self._grad_key)
         self.unread_columns = _ColumnsUnread()
         self.said = {field: _Said(field) for field in ("moe_refused", "update_not_read", "grads_not_read",
@@ -726,6 +727,7 @@ class RankJudge:
         self.grad.feed(records)
         self.activation.feed(records)
         self.non_finite.feed(records)
+        self.layer_overflow.feed(records)
 
     def evidence(self) -> dict[str, Any]:
         """`build_evidence` on every record fed, with the same options. The samples it hands out are
@@ -840,6 +842,9 @@ class RankJudge:
         layers_unread = layers_not_read_entry(self.said["layers_not_read"])
         if layers_unread is not None:
             not_checked.append(layers_unread)
+        overflowed = self.layer_overflow.entry()
+        if overflowed is not None:
+            not_checked.append(overflowed)
         unread_entries = self.unread_rows.entries(self.unread_columns)
         withheld = self.replica_drift.not_raised
         for entry in unread_entries:

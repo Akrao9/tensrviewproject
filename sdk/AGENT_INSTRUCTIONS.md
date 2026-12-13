@@ -188,7 +188,7 @@ When you read the tracker:
 
 Each incident carries a `class`. Read it from the tool's answer; do not work it out from the kind's name.
 
-- **invariant**: something that should never happen in a healthy run, by a fixed rule. `non_finite` is an invariant. Treat it as a failure.
+- **invariant**: something that should never happen in a healthy run, by a fixed rule. `non_finite` is an invariant. Treat it as a failure. One known false case of this invariant: a `non_finite` incident that names a parameter under `gradients` and no module under `layers`, while the loss and the layers' `abs_max` stay finite, can come from a finite gradient too large to square in float32 (a norm above about 1.8e19), with no value NaN or infinite. Say so when you cite it: the gradient is still far too large, but it may not have been NaN or infinite.
 - **anomaly**: a statistical judgement against the run's own history. `grad_spike` is an anomaly. Treat it as a likely failure and say what the baseline was: the incident holds the value, the baseline and their ratio.
 - **observation**: context that claims no failure. `resume_lr_change` is an observation: a restart may change the schedule on purpose, and the records cannot show the intent. Report an observation as context. Do not call it the cause unless the series shows that it is, and never let it make a healthy run sound broken.
 

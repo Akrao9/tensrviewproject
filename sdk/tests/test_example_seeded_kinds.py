@@ -278,13 +278,12 @@ def test_score_reads_a_clean_case_without_history_as_inconclusive():
 
 
 def test_the_known_limits_name_the_devices_they_hold_on():
-    """The validation runs of Dec 12, 2026: the two non_finite limits hold on every device, and the activation std
-    that overflows float32 holds on CUDA only (measured on an RTX PRO 6000 Blackwell, PyTorch 2.15.0+cu132: CUDA's
-    `torch.std_mean` accumulates in float32, the CPU's does not), so its CPU row passes and its CUDA row stays a FAIL
-    with the limit named beside it."""
-    assert set(sk.KNOWN_LIMITS) == {"non_finite.neginf_activation", "non_finite.reduction_overflow_gradient",
-                                    "non_finite.reduction_overflow_activation"}
-    assert sk.KNOWN_LIMITS["non_finite.reduction_overflow_activation"][0] == ("cuda",)
+    """The validation runs of Dec 12, 2026 found three non_finite limits. The activation std that overflows float32 on
+    CUDA is no longer one (Dec 13, 2026: a mean or std beside a finite abs_max large enough to overflow is named under
+    `layer_overflow`, not raised; its CUDA rows passed on an RTX PRO 6000 Blackwell). The gradient norm summed in
+    float32 and the sign of an infinity still hold on every device, so their rows stay a FAIL with the limit named."""
+    assert set(sk.KNOWN_LIMITS) == {"non_finite.neginf_activation", "non_finite.reduction_overflow_gradient"}
     assert all(sk.KNOWN_LIMITS[case][0] == ("cpu", "cuda") for case in KNOWN_FINDINGS)
     assert set(sk.KNOWN_LIMITS) <= set(sk.SPEC_BY_CASE)
-    assert sk.SPEC_BY_CASE["non_finite.reduction_overflow_activation"].expect == "clean"
+    for case in ("non_finite.reduction_overflow_activation", "non_finite.reduction_overflow_gradient"):
+        assert sk.SPEC_BY_CASE[case].expect == "clean"

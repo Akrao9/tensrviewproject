@@ -86,14 +86,14 @@ class WithWide(torch.nn.Module):
 
 @pytest.mark.parametrize("device", [
     "cpu",
-    pytest.param("cuda", marks=[
-        pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device: the overflow is CUDA's own"),
-        pytest.mark.xfail(strict=True, reason=STD_OVERFLOW)]),
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="no MPS device")),
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")),
 ])
-def test_a_layer_whose_finite_output_spreads_past_float32_squares_has_a_finite_std(tmp_path, device):
+def test_a_layer_whose_finite_output_spreads_past_float32_squares_raises_no_non_finite(tmp_path, device):
     """A layer output of 4096 finite values of +-1e18 (N * s**2 = 4.1e39, past float32's 3.4e38). On the CPU the std
-    is read finite, 1e18; on CUDA it is recorded as inf and raises non_finite, the documented limit (sdk/README.md,
-    "Two limits of non_finite"), held here as a strict expected failure so a fix is seen."""
+    is read finite, 1e18. On CUDA and Apple MPS (`torch.std_mean` sums in float32 there; STD_OVERFLOW) it is
+    recorded as inf, and since its abs_max is finite it is named under `not_checked` as `layer_overflow` with that peak, not raised as
+    `non_finite` (FIX-overflow, Dec 13, 2026)."""
     model = WithWide().to(device)
     path = tmp_path / "run.jsonl"
     session = tensorquill.init(model, run_id="wide", sink=tensorquill.JsonlSink(path), every=1, capture="full",
@@ -106,9 +106,16 @@ def test_a_layer_whose_finite_output_spreads_past_float32_squares_has_a_finite_s
             optimizer.step()
     records = tensorquill.load_records(path)
     stats = records[-1]["layers"]["wide"]
-    assert math.isfinite(stats["std"]) and abs(stats["std"] / 1e18 - 1) < 1e-3, stats
     assert stats["abs_max"] == pytest.approx(1e18, rel=1e-6)
-    assert not [i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "non_finite"]
+    evidence = tensorquill.build_evidence(records)
+    assert not [i for i in evidence["incidents"] if i["kind"] == "non_finite"]
+    entry = next((n for n in evidence.get("not_checked", []) if n.get("check") == "layer_overflow"), None)
+    std = float(stats["std"])
+    if math.isfinite(std):
+        assert abs(std / 1e18 - 1) < 1e-3 and entry is None, stats
+    else:
+        assert device in ("cuda", "mps") and entry["modules"] == ["wide"], (stats, entry)
+        assert entry["overflowed"]["wide"]["abs_max"] == pytest.approx(1e18, rel=1e-6)
 
 
 class TwoBranches(torch.nn.Module):

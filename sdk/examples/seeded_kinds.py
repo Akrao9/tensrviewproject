@@ -1134,17 +1134,14 @@ SPEC_BY_CASE = {spec.case: spec for spec in SPECS}
 KNOWN_LIMITS: dict[str, tuple[tuple[str, ...], str]] = {
     "non_finite.neginf_activation": (
         ("cpu", "cuda"),
-        "documented limit (sdk/README.md, 'Two limits of non_finite'): torch.std_mean turns an infinity in a layer's "
-        "output into a NaN mean, so no record keeps its sign"),
+        "documented limit (sdk/README.md, 'non_finite and overflowed statistics'): torch.std_mean turns an infinity in "
+        "a layer's output into a NaN mean, so no record keeps its sign"),
     "non_finite.reduction_overflow_gradient": (
         ("cpu", "cuda"),
-        "documented limit (sdk/README.md, 'Two limits of non_finite'): a parameter's gradient norm is summed in float32 "
-        "from its squares, so a finite norm above about 1.8e19 is recorded as inf"),
-    "non_finite.reduction_overflow_activation": (
-        ("cuda",),
-        "documented limit on CUDA (sdk/README.md, 'Two limits of non_finite'): torch.std_mean accumulates in float32 "
-        "there, so the std of N finite values of spread s overflows once N * s**2 passes 3.4e38 (4096 values of 1e18 "
-        "give 4.1e39); the CPU accumulates in float64 and reads it finite"),
+        "documented limit (sdk/README.md, 'non_finite and overflowed statistics'): a false non_finite on every device, "
+        "since a parameter's gradient norm is summed in float32 from its squares, so a finite gradient whose norm is "
+        "above about 1.8e19 is recorded as inf though no value is NaN or infinite; the incident names the parameter "
+        "and no layer, and a float64 sum on CUDA cost +0.75% [+0.56%, +0.90%] of step time and was not taken"),
 }
 
 
