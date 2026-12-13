@@ -102,10 +102,10 @@ def steady(*sizes: float) -> list[dict[str, Any]]:
 
 WHOLE = 2644**0.5
 UPDATE_CASES: dict[str, tuple[list[dict[str, Any]], list[tuple[int, float, float]]]] = {
-    # Refused c at step 4, whole norm still 13: 13 against 13, no rise, nothing flagged.
+    # Refused c at step 4, whole norm still 13: 13 against 13; the update applied jumps, so it is flagged.
     "refused_on_the_later_side": (
         steady(1.0, 1.01, 1.0, 1.01) + [update(4, {**SHARED, "c": True}, 13.0, 2.0)],
-        [],
+        [(4, 13.0, 13.0)],
     ),
     # Refused c at step 3: step 4 is compared on its whole norm, sqrt(2644) against 13.
     "refused_on_the_earlier_side": (

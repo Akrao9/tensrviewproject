@@ -510,37 +510,37 @@ def quiet(count: int, start: int = 0, **more) -> list[dict]:
 
 @pytest.mark.parametrize("alpha, flagged", [(0.05, True), (0.02, True), (0.005, False), (0.001, False)])
 def test_update_alpha_sets_the_limit_and_changes_the_verdict(alpha, flagged):
-    """The limit is `baseline / (alpha * sqrt(rise))`: with a baseline of 0.001 and a rise of 4 it is 0.01 at the
-    default `UPDATE_ALPHA` (0.05), 0.025 at 0.02, 0.1 at 0.005 and 0.5 at 0.001, so a change of the largest update
-    of about 0.05 is flagged under the first two and not the last two; and `build_evidence`, which has no option
-    for it, judges with the default."""
-    records = quiet(6) + [step(6, big=0.060, total=5.0)]  # the largest update moves 0.010 -> 0.060; the norm rises 4
+    """The limit is `baseline / alpha`: with a baseline of 0.001 it is 0.02 at the default `UPDATE_ALPHA` (0.05),
+    0.05 at 0.02, 0.2 at 0.005 and 1 at 0.001, so a change of the largest update of 0.069 is flagged under the first
+    two and not the last two; and `build_evidence`, which has no option for it, judges with the default."""
+    records = quiet(6) + [step(6, big=0.080, total=5.0)]  # the largest update moves 0.011 -> 0.080
     hit = ev.detect_update_spikes(records, window=4, alpha=alpha)
     assert (hit is not None) is flagged
     if hit is not None:
-        assert hit["threshold"] == pytest.approx(0.001 / (alpha * 2))
+        assert hit["threshold"] == pytest.approx(0.001 / alpha)
     assert ev.UPDATE_ALPHA == 0.05
     built = ev.build_evidence(records, update_window=4)
     assert [i["kind"] for i in built["incidents"] if i["kind"] == "update_spike"] == ["update_spike"]
 
 
-def test_a_jump_past_the_baseline_is_flagged_only_when_the_gradient_norm_rose():
-    records = quiet(6)  # five changes: four make the first baseline, the fifth is judged with no rise
+def test_a_jump_past_the_baseline_is_flagged_whatever_the_gradient_norm_did():
+    records = quiet(6)  # five changes: four make the first baseline, the fifth is judged
     assert ev.detect_update_spikes(records, window=4) is None
-    # The baseline is 0.001, so the limit for a rise of 4 is 0.001 / (0.05 * 2) = 0.01.
-    assert ev.detect_update_spikes(records + [step(6, small=0.3, total=0.5)], window=4) is None  # the norm fell
+    # The baseline is 0.001, so the limit is 0.001 / 0.05 = 0.02, whether the norm rose or fell.
+    fell = ev.detect_update_spikes(records + [step(6, small=0.3, total=0.5)], window=4)
+    assert (fell["step"], fell["grad_rise"], fell["threshold"]) == (6, 0.0, pytest.approx(0.02))
     hit = ev.detect_update_spikes(records + [step(6, small=0.3, total=5.0)], window=4)
     assert (hit["kind"], hit["step"], hit["spike_count"], hit["spike_steps"]) == ("update_spike", 6, 1, [6])
-    assert hit["baseline"] == pytest.approx(0.001) and hit["threshold"] == pytest.approx(0.01)
+    assert hit["baseline"] == pytest.approx(0.001) and hit["threshold"] == pytest.approx(0.02)
     assert (hit["grad_norm"], hit["grad_norm_before"], hit["grad_rise"]) == (5.0, 1.0, 4.0)
     assert (hit["update_rms"], hit["previous"]) == (0.3, 0.011) and hit["change"] == pytest.approx(0.289)
     # The parameter whose own update moved most is first.
     assert [p["name"] for p in hit["parameters"]] == ["small", "big"]
     assert hit["parameters"][0] == {"name": "small", "update_rms": 0.3, "previous": 0.002, "change": pytest.approx(0.298)}
-    # Under the limit: a change of 0.009 with the same rise.
-    assert ev.detect_update_spikes(records + [step(6, big=0.020, total=5.0)], window=4) is None
-    # A smaller rise raises the limit: 0.001 / (0.05 * sqrt(0.0001)) = 2.
-    assert ev.detect_update_spikes(records + [step(6, small=0.3, total=1.0001)], window=4) is None
+    # Under the limit: a change of 0.009, however far the norm rose.
+    assert ev.detect_update_spikes(records + [step(6, big=0.020, total=5000.0)], window=4) is None
+    # The rise does not move the limit: a rise of 0.0001 gives the same verdict as one of 4.
+    assert ev.detect_update_spikes(records + [step(6, small=0.3, total=1.0001)], window=4)["step"] == 6
 
 
 def test_the_baseline_is_the_last_changes_that_were_not_flagged():
@@ -553,13 +553,15 @@ def test_the_baseline_is_the_last_changes_that_were_not_flagged():
     # A second jump right after the first is judged by the same baseline: flagged too.
     twice = quiet(6) + [step(6, **jump), step(7, small=0.9, total=9.0)]
     assert ev.detect_update_spikes(twice, window=4)["spike_steps"] == [6, 7]
-    # The fall back, with no rise in the norm, is not flagged and joins the baseline. It raises
-    # it for the next `window` steps: the same jump two steps later is under the limit then.
+    # The fall back is past the limit too: not flagged, since the update fell, and kept out of the
+    # baseline, so the same jump right after it is flagged again.
     back = quiet(6) + [step(6, **jump), step(7), step(8, **jump)]
-    assert ev.detect_update_spikes(back, window=4)["spike_steps"] == [6]
-    # Once the window has moved past it, the same jump is flagged again.
+    assert ev.detect_update_spikes(back, window=4)["spike_steps"] == [6, 8]
     later = quiet(6) + [step(6, **jump), step(7)] + quiet(5, start=8) + [step(13, **jump)]
     assert ev.detect_update_spikes(later, window=4)["spike_steps"] == [6, 13]
+    # A fall of the update far past the limit, as a scheduled decay of the learning rate gives, is not a spike.
+    decay = quiet(6) + [step(at, big=0.001, small=0.0002) for at in range(6, 9)]
+    assert ev.detect_update_spikes(decay, window=4) is None
     # A baseline that follows the run: changes ten times larger for a window, and a jump that
     # was far over the old limit is under the new one.
     grown = quiet(6) + [step(at, big=0.010 + 0.010 * (at % 2)) for at in range(6, 12)] + [step(12, big=0.010, small=0.08, total=5.0)]
@@ -633,7 +635,7 @@ def test_the_summary_names_the_step_the_sizes_and_the_parameter():
     line = next(text for text in ev.incident_summary(evidence).splitlines() if "Update-size jump" in text)
     assert line.endswith(
         "Update-size jump at step 6: the largest RMS update moved 0.289 from the step before (0.011 to 0.3), against a usual"
-        " 0.001 and a limit of 0.0107 for a gradient norm that rose 3.5, most in small (0.002 to 0.3); 1 step flagged"
+        " 0.001 and a limit of 0.02, while the gradient norm went from 1 to 4.5, most in small (0.002 to 0.3); 1 step flagged"
     ), line
 
 
@@ -729,20 +731,19 @@ def toy_run(seed: int, *, clip: float | None = None, fault: float | None = None,
 def margin(records: list[dict], window: int = WINDOW) -> float:
     """The largest change over its limit on any judged step, by the rule as `detect_update_spikes`
     applies it: a step is flagged above 1, and a flagged change stays out of the baseline."""
-    key = "clip_grad_norm" if any("clip_grad_norm" in r for r in records) else "grad_norm"
     worst, recent, before = 0.0, [], None
     for record in records:
-        largest, total = max(record["update_rms"].values()), record[key]
+        largest = max(record["update_rms"].values())
         if before is not None:
-            change, rise = abs(largest - before[0]), max(0.0, total - before[1])
+            change = abs(largest - before)
             if len(recent) < window:
                 recent.append(change)
             else:
-                over = change * ev.UPDATE_ALPHA * math.sqrt(rise) / (math.fsum(recent[-window:]) / window)
+                over = change * ev.UPDATE_ALPHA / (math.fsum(recent[-window:]) / window)
                 worst = max(worst, over)
                 if over <= 1:
                     recent.append(change)
-        before = (largest, total)
+        before = largest
     return worst
 
 
@@ -759,19 +760,20 @@ def test_clean_toy_runs_stay_silent_over_several_seeds(clip):
 
 
 @pytest.mark.parametrize("clip", [None, 1.0], ids=["no clipping", "clipping at 1"])
-def test_a_seeded_gradient_fault_fires_at_its_step_and_names_the_parameter(clip):
+def test_a_seeded_gradient_fault_with_a_bounded_update_is_grad_spike_alone(clip):
+    """Since Dec 13, 2026 `update_spike` reads the update that was applied. Adam bounds what one bad
+    gradient can do: the seeded parameter's update moved a few learning rates, under the largest
+    update's usual step-to-step change times 1 / alpha, so the fault is `grad_spike`'s to report and
+    `update_spike` raises nothing. Before, the gradient norm's rise lowered the limit under that
+    change and both kinds were raised at the fault."""
     records = toy_run(0, clip=clip, fault=1e4)
     evidence = tensorquill.build_evidence(records, update_window=WINDOW)
-    (found,) = spikes(evidence)
-    assert found["step"] == FAULT_STEP and found["spike_steps"][0] == FAULT_STEP
-    assert found["parameters"][0]["name"] == SEEDED
-    # Adam bounds what one bad gradient can do: the seeded parameter moved a few learning rates.
-    top = found["parameters"][0]
-    assert top["update_rms"] > 1.5 * top["previous"] and top["update_rms"] < 10 * 1e-3
-    assert f"most in {SEEDED}" in ev.incident_summary(evidence)
-    # The same run without the fault is silent (above), and the fault is the only step flagged
-    # before it: nothing earlier was a near miss either.
-    assert margin([r for r in records if r["step"] < FAULT_STEP]) < 0.5
+    assert spikes(evidence) == []
+    [found] = [i for i in evidence["incidents"] if i["kind"] == "grad_spike"]
+    assert found["step"] == FAULT_STEP and found["parameters"][0]["name"] == SEEDED
+    seeded = [r["update_rms"][SEEDED] for r in records if r["step"] in (FAULT_STEP - 1, FAULT_STEP)]
+    assert seeded[1] > 1.5 * seeded[0] and seeded[1] < 10 * 1e-3
+    assert margin(records) < 1
 
 
 def test_the_toy_with_sgd_reads_not_checked_with_its_reason():
@@ -811,8 +813,7 @@ def update_cases() -> dict[str, list[dict]]:
     def spiked(at, record):
         if at in (105, 120):  # flagged: the gradient norm rose and one parameter's update jumped
             record.update(grad_norm=40.0, update_rms=_sizes(at, **{"blocks.0.weight": 0.05}))
-        if at == 110:  # the same jump with a gradient norm that fell is not flagged. The step after it is: the
-            # rule reads the change either way, the size fell back and the norm rose to its usual value
+        if at == 110:  # the same jump with a gradient norm that fell: flagged too, since the rule reads the update applied
             record.update(grad_norm=0.5, update_rms=_sizes(at, **{"blocks.0.weight": 0.05}))
 
     def late_clipping(at, record):
@@ -880,7 +881,7 @@ def test_the_record_sets_reach_each_branch_of_the_rule():
     found = {name: tensorquill.build_evidence(records) for name, records in UPDATE_CASES.items()}
     def of(name):
         return [(i["step"], i["spike_steps"], [p["name"] for p in i["parameters"]][:1]) for i in spikes(found[name])]
-    assert of("update size, a jump") == [(105, [105, 111, 120], ["blocks.0.weight"])]
+    assert of("update size, a jump") == [(105, [105, 110, 120], ["blocks.0.weight"])]
     assert of("update size, clipping starts late") == [(130, [130], ["embed.weight"])]
     assert of("update size, what is left out") == [(112, [112], ["blocks.0.bias"])]
     assert of("update size, a resume") == [(115, [115], ["blocks.0.weight"])]

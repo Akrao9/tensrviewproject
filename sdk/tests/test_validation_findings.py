@@ -1,19 +1,16 @@
-"""Limits of four detector rules found by the CPU validation campaign of Dec 12, 2026 (`examples/validate_detectors.py`),
-each held here as the rule behaves today, on the smallest records that show it, so that a change to the rule is a
-decision seen in review and not an accident. None of them is a defect of the code against its rule's text; each is a
-place where the rule's text and a planted fault (or a healthy run) part ways, and the validation report lists them.
+"""Detector rules changed after the CPU validation campaign of Dec 12, 2026 (`examples/validate_detectors.py`),
+each held here on the smallest records that show it.
 
-- `update_spike` compares the update's step-to-step change in either direction and needs the total gradient norm to
-  rise (Altenbernd et al. eq. 13): an applied update 100 times too large on a step whose gradient norm fell is not
-  flagged there; its change joins the baseline (only a flagged change is kept out), and it is flagged one step later,
-  when the update falls back and the gradient norm happens to rise enough.
-- `update_spike` reads the pre-clip total: a large gradient clipped before the optimizer, whose applied update stayed
-  of normal size, lowers the threshold to a fifth of the baseline and an ordinary change is flagged.
+- `update_spike` is about the update that was applied (Dec 13, 2026): it flags a step whose largest RMS update grew
+  from the step before by more than 1 / alpha (20) times the mean of its recent step-to-step changes, whatever the
+  gradient norm did. Before, it needed the total gradient norm to rise (Altenbernd et al. eq. 13), so an applied update
+  100 times too large on a step whose gradient norm fell was flagged one step late, and a large gradient clipped before
+  the optimizer, whose applied update stayed of normal size, lowered the threshold and was flagged.
 - `moe_imbalance` judges each step alone: at 16 assignments a step (one sequence of 8 tokens, top-2 of 8 experts) the
   share threshold is 0.373, and one expert chosen by 6 of the 8 tokens (0.375), common under healthy routing over a
   few hundred steps, raises it.
 - `resume_incomplete` read checked, with enough history, from the optimizer snapshot alone when nothing else about the
-  checkpoint was recorded; fixed the same day: such a resume is listed under `not_checked` (the tests below).
+  checkpoint was recorded; fixed Dec 12, 2026: such a resume is listed under `not_checked` (the tests below).
 """
 
 from __future__ import annotations
@@ -50,18 +47,33 @@ def _update_records(changes, seeded=None):
     return records
 
 
-def test_an_applied_update_spike_on_a_falling_gradient_is_dated_at_its_return():
+def test_an_applied_update_spike_on_a_falling_gradient_is_dated_at_its_step():
     records = _update_records([1e-6, -1e-6], seeded={120: (0.1, 0.98, None), 121: (1e-3, 2.0, None)})
     found = detect_update_spikes(records)
-    assert found is not None and found["step"] == 121, found
-    assert found["previous"] > 0.09 and found["grad_rise"] > 0
-
-
-def test_a_clipped_large_gradient_with_a_bounded_update_is_flagged():
-    records = _update_records([1e-6, -1e-6], seeded={120: (1e-3 + 2e-6, 1.0, 1e4)})
-    found = detect_update_spikes(records)
     assert found is not None and found["step"] == 120, found
-    assert found["change"] < 1e-5 and math.isclose(found["threshold"], found["baseline"] / (0.05 * math.sqrt(found["grad_rise"])))
+    assert found["update_rms"] == 0.1 and found["grad_rise"] == 0
+    assert found["spike_steps"] == [120]
+
+
+def test_the_threshold_is_the_baseline_over_alpha_whatever_the_gradient_did():
+    records = _update_records([1e-6, -1e-6], seeded={120: (0.1, 5.0, None)})
+    found = detect_update_spikes(records)
+    assert found is not None and found["step"] == 120
+    assert math.isclose(found["threshold"], found["baseline"] / 0.05)
+
+
+def test_a_clipped_large_gradient_with_a_bounded_update_is_not_flagged():
+    records = _update_records([1e-6, -1e-6], seeded={120: (1e-3 + 2e-6, 1.0, 1e4)})
+    assert detect_update_spikes(records) is None
+
+
+def test_a_clipped_large_gradient_with_a_bounded_update_is_grad_spike_alone():
+    records = _update_records([1e-6, -1e-6], seeded={120: (1e-3 + 2e-6, 1.0, 1e4)})
+    evidence = tensorquill.build_evidence(records)
+    kinds = {(i["kind"], i["step"]) for i in evidence["incidents"]}
+    assert ("grad_spike", 120) in kinds
+    assert not [k for k in kinds if k[0] == "update_spike"]
+    assert evidence["kind_checks"]["update_spike"]["value"] == "checked"
 
 
 def test_one_healthy_step_of_sixteen_assignments_raises_moe_imbalance():

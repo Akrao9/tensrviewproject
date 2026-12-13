@@ -18,9 +18,7 @@ or a server started with `python -m tensorquill serve` and its judge), reads wha
 Statuses: PASS, FAIL, BLOCKED (needs hardware or a service this host does not have; the case gives the command),
 NOT RUN (a requirement is missing here, such as another lane's script), INCONCLUSIVE (the run could not decide, as the
 Flight Recorder dry run on torch 2.15). Each entry of the summary says whether its proof is of the rule's arithmetic
-(`rule`: records or dumps a test made) or of the capture pipeline (`pipeline`: a real capture). Where a case
-carries `rule_prediction`, a FAIL whose actual outcome matches it is a limit of the rule's design, not of its code
-(`failure_class` `rule_design`).
+(`rule`: records or dumps a test made) or of the capture pipeline (`pipeline`: a real capture).
 
     python examples/validate_detectors.py --list
     python examples/validate_detectors.py --out runs/validate --case 03 --case 04-control --seeds 1,2
@@ -304,8 +302,7 @@ def score(case: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any]:
                     "status": FAIL, "reason": f"rank(s) {first['ranks']} read stopped in {len(stopped)} look(s), first "
                     f"{moment} (summary {first['summary']}, raised {first.get('kinds') or 'nothing'})"}
         if found:
-            return {**out, "status": FAIL, "reason": f"{len(found)} {kind} incident(s) where none is expected (first at step {found[0].get('step')})",
-                    **_design_class(case, False, facts)}
+            return {**out, "status": FAIL, "reason": f"{len(found)} {kind} incident(s) where none is expected (first at step {found[0].get('step')})"}
         if expect == "not_checked":
             want = case["not_checked"]
             entries = [n for n in (evidence or {}).get("not_checked") or () if isinstance(n, dict) and n.get("check") == want["check"]]
@@ -331,10 +328,9 @@ def score(case: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any]:
             return {**out, "status": INCONCLUSIVE, "reason": "the capture did not check weights often enough after the freeze to place the window"}
         inside = [i for i in found if isinstance(i.get("step"), int) and (low is None or i["step"] >= low) and (high is None or i["step"] <= high)]
         if not found:
-            return {**out, "status": FAIL, "reason": f"no {kind} incident (window {low} to {high})", **_design_class(case, True, facts)}
+            return {**out, "status": FAIL, "reason": f"no {kind} incident (window {low} to {high})"}
         if not inside:
-            return {**out, "status": FAIL, "reason": f"{kind} dated at {[i.get('step') for i in found]}, outside {low} to {high}",
-                    **_design_class(case, True, facts)}
+            return {**out, "status": FAIL, "reason": f"{kind} dated at {[i.get('step') for i in found]}, outside {low} to {high}"}
         problems = _location_problems(case, inside[0], low if low == high else None)
         if problems:
             return {**out, "status": FAIL, "reason": "; ".join(problems)}
@@ -348,19 +344,6 @@ def score(case: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any]:
             return {**out, "status": INCONCLUSIVE, "reason": why}
         return {**out, "status": PASS, "reason": f"{kind} at step {inside[0]['step']} (window {low} to {high})"}
     return {**out, "status": INCONCLUSIVE, "reason": f"no scoring for expect {expect!r}"}
-
-
-def _design_class(case: dict[str, Any], expected_incident: bool, facts: dict[str, Any]) -> dict[str, Any]:
-    """For a FAIL: whether the actual outcome is what the rule's text predicts (`rule_design`, a limit of the rule)."""
-    prediction = case.get("rule_prediction")
-    if prediction == "conditional_grad_rise" and expected_incident:
-        rise = facts.get("grad_rise")
-        if rise is not None and rise <= 0:
-            return {"failure_class": "rule_design", "detail": f"the total gradient norm did not rise at the seeded step (rise {rise:.6g}); the rule flags only when it rises"}
-        return {"failure_class": "defect_candidate", "detail": f"the total gradient norm rose by {rise}; the rule text predicts a flag"}
-    if prediction == "uncertain" and not expected_incident:
-        return {"failure_class": "rule_design", "detail": "the rule reads the pre-clip total, so a clipped gradient's rise lowers the threshold although the update applied stayed bounded"}
-    return {}
 
 
 def score_replica_drift(case: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
@@ -597,12 +580,6 @@ def run_dense(case: dict[str, Any], seed: int, folder: Path) -> dict[str, Any]:
     records = tensorquill.load_records(path)
     evidence = tensorquill.build_evidence(path, below_precision=plan.get("below_precision", "shown"))
     facts = _records_facts(records)
-    seeded = next((int(s) for s in lr_scale), None)
-    if seeded is not None:
-        key = "clip_grad_norm" if plan.get("clip") else "grad_norm"
-        by_step = {r["step"]: r.get(key) for r in records}
-        now, before = by_step.get(seeded), by_step.get(seeded - 1)
-        facts["grad_rise"] = (now - before) if isinstance(now, float) and isinstance(before, float) else None
     return {"evidence": evidence, "facts": facts, "artifact": str(path)}
 
 
@@ -1245,7 +1222,6 @@ def campaign(cases: list[dict[str, Any]], seeds: list[int], out: Path, args: arg
                                                       "--seeds", str(seed), "--out", "<new folder>"],
                 "platform": where, "seed": seed, "artifact": outcome.get("artifact"), "seconds": round(time.monotonic() - started, 2),
                 "secondary": scored.get("secondary", []),
-                **({"failure_class": scored["failure_class"], "detail": scored.get("detail")} if "failure_class" in scored else {}),
                 **({"kind_check": {k: scored["kind_check"].get(k) for k in ("value", "records", "records_needed", "enough_history", "reason") if k in scored["kind_check"]}}
                    if isinstance(scored.get("kind_check"), dict) else {}),
                 **({"blocked": case["blocked"]} if case.get("blocked") else {}),

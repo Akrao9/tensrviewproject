@@ -104,10 +104,10 @@ def _grads_row(at: int, sizes: dict[str, float], grads: dict[str, float], clip: 
 
 
 @pytest.mark.parametrize("clipped", [False, True])
-def test_l13_the_gradient_rise_is_taken_over_the_shared_parameters_too(clipped):
-    # The new parameter carries almost all of the gradient: the whole total rises by about 500,
-    # which with an ordinary change of R (0.001) would pass the limit on its own. Over the two
-    # parameters both records name it did not rise at all.
+def test_l13_a_rise_of_the_gradient_alone_flags_nothing(clipped):
+    """Since Dec 13, 2026 the gradient's rise does not decide: R moves by an ordinary 0.001 while the whole
+    total rises by about 500, carried by a new parameter, and in the second set by a parameter both records name.
+    Neither is an update spike; a large gradient whose update stayed bounded is `grad_spike`'s to report."""
     def quiet_row(at):
         grads = {"big": 0.6, "small": 0.8}
         return _grads_row(at, {"big": 0.010 + 0.001 * (at % 2), "small": 0.002}, grads,
@@ -123,12 +123,11 @@ def test_l13_the_gradient_rise_is_taken_over_the_shared_parameters_too(clipped):
                               clip=10.0 * 500.001 if clipped else None))
     for engine, spikes in _judged(records, update_window=4):
         assert spikes == [], engine
-    # The same jump in the whole total with the parameter set unchanged is still a rise.
     same = [quiet_row(at) for at in range(6)]
     same.append(_grads_row(6, {"big": 0.010, "small": 0.002}, {"big": 0.6, "small": 500.0},
                            clip=10.0 * 500.0 if clipped else None))
     for engine, spikes in _judged(same, update_window=4):
-        assert [s["step"] for s in spikes] == [6], engine
+        assert spikes == [], engine
 
 
 def test_l13_a_spike_with_a_new_parameter_reports_the_shared_gradient_totals():
@@ -148,13 +147,13 @@ def test_l13_a_spike_with_a_new_parameter_reports_the_shared_gradient_totals():
 def test_l13_without_per_parameter_gradients_the_whole_totals_are_compared():
     # A record with no `grad_norms` (or a norm that is not finite) cannot be split: the whole
     # totals are compared, as before the fix.
-    records = _quiet(6) + [_row(6, {"big": 0.010, "small": 0.002, "late": 0.010}, total=500.0)]
+    records = _quiet(6) + [_row(6, {"big": 0.010, "small": 0.300, "late": 0.010}, total=500.0)]
     for engine, spikes in _judged(records, update_window=4):
-        assert [s["step"] for s in spikes] == [6], engine
+        assert [(s["step"], s["grad_norm"]) for s in spikes] == [(6, 500.0)], engine
     with_nan = [_grads_row(at, {"big": 0.010 + 0.001 * (at % 2), "small": 0.002}, {"big": 0.6, "small": 0.8})
                 for at in range(6)]
-    with_nan.append(_grads_row(6, {"big": 0.010, "small": 0.002, "late": 0.010},
+    with_nan.append(_grads_row(6, {"big": 0.010, "small": 0.300, "late": 0.010},
                                {"big": 0.6, "small": 0.8, "late": 500.0}))
     with_nan[-1]["grad_norms"]["small"] = math.nan
     for engine, spikes in _judged(with_nan, update_window=4):
-        assert [s["step"] for s in spikes] == [6], engine
+        assert [(s["step"], s["grad_norm"]) for s in spikes] == [(6, with_nan[-1]["grad_norm"])], engine

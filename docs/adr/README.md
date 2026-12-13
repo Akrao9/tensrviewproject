@@ -375,7 +375,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [routing_entropy_collapse: a router's entropy share against its own baseline, with first values borrowed from other rules](sdk-evidence/routing-entropy-rule.md)
 - [runs and compare are verbs whenever they come first](sdk-evidence/cli-verbs-by-first-argument.md)
 - [starved_experts: a share below STARVE_RATIO of even over a STARVE_WINDOW window, after STARVE_MIN_EXPECTED expected assignments](sdk-evidence/starved-experts-rule.md)
-- [update_spike follows Altenbernd et al. with a rolling baseline, over the parameters both records name](sdk-evidence/update-spike-rule.md)
+- [update_spike reads the update applied against a rolling baseline, over the parameters both records name](sdk-evidence/update-spike-rule.md)
 
 ## sdk-flight
 

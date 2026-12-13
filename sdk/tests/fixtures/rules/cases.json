@@ -60672,11 +60672,11 @@
      "spike_count": 3,
      "spike_steps": [
       105,
-      111,
+      110,
       120
      ],
      "step": 105,
-     "threshold": 0.000734687087729494,
+     "threshold": 0.004584,
      "update_rms": 0.05
     }
    },
@@ -64098,11 +64098,11 @@
      "spike_count": 3,
      "spike_steps": [
       105,
-      111,
+      110,
       120
      ],
      "step": 105,
-     "threshold": 0.000734687087729494,
+     "threshold": 0.004584,
      "update_rms": 0.05
     }
    },

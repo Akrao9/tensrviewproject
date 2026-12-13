@@ -216,21 +216,36 @@ def detect_update_spikes(
     Each record's `update_rms` gives the RMS of Adam's update to each parameter. A record is
     compared with the last one before it that could be judged, in the same attempt, and `R` is
     the largest update over the parameters both of them name, on each side (a parameter recorded
-    from a later step on is not a jump, L13): `change` is how far `R` moved (either way) and
-    `rise` how far the total gradient norm rose (0 when it fell), the totals taken over the
-    parameters both records name where their `grad_norms` differ (`_split_totals`). Two
-    records that share no parameter are not compared. The first `window` changes are not judged. After that
-    `baseline` is the mean of the last `window` changes that were not flagged, and a record is
-    flagged when `rise > 0` and `change > baseline / (alpha * sqrt(rise))` (Altenbernd et al.,
-    arXiv 2604.00726, eq. 13). A flagged change stays out of the baseline, so a fault that lasts
-    is still measured against what came before it; every other change joins it, whether or not
-    the gradient norm rose. The paper's mean is taken once, over the learning-rate warm-up.
+    from a later step on is not a jump, L13): `change` is how far `R` moved (either way). Two
+    records that share no parameter are not compared. The first `window` changes are not judged.
+    After that `baseline` is the mean of the last `window` changes within the limit, and a record
+    is flagged when `R` grew and `change > baseline / alpha`: the update that was applied grew by
+    more than 1 / alpha (20) times its usual step-to-step change, whatever the gradient norm did. A
+    change past the limit stays out of the baseline either way, so a fault that lasts is still
+    measured against what came before it; every other change joins it. A fall past the limit is
+    not flagged: without the gradient's rise to gate it, every scheduled decay of the learning
+    rate (a tenth at a milestone) and every return to normal after a jump would be read as a
+    spike, and an update that fell is not one.
 
-    The total is the pre-clipping `clip_grad_norm` whenever the run clips and `grad_norm`
-    otherwise, as for `grad_spike`. Left out, and never used as the record before: a step the
-    loss scaler skipped (the optimizer's state did not move), a record without `update_rms`
-    or without a finite total, and values that are not finite. A total that is not finite is
-    `non_finite`'s to report, not this rule's.
+    The rule is about the update applied (since Dec 13, 2026). `update_rms` is the RMS of
+    `lr * m_hat / (sqrt(v_hat) + eps)`, so a learning rate far too large is seen at its own
+    step, and a gradient clipped before the optimizer is seen as the update it gave: a large
+    gradient whose update stayed within the bound is `grad_spike`'s to report, not this rule's.
+    Before, after Altenbernd et al. (arXiv 2604.00726, eq. 13), a record was flagged only when the
+    total gradient norm rose, against `baseline / (alpha * sqrt(rise))`: an update 100 times too
+    large on a step whose gradient norm fell was flagged a step late, and a clipped gradient's
+    rise before clipping lowered the bound under an ordinary change (the CPU validation campaign
+    of Dec 12, 2026, `examples/validate_detectors.py`, rows 04-pos-lr and
+    04-confounder-large-grad-clipped). `alpha` and `window` keep their values.
+
+    The incident still says what the gradient did: `grad_norm` and `grad_norm_before` are the
+    totals of the two records and `grad_rise` how far it rose (0 when it fell), the pre-clipping
+    `clip_grad_norm` whenever the run clips and `grad_norm` otherwise, as for `grad_spike`,
+    taken over the parameters both records name where their `grad_norms` differ
+    (`_split_totals`). Left out, and never used as the record before: a step the loss scaler
+    skipped (the optimizer's state did not move), a record without `update_rms` or without a
+    finite total, and values that are not finite. A total that is not finite is `non_finite`'s
+    to report, not this rule's.
 
     `parameters` names up to ten parameters by how far their own RMS update moved from the
     record before, largest first, so the incident says where the jump is. `lr` and `lr_before`
@@ -349,10 +364,10 @@ class _UpdateSpikes:
                     recent.append(change)
                 else:
                     baseline = math.fsum(recent) / window
-                    threshold = baseline / (alpha * math.sqrt(rise)) if rise > 0 and baseline > 0 else None
+                    threshold = baseline / alpha if baseline > 0 else None
                     if threshold is None or change <= threshold:
                         recent.append(change)
-                    else:
+                    elif largest > was:
                         step = int(record["step"])
                         self.spike_count += 1
                         if len(self.spikes) < 20:

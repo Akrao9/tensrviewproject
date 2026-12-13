@@ -1,7 +1,7 @@
 {
  "written": "2026-12-12",
  "baseline": "eb7f98b65f47c5f07a56206d04fde4d0ee6bf67f",
- "about": "Predeclared cases of validate_detectors.py: each case's plan and its expected outcome, derived from the rule text and the plant, written before any case was run. expect is the ground truth for the plant; rule_prediction, where present, is what the rule text predicts when it differs or is uncertain. Not to be edited after a campaign to make a case pass.",
+ "about": "Predeclared cases of validate_detectors.py: each case's plan and its expected outcome, derived from the rule text and the plant, written before any case was run. expect is the ground truth for the plant. Not to be edited after a campaign to make a case pass.",
  "seeds": [
   1,
   2
@@ -470,7 +470,6 @@
     ],
     "enough_history": true
    },
-   "rule_prediction": "conditional_grad_rise",
    "derivation": "An abnormal applied update with normal gradients: every group's learning rate x100 for step 150 only, so update_rms (lr * m_hat / (sqrt(v_hat) + eps)) is 100 times its usual size while the gradients are untouched. Ground truth: an abnormal update, so an incident is expected. The rule text (eq. 13) flags only when rise > 0, the total gradient norm at 150 above the one at 149: with unplanted gradients that is a coin flip per seed. Where it did not rise, the rule cannot flag: a miss there is a FINDING of the rule design, recorded with the rise."
   },
   {
@@ -522,7 +521,6 @@
     ],
     "enough_history": true
    },
-   "rule_prediction": "uncertain",
    "derivation": "A large gradient with a bounded update: every gradient x10000 at step 150, clipped to norm 1 before AdamW, so the update the optimizer applies is of normal size. Ground truth: no abnormal update, so no update_spike is expected. The rule reads the pre-clip total, whose rise is enormous, so its threshold falls to about baseline/5; an ordinary step-to-step change can exceed it, in which case the rule reports a bounded update as a spike: a FINDING, not tuned away."
   },
   {

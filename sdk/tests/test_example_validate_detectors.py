@@ -101,15 +101,6 @@ def test_a_missing_input_case_fails_when_the_kind_reads_checked(vd, cases):
     assert vd.score(case, {"evidence": on})["status"] == vd.FAIL
 
 
-def test_a_miss_the_rule_text_predicts_is_classed_as_its_design(vd, cases):
-    case = cases["04-pos-lr"]
-    quiet = evidence(kind="update_spike")
-    fell = vd.score(case, {"evidence": quiet, "facts": {"grad_rise": -0.01}})
-    rose = vd.score(case, {"evidence": quiet, "facts": {"grad_rise": 0.01}})
-    assert (fell["status"], fell["failure_class"]) == (vd.FAIL, "rule_design")
-    assert (rose["status"], rose["failure_class"]) == (vd.FAIL, "defect_candidate")
-
-
 def test_an_unread_step_must_read_null_not_zero(vd, cases):
     case = cases["03-missing-unread"]
     assert vd.score(case, {"evidence": evidence(), "facts": {"grad_norm_at": {"100": None}}})["status"] == vd.PASS

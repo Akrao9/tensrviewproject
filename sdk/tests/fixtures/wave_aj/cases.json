@@ -5807,7 +5807,7 @@
   },
   {
    "name": "update_spike_refused_on_the_later_side",
-   "about": "A refused gradient on the later side: whole totals, 13 against 13, no update_spike",
+   "about": "A refused gradient on the later side: whole totals, 13 against 13; since Dec 13, 2026 the update applied, 1.01 to 2.0, is flagged whatever the gradient did, and the incident carries the whole totals",
    "paths": [
     "row",
     "python",
@@ -5921,7 +5921,13 @@
     }
    },
    "expect": {
-    "update_spike": [],
+    "update_spike": [
+     [
+      4,
+      13.0,
+      13.0
+     ]
+    ],
     "raises": false
    }
   },
