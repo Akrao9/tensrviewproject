@@ -1,6 +1,6 @@
 # activation_drift is "untested": the dense outlier runs showed it, but no check asserts it
 
-Status: accepted. Recorded Dec 10, 2026 from the comments of the files below, which were then deleted; corrected the same day.
+Status: superseded on Dec 13, 2026 (see "What replaced it" below). It was accepted, recorded Dec 10, 2026 from the comments of the files below, which were then deleted; corrected the same day.
 
 ## Context
 
@@ -13,6 +13,10 @@ The activation_drift row of kind_support._ROWS is "untested", with no source. Th
 ## Consequences
 
 The drift in the dense outlier runs does not raise the row to "gpu"; a check that plants a drift and asserts its incident would.
+
+## What replaced it
+
+sdk/examples/seeded_kinds.py (Dec 12, 2026) is such a check: its `activation_drift` case plants a drift in the middle block's `mlp.down_proj`, exits 1 unless the incident is raised inside its window naming that module, and exits 1 if the matched control reports it. It printed PASS on an RTX PRO 6000 Blackwell at `12fe107a` (GPU_RUN_SHEET.md, "Detector validation on one GPU and on two"), so the row reads "gpu" since Dec 13, 2026, and the counts are 27 gpu, 7 cpu and 5 untested of 39. The same plant at the block's output is found but named first in a later block on CUDA, and that case fails there; the row's text says so.
 
 ## Where
 

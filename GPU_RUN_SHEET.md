@@ -313,6 +313,29 @@ run loader-delay python examples/loader_delay_check.py --out $OUT/loader-delay
 - **The link between the original step-100 delay and garbage collection is an inference**, and stays labelled so: the collection was seen beside a delay at step 150, never beside the delay at step 100. The run records the interpreter's version, CPU count and collection thresholds, since Colab's interpreter is not this Mac's.
 - `system-check` still lists every step over its slack with both timers in `system.json`.
 
+### Detector validation on one GPU and on two, Dec 12 and 13, 2026
+
+One NVIDIA RTX PRO 6000 Blackwell Server Edition (PyTorch 2.15.0+cu132, Python 3.12), then two NVIDIA L40S on one node over NCCL (the same PyTorch). These runs are what `tensorquill.kind_support` rests on for the kinds named here; a result counts for the commit it ran on.
+
+- **Seeded kinds.** `seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager): `non_finite`, `dead_activations`, `activation_drift`, `attention_collapse`, `attention_logit_growth`, `attention_uniform`, `loss_scale_trouble`, `loss_mask_empty`, `resume_lr_change`, `repeated_steps`, `data_stalled`, `input_starvation`, `starved_experts`, `memory_growth`, `memory_pressure`, `allocator_retries`. Each case plants one fault at a known step, exits 1 unless the planted arm reports the kind inside its window at the planted place, and exits 1 if the matched control reports it. Three limits from the same runs: `activation_drift` planted at a block's output instead of the default `mlp.down_proj` is found but named first in a later block on CUDA (FAIL there, PASS on the CPU toy); `non_finite` cannot tell a negative infinity from a NaN in an activation; a finite gradient whose squares overflow float32 reads as `non_finite` (both documented in sdk/README.md).
+- **Reply terminators.** `reply_terminator_check.py --case all --device cuda` printed PASS for its four cases on an RTX PRO 6000 Blackwell at `df22e838` (Dec 12, 2026): healthy checked, masked raised at its step and microbatch, observe and unread unavailable.
+- **Frozen parameters.** `frozen_weights_check.py --device cuda --dtype bfloat16 --compile inductor` read its three cases as expected on an RTX PRO 6000 Blackwell on Dec 13, 2026, on the tree of the baseline-norm fix that is on `main` as `79de98d4`: healthy checked with no incident, the planted change raised on its parameter, the sharded case unavailable; 0 recompiles and 0 graph breaks. Before that fix, SmolLM2-360M with half its blocks frozen raised the kind on 18 of 144 untouched tensors.
+- **Resume configuration.** `resume_config_check.py --case all --device cuda` exited 0 on an RTX PRO 6000 Blackwell at the lane commit `952823f5` (Dec 12, 2026), after the fix that loads the checkpoint to the CPU (in `main`): healthy, detected at step 8 naming `grad_accum` and `global_batch_size`, and unavailable.
+- **Rows 04 and 15** (`validate_detectors.py --case 04 --case 15 --cuda`, seeds 1 and 2) on an L40S at `c772c4a8` (Dec 13, 2026): 22 PASS, 0 FAIL, 2 INCONCLUSIVE (the small-token control reads unavailable, as designed).
+- **Two L40S at `c772c4a8`** (Dec 13, 2026): `replica_check.py` passed its control, bit-only, learning, missing-rank and (with 24 steps) delayed-rank arms, and through `python -m tensorquill serve` with its judge; `fsdp_check.py` passed for FSDP2 and FSDP1; `fsdp_sink_failure_check.py` passed for FSDP2 and FSDP1, and its DDP control failed its first check as it must; `trainer_ddp_check.py` passed in BF16 and FP16 with 0 graph breaks outside DDP's own wrapper and no frame compiled twice; `lightning_check.py` passed with DDP and with FSDP on two devices; `split_model_check.py` passed both arms. `gpu_system_check.py` on the second card held 69 of 70 lines (temperature 52 C against nvidia-smi's 48 C, tolerance 3 C).
+- **Default capture's cost, by model size** (default `tensorquill.init(model)` against capture off, BF16, 4 by 1,024 tokens):
+
+| Model | Setup | Cost of a step | Against a 3% limit |
+|---|---|---|---|
+| SmolLM2-360M | One RTX PRO 6000 Blackwell, 8 paired rounds (Dec 13, 2026) | +3.11% [+2.96%, +3.16%] | cannot tell; +3.08% [+3.04%, +3.16%] the day before |
+| SmolLM2-1.7B | One RTX PRO 6000 Blackwell (Dec 12, 2026) | +2.42% | met |
+| Qwen3.5-4B | One RTX PRO 6000 Blackwell (Dec 12, 2026) | +2.10% | met |
+| SmolLM2-360M | Two L40S, compiled DDP, slowest rank, 5 rounds (Dec 13, 2026) | +1.80% (smallest round +1.73%, largest +1.84%) | under it |
+| SmolLM2-1.7B | Two L40S, compiled DDP, slowest rank, 3 rounds (Dec 13, 2026) | +1.67% (+1.57% to +1.68%) | under it |
+
+  So "under 3%" holds for models of 1.7 billion parameters and more on one GPU, and for both sizes measured under DDP; on the 360M model on one GPU it sits at about 3.1%, which the limit cannot be told from. The DDP figures come from a script that is not in the repository, and its two capture-off arms differed by under 0.15% in every round.
+- **Not run:** a LoRA overhead on a 9-billion-parameter Qwen (the harness has no support for it yet), and on Qwen3.5-4B under DDP beyond one capture-off arm; Granite's router-only overhead on these cards; `hardware_errors`, `gpu_throttled`, `memory_imbalance`, `collective_desync` and `traincheck_violation` against a planted failure; any case of three or more ranks.
+
 ## 2. The Granite compiler gate, four arms, and the overhead verdicts
 
 ```bash

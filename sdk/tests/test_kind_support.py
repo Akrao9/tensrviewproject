@@ -132,7 +132,7 @@ def _evidence(incidents):
 
 
 # An incident as a detector gives it, with the keys its line reads: here an activation spike (gpu) and a repeated
-# epoch order (cpu); a non-finite value (untested) needs only its layers.
+# epoch order (cpu); a throttled GPU (untested) needs only its step.
 def _incident(kind):
     for _, records in _every_rank_set():
         found = next((i for i in ev.build_evidence(records)["incidents"] if i["kind"] == kind), None)
@@ -142,11 +142,11 @@ def _incident(kind):
 
 
 DRIFT = {"kind": "replica_drift", "step": 5, "class": "invariant"}
-NAN = {"kind": "non_finite", "step": 6, "class": "invariant", "layers": ["blocks.0"], "gradients": []}
+THROTTLED = {"kind": "gpu_throttled", "step": 6, "class": "observation"}
 
 
 def test_one_ranks_summary_prints_how_the_rule_was_proven_under_each_incident():
-    incidents = [_incident("activation_spike"), NAN, _incident("epoch_order_repeated")]
+    incidents = [_incident("activation_spike"), THROTTLED, _incident("epoch_order_repeated")]
     lines = ev.incident_summary(_evidence(incidents)).splitlines()
     for incident in incidents:
         at = lines.index(ev.incident_line(incident))
@@ -160,7 +160,7 @@ def test_one_ranks_summary_prints_how_the_rule_was_proven_under_each_incident():
 
 
 def test_the_all_ranks_summary_prints_it_under_each_group():
-    incidents = [_incident("grad_spike"), NAN]
+    incidents = [_incident("grad_spike"), THROTTLED]
     one = ev.build_evidence([])
     one.update(_evidence(incidents))
     combined = ev.combine_rank_evidence({0: one})
@@ -174,21 +174,21 @@ def test_the_all_ranks_summary_prints_it_under_each_incident_of_the_run_as_a_who
     one = ev.build_evidence([])
     one.update(_evidence([]))
     combined = ev.combine_rank_evidence({0: one})
-    combined["run_incidents"] = [dict(NAN)]
+    combined["run_incidents"] = [dict(THROTTLED)]
     lines = ev.incident_summary({**combined, "view": ev.ALL_RANKS_VIEW}).splitlines()
-    at = lines.index(ev.incident_line(NAN))
+    at = lines.index(ev.incident_line(THROTTLED))
     assert lines[at + 1] == "  " + ks.PROVEN_WORDS["untested"], lines
 
 
 def test_the_mcp_server_gives_it_beside_the_class(tmp_path):
     path = tmp_path / "run.evidence.json"
-    path.write_text(json.dumps(_evidence([DRIFT, NAN, {"kind": "made_up", "step": 9}])), encoding="utf-8")
+    path.write_text(json.dumps(_evidence([DRIFT, THROTTLED, {"kind": "made_up", "step": 9}])), encoding="utf-8")
     source = mcp_server.Source(path)
     listed = mcp_server.list_incidents(source, {})
     assert [(i["id"], i.get("proven")) for i in listed["incidents"]] == [
-        ("replica_drift@5", "gpu"), ("non_finite@6", "untested"), ("made_up@9", None)]
+        ("replica_drift@5", "gpu"), ("gpu_throttled@6", "untested"), ("made_up@9", None)]
     assert "proven" not in listed["incidents"][2]
-    got = mcp_server.get_incident(source, {"id": "non_finite@6"})
+    got = mcp_server.get_incident(source, {"id": "gpu_throttled@6"})
     assert got["proven"] == "untested" and got["proven_meaning"] == ks.PROVEN_WORDS["untested"]
     assert "proven" not in mcp_server.get_incident(source, {"id": "made_up@9"})
 

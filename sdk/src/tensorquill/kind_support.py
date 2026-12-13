@@ -35,7 +35,14 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("GPU_RUN_SHEET.md", "| Cell 6 at `87dbd39` | 7 lines exit 0."),
         ),
     ),
-    "starved_experts": ("untested", "", ()),
+    "starved_experts": (
+        "gpu",
+        "seeded_kinds.py --case starved_experts plants the fault at a known step in a real training run and exits 1 unless the planted arm reports starved_experts inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
     "grad_spike": (
         "gpu",
         "seeded_failures.py exits 1 unless the incident starts within 50 steps of the seed and lists the planted parameter; on an A100 its grad_spike lines exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
@@ -66,9 +73,30 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("sdk/README.md", "the gradient spike, the stalled weights and the update spike, each of which exits 1 unless its incident names the seeded parameter near the seeded step, exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and again at `89a1884` (Dec 2, 2026)"),
         ),
     ),
-    "repeated_steps": ("untested", "", ()),
-    "loss_scale_trouble": ("untested", "", ()),
-    "resume_lr_change": ("untested", "", ()),
+    "repeated_steps": (
+        "gpu",
+        "seeded_kinds.py --case repeated_steps plants the fault at a known step in a real training run and exits 1 unless the planted arm reports repeated_steps inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "loss_scale_trouble": (
+        "gpu",
+        "seeded_kinds.py --case loss_scale_trouble plants the fault at a known step in a real training run and exits 1 unless the planted arm reports loss_scale_trouble inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "resume_lr_change": (
+        "gpu",
+        "seeded_kinds.py --case resume_lr_change plants the fault at a known step in a real training run and exits 1 unless the planted arm reports resume_lr_change inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
     "resume_data_mismatch": (
         "cpu",
         "data_checkpoint_check.py exits 1 unless its bad case raises exactly the three kinds at the planted epoch and resume; it trains on the CPU wherever it is run (it holds no device), so its exit 0 in the A100 cells is a CPU result",
@@ -88,7 +116,14 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("GPU_RUN_SHEET.md", "| \"PASS\" for the bad and the good case | dry-run |"),
         ),
     ),
-    "data_stalled": ("untested", "", ()),
+    "data_stalled": (
+        "gpu",
+        "seeded_kinds.py --case data_stalled plants the fault at a known step in a real training run and exits 1 unless the planted arm reports data_stalled inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
     "epoch_order_repeated": (
         "cpu",
         "as resume_data_mismatch",
@@ -98,18 +133,39 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("GPU_RUN_SHEET.md", "| \"PASS\" for the bad and the good case | dry-run |"),
         ),
     ),
-    "loss_mask_empty": ("untested", "", ()),
+    "loss_mask_empty": (
+        "gpu",
+        "seeded_kinds.py --case loss_mask_empty plants the fault at a known step in a real training run and exits 1 unless the planted arm reports loss_mask_empty inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
     "resume_config_mismatch": (
-        "cpu",
-        "resume_config_check.py saves a checkpoint and its configuration sidecar in one process, loads it in a second and exits 1 unless the detected case raises the incident at the resumed step naming the changed fields, the healthy case reads checked with none and the unavailable case reads unavailable; it ran on the CPU of an Apple M1 Pro on Dec 12, 2026",
+        "gpu",
+        "resume_config_check.py saves a checkpoint and its configuration sidecar in one process, loads it in a second and exits 1 unless the detected case raises the incident at the resumed step naming the changed fields, the healthy case reads checked with none and the unavailable case reads unavailable; it ran on the CPU of an Apple M1 Pro on Dec 12, 2026, and with --device cuda it exited 0 on an RTX PRO 6000 Blackwell at the lane commit 952823f5 the same day, whose change is in main",
         (
             ("sdk/examples/resume_config_check.py", "problems.append(\"expected the incident at step 8 naming grad_accum and global_batch_size\")"),
             ("sdk/examples/resume_config_check.py", "return 1 if any(r[\"problems\"] for r in results) else 0"),
-            ("sdk/README.md", "`examples/resume_config_check.py --case all` passed its three cases"),
+            ("GPU_RUN_SHEET.md", "`resume_config_check.py --case all --device cuda` exited 0 on an RTX PRO 6000 Blackwell at the lane commit `952823f5` (Dec 12, 2026)"),
         ),
     ),
-    "frozen_weights_changed": ("untested", "", ()),
-    "reply_terminator_masked": ("untested", "", ()),
+    "frozen_weights_changed": (
+        "gpu",
+        "frozen_weights_check.py changes one watched frozen parameter and exits 1 unless that case raises frozen_weights_changed, the healthy case reads checked with none and the sharded case reads unavailable; all three read as expected under Inductor in BF16 on an RTX PRO 6000 Blackwell on Dec 13, 2026, on the tree of the baseline-norm fix that is on main as 79de98d4",
+        (
+            ("sdk/examples/frozen_weights_check.py", "print(f\"{case['case']}: {'ok' if case['ok'] else 'FAILED'} (kind {case['kind']}, run {case['run_state']})\""),
+            ("GPU_RUN_SHEET.md", "`frozen_weights_check.py --device cuda --dtype bfloat16 --compile inductor` read its three cases as expected on an RTX PRO 6000 Blackwell on Dec 13, 2026"),
+        ),
+    ),
+    "reply_terminator_masked": (
+        "gpu",
+        "reply_terminator_check.py leaves a reply's terminator out of the loss in one microbatch and exits 1 unless that case raises reply_terminator_masked at its step and microbatch, the healthy case reads checked with none and the two cases without a policy or a mask read unavailable; with --device cuda its four cases printed PASS on an RTX PRO 6000 Blackwell at df22e838 (Dec 12, 2026)",
+        (
+            ("sdk/examples/reply_terminator_check.py", "return 1 if failed else 0"),
+            ("GPU_RUN_SHEET.md", "`reply_terminator_check.py --case all --device cuda` printed PASS for its four cases on an RTX PRO 6000 Blackwell at `df22e838` (Dec 12, 2026)"),
+        ),
+    ),
     "duplicate_batches": (
         "cpu",
         "multi_host_check.py row 8 plants one batch drawn by two ranks and exits 1 unless the incident names them; every row passed in three runs, Gloo on CPU in Docker containers",
@@ -126,12 +182,54 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("sdk/README.md", "**RTX PRO 6000 result, block 8** (Colab, PyTorch `2.14.1+cu130`, commit `2b56eac`, `--layer 8`, the case Gate 2 names; the same channels 87 and 398): **`PASS`**"),
         ),
     ),
-    "activation_drift": ("untested", "", ()),
-    "dead_activations": ("untested", "", ()),
-    "attention_collapse": ("untested", "", ()),
-    "attention_uniform": ("untested", "", ()),
-    "attention_logit_growth": ("untested", "", ()),
-    "non_finite": ("untested", "", ()),
+    "activation_drift": (
+        "gpu",
+        "seeded_kinds.py --case activation_drift plants the fault at a known step in a real training run and exits 1 unless the planted arm reports activation_drift inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). The default plant is in the middle block's mlp.down_proj; planted at the block's output instead, the drift is found but named first in a later block on CUDA, and that case fails there",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "dead_activations": (
+        "gpu",
+        "seeded_kinds.py --case dead_activations plants the fault at a known step in a real training run and exits 1 unless the planted arm reports dead_activations inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "attention_collapse": (
+        "gpu",
+        "seeded_kinds.py --case attention_collapse plants the fault at a known step in a real training run and exits 1 unless the planted arm reports attention_collapse inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "attention_uniform": (
+        "gpu",
+        "seeded_kinds.py --case attention_uniform plants the fault at a known step in a real training run and exits 1 unless the planted arm reports attention_uniform inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "attention_logit_growth": (
+        "gpu",
+        "seeded_kinds.py --case attention_logit_growth plants the fault at a known step in a real training run and exits 1 unless the planted arm reports attention_logit_growth inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "non_finite": (
+        "gpu",
+        "seeded_kinds.py --case non_finite plants the fault at a known step in a real training run and exits 1 unless the planted arm reports non_finite inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). Two limits are documented: a negative infinity in an activation reads as NaN, and a finite gradient whose squares overflow float32 reads as non_finite",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
     "replica_drift": (
         "gpu",
         "replica_check.py (with replica_proof.py) exits 1 unless each planted step raises one replica_drift naming the planted parameter; its control arm passed on two L40S over NCCL at ec089de (Nov 24, 2026)",
@@ -141,12 +239,40 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("sdk/README.md", "On two L40S over NCCL the control arm passed (Nov 24, 2026, `ec089de`)"),
         ),
     ),
-    "memory_growth": ("untested", "", ()),
-    "memory_pressure": ("untested", "", ()),
-    "allocator_retries": ("untested", "", ()),
+    "memory_growth": (
+        "gpu",
+        "seeded_kinds.py --case memory_growth plants the fault at a known step in a real training run and exits 1 unless the planted arm reports memory_growth inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). On the CPU the case reads not proven: the CUDA allocator has no readings there",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "memory_pressure": (
+        "gpu",
+        "seeded_kinds.py --case memory_pressure plants the fault at a known step in a real training run and exits 1 unless the planted arm reports memory_pressure inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). On the CPU the case reads not proven: the CUDA allocator has no readings there",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
+    "allocator_retries": (
+        "gpu",
+        "seeded_kinds.py --case allocator_retries plants the fault at a known step in a real training run and exits 1 unless the planted arm reports allocator_retries inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). On the CPU the case reads not proven: the CUDA allocator has no readings there",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
     "hardware_errors": ("untested", "", ()),
     "gpu_throttled": ("untested", "", ()),
-    "input_starvation": ("untested", "", ()),
+    "input_starvation": (
+        "gpu",
+        "seeded_kinds.py --case input_starvation plants the fault at a known step in a real training run and exits 1 unless the planted arm reports input_starvation inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        (
+            ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
+            ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),
+        ),
+    ),
     "memory_imbalance": ("untested", "", ()),
     "job_stalled": (
         "cpu",
