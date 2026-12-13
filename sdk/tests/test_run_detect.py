@@ -133,6 +133,7 @@ PARITY_DUPLICATED = {
     "a resume from a checkpoint it cannot have loaded": 4,
     # Steps 0 and 3 of the five-step set are the shared third steps, so two duplicated steps.
     "loss mask empty": 2,
+    "reply terminator masked": 2,
 }
 
 
