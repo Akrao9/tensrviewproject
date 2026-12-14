@@ -10,11 +10,14 @@ none, since Muon's orthogonalisation pins each matrix's update size (the limit t
 divides by the second moment, while `grad_spike` counts that step. The CUDA case is written, not run.
 
 Run from `sdk/`: `pytest -ra ../experiments/optimizer_updates/test_nanochat_muon_reader.py`. nanochat is loaded from its
-clone (`NANOCHAT_PATH`, or a `nanochat` folder beside the project), never edited or copied.
+clone (`NANOCHAT_PATH`, or a `nanochat` folder beside the project), never edited or copied. The measured copy of
+nanochat's `optim.py` that `test_nanochat_muon.py` built in the same process is used again: a second copy of its compiled
+kernels, under the same file name, fails in PyTorch 2.6's Dynamo (seen here, Dec 14, 2026).
 """
 from __future__ import annotations
 
 import importlib.util
+import sys
 import warnings
 from pathlib import Path
 
@@ -42,6 +45,9 @@ def runs(request):
         pytest.skip("CUDA optimizer check requires a GPU")
     pytest.importorskip("filelock")
     nano = nm.load(ROOT)
+    measured = sys.modules.get("nanochat_optim_measured")
+    if measured is not None and hasattr(measured, "MeasuredMuonAdamW"):
+        nano.measured = measured
     out = {}
     for name, spike in SPIKES.items():
         model = nm.tiny_model(nano, device=request.param)
