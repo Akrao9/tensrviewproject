@@ -43,7 +43,7 @@ needs_bash = pytest.mark.skipif(BASH is None, reason="no bash here")
 # with `shell: bash` (GitHub's documentation, "Default shell").
 RUNNER_FLAGS = {"default": ["-e"], "shell-bash": ["--noprofile", "--norc", "-eo", "pipefail"]}
 # The jobs whose Install block runs requirements.py, in the workflow's order.
-BLOCKS = ["docs", "cpu", "extras", "server", "gpu"]
+BLOCKS = ["docs", "cpu", "extras", "frameworks", "server", "gpu"]
 
 FAKE_PYTHON = """#!/bin/sh
 case "$1" in
@@ -102,15 +102,16 @@ def run_block(script: str, flags: list[str], tmp_path: Path, fail: bool) -> tupl
 
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
-def test_the_workflow_has_the_five_install_blocks_that_run_requirements_py():
+def test_the_workflow_has_the_six_install_blocks_that_run_requirements_py():
+    """One for each job that installs the SDK: docs, the cpu matrix, extras, frameworks, server and gpu."""
     starts = [start for start, _ in install_blocks(WORKFLOW.read_text(encoding="utf-8"))]
-    assert len(starts) == 5, starts  # the docs, cpu matrix, extras, server and gpu jobs
+    assert len(starts) == len(BLOCKS), starts
 
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
 @needs_bash
 @pytest.mark.parametrize("flags", list(RUNNER_FLAGS), ids=list(RUNNER_FLAGS))
-@pytest.mark.parametrize("block", range(5), ids=BLOCKS)
+@pytest.mark.parametrize("block", range(len(BLOCKS)), ids=BLOCKS)
 def test_a_failing_requirements_py_fails_the_install_step(tmp_path, flags, block):
     start, script = install_blocks(WORKFLOW.read_text(encoding="utf-8"))[block]
     code, log, _ = run_block(script, RUNNER_FLAGS[flags], tmp_path, fail=True)
@@ -120,7 +121,7 @@ def test_a_failing_requirements_py_fails_the_install_step(tmp_path, flags, block
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
 @needs_bash
-@pytest.mark.parametrize("block", range(5), ids=BLOCKS)
+@pytest.mark.parametrize("block", range(len(BLOCKS)), ids=BLOCKS)
 def test_pip_is_handed_what_requirements_py_printed(tmp_path, block):
     start, script = install_blocks(WORKFLOW.read_text(encoding="utf-8"))[block]
     code, log, work = run_block(script, RUNNER_FLAGS["default"], tmp_path, fail=False)
@@ -131,7 +132,7 @@ def test_pip_is_handed_what_requirements_py_printed(tmp_path, block):
 
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
-@pytest.mark.parametrize("block", range(5), ids=BLOCKS)
+@pytest.mark.parametrize("block", range(len(BLOCKS)), ids=BLOCKS)
 def test_each_install_block_asks_requirements_py_for_the_torch_extra(block):
     """torch is the `torch` extra since the packaging fix of Dec 10, 2026, no longer a requirement of
     every install: each job that installs the SDK names it, so the torch its first line installed from PyTorch's
@@ -299,8 +300,8 @@ def test_xc10_the_triggers_and_every_job_of_the_workflow_are_as_written_here():
     text = WORKFLOW.read_text(encoding="utf-8")
     assert text.split("\njobs:\n", 1)[0].startswith('name: CI\n\non:\n  push:\n    branches: [main, "gate/**"]\n  pull_request:\n')
     jobs = text.split("\njobs:\n", 1)[1]
-    expected = ["changes", "docs", "cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package",
-                "gpu", "gate"]
+    expected = ["changes", "docs", "cpu", "extras", "frameworks", "server-binary", "server-rust", "server", "shards-check",
+                "package", "gpu", "gate"]
     assert re.findall(r"^  ([\w-]+):", jobs, re.M) == expected
     assert [m.group(1) for m in re.finditer(r"^  ([\w-]+):\n    (?:#.*\n    )*name:", jobs, re.M)] == expected
 
@@ -546,7 +547,7 @@ def test_on_a_change_of_documents_only_the_docs_job_runs_the_page_tests_and_no_o
     run = docs.split("- name: The tests that read the pages", 1)[1]
     assert "pytest -ra tests/test_docs_*.py tests/test_packaging.py tests/test_ci_workflow.py $pages" in run
     assert "README" in run and "RUN_ON_YOUR_JOB" in run
-    for name in ("cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package"):
+    for name in ("cpu", "extras", "frameworks", "server-binary", "server-rust", "server", "shards-check", "package"):
         text = job(name)
         assert re.search(r"\n    needs: (?:changes|\[changes, [\w, -]+\])\n", text), name
         assert "needs.changes.outputs.docs_only != 'true'" in text.split("\n    runs-on:", 1)[0], name
@@ -560,7 +561,7 @@ def test_the_nightly_run_is_not_cancelled_by_a_push_to_main():
     assert "github.ref" in group and "github.event_name == 'schedule'" in group, group
 
 
-CODE_JOBS = ["cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package"]
+CODE_JOBS = ["cpu", "extras", "frameworks", "server-binary", "server-rust", "server", "shards-check", "package"]
 
 
 def gate_script() -> str:
@@ -934,3 +935,181 @@ def test_each_linux_wheel_is_checked_by_auditwheel_against_its_tag():
              ("Check the wheel's tag and contents", "auditwheel agrees with the tag", "Install and run on glibc 2.17")]
     assert order == sorted(order) and job.index("upload-artifact") > order[-1]
     assert (REPO / "server" / "packaging" / "manylinux_tag.py").is_file()
+
+
+
+CHECKED_STEPS = [("frameworks", "The framework cases, offline, each required case run"),
+                 ("extras", "The optimizer-update experiments, nanochat's cases skipped for want of a clone")]
+FRAMEWORKS = ("transformers", "accelerate", "lightning", "trl", "datasets", "peft")
+PINS = SDK / "packaging" / "framework-pins.txt"
+
+
+def step_text(job_text: str, step: str) -> str:
+    return job_text.split(f"- name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+
+
+def step_list(job_text: str, step: str, key: str) -> list[str]:
+    """One of a step's `env:` lists (`key: |`), one id a line, as the runner hands it over."""
+    return [line.strip() for line in block_after(step_text(job_text, step), f"\n          {key}: |").splitlines()
+            if line.strip()]
+
+
+def cases_check() -> str:
+    return block_after(ci().split("\njobs:\n", 1)[0], "\n  CASES_CHECK: |")
+
+
+def test_the_frameworks_job_installs_the_six_framework_packages_at_the_pinned_versions_and_keeps_them_optional():
+    """The frameworks job installs Transformers, Accelerate and Lightning through their extras, and TRL, Datasets and
+    PEFT beside them, all six held by `packaging/framework-pins.txt` to versions run together (on macOS with PyTorch
+    2.15, Dec 14, 2026), and imports each before its tests, so a package that did not install fails the install step.
+    The pins are a constraints file, not an extra: the package requires none of them, and TRL, Datasets and PEFT are in
+    no extra of it. Each pin meets its extra's own range."""
+    from packaging.requirements import Requirement
+
+    install = step_text(job("frameworks"), "Install")
+    lines = [line.strip() for line in install.split("run: |", 1)[1].splitlines() if line.strip()]
+    assert 'pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu' in lines
+    assert 'python packaging/requirements.py dev torch lightning huggingface > "$RUNNER_TEMP/requirements.txt"' in lines
+    assert ('pip install -r "$RUNNER_TEMP/requirements.txt" -c packaging/framework-pins.txt trl datasets peft'
+            in lines)
+    assert "pip install --no-deps -e ." in lines
+    [imports] = [line for line in lines if line.startswith('python -c "import torch, ')]
+    for name in FRAMEWORKS:
+        assert f" {name}," in imports or f" {name};" in imports, name
+    pins = {Requirement(line).name: Requirement(line) for line in PINS.read_text(encoding="utf-8").splitlines()}
+    assert sorted(pins) == sorted(FRAMEWORKS)
+    assert all(str(pin.specifier).startswith("==") and len(pin.specifier) == 1 for pin in pins.values()), pins
+    project = tomllib_load(SDK / "pyproject.toml")["project"]
+    assert project["dependencies"] == []
+    extras = {Requirement(line).name: Requirement(line) for listed in project["optional-dependencies"].values()
+              for line in listed}
+    for name in ("trl", "datasets", "peft"):
+        assert name not in extras, name
+    for name in ("transformers", "accelerate", "lightning"):
+        version = str(pins[name].specifier).lstrip("=")
+        assert extras[name].specifier.contains(version), (name, version, str(extras[name].specifier))
+    assert "upload-artifact" not in job("frameworks") and "\n    strategy:" not in job("frameworks")
+
+
+def tomllib_load(path: Path) -> dict:
+    import tomllib
+
+    with path.open("rb") as handle:
+        return tomllib.load(handle)
+
+
+@pytest.mark.parametrize("job_name, step", CHECKED_STEPS, ids=[name for name, _ in CHECKED_STEPS])
+def test_each_checked_step_writes_a_junit_report_and_holds_it_to_its_lists(job_name, step):
+    """The step runs pytest with a JUnit report whose cases name their files, then the cases check on it, in one
+    `run:` block, so the check cannot be dropped without this failing. The framework cases run with the Hugging Face
+    libraries offline; the experiments run in the extras job's first shard, beside the other experiments' tests."""
+    text = step_text(job(job_name), step)
+    run = block_after(text, "run: |").splitlines()
+    assert re.match(r'pytest -ra (--rootdir=\.\. )?-o junit_family=xunit1 --junitxml="\$CASES_REPORT" ', run[0]), run
+    assert run[1:] == ['python -c "$CASES_CHECK"'], run
+    report = step_env(job(job_name), step)["CASES_REPORT"]
+    assert report.startswith("${{ runner.temp }}/") and report.endswith(".xml"), report
+    assert step_list(job(job_name), step, "REQUIRED_CASES")
+    if job_name == "frameworks":
+        for flag in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+            assert step_env(job(job_name), step)[flag] == "1", flag
+    else:
+        assert text.startswith("        if: matrix.shard == 1\n"), text[:200]
+        assert run[0].endswith(" --rootdir=.. -o junit_family=xunit1 --junitxml=\"$CASES_REPORT\" ../experiments/optimizer_updates")
+        before = job("extras").index("- name: Gate 1 fixtures through the SDK pipeline")
+        assert job("extras").index(f"- name: {step}") > before
+
+
+@pytest.mark.parametrize("job_name, step", CHECKED_STEPS, ids=[name for name, _ in CHECKED_STEPS])
+def test_every_case_a_step_names_is_collected_from_what_it_runs(job_name, step):
+    """Each id in a step's lists is one pytest collects from the paths the step runs, so a renamed test fails here, in
+    every job, before the step does. A file skipped whole for want of a package here (the TRL collator's, in a job
+    without TRL) cannot be collected: its ids are held to the test functions the file defines instead."""
+    pytest.importorskip("torch")
+    run = block_after(step_text(job(job_name), step), "run: |").splitlines()[0]
+    words = [word for word in shlex.split(run)[1:] if word not in ("-ra", "-o", "junit_family=xunit1")]
+    paths = [word for word in words if not word.startswith("--junitxml=")]
+    env = {key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"}
+    env["PYTHONPATH"] = os.pathsep.join([str(SDK / "src"), os.environ.get("PYTHONPATH", "")])
+    done = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-rs", "-p", "no:cacheprovider",
+                           *paths], cwd=SDK, env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    collected = {line for line in done.stdout.splitlines() if "::" in line and not line.startswith("SKIPPED")}
+    skipped_whole = set(re.findall(r"^SKIPPED \[\d+\] ([^:]+\.py):", done.stdout, re.M))
+    listed = step_list(job(job_name), step, "REQUIRED_CASES") + step_list(job(job_name), step, "EXPECTED_SKIPS")
+    for case in listed:
+        if case in collected:
+            continue
+        where, test = case.split("::", 1)
+        assert where in skipped_whole, f"{case}: not collected from {paths}"
+        source = (SDK / where).read_text(encoding="utf-8")
+        assert re.search(rf"^def {re.escape(test.split('[', 1)[0])}\(", source, re.M), case
+
+
+def _report(path: Path, cases: dict, family_file: bool = True) -> Path:
+    """A JUnit report as pytest writes it with junit_family=xunit1: one testcase a case id, the outcome given."""
+    rows = []
+    for case, outcome in cases.items():
+        where, name = case.split("::", 1)
+        classname = where[:-3].replace("/", ".")
+        attributes = f'classname="{classname}" name="{name}"' + (f' file="{where}" line="1"' if family_file else "")
+        inner = {"passed": "", "skipped": '<skipped type="pytest.skip" message="could not import x">x</skipped>',
+                 "failure": '<failure message="assert 0">assert 0</failure>',
+                 "error": '<error message="setup">setup</error>'}[outcome]
+        rows.append(f'<testcase {attributes} time="0.1">{inner}</testcase>')
+    path.write_text('<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest">' + "".join(rows)
+                    + "</testsuite></testsuites>", encoding="utf-8")
+    return path
+
+
+def _check(tmp_path: Path, cases: "dict | None", required: list[str], expected: list[str], **report) -> tuple:
+    path = tmp_path / "report.xml"
+    if cases is not None:
+        _report(path, cases, **report)
+    env = {**os.environ, "CASES_REPORT": str(path), "REQUIRED_CASES": "\n".join(required) + "\n",
+           "EXPECTED_SKIPS": "\n".join(expected) + "\n"}
+    done = subprocess.run([sys.executable, "-c", cases_check()], cwd=tmp_path, env=env, capture_output=True, text=True,
+                          timeout=60)
+    return done.returncode, done.stdout + done.stderr
+
+
+REQUIRED = ["tests/test_a.py::test_trl[x]", "tests/test_a.py::test_lightning"]
+EXPECTED = ["tests/test_a.py::test_deepspeed"]
+WHOLE = {"tests/test_a.py::test_trl[x]": "passed", "tests/test_a.py::test_lightning": "passed",
+         "tests/test_a.py::test_deepspeed": "skipped", "tests/test_a.py::test_unlisted": "passed"}
+CHECK_CASES = [
+    ("every required case passed and the expected skip skipped", WHOLE, {}, 0, None),
+    ("an expected skip that ran and passed", {**WHOLE, EXPECTED[0]: "passed"}, {}, 0, None),
+    ("a required case skipped for want of a package", {**WHOLE, REQUIRED[0]: "skipped"}, {}, 1,
+     "tests/test_a.py::test_trl[x]: required, and skipped"),
+    ("a required case not in the report", {k: v for k, v in WHOLE.items() if k != REQUIRED[1]}, {}, 1,
+     "tests/test_a.py::test_lightning: required, and not in the report"),
+    ("a required case failed", {**WHOLE, REQUIRED[1]: "failure"}, {}, 1, "required, and failure"),
+    ("a case in neither list skipped", {**WHOLE, "tests/test_a.py::test_unlisted": "skipped"}, {}, 1,
+     "tests/test_a.py::test_unlisted: skipped, and not named as an expected skip"),
+    ("a case in neither list in error", {**WHOLE, "tests/test_a.py::test_unlisted": "error"}, {}, 1,
+     "tests/test_a.py::test_unlisted: error"),
+    ("an expected skip not in the report", {k: v for k, v in WHOLE.items() if k != EXPECTED[0]}, {}, 1,
+     "named as an expected skip, and not in the report"),
+    ("a report whose cases name no file", WHOLE, {"family_file": False}, 1, "required, and not in the report"),
+    ("no report", None, {}, 1, "the report could not be read"),
+]
+
+
+@pytest.mark.parametrize("case, cases, report, code, says", CHECK_CASES, ids=[c[0] for c in CHECK_CASES])
+def test_the_cases_check_passes_only_when_every_required_case_ran_and_every_skip_was_expected(
+        tmp_path, case, cases, report, code, says):
+    """The workflow's own CASES_CHECK, run as the runner runs it, on reports made for each case."""
+    found, out = _check(tmp_path, cases, REQUIRED, EXPECTED, **report)
+    assert found == code, out
+    if says:
+        assert f"::error::{says}" in out or says in out, out
+
+
+def test_the_cases_check_refuses_lists_it_cannot_hold_a_run_to(tmp_path):
+    """No required case, an id named twice, or an id both required and expected each fail the check, whatever ran."""
+    assert "REQUIRED_CASES names no test" in _check(tmp_path, WHOLE, [], EXPECTED)[1]
+    code, out = _check(tmp_path, WHOLE, REQUIRED + REQUIRED[:1], EXPECTED)
+    assert code == 1 and "named 2 times in REQUIRED_CASES" in out, out
+    code, out = _check(tmp_path, WHOLE, REQUIRED, EXPECTED + REQUIRED[:1])
+    assert code == 1 and "named both as required and as an expected skip" in out, out

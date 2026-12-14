@@ -45,8 +45,8 @@ defaults:
 #   where the branch left origin/main. Where that cannot be told (a run on main itself, a base not in the clone)
 #   the change counts as code.
 # - Any other change: the short SDK matrix (cpu: the floor, Python 3.11 with PyTorch 2.6, and the newest pair,
-#   Python 3.14 with PyTorch 2.15; each cell in three shards since Dec 4, 2026), the extras shards, the server
-#   binary, the Rust tests and lints, the four server shards, shards-check and the packaging smoke.
+#   Python 3.14 with PyTorch 2.15; each cell in three shards since Dec 4, 2026), the extras shards, the framework
+#   cases, the server binary, the Rust tests and lints, the four server shards, shards-check and the packaging smoke.
 # - The nightly schedule, and a run started by hand with full=true: the same with the whole matrix (every cell in
 #   FULL_CELLS below), whatever changed. A fault that shows only on a middle version (Python 3.11 to 3.13, PyTorch
 #   2.9 to 2.14) is found there, so on main it waits for the next nightly run, and on a branch for a run asked for
@@ -107,6 +107,62 @@ env:
     ignored = " ".join(shlex.quote(f"--ignore={path}") for path in files if owner[path] != index - 1)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"addopts={ignored}\n")
+
+  CASES_CHECK: |
+    """Hold one pytest run to its lists, read from the step's environment: CASES_REPORT, the run's JUnit report written
+    with junit_family=xunit1 (so that each case names its file); REQUIRED_CASES, the ids that must have passed; and
+    EXPECTED_SKIPS, the ids that may be skipped, each named, one id a line. It fails on a required id the report does
+    not hold (not collected, renamed or deselected) or that did not pass (skipped for want of a package, failed, or in
+    error), on a skip of any id not named as expected, on an expected skip the report does not hold (a list gone stale),
+    on any failure or error, on an id named twice or in both lists, and on a report it cannot read. A test named in
+    neither list may pass, so a test added to a file does not fail the job by itself; it may not be skipped."""
+    import collections, os, sys
+    import xml.etree.ElementTree as ET
+
+    def listed(name):
+        return [line.strip() for line in os.environ.get(name, "").splitlines() if line.strip()]
+
+    required, expected = listed("REQUIRED_CASES"), listed("EXPECTED_SKIPS")
+    wrong = []
+    if not required:
+        wrong.append("REQUIRED_CASES names no test")
+    for name, ids in (("REQUIRED_CASES", required), ("EXPECTED_SKIPS", expected)):
+        for case, count in sorted(collections.Counter(ids).items()):
+            if count > 1:
+                wrong.append(f"{case}: named {count} times in {name}")
+    for case in sorted(set(required) & set(expected)):
+        wrong.append(f"{case}: named both as required and as an expected skip")
+    outcomes = collections.defaultdict(set)
+    try:
+        cases = list(ET.parse(os.environ["CASES_REPORT"]).getroot().iter("testcase"))
+    except (KeyError, OSError, ET.ParseError) as error:
+        cases = []
+        wrong.append(f"the report could not be read ({error!r})")
+    for element in cases:
+        where = element.get("file") or element.get("classname") or ""
+        found = {child.tag for child in element} & {"failure", "error", "skipped"}
+        outcomes[f"{where}::{element.get('name')}"] |= found or {"passed"}
+    for case in required:
+        if case not in outcomes:
+            wrong.append(f"{case}: required, and not in the report")
+        elif outcomes[case] != {"passed"}:
+            wrong.append(f"{case}: required, and {', '.join(sorted(outcomes[case]))}")
+    for case in expected:
+        if case not in outcomes:
+            wrong.append(f"{case}: named as an expected skip, and not in the report")
+    for case, found in sorted(outcomes.items()):
+        if case in required:
+            continue
+        if found & {"failure", "error"}:
+            wrong.append(f"{case}: {', '.join(sorted(found))}")
+        elif "skipped" in found and case not in expected:
+            wrong.append(f"{case}: skipped, and not named as an expected skip")
+    counts = collections.Counter(sorted(found)[0] if len(found) == 1 else "mixed" for found in outcomes.values())
+    print(f"{len(outcomes)} cases in the report ({', '.join(f'{n} {k}' for k, n in sorted(counts.items()))}); "
+          f"{len(required)} required, {len(expected)} expected skips")
+    for line in wrong:
+        print(f"::error::{line}")
+    sys.exit(1 if wrong else 0)
 
 jobs:
   changes:
@@ -400,7 +456,130 @@ jobs:
       - name: Seeded gradient spike in one small parameter (x100, the total does not move), toy model
         if: matrix.shard == 1
         run: python examples/seeded_failures.py --toy --case grad_spike --factor 100 --out "$RUNNER_TEMP/seeded-x100"
+      - name: The optimizer-update experiments, nanochat's cases skipped for want of a clone
+        if: matrix.shard == 1
+        env:
+          CASES_REPORT: ${{ runner.temp }}/optimizer-updates.xml
+          REQUIRED_CASES: |
+            experiments/optimizer_updates/test_torch_muon.py::test_the_kept_direction_is_the_change_applied_and_matches_the_float64_reference[cpu]
+            experiments/optimizer_updates/test_torch_muon.py::test_keeping_the_direction_leaves_the_step_unchanged[cpu]
+            experiments/optimizer_updates/test_torch_muon.py::test_a_seeded_learning_rate_spike_shows_and_a_gradient_spike_does_not_raise_the_update[cpu]
+            experiments/optimizer_updates/test_torch_muon.py::test_capture_off_and_on_train_alike_and_say_exactly_why_the_update_is_not_read[cpu]
+            experiments/optimizer_updates/test_torch_muon.py::test_an_optimizer_other_than_muon_itself_is_refused
+          EXPECTED_SKIPS: |
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_required_change_adds_one_return_line_to_each_kernel_and_removes_nothing
+            experiments/optimizer_updates/test_nanochat_muon.py::test_a_changed_nanochat_is_refused_by_the_kernel_it_no_longer_matches
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_measured_optimizer_trains_to_the_same_bits_as_the_stock_one[cpu]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_measured_optimizer_trains_to_the_same_bits_as_the_stock_one[cuda]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_every_parameter_is_measured_once_as_a_detached_scalar_on_its_device_in_its_group_kind[cpu]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_every_parameter_is_measured_once_as_a_detached_scalar_on_its_device_in_its_group_kind[cuda]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_measured_rms_equals_the_float64_reference_in_both_branches[cpu]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_measured_rms_equals_the_float64_reference_in_both_branches[cuda]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_each_stacked_matrix_is_reduced_on_its_own_and_mapped_back_to_its_parameter[cpu]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_each_stacked_matrix_is_reduced_on_its_own_and_mapped_back_to_its_parameter[cuda]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_adamw_direction_is_taken_before_bfloat16_storage_rounding[cpu-0.2]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_adamw_direction_is_taken_before_bfloat16_storage_rounding[cpu-0.01]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_adamw_direction_is_taken_before_bfloat16_storage_rounding[cuda-0.2]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_adamw_direction_is_taken_before_bfloat16_storage_rounding[cuda-0.01]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_a_seeded_learning_rate_spike_shows_in_every_parameter_and_a_gradient_spike_not_in_muon[cpu]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_a_seeded_learning_rate_spike_shows_in_every_parameter_and_a_gradient_spike_not_in_muon[cuda]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_capture_off_and_on_train_alike_and_say_exactly_why_the_update_is_not_read[cpu]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_capture_off_and_on_train_alike_and_say_exactly_why_the_update_is_not_read[cuda]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_compiling_with_capture_adds_no_graph_break_and_no_recompile[cpu]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_compiling_with_capture_adds_no_graph_break_and_no_recompile[cuda]
+            experiments/optimizer_updates/test_nanochat_muon.py::test_the_measured_step_adds_no_host_synchronization_on_cuda
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_every_parameter_is_read_on_every_step_and_the_kind_is_checked[cpu-healthy]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_every_parameter_is_read_on_every_step_and_the_kind_is_checked[cpu-rate x30]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_every_parameter_is_read_on_every_step_and_the_kind_is_checked[cpu-loss x1000]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_the_healthy_run_has_no_update_spike[cpu]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_a_30x_rate_spike_after_warm_up_is_an_update_spike_at_its_step[cpu]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_a_1000x_loss_spike_is_no_update_spike_and_is_counted_by_grad_spike[cpu]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_every_parameter_is_read_on_every_step_and_the_kind_is_checked[cuda-healthy]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_every_parameter_is_read_on_every_step_and_the_kind_is_checked[cuda-rate x30]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_every_parameter_is_read_on_every_step_and_the_kind_is_checked[cuda-loss x1000]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_the_healthy_run_has_no_update_spike[cuda]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_a_30x_rate_spike_after_warm_up_is_an_update_spike_at_its_step[cuda]
+            experiments/optimizer_updates/test_nanochat_muon_reader.py::test_a_1000x_loss_spike_is_no_update_spike_and_is_counted_by_grad_spike[cuda]
+            experiments/optimizer_updates/test_torch_muon.py::test_the_kept_direction_is_the_change_applied_and_matches_the_float64_reference[cuda]
+            experiments/optimizer_updates/test_torch_muon.py::test_keeping_the_direction_leaves_the_step_unchanged[cuda]
+            experiments/optimizer_updates/test_torch_muon.py::test_a_seeded_learning_rate_spike_shows_and_a_gradient_spike_does_not_raise_the_update[cuda]
+            experiments/optimizer_updates/test_torch_muon.py::test_capture_off_and_on_train_alike_and_say_exactly_why_the_update_is_not_read[cuda]
+        run: |
+          pytest -ra --rootdir=.. -o junit_family=xunit1 --junitxml="$CASES_REPORT" ../experiments/optimizer_updates
+          python -c "$CASES_CHECK"
 
+  frameworks:
+    name: CPU framework cases with Transformers, Accelerate, Lightning, TRL, Datasets and PEFT
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: sdk/pyproject.toml
+      - name: Install
+        run: |
+          pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
+          python packaging/requirements.py dev torch lightning huggingface > "$RUNNER_TEMP/requirements.txt"
+          pip install -r "$RUNNER_TEMP/requirements.txt" -c packaging/framework-pins.txt trl datasets peft
+          pip install --no-deps -e .
+          python -c "import torch, transformers, accelerate, lightning, trl, datasets, peft; print(*(m.__name__ + ' ' + m.__version__ for m in (torch, transformers, accelerate, lightning, trl, datasets, peft)))"
+      - name: The framework cases, offline, each required case run
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          HF_DATASETS_OFFLINE: "1"
+          CASES_REPORT: ${{ runner.temp }}/framework-cases.xml
+          REQUIRED_CASES: |
+            tests/test_framework_harnesses.py::test_framework_resume_and_capture_parity[accelerate-packages0]
+            tests/test_framework_harnesses.py::test_framework_resume_and_capture_parity[lightning-packages1]
+            tests/test_framework_harnesses.py::test_framework_resume_and_capture_parity[trainer-packages2]
+            tests/test_framework_harnesses.py::test_framework_resume_and_capture_parity[trl-packages3]
+            tests/test_framework_harnesses.py::test_lightning_ddp_on_two_cpu_ranks
+            tests/test_framework_harnesses.py::test_lightning_fsdp_without_cuda_stops_with_lightnings_own_refusal
+            tests/test_framework_harnesses.py::test_trainer_ddp_on_two_cpu_ranks[eager]
+            tests/test_framework_harnesses.py::test_trainer_ddp_on_two_cpu_ranks[aot_eager]
+            tests/test_framework_harnesses.py::test_trainer_ddp_control_counts_the_same_wrapper_breaks_without_tensorquill
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trainer-overlap-none]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trainer-overlap-repeat]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trainer-overlap-skip]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trainer-overlap-new]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trainer-overlap-second]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trainer-overlap-text]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trainer-no-overlap-new]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trainer-no-overlap-repeat]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trl-overlap-none]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trl-overlap-repeat]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trl-overlap-skip]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trl-overlap-new]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trl-overlap-second]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trl-overlap-text]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trl-no-overlap-new]
+            tests/test_framework_harnesses.py::test_batch_continuity_across_a_resume[trl-no-overlap-repeat]
+            tests/test_framework_harnesses.py::test_batch_continuity_on_two_cpu_ranks[trainer-repeat]
+            tests/test_framework_harnesses.py::test_batch_continuity_on_two_cpu_ranks[trl-skip]
+            tests/test_quantized_adamw_lora.py::test_the_lora_case_holds_with_torch_adamw_standing_in_for_bitsandbytes
+            tests/test_quantized_adamw_lora.py::test_the_bitsandbytes_variants_are_the_names_transformers_gives_them
+            tests/test_reply_terminator_trl_collator.py::test_the_collators_padded_and_padding_free_batches[False]
+            tests/test_reply_terminator_trl_collator.py::test_the_collators_padded_and_padding_free_batches[True]
+            tests/test_reply_terminator_trl_collator.py::test_packed_examples_keep_their_sequences_apart
+            tests/test_reply_terminator_trl_collator.py::test_pad_equal_to_the_end_of_turn_id_in_a_padding_free_batch
+            tests/test_reply_terminator_trl_collator.py::test_completion_only_sequences_under_the_sequence_end_policy
+            tests/test_batch_loss_mask.py::test_real_trl_sft_trainer_detects_shifted_empty_microbatch_long_answer_and_padding_only
+          EXPECTED_SKIPS: |
+            tests/test_framework_harnesses.py::test_deepspeed_zero2_records_the_engines_learning_rates
+            tests/test_framework_harnesses.py::test_megatron_dropping_from_the_clone_equals_the_inline_copy
+            tests/test_quantized_adamw_lora.py::test_each_bitsandbytes_variant_trains_restarts_and_is_captured_alike[adamw_bnb_8bit]
+            tests/test_quantized_adamw_lora.py::test_each_bitsandbytes_variant_trains_restarts_and_is_captured_alike[adamw_8bit]
+            tests/test_quantized_adamw_lora.py::test_each_bitsandbytes_variant_trains_restarts_and_is_captured_alike[paged_adamw_32bit]
+            tests/test_quantized_adamw_lora.py::test_each_bitsandbytes_variant_trains_restarts_and_is_captured_alike[paged_adamw_8bit]
+        run: |
+          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_framework_harnesses.py tests/test_quantized_adamw_lora.py tests/test_reply_terminator_trl_collator.py tests/test_batch_loss_mask.py::test_real_trl_sft_trainer_detects_shifted_empty_microbatch_long_answer_and_padding_only
+          python -c "$CASES_CHECK"
   server-binary:
     # The debug binary the SDK suite's shards (the server job) run against, built once and handed to them as an
     # artifact: `cargo build`'s binary, the one CLAUDE.md names for the Python tests (dev profile, default features).
@@ -758,7 +937,7 @@ jobs:
 
   gate:
     name: Gate for main
-    needs: [changes, docs, cpu, extras, server-binary, server-rust, server, shards-check, package]
+    needs: [changes, docs, cpu, extras, frameworks, server-binary, server-rust, server, shards-check, package]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
