@@ -525,8 +525,9 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         count = incident.get("spike_count", 1)
         return (
             f"Update-size jump at step {incident['step']}: the largest RMS update moved {incident['change']:.3g}"
-            f" from the step before ({incident['previous']:.3g} to {incident['update_rms']:.3g}), against a usual"
-            f" {incident['baseline']:.3g} and a limit of {incident['threshold']:.3g}, while the gradient norm went from"
+            f" from the step before ({incident['previous']:.3g} to {incident['update_rms']:.3g}), against"
+            + (" a flat history (no change to speak of)" if incident.get("flat_history") else f" a usual {incident['baseline']:.3g}")
+            + f" and a limit of {incident['threshold']:.3g}, while the gradient norm went from"
             f" {incident['grad_norm_before']:.3g} to {incident['grad_norm']:.3g}{where}; {count} step{'s' if count != 1 else ''} flagged"
         )
     if kind == "grad_spike":

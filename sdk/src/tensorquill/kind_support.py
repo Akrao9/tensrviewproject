@@ -55,7 +55,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "update_spike": (
         "gpu",
-        "seeded_failures.py exits 1 unless the incident is at the seeded step on the seeded parameter; on an A100 its update-spike line exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
+        "seeded_failures.py exits 1 unless the incident is at the seeded step on the seeded parameter; on an A100 its update-spike line exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026). The rule changed after those runs: since Dec 13, 2026 a history with no spread (a baseline within float32's spacing of the update before) is judged against 20 times its level, where it had no limit, and the seeded update-spike case has not run on a GPU since that change",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == UPDATE), None)"),
             ("sdk/README.md", "Run on a GPU: the six SmolLM2 lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),

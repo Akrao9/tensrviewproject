@@ -360,6 +360,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [The watchers' looks run in a function of their own, called inside the try](sdk-evidence/watcher-looks-in-own-function.md)
 - [Top-k (k >= 3) overload is a diversity drop against the router's own past, not a fixed share threshold](sdk-evidence/moe-overload-diversity-drop.md)
 - [Unjudged steps neither feed nor end a gradient-spike excursion](sdk-evidence/grad-spike-excursion-runs.md)
+- [update_spike measures a flat history against its level, with float32's spacing as the tolerance](sdk-evidence/update-spike-flat-history.md)
 - [What the judge withheld for unread rows is listed in a bounded share, the rest counted, the whole kept in the run status](sdk-evidence/withheld-lists-bounded.md)
 - [What the watcher counts as news, and so rewrites the evidence file for](sdk-evidence/watcher-stamp-what-is-news.md)
 - [When a server's incidents.json is unreadable, unusable or of other thresholds](sdk-evidence/server-report-validity.md)

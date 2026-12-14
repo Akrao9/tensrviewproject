@@ -207,6 +207,11 @@ class _GradSpikes:
                               "spike_steps": list(self.spike_steps)})
 
 
+FLAT_TOLERANCE = 2.0 ** -23
+"""How small the mean change of `update_spike`'s baseline may be, as a fraction of the update before, for the history to
+count as flat: float32's machine epsilon, the spacing of the update sizes the capture writes (`detect_update_spikes`)."""
+
+
 def detect_update_spikes(
     records: list[dict[str, Any]], *, window: int = UPDATE_WINDOW, alpha: float = UPDATE_ALPHA
 ) -> dict[str, Any] | None:
@@ -226,6 +231,18 @@ def detect_update_spikes(
     not flagged: without the gradient's rise to gate it, every scheduled decay of the learning
     rate (a tenth at a milestone) and every return to normal after a jump would be read as a
     spike, and an update that fell is not one.
+
+    **A flat history** (since Dec 13, 2026). When the baseline is no more than FLAT_TOLERANCE (float32's
+    epsilon) times the update before (`was`), and that update is above zero, the history has no spread to
+    measure a change against: a constant learning rate under Adam with `betas` of 0 writes the same RMS
+    update at every step. The limit is then `was / alpha`, the level itself standing for the usual change,
+    so a record is flagged when `R` grew by more than 20 times the level before (to more than 21 times it).
+    A rise of a small factor (a step change of the learning rate) stays under the limit and joins the
+    baseline, as before. The incident says `flat_history: true`. Before, a zero baseline gave no limit at
+    all, and a jump of 100 times after 105 equal updates was passed over while the kind read `checked`
+    (the audit of Dec 13, 2026). A history of zero updates (`was` of 0, a parameter not yet trained, a
+    learning rate of 0) is not judged by this path: its change joins the baseline as before, and the
+    changes after it are judged against that baseline.
 
     The rule is about the update applied (since Dec 13, 2026). `update_rms` is the RMS of
     `lr * m_hat / (sqrt(v_hat) + eps)`, so a learning rate far too large is seen at its own
@@ -364,7 +381,8 @@ class _UpdateSpikes:
                     recent.append(change)
                 else:
                     baseline = math.fsum(recent) / window
-                    threshold = baseline / alpha if baseline > 0 else None
+                    flat = not baseline > was * FLAT_TOLERANCE and was > 0
+                    threshold = was / alpha if flat else baseline / alpha if baseline > 0 else None
                     if threshold is None or change <= threshold:
                         recent.append(change)
                     elif largest > was:
@@ -382,7 +400,8 @@ class _UpdateSpikes:
                             lr, lr_before = _lr_list(record), before[4]
                             self.first = {
                                 "step": step, "update_rms": largest, "previous": was, "change": change,
-                                "baseline": baseline, "threshold": threshold, "grad_norm": now,
+                                "baseline": baseline, "threshold": threshold, **({"flat_history": True} if flat else {}),
+                                "grad_norm": now,
                                 "grad_norm_before": then, "grad_rise": rise, "parameters": moved[:10],
                                 **({"lr": lr} if lr is not None else {}),
                                 **({"lr_before": lr_before} if lr_before is not None else {}),
