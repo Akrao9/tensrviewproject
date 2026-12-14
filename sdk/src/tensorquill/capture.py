@@ -170,6 +170,8 @@ _SCALER_LATE = "scaler_verdict_late"
 _CLIP_CALLS = "clip_calls"
 _SKIPPED_OPTIMIZERS = "scaler_skipped_optimizers"
 _SCALED_OPTIMIZERS = "scaler_optimizers"
+_UPDATE_ROWS = "update_rows_by_optimizer"
+_UPDATE_SKIPPED = "update_skipped_optimizer_"
 
 
 _log = logging.getLogger("tensorquill")
@@ -792,6 +794,7 @@ class Session:
         self._update_why: dict[str, str] = {}
         self._update_why_written: set[str] = set()
         self._update_readable: weakref.WeakKeyDictionary[Any, str | None] = weakref.WeakKeyDictionary()
+        self._update_rows_by: dict[int, set[int]] = {}
         self._ring_spread: torch.Tensor | None = None
         self._ring_spread_seen: list[int] = []
         self._obs_group: list[int] | None = None
@@ -1769,7 +1772,29 @@ class Session:
         if self._scaler_verdict_late:
             self._scaler_verdict_late = False
             self._pending_amp[_SCALER_LATE] = True
+        self._note_skipped_updates(scaler, scale.device)
         return True
+
+    def _note_skipped_updates(self, scaler: Any, device: torch.device) -> None:
+        """For each optimizer the scaler judged this step whose update sizes were read on it (a fused optimizer, whose
+        step is called with the scaler's verdict and returns at once on an overflow, so its read finds the state of
+        the step before): its verdict, a device scalar that stays on the device, and the rows it wrote. The record is
+        built on the host after the block's copy, and a parameter of an optimizer the scaler skipped then has no
+        `update_rms` (`_decode`): no update was applied to it on that step. No value is read here."""
+        if not self._update_rows_by:
+            return
+        rows, n = [], 0
+        for key, state in scaler._per_optimizer_states.items():
+            written = self._update_rows_by.get(key)
+            found = list(state["found_inf_per_device"].values())
+            if not written or not found:
+                continue
+            verdict = torch.stack([f.to(device).reshape(()) for f in found]).sum() > 0
+            self._pending_amp[f"{_UPDATE_SKIPPED}{n}"] = verdict.float()
+            rows.append(tuple(sorted(written)))
+            n += 1
+        if rows:
+            self._pending_amp[_UPDATE_ROWS] = rows
 
     @torch.no_grad()
     def record_grads(self) -> None:
@@ -2615,6 +2640,7 @@ class Session:
                 _copy_rows(self._update, self._index(tuple(index for index, _ in items)),
                            torch.stack((stacked, torch.ones_like(stacked)), dim=1), self._rows_by_put)
             self._update_recorded = True
+            self._update_rows_by.setdefault(id(optimizer), set()).update(index for index, _ in found)
         except Exception as error:  # noqa: BLE001
             self._update_why.setdefault(name, f"reading its state failed ({_short(error)})")
             try:
@@ -4099,6 +4125,7 @@ class Session:
             self._ring_no_optimizer.append(no_optimizer)
             self._ring_update_seen.append(self._update_recorded)
             self._update_recorded = False
+            self._update_rows_by = {}
         if self._spread_recorded and self._spread is not None and self._ring_spread is not None:
             self._ring_spread[row].copy_(self._spread)
             self._spread.zero_()
@@ -4214,6 +4241,7 @@ class Session:
                 self._next_step, self._steps_committed, self._probe_off_written = (current, steps_committed,
                                                                                    probe_off_written)
             self._grads_recorded = self._clip_recorded = self._update_recorded = False
+            self._update_rows_by = {}
             self._grads_partial = self._read_all = self._by_hand = False
             self._read_now.clear()
             self._clip_unread = None
@@ -5967,6 +5995,14 @@ class Session:
                     record["grad_scale"] = amp["grad_scale"]
                 if by_scaler or by_caller:
                     record["step_skipped_by"] = "both" if by_scaler and by_caller else "scaler" if by_scaler else "caller"
+                if by_scaler and _UPDATE_ROWS in amp and "update_rms" in record:
+                    gone = {names[index] for n, rows in enumerate(amp[_UPDATE_ROWS])
+                            if amp.get(f"{_UPDATE_SKIPPED}{n}") for index in rows}
+                    kept = {name: size for name, size in record["update_rms"].items() if name not in gone}
+                    if kept:
+                        record["update_rms"] = kept
+                    else:
+                        del record["update_rms"]
                 if by_scaler and _SCALED_OPTIMIZERS in amp:
                     of, part = amp[_SCALED_OPTIMIZERS], round(float(amp[_SKIPPED_OPTIMIZERS]))
                     if 0 < part < of:
