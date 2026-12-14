@@ -121,7 +121,7 @@ def test_an_optimizer_that_takes_the_lead_after_a_closure_step_records_what_its_
     _same([r["grad_norms"] for r in sink.records], formed)
 
 
-def _compiled_run(capture: bool, whole: bool):
+def _compiled_run(capture: bool, whole: bool, steps: int = 3):
     from torch._dynamo.utils import counters
 
     torch._dynamo.reset()
@@ -131,11 +131,15 @@ def _compiled_run(capture: bool, whole: bool):
     opt = torch.optim.SGD(model.parameters(), **SGD)
     sink, formed, x = tensorquill.MemorySink(), [], torch.randn(8, 4)
 
+    named = list(model.named_parameters())
+    kept = [torch.zeros_like(p) for _, p in named]
+
     def closure():
         opt.zero_grad()
         loss = compiled(x).pow(2).mean()
         loss.backward()
-        formed.append(_norms(model))
+        for keep, (_, p) in zip(kept, named):
+            keep.copy_(p.grad)
         return loss
 
     def train_step():
@@ -143,8 +147,9 @@ def _compiled_run(capture: bool, whole: bool):
 
     step = torch.compile(train_step, backend="eager") if whole else train_step
     session = tensorquill.init(model, sink=sink, weights=False, layers=(), heartbeat_seconds=None) if capture else None
-    for _ in range(3):
+    for _ in range(steps):
         step()
+        formed.append({n: keep.norm().item() for keep, (n, _) in zip(kept, named)})
     if session is not None:
         session.close()
     seen = {"frames": dict(counters["frames"]), "graph_break": dict(counters["graph_break"]),
@@ -154,8 +159,8 @@ def _compiled_run(capture: bool, whole: bool):
 
 
 def test_a_model_compiled_inside_the_closure_compiles_as_without_capture():
-    records, formed, seen, params = _compiled_run(True, whole=False)
     _, _, seen_off, params_off = _compiled_run(False, whole=False)
+    records, formed, seen, params = _compiled_run(True, whole=False)
     assert seen == seen_off
     assert seen["frames"].get("ok", 0) >= 1 and not seen["graph_break"]
     _same([r["grad_norms"] for r in records], formed)
@@ -164,13 +169,16 @@ def test_a_model_compiled_inside_the_closure_compiles_as_without_capture():
 
 def test_a_compiled_step_still_compiles_the_closures_forward():
     """The whole `opt.step(closure)` inside a compiled function: the closure's forward is compiled into as many graphs
-    as without capture, with no recompile. The capture's hooks already changed how many frames Dynamo compiled there
-    before this change (11 against 15 with no session, and 13 with it, for three steps on PyTorch 2.15, CPU, Dec 14,
-    2026), so the frame and break counts are not compared."""
-    records, formed, seen, params = _compiled_run(True, whole=True)
+    as without capture, with no recompile. The capture's global step hooks were graph breaks there before this change
+    too, so Dynamo looks at fewer frames than with no session, and the frame and break counts are not compared with
+    capture off; they must not grow with the steps taken, as a recompile at every step would make them (the closure is
+    wrapped afresh at each step). The first compile in a process looks at more frames, so capture off runs first."""
     _, _, seen_off, params_off = _compiled_run(False, whole=True)
+    records, formed, seen, params = _compiled_run(True, whole=True)
+    _, _, seen_longer, _ = _compiled_run(True, whole=True, steps=12)
     assert seen["graphs"] == seen_off["graphs"] >= 1
     assert seen["recompiles"] == seen_off["recompiles"]
+    assert seen_longer["frames"] == seen["frames"] and seen_longer["graphs"] == seen["graphs"]
     _same([r["grad_norms"] for r in records], formed)
     assert all(torch.equal(a, b) for a, b in zip(params, params_off))
 
@@ -335,6 +343,63 @@ def test_a_read_by_hand_is_kept(where):
                 by_hand.append(_norms(model))
             opt.step(closure)
     _same([r["grad_norms"] for r in sink.records], by_hand)
+
+
+def test_a_read_by_hand_in_a_later_closure_call_is_kept():
+    """LBFGS calls its closure several times in one step; a read by hand on the second call, before the closure clips,
+    is the record's, though the capture read on the first call and the later calls clip."""
+    model = _model()
+    opt = torch.optim.LBFGS(model.parameters(), lr=0.5, max_iter=4)
+    sink, by_hand, calls, x = tensorquill.MemorySink(), [], [], torch.randn(8, 4)
+
+    with tensorquill.init(model, sink=sink, weights=False, layers=(), heartbeat_seconds=None) as session:
+        def closure():
+            calls.append(1)
+            opt.zero_grad()
+            loss = model(x).pow(2).mean()
+            loss.backward()
+            if len(calls) == 2:
+                session.record_grads()
+                by_hand.append(_norms(model))
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1e-2)
+            return loss
+
+        opt.step(closure)
+    assert len(calls) > 2
+    _same([r["grad_norms"] for r in sink.records], by_hand)
+
+
+def test_a_read_in_the_closure_that_raises_stops_capture_once_and_training_goes_on(monkeypatch):
+    def run(capture):
+        model = _model()
+        opt = torch.optim.SGD(model.parameters(), **SGD)
+        x = torch.randn(8, 4)
+
+        def closure():
+            opt.zero_grad()
+            loss = model(x).pow(2).mean()
+            loss.backward()
+            return loss
+
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), weights=False, layers=(),
+                                   heartbeat_seconds=None) if capture else None
+        if session is not None:
+            def broken(*args, **kwargs):
+                raise RuntimeError("read broke")
+
+            monkeypatch.setattr(session, "_read_lead_grads", broken)
+        losses = [opt.step(closure).item() for _ in range(3)]
+        if session is not None:
+            assert session._stopped
+            session.close()
+        return losses, [p.detach().clone() for p in model.parameters()]
+
+    with pytest.warns(RuntimeWarning, match="read broke") as said:
+        losses, params = run(True)
+    assert sum("read broke" in str(w.message) for w in said) == 1
+    losses_off, params_off = run(False)
+    assert losses == losses_off
+    assert all(torch.equal(a, b) for a, b in zip(params, params_off))
 
 
 def test_two_sessions_on_two_models_each_record_what_their_closure_formed():

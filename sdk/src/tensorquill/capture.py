@@ -1380,21 +1380,12 @@ class Session:
                 self._read_lead_grads(optimizer)
             elif not self._leading and not self._grads_after_step:
                 self._read_own_grads(optimizer)
-            elif self._grads_after_step and self._closure_read_wanted():
+            elif self._grads_after_step:
                 return self._wrap_closure(optimizer, closure, args, kwargs)
         except Exception as error:  # noqa: BLE001  never into the user's optimizer.step() (AUDIT A-14)
             if _from_signal_handler(error):
                 raise
             self._stop(error, f"its hook before an optimizer's step raised {_short(error)}")
-
-    def _closure_read_wanted(self) -> bool:
-        """Whether a step taken with a closure needs its gradients read inside the step (`_wrap_closure`): for the
-        optimizer that leads, when the step reads gradients and none were recorded by hand; for another, when the
-        step pending reads gradients or the step that ended already did (where `_read_own_grads` merges its read).
-        Host flags only."""
-        if self._leading:
-            return not self._grads_recorded and self._grads_wanted()
-        return self._grads_wanted() or bool(self._steps and self._ring_grad_seen and self._ring_grad_seen[-1])
 
     def _wrap_closure(self, optimizer: Any, closure: Callable[..., Any], args: Any, kwargs: Any) -> tuple[Any, Any]:
         """The step's arguments with `closure` replaced by one that calls it and then reads the gradients, for the
@@ -1408,7 +1399,8 @@ class Session:
         handler: what it returns is returned and what it raises goes on unchanged. Only the read is kept from
         `torch.compile`, so a compiled model called inside the closure compiles as before. A closure called after
         its step ended, or after `close()`, is only the user's. An optimizer that never calls its closure is read
-        after its step, as before."""
+        after its step, as before. Every step with a closure is wrapped, and whether to read is judged when the
+        closure returns, since what the closure does (a clipping call, a read by hand) can change it."""
         state: dict[str, Any] = {"optimizer": optimizer, "leading": self._leading, "read": False, "parked": None}
         self._in_closure = state
         read = self._closure_read
@@ -1427,9 +1419,10 @@ class Session:
     def _read_in_closure(self, optimizer: Any, state: dict[str, Any]) -> None:
         """When a step's closure returns (`_wrap_closure`), before the optimizer changes anything. The optimizer
         that leads the step (as the pre-hook judged it) reads as it does in the pre-hook without a closure
-        (`_read_lead_grads`), unless gradients were recorded by hand; a later call of the closure in the same step
-        clears the norm columns of the rows it reads and reads them again. Another optimizer may still take the
-        lead or merge into the step that ended once its step returns, so it cannot write the record here: it reads
+        (`_read_lead_grads`), when the step reads gradients and none were recorded by hand; a later call of the
+        closure in the same step clears the norm columns of the rows it reads and reads them again. Another optimizer,
+        when the step pending reads gradients or the step that ended did, may still take the lead or merge into the
+        step that ended once its step returns, so it cannot write the record here: it reads
         the parameters it holds into a parked scratch on the device (`_parked_scratch`, the held rows cleared
         first), which the post-hook's reads take in place of `.grad` (`_parked_for`). One gradient read a call, no
         sync, no transfer. Never raises into training but for an exception a signal handler raised, as the hooks."""
@@ -1445,10 +1438,10 @@ class Session:
                         self._grad[:, :2].zero_()
                     elif indices:
                         self._grad[:, :2].index_fill_(0, self._index(tuple(indices)), 0.0)
-                elif self._grads_recorded:
-                    return
                 self._read_lead_grads(optimizer)
                 state["read"] = True
+                return
+            if not (self._grads_wanted() or (self._steps and self._ring_grad_seen and self._ring_grad_seen[-1])):
                 return
             indices = self._held_entry(optimizer)[1]
             if not indices:
