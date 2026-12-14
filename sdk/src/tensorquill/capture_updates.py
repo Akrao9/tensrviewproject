@@ -31,10 +31,17 @@ nothing was applied and nothing is said. Each optimizer class says each kind of 
 the earlier ones with that step ("R1; and from step S: R2"), so which record says it does not depend on how far the
 writer lags; a reason found at a step that gets no record is written on the last record at close.
 
-An optimizer whose direction is orthogonalised (Muon and its variants) has an update size pinned by that step to
-`lr * max(1, rows/cols)**0.5 / sqrt(max(rows, cols))` for each matrix (measured within 5.2e-7 by the optimizer-experiments
-lane, Dec 14, 2026, `experiments/optimizer_updates/nanochat_muon.py`): a 1000x gradient spike leaves it unchanged, so
-for such an optimizer `update_spike` can see a change of the rate only.
+What an orthogonalised step (Muon and its variants) gives depends on the implementation. nanochat's `MuonAdamW` holds
+each matrix group's update at `lr * max(1, rows/cols)**0.5 / sqrt(max(rows, cols))` (measured within 5.2e-7 by the
+optimizer-experiments lane, Dec 14, 2026, `experiments/optimizer_updates/nanochat_muon.py`): there a 1000x gradient
+spike and a change of the gradient's rank leave it unchanged. `torch.optim.Muon`'s update also follows the singular
+values of what it orthogonalises: at one rate and one gradient norm, a rank-one gradient gave 0.248 times the update of
+a dense one for an 8 by 32 matrix, 0.10 to 0.26 times over four shapes (CPU, PyTorch 2.15.0, Dec 14, 2026,
+`experiments/optimizer_updates/test_torch_muon_rank.py`), and Microsoft Dion's Muon gave 0.35 times (measured by the
+repository's owner on that date, Dion at commit 7692479; not run by this repository's tests). `update_spike` is about
+the update applied, whatever moved it: under such a step a gradient spike may leave the update unchanged, and a change
+of the gradient's rank may move it at a constant rate. Neither it nor `grad_spike` is read from the other or from the
+learning rate.
 """
 
 from __future__ import annotations

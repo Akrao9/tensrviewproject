@@ -24,13 +24,22 @@ weight decay 0.1): the kept direction's RMS equalled the RMS of the parameter's 
 within 3.3e-7, and the float64 reference within 5.3%; PyTorch's own bfloat16 orthogonalization run again on the
 same input gave the measured value exactly, so the 5.3% is bfloat16's, not the measurement's; keeping it left training
 bit-identical; a seeded learning-rate spike of 30 times showed as 30 times, and a seeded gradient spike (loss times
-1000) did not raise any parameter's RMS (0.56 to 1.0 times), since the orthogonalization divides by the norm; with
+1000) did not raise any parameter's RMS (0.56 to 1.0 times): the orthogonalization divides by the norm, so the
+gradient's size does not set the update's size, but its singular values do, and the update still moved; with
 TensorQuill on and off the parameters and gradients were the same and `update_not_read` was
 `{"Muon": "Muon is not Adam or AdamW: ..."}`. Not run on a GPU or on more than one rank.
+
+The size is not fixed by the rate and the matrix's shape. `rank_gradients` makes two gradients of one norm, dense and
+rank-one, and `rank_steps` and `rank_switch` step `torch.optim.Muon` on them at one rate: rank-one over dense was
+0.248 for 8 by 32 (0.00042969 against 0.00173220 at a rate of 0.01, as the repository's owner measured), 0.143 for 32 by
+32, 0.0995 for 64 by 64 and 0.265 for 32 by 8, the same over six steps of momentum (CPU, Dec 14, 2026, PyTorch 2.15.0).
+`test_torch_muon_rank.py` holds these and what TensorQuill records and judges for a switch of rank mid-run, with this
+module's `update_rms` given as the optimizer's update reader.
 """
 from __future__ import annotations
 
 import json
+import math
 import sys
 from typing import Any
 
@@ -242,6 +251,77 @@ def capture_parity(steps: int = 6, device: str = "cpu") -> dict[str, Any]:
     return dict(params_differ=sorted(n for n in finals[0] if not torch.equal(finals[0][n], finals[1][n])),
                 grads_differ=[s for s in range(steps) if runs[0]["norms"][s] != runs[1]["norms"][s]],
                 records=records, rates=runs[1]["rates"], norms=runs[1]["norms"])
+
+
+SHAPES = ((8, 32), (32, 32), (64, 64), (32, 8))
+"""The matrix shapes the rank cases are measured on: wide, square, larger square and tall."""
+
+
+def rank_gradients(shape: tuple[int, int], seed: int = 3, device: str = "cpu") -> dict[str, torch.Tensor]:
+    """Two gradients of one norm for a matrix of `shape`: `dense`, seeded normal values (`torch.manual_seed(seed)`,
+    `torch.randn`), and `rank_one`, every element equal, scaled to the dense one's norm, so one singular value holds
+    all of it. The construction the repository's owner measured on Dec 14, 2026 (8 by 32, seed 3)."""
+    torch.manual_seed(seed)
+    dense = torch.randn(*shape)
+    rank_one = torch.ones_like(dense) * dense.norm() / math.sqrt(dense.numel())
+    return dict(dense=dense.to(device), rank_one=rank_one.to(device))
+
+
+def rank_steps(shape: tuple[int, int], steps: int = 1, lr: float = 0.01, device: str = "cpu") -> dict[str, Any]:
+    """Two fresh `torch.optim.Muon` (no decay, PyTorch's other defaults) on a zero float32 matrix of `shape`, one given
+    the `dense` gradient and one the `rank_one` gradient of `rank_gradients` on each of `steps` steps, at one rate.
+    Per optimizer and step: `kept`, the direction's RMS read by `attach`, and `change`, the RMS of the parameter's
+    change (equal to it at a decay of 0)."""
+    out: dict[str, Any] = {"shape": list(shape), "lr": lr}
+    for name, grad in rank_gradients(shape, device=device).items():
+        param = torch.nn.Parameter(torch.zeros(shape, device=device))
+        optimizer = torch.optim.Muon([param], lr=lr, weight_decay=0.0)
+        attach(optimizer)
+        kept, change = [], []
+        for _ in range(steps):
+            before = param.detach().clone()
+            param.grad = grad.clone()
+            optimizer.step()
+            kept.append(float(update_rms(optimizer)[param]))
+            change.append(float((param.detach() - before).square().mean().sqrt()))
+        out[name] = dict(kept=kept, change=change, norm=float(grad.norm()))
+    return out
+
+
+def rank_switch(shape: tuple[int, int], first: str, then: str, steps: int, switch: int, lr: float = 0.02,
+                capture: bool = True, device: str = "cpu") -> dict[str, Any]:
+    """A bias-free linear layer whose weight (`shape`, zero at the start) is trained by `torch.optim.Muon` (no decay)
+    at one rate for `steps` steps on the gradient `first` of `rank_gradients` before step `switch` and `then` from it
+    on, the loss being the weight times the gradient summed, so the gradient is that tensor exactly. With `capture`,
+    TensorQuill records it (`updates=True`, the direction read by `update_rms` given as the optimizer's reader), and
+    `records` and `evidence` (`build_evidence` on them) are returned. `kept` is the direction's RMS at each step,
+    read by `attach` whether TensorQuill is on or off."""
+    import tensorquill
+    grads = rank_gradients(shape, device=device)
+    model = nn.Linear(shape[1], shape[0], bias=False).to(device)
+    with torch.no_grad():
+        model.weight.zero_()
+    optimizer = torch.optim.Muon(model.parameters(), lr=lr, weight_decay=0.0)
+    attach(optimizer)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, run_id="torch-muon-rank", every=4, updates=True, weights=False,
+                               update_adapters={optimizer: update_rms}, heartbeat_seconds=None,
+                               stack_seconds=None) if capture else None
+    kept = []
+    try:
+        for step in range(steps):
+            grad = grads[first if step < switch else then]
+            optimizer.zero_grad(set_to_none=True)
+            (model.weight * grad).sum().backward()
+            optimizer.step()
+            kept.append(float(update_rms(optimizer)[model.weight]))
+    finally:
+        if session is not None:
+            session.close()
+    out: dict[str, Any] = dict(kept=kept, norms={name: float(g.norm()) for name, g in grads.items()})
+    if capture:
+        out.update(records=sink.records, evidence=tensorquill.build_evidence(sink.records))
+    return out
 
 
 def main() -> int:
