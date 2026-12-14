@@ -1,4 +1,4 @@
-"""Every optimizer TensorQuill is run beside, held as it is recorded today (checklist item 1 of 0.1.0).
+"""Every optimizer TensorQuill is run beside, held as it is recorded today.
 
 Each case trains the same seeded model three times, the batches drawn from the global generator:
 without capture, with the usual capture, and with `updates=True`. The capture must change nothing

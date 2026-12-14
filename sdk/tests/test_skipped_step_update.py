@@ -64,6 +64,13 @@ def test_an_optimizer_whose_step_the_scaler_did_not_call_was_not_read_and_the_ot
 
 
 def test_judging_reads_the_same_with_the_sizes_gone():
+    """A partly skipped step is not judged for `update_spike`, so the evidence is the same with the skipped optimizer's
+    sizes put back on its record, as a capture from before Dec 14, 2026 wrote them."""
     records = _two_halves(skip_first_at={1}, steps=12)
-    check = tensorquill.build_evidence(records, update_window=4)["kind_checks"]["update_spike"]
+    before = [{**r, "update_rms": {**dict.fromkeys(FIRST, 9.0), **r["update_rms"]}} if r["step"] == 1 else r
+              for r in records]
+    assert (list(records[1]["update_rms"]), list(before[1]["update_rms"])) == (SECOND, FIRST + SECOND)
+    judged = tensorquill.build_evidence(records, update_window=4)
+    assert judged == tensorquill.build_evidence(before, update_window=4)
+    check = judged["kind_checks"]["update_spike"]
     assert (check["value"], check["records"]) == ("checked", 11)

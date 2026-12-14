@@ -1,4 +1,4 @@
-"""The LoRA case of `examples/quantized_adamw_lora_check.py` (checklist item 12): bitsandbytes' paged and 8-bit AdamW.
+"""The LoRA case of `examples/quantized_adamw_lora_check.py`: bitsandbytes' paged and 8-bit AdamW.
 
 The bitsandbytes variants need CUDA and bitsandbytes and have not been run: each is its own test, made by the
 transformers `Trainer` from its `optim` name, and skips without either. With `torch.optim.AdamW` standing in, the

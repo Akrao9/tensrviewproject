@@ -1,4 +1,4 @@
-"""`update_rms` for PyTorch's own `torch.optim.Muon` (checklist item 11, tested apart from nanochat), on one rank.
+"""`update_rms` for PyTorch's own `torch.optim.Muon` (tested apart from nanochat), on one rank.
 
 `torch.optim.Muon` applies, for each 2-D parameter, the decoupled decay `p *= 1 - lr * weight_decay` and then
 `p -= adjusted_lr * O`, where `O` is the Newton-Schulz orthogonalization of the Nesterov momentum, computed in

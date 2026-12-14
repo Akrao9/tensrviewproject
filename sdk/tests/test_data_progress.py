@@ -200,7 +200,7 @@ def pair(step: int, second: int | None = None) -> dict:
 
 
 def test_a_deliberate_replay_is_judged_against_each_attempt_and_the_rolled_back_history():
-    """Item 9's overlap: the first attempt went on through steps 4 and 5, then the step-4 checkpoint was loaded again and
+    """The overlap: the first attempt went on through steps 4 and 5, then the step-4 checkpoint was loaded again and
     the same batches drawn."""
     first = [rec(s, 1, data=pair(s)) for s in range(6)]
     replay = [rec(s, 2, data=pair(s)) for s in (4, 5)]

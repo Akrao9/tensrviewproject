@@ -297,9 +297,21 @@ def continuity_failures(args, rows, evidence, seen_off, seen_on):
         got = {key: change.get(key) for key in (*wanted, "step", "attempt", "previous_attempt", "resumed_hash")}
         want = {**wanted, "step": SAVE, "attempt": attempts[1], "previous_attempt": attempts[0],
                 "resumed_hash": hashes.get((1, SAVE))}
-        if not found or found[0]["step"] != SAVE or got != want or listed:
+        if len(found) != 1 or found[0]["step"] != SAVE or got != want or listed:
             failures.append(f"expected {want} at step {SAVE}, got {found or listed}")
     return failures
+
+
+def unexpected_gaps(case, precision, expected, not_checked):
+    """The checks among a run's `not_checked` entries that the run may not list. `resume_data` may be listed where the
+    resume has no batch to compare with (`expected` is "unavailable"). The FP16 ZeRO-2 case may list `resume_lr` once,
+    at step `SAVE`, since its overflow before the resume bends the warmup (`deepspeed_loop`); listed at another step,
+    twice, or under another case or precision it is a gap like any other."""
+    allowed = {"resume_data"} if expected == "unavailable" else set()
+    bent = [item.get("step") for item in not_checked if item["check"] == "resume_lr"]
+    if case == "deepspeed" and precision == "fp16" and bent == [SAVE]:
+        allowed.add("resume_lr")
+    return [item["check"] for item in not_checked if item["check"] not in allowed]
 
 
 def accelerate_loop(args, folder, sink):
@@ -438,8 +450,10 @@ def deepspeed_loop(args, folder, sink):
     the comparisons that can disagree.
 
     Under FP16 the overflow at step 2 leaves the scheduler where it was, so the rates before the resume are not a
-    straight line and `resume_lr` cannot place the resumed rate: that run lists `resume_lr` under `not_checked` at
-    step 4 and is allowed to (`test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked`)."""
+    straight line and `resume_lr` cannot place the resumed rate: records built with these rates list `resume_lr` under
+    `not_checked` at step 4 (`test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked`), so an FP16 run may
+    list it there, once (`unexpected_gaps`). That is worked out from the rule, not seen: FP16 needs a GPU, and no FP16
+    ZeRO-2 run has been made."""
     import deepspeed
 
     config = dict(train_micro_batch_size_per_gpu=2, gradient_accumulation_steps=ACCUM,
@@ -567,10 +581,8 @@ def main():
                 "lightning": ["lightning"], "deepspeed": ["deepspeed"]}
     versions = {p: importlib.metadata.version(p) for p in packages[args.case]}
     unchecked = [item["check"] for item in evidence.get("not_checked", [])]
-    allowed = {"resume_data"} if expected == "unavailable" else set()
-    if args.case == "deepspeed" and args.precision == "fp16":
-        allowed.add("resume_lr")
-    require(set(unchecked) <= allowed, f"unexpected coverage gaps: {unchecked}")
+    gaps = unexpected_gaps(args.case, args.precision, expected, evidence.get("not_checked", []))
+    require(not gaps, f"unexpected coverage gaps: {gaps} of {evidence.get('not_checked', [])}")
     result = dict(case=args.case, torch=torch.__version__, packages=versions, device=args.device, precision=args.precision,
                   rank=args.rank, world_size=args.world, steps=len(history), fsdp=args.fsdp, compiled=args.compile,
                   overlap=args.overlap, fault=args.fault, resume_data=expected, offset_steps=offset,

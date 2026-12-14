@@ -2558,6 +2558,10 @@ class Session:
         Called automatically after every `optimizer.step()` with `auto_step`. Call it yourself
         after the step with `auto_step=False`. An optimizer that is not Adam or AdamW is not
         read, and the record says why once (`update_not_read`). It never raises.
+
+        Under a `GradScaler` given to `init`, call it before `scaler.update()`: the sizes of an
+        optimizer the scaler skipped are left out of the record only when they were read before
+        the scaler's verdict was taken there.
         """
         if self._closed_call("record_updates()"):
             return

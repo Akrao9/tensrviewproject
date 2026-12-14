@@ -1,4 +1,4 @@
-"""Paged and 8-bit AdamW from bitsandbytes under a LoRA fine-tune (checklist item 12): training, capture and a restart.
+"""Paged and 8-bit AdamW from bitsandbytes under a LoRA fine-tune: training, capture and a restart.
 
 A tiny Llama (built from a config, nothing downloaded) gets a `peft` LoRA adapter on the projections the TRL
 Nemotron 3 example adapts (q, k, v, o, up and down) and a trainable copy of `lm_head` (`modules_to_save`). The
@@ -10,9 +10,9 @@ is_paged=False)`, `paged_adamw_32bit` gives `optim_bits=32, is_paged=True`, `pag
 
 Sizes are chosen against bitsandbytes' thresholds, read from its source on GitHub (main, Dec 14, 2026) and not
 checked against an installed copy: a tensor under `min_8bit_size` (4096 elements) keeps 32-bit state even in an
-8-bit optimizer, and a paged optimizer pages only the state of a tensor of at least 1e5 elements. The LoRA matrices
-on q, o and up hold 8192 elements, and the `lm_head` copy 131072, so the 8-bit variants quantize the adapter's
-state and the paged ones page the head's. A tiny LoRA alone (the usual test model) would pass with no quantized and
+8-bit optimizer, and a paged optimizer pages only the state of a tensor of at least 1e5 elements. No LoRA
+matrix is under 4096 elements (they hold 4096, 8192 or 16384), and the `lm_head` copy holds 131072, so the 8-bit
+variants quantize the adapter's state and the paged ones page the head's. A tiny LoRA alone (the usual test model) would pass with no quantized and
 no paged state at all, which is why `check` asserts what the state is: `state1` of dtype `uint8` for an 8-bit
 variant, `state1.is_paged` for a paged one. The dtype is required before and after the restart; paging only before it,
 since what `load_state_dict` does to a paged buffer was not checked (`paged_after_restart` reports it).

@@ -1068,14 +1068,16 @@ def _skipped_three_ways(device: str) -> tuple[list[dict], list[dict], list[dict]
 
 
 def test_a_skipped_fused_step_adds_no_update_evidence(optimizer_device):
-    """The sizes a skipped fused step's record holds (the step before's, or zeros) reach none of the
-    evidence: `build_evidence` (`update_spike`, its count of records, `update_trends`) reads the run
-    the same whether those sizes are what the capture wrote, wild, or not there. A run comparison
-    (`divergence.first_divergence`) finds no divergence between the three either, though it reads
-    those sizes: a single point cannot sustain a departure there."""
+    """A skipped fused step's record holds no update size since Dec 14, 2026 (`records` is `bare`), and
+    sizes standing on such a record, as a capture from before that date wrote them (the step before's,
+    or zeros; `wild` here), reach none of the evidence: `build_evidence` (`update_spike`, its count of
+    records, `update_trends`) reads the run the same with them and without. A run comparison
+    (`divergence.first_divergence`) finds no divergence between them either, though it reads those
+    sizes: a single point cannot sustain a departure there."""
     from tensorquill.divergence import first_divergence
 
     records, wild, bare = _skipped_three_ways(optimizer_device)
+    assert records == bare
     judged = [tensorquill.build_evidence(rows, update_window=4) for rows in (records, wild, bare)]
     assert judged[0] == judged[1] == judged[2]
     check = judged[0]["kind_checks"]["update_spike"]

@@ -1,4 +1,4 @@
-"""Can TensorQuill measure `update_rms` for nanochat's `MuonAdamW` (checklist item 11), on one rank?
+"""Can TensorQuill measure `update_rms` for nanochat's `MuonAdamW`, on one rank?
 
 `update_rms` is, for each parameter, the RMS of the learning-rate-scaled optimizer direction before storage rounding,
 without a separately applied decoupled decay term. In `MuonAdamW` that is `lr * g` in the Muon branch, taken before

@@ -68,7 +68,7 @@ def test_framework_resume_and_capture_parity(tmp_path, case, packages):
 
 @needs_distributed
 def test_deepspeed_zero2_records_the_engines_learning_rates(tmp_path):
-    """Item 10's code clause: the ZeRO-2 case on two CPU ranks, its warmup rates recorded as the ZeRO optimizer applied
+    """The ZeRO-2 case on two CPU ranks, its warmup rates recorded as the ZeRO optimizer applied
     them across the resume. Runs only where DeepSpeed imports."""
     pytest.importorskip("deepspeed")
     import framework_check as fc
@@ -364,7 +364,7 @@ def _assert_continuity(run: dict, overlap: bool, fault: str, rank: int = 0, worl
 @pytest.mark.parametrize("overlap,fault", CONTINUITY, ids=[f"{'overlap' if o else 'no-overlap'}-{f}" for o, f in CONTINUITY])
 @pytest.mark.parametrize("case", ["trainer", "trl"])
 def test_batch_continuity_across_a_resume(tmp_path, case, overlap, fault):
-    """Item 9: distinct examples in an injected order. With overlap the first attempt trains through steps 4 and 5
+    """Distinct examples in an injected order. With overlap the first attempt trains through steps 4 and 5
     before the step-4 checkpoint is loaded again; each fault changes what the resumed attempt is given."""
     for package in HF_PACKAGES[case]:
         pytest.importorskip(package)
@@ -496,3 +496,22 @@ def test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked():
     evidence = tensorquill.build_evidence(_zero2_rows(2))
     assert evidence["incidents"] == []
     assert [(n["check"], n["step"]) for n in evidence["not_checked"]] == [("resume_lr", 4)]
+
+
+def test_the_fp16_zero2_allowance_is_one_resume_lr_gap_at_the_resume_step():
+    """The FP16 ZeRO-2 check passes over `resume_lr` listed once at the resume's step and nothing else: the same entry
+    under FP32 or another framework, at another step, twice, or beside another gap fails the check."""
+    import framework_check as fc
+    import tensorquill
+
+    listed = tensorquill.build_evidence(_zero2_rows(2))["not_checked"]
+    later, data = [{**listed[0], "step": 5}], [{"check": "resume_data", "step": 4}]
+    assert fc.unexpected_gaps("deepspeed", "fp16", None, listed) == []
+    assert fc.unexpected_gaps("deepspeed", "fp16", None, []) == []
+    assert fc.unexpected_gaps("deepspeed", "fp32", None, listed) == ["resume_lr"]
+    assert fc.unexpected_gaps("accelerate", "fp16", None, listed) == ["resume_lr"]
+    assert fc.unexpected_gaps("deepspeed", "fp16", None, later) == ["resume_lr"]
+    assert fc.unexpected_gaps("deepspeed", "fp16", None, listed + later) == ["resume_lr", "resume_lr"]
+    assert fc.unexpected_gaps("deepspeed", "fp16", None, listed + data) == ["resume_data"]
+    assert fc.unexpected_gaps("trainer", "fp32", "unavailable", data) == []
+    assert fc.unexpected_gaps("trainer", "fp32", None, data) == ["resume_data"]

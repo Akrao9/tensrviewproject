@@ -1,6 +1,7 @@
 """What `nanochat_muon.py` claims about measuring `update_rms` for nanochat's `MuonAdamW` on one rank.
 
-Run from `sdk/`, as CI runs the experiments' tests: `pytest -ra ../experiments/optimizer_updates/test_nanochat_muon.py`.
+Run from `sdk/`, as the other experiments' tests are run: `pytest -ra ../experiments/optimizer_updates/test_nanochat_muon.py`.
+No CI job runs this file.
 The tests need a nanochat clone (`NANOCHAT_PATH`, or a `nanochat` folder beside the project) and skip without one.
 Each runs on the CPU and, where CUDA is present, on the GPU; the CUDA cases have only been written, not run.
 """
