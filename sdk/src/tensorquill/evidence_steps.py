@@ -263,11 +263,13 @@ class _ResumeLr:
     resume under `not_checked`, the history is read again as a function of the updates applied
     (`_continues_by_updates`), and the resume continues the run when that reading fits the records before it and the
     resumed rate lies on it. It fits only when the records show it: a skipped step whose next step, of the same
-    attempt, kept its rate, while the rate moved across the applied step next to it on each side the history holds,
-    for every kind of skip (`caller`, `scaler`, `both`) that lies between the extrapolation's first step and the
-    resume, and no skipped step anywhere before the resume followed by a rate that moved. A partial step, a caller's
-    skip the scaler was seen to apply, a skip whose `extra_json` was not read, or a step not recorded between the extrapolation's first step and the resume
-    leaves the update count unknown, so the entry stays. A reading chosen this way never raises and never takes back
+    attempt, kept its rate while the rate moved on each of the two applied steps before the skip and the two after it
+    (`_held_kinds`), for every kind of skip (`caller`, `scaler`, `both`) that lies between the extrapolation's
+    first step and the resume; every applied step among the steps read moved the rate; and no skipped step anywhere
+    before the resume was followed by a rate that moved. A schedule flat for two steps or more (a stair, a constant)
+    cannot show that, so a rate held across a skip there leaves the entry, as do a partial step, a caller's skip the
+    scaler was seen to apply, a skip whose `extra_json` was not read, or a step not recorded between the
+    extrapolation's first step and the resume, which leave the update count unknown. A reading chosen this way never raises and never takes back
     a change: a rate reset to the run's first, or one that differs at the same step, is raised as before, and a
     resume the update reading cannot judge is listed as before.
 
@@ -426,11 +428,20 @@ def _held_kinds(
 ) -> set[str] | None:
     """The kinds of skip the records before `resumed_at` show holding the schedule, or None when a skip moved it.
 
-    A skipped step A whose next step B, of the same attempt, has a rate recorded on both is a witness: B's rate equal
-    to A's says the scheduler did not move on the skip, a different one that it did, and one that moved refutes the
-    reading by updates for the whole run. A held witness shows its kind only where the rate moved across the applied
-    step next to it on each side the history holds (from A - 1 to A, and from B to B + 1, each of that attempt and
-    with the rates recorded), so a schedule flat there, or a constant rate, shows nothing."""
+    A skipped step A whose next step B = A + 1, of the same attempt, has a rate recorded on both is a witness: B's
+    rate equal to A's says the scheduler did not move on the skip, a different one that it did, and one that moved
+    refutes the reading by updates for the whole run. A rate equal across the skip is also what a schedule flat there
+    gives (a stair, a constant), so a held witness shows its kind only where the schedule is seen moving on every
+    update around it: the two steps before A (A - 2 and A - 1) and B and the step after it (B + 1) are applied, all
+    six steps from A - 2 to B + 2 are of the attempt with their rates recorded and before `resumed_at`, and the rate
+    moved across each of those four applied steps. A schedule in stairs of two steps or more cannot give that: it is
+    flat on at least every other change, so at least two of the five changes from A - 2 to B + 2 are flat, and only
+    A's is on a skip."""
+    def moved_on(k: int, attempt: Any) -> bool:
+        return (outcomes.get(k) == ("applied", attempt) and k in history and k + 1 in history
+                and history[k][1] == attempt and history[k + 1][1] == attempt and k + 1 < resumed_at
+                and _lr_moved(history[k][0], history[k + 1][0]))
+
     shown: set[str] = set()
     for a, (kind, attempt) in outcomes.items():
         b = a + 1
@@ -440,16 +451,23 @@ def _held_kinds(
             continue
         if _lr_moved(history[a][0], history[b][0]):
             return None
-        sides = []
-        before, after = a - 1, b + 1
-        if before in history and history[before][1] == attempt and outcomes.get(before) == ("applied", attempt):
-            sides.append(_lr_moved(history[before][0], history[a][0]))
-        if (after < resumed_at and after in history and history[after][1] == attempt
-                and outcomes.get(b) == ("applied", attempt)):
-            sides.append(_lr_moved(history[b][0], history[after][0]))
-        if sides and all(sides):
+        if all(moved_on(k, attempt) for k in (a - 2, a - 1, b, b + 1)):
             shown.add(kind)
     return shown
+
+
+def _moves_on_every_update(
+    history: Mapping[int, tuple[list[float], Any]], outcomes: Mapping[int, tuple[str, Any]], span: range,
+) -> bool:
+    """Whether, among the steps read (`span`), every applied step whose next step of the same attempt has a rate
+    recorded moved the rate. The reading by updates says the schedule moves on each update; an applied step that kept
+    the rate is a flat in the schedule itself, and beside such a flat a rate held across a skip says nothing."""
+    for k in span:
+        if outcomes[k][0] != "applied" or k + 1 not in span or k not in history or k + 1 not in history:
+            continue
+        if history[k][1] == history[k + 1][1] and not _lr_moved(history[k][0], history[k + 1][0]):
+            return False
+    return True
 
 
 def _continues_by_updates(
@@ -464,7 +482,7 @@ def _continues_by_updates(
     The steps are the extrapolation's own: the last ten with a rate recorded before `resumed_at`. Each is placed by
     the updates applied from the first of them, so every step from there to the resume must be recorded with an
     outcome that is `applied` or a whole skip, and at least one a skip, since with none the two readings are the
-    same. The rate is continued along the slope from the first to the last of them, per update, to the updates
+    same; every applied step among them must have moved the rate (`_moves_on_every_update`). The rate is continued along the slope from the first to the last of them, per update, to the updates
     applied before the resume, with the step reading's tolerance (`RESUME_LR_TOLERANCE` relative, or half the slope
     times the updates between); after a last step that was skipped no update comes between, so the resumed rate must
     equal the last one recorded."""
@@ -476,6 +494,8 @@ def _continues_by_updates(
         return False
     kinds = {outcomes[k][0] for k in span} - {"applied"}
     if not kinds:
+        return False
+    if not _moves_on_every_update(history, outcomes, span):
         return False
     shown = _held_kinds(history, outcomes, resumed_at)
     if shown is None or not kinds <= shown:

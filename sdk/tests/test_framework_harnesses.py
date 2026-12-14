@@ -488,10 +488,11 @@ def _zero2_rows(skipped: int | None, save: int = 4) -> list[dict]:
 
 
 def test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked():
-    """Why the FP16 ZeRO-2 run may still list `resume_lr`. The rule reads the history by the updates applied, since
-    step 3 kept step 2's rate after the overflow, and so read it is WarmupLR's minimum twice and one step up: the
-    history of the run with every update applied resumed at step 3, which lists the resume too. The skip is not the
-    cause: resumed at 5, after one more rate, the FP16 records continue the run with nothing listed."""
+    """Why the FP16 ZeRO-2 run may still list `resume_lr`. Step 3 kept step 2's rate after the overflow, but WarmupLR
+    gives its minimum twice, so the applied step 0 kept the rate too: the records show a schedule flat on an applied
+    update, which a scheduler that moved on the skip and was flat there would also give, so the rule does not read the
+    rates by updates applied, resumed at 4 or at 5. Read so, they would be the history of the run with every update
+    applied resumed at step 3, which lists the resume too."""
     import tensorquill
 
     def listed(rows):
@@ -502,7 +503,7 @@ def test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked():
     assert listed(_zero2_rows(None)) == []
     assert listed(_zero2_rows(2)) == [("resume_lr", 4)]
     assert listed(_zero2_rows(None, save=3)) == [("resume_lr", 3)]
-    assert listed(_zero2_rows(2, save=5)) == []
+    assert listed(_zero2_rows(2, save=5)) == [("resume_lr", 5)]
 
 
 def test_the_fp16_zero2_allowance_is_one_resume_lr_gap_at_the_resume_step():
