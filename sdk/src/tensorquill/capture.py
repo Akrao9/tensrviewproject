@@ -960,6 +960,9 @@ class Session:
         self._lead_mark_of: Callable[[], Any] = lambda: None
         self._shares_lead: weakref.WeakKeyDictionary[Any, tuple[Any, bool]] = weakref.WeakKeyDictionary()
         self._grads_after_step = False
+        self._in_closure: dict[str, Any] | None = None
+        self._parked_scratch: torch.Tensor | None = None
+        self._closure_read = torch.compiler.disable(self._read_in_closure)
         self._stepped = False
         self._foreign_stepped = False
         self._weight_check_owed = False
@@ -1299,7 +1302,7 @@ class Session:
         except Exception:  # noqa: BLE001
             return False
 
-    def _before_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
+    def _before_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> tuple[Any, Any] | None:
         try:
             if self._closed:
                 return
@@ -1317,6 +1320,7 @@ class Session:
                 self._grads_recorded = self._grads_partial = self._read_all = False
                 self._read_now.clear()
             self._step_depth, self._outer_frame = 1, wrapper
+            self._in_closure = None
             lead = self._lead() if self._lead is not None else None
             if self._ends_step is not None:
                 ender = self._ends_step()
@@ -1376,10 +1380,108 @@ class Session:
                 self._read_lead_grads(optimizer)
             elif not self._leading and not self._grads_after_step:
                 self._read_own_grads(optimizer)
+            elif self._grads_after_step and self._closure_read_wanted():
+                return self._wrap_closure(optimizer, closure, args, kwargs)
         except Exception as error:  # noqa: BLE001  never into the user's optimizer.step() (AUDIT A-14)
             if _from_signal_handler(error):
                 raise
             self._stop(error, f"its hook before an optimizer's step raised {_short(error)}")
+
+    def _closure_read_wanted(self) -> bool:
+        """Whether a step taken with a closure needs its gradients read inside the step (`_wrap_closure`): for the
+        optimizer that leads, when the step reads gradients and none were recorded by hand; for another, when the
+        step pending reads gradients or the step that ended already did (where `_read_own_grads` merges its read).
+        Host flags only."""
+        if self._leading:
+            return not self._grads_recorded and self._grads_wanted()
+        return self._grads_wanted() or bool(self._steps and self._ring_grad_seen and self._ring_grad_seen[-1])
+
+    def _wrap_closure(self, optimizer: Any, closure: Callable[..., Any], args: Any, kwargs: Any) -> tuple[Any, Any]:
+        """The step's arguments with `closure` replaced by one that calls it and then reads the gradients, for the
+        global step pre-hook to return: PyTorch steps with the arguments a pre-hook returns, on 2.6 and 2.15 alike
+        (`Optimizer.profile_hook_step`), and hands the same ones to the post-hooks. Under `step(closure)` the backward
+        runs inside the step, and an optimizer may change `.grad` in place before its step returns (PyTorch's foreach
+        SGD with Nesterov momentum adds `momentum * buf` into it: 1.9 times the gradient on the first step at 0.9), so
+        a read after the step is not the gradient's (Dec 14, 2026). The read is made each time the closure returns,
+        before the optimizer goes on (`_read_in_closure`), so a closure called several times in one step (LBFGS)
+        leaves its last call's gradient. The user's closure is called with the arguments it is given, outside any
+        handler: what it returns is returned and what it raises goes on unchanged. Only the read is kept from
+        `torch.compile`, so a compiled model called inside the closure compiles as before. A closure called after
+        its step ended, or after `close()`, is only the user's. An optimizer that never calls its closure is read
+        after its step, as before."""
+        state: dict[str, Any] = {"optimizer": optimizer, "leading": self._leading, "read": False, "parked": None}
+        self._in_closure = state
+        read = self._closure_read
+
+        def closure_then_read(*given: Any, **named: Any) -> Any:
+            out = closure(*given, **named)
+            if self._in_closure is state:
+                read(optimizer, state)
+            return out
+
+        if callable(kwargs.get("closure")):
+            return args, {**kwargs, "closure": closure_then_read}
+        return (args[0], closure_then_read, *args[2:]), kwargs
+
+    @torch.no_grad()
+    def _read_in_closure(self, optimizer: Any, state: dict[str, Any]) -> None:
+        """When a step's closure returns (`_wrap_closure`), before the optimizer changes anything. The optimizer
+        that leads the step (as the pre-hook judged it) reads as it does in the pre-hook without a closure
+        (`_read_lead_grads`), unless gradients were recorded by hand; a later call of the closure in the same step
+        clears the norm columns of the rows it reads and reads them again. Another optimizer may still take the
+        lead or merge into the step that ended once its step returns, so it cannot write the record here: it reads
+        the parameters it holds into a parked scratch on the device (`_parked_scratch`, the held rows cleared
+        first), which the post-hook's reads take in place of `.grad` (`_parked_for`). One gradient read a call, no
+        sync, no transfer. Never raises into training but for an exception a signal handler raised, as the hooks."""
+        try:
+            if self._closed or self._stopped or self._in_closure is not state:
+                return
+            if state["leading"]:
+                if self._by_hand or not self._grads_wanted():
+                    return
+                if state["read"]:
+                    indices = self._lead_reads(optimizer)
+                    if indices is None:
+                        self._grad[:, :2].zero_()
+                    elif indices:
+                        self._grad[:, :2].index_fill_(0, self._index(tuple(indices)), 0.0)
+                elif self._grads_recorded:
+                    return
+                self._read_lead_grads(optimizer)
+                state["read"] = True
+                return
+            indices = self._held_entry(optimizer)[1]
+            if not indices:
+                return
+            n = len(self._params)
+            index = self._held_index(optimizer)
+            parked = self._parked_scratch
+            if parked is None or parked.shape[0] != n or parked.device != self._grad.device:
+                parked = self._parked_scratch = torch.zeros(n, 2, dtype=self._grad.dtype, device=self._grad.device)
+            elif len(indices) == n:
+                parked.zero_()
+            else:
+                parked.index_fill_(0, index if index is not None else self._index(tuple(indices)), 0.0)
+            self._read_grads(indices, parked, index)
+            state["parked"] = indices
+            state["read"] = True
+        except Exception as error:  # noqa: BLE001  never into the user's optimizer.step() (AUDIT A-14)
+            if _from_signal_handler(error):
+                raise
+            self._stop(error, f"its read of the gradients in an optimizer's closure raised {_short(error)}")
+
+    def _parked_for(self, optimizer: Any) -> tuple[tuple[int, ...], torch.Tensor] | None:
+        """At the end of `optimizer`'s step: the positions its closure's read parked and the scratch that holds them
+        (`_read_in_closure`), or None when none was parked for it this step or the session's parameters changed
+        since (the post-hook then reads `.grad`, as before). Ends the step's closure state, so a closure called
+        later reads nothing. Host work only."""
+        state, self._in_closure = self._in_closure, None
+        if state is None or state["optimizer"] is not optimizer or state["parked"] is None:
+            return None
+        parked = self._parked_scratch
+        if parked is None or parked.shape[0] != len(self._params) or self._held_entry(optimizer)[1] != state["parked"]:
+            return None
+        return state["parked"], parked
 
     def _after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """After every optimizer step (`auto_step`). An exception raised into it (a signal handler's) takes the step
@@ -1400,6 +1502,7 @@ class Session:
                 self._step_depth -= 1
                 return
             self._step_depth, self._outer_frame = 0, None
+            parked = self._parked_for(optimizer)
             self._stepped = True
             if (
                 not self._leading and self._ends_step is None
@@ -1420,7 +1523,7 @@ class Session:
                 closure = callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
                 self._late_kept = (threading.get_ident(), self._keep_late(optimizer, closure))
             if not self._leading and callable(kwargs.get("closure", args[1] if len(args) > 1 else None)):
-                self._read_own_grads(optimizer)
+                self._read_own_grads(optimizer, parked)
             if self.updates:
                 stepped_with = callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
                 if follows and not self._update_recorded:
@@ -1442,7 +1545,7 @@ class Session:
             if not self._leading:
                 return
             if self._grads_after_step and not self._grads_recorded and self._grads_wanted():
-                self._read_lead_grads(optimizer)
+                self._read_lead_grads(optimizer, parked)
             if self._snapshot_due and self._snapshot_before is not None:
                 self._snapshot_due = False
                 self._pending_checkpoint["optimizer"] = {
@@ -1979,22 +2082,34 @@ class Session:
                 stacklevel=3,
             )
 
-    def _read_lead_grads(self, lead: Any) -> None:
+    def _read_lead_grads(self, lead: Any, parked: tuple[tuple[int, ...], torch.Tensor] | None = None) -> None:
         """At the step of the optimizer that ends the step (or, under a scaler, the one that leads): the gradients
         of the parameters it holds and of those no other optimizer that stepped since its last step holds
         (`_lead_reads`); each of those others reads what it holds at its own step (`_read_own_grads`). With one
-        optimizer, every parameter, as before."""
+        optimizer, every parameter, as before.
+
+        `parked`: the positions it holds and the scratch its closure's read left them in (`_parked_for`), for an
+        optimizer that took the lead after a step with a closure: those are taken from the scratch, merged where a
+        gradient was found, and only the others are read from `.grad`, which its update did not touch."""
         if self._frozen:
             self._take_unfrozen()
         indices = self._lead_reads(lead)
-        self._read_grads(indices, self._grad)
+        if parked is not None and parked[1].shape[0] == len(self._params):
+            held, scratch = parked
+            mine = set(held)
+            rest = [i for i in (range(len(self._params)) if indices is None else indices) if i not in mine]
+            if rest:
+                self._read_grads(rest, self._grad)
+            self._merge_read(held, self._grad, False, self._held_index(lead), scratch=scratch)
+        else:
+            self._read_grads(indices, self._grad)
         if indices is None:
             self._read_all = True
         else:
             self._read_now.update(indices)
         self._grads_recorded = True
 
-    def _read_own_grads(self, optimizer: Any) -> None:
+    def _read_own_grads(self, optimizer: Any, parked: tuple[tuple[int, ...], torch.Tensor] | None = None) -> None:
         """At the step of an optimizer that does not end the step (Dec 5, 2026): the gradients of the parameters it
         holds, read now, on the device, in place. Before, gradients were read only where the step ends, so a
         parameter only such an optimizer steps, on a gradient made after that read and cleared before the next (a
@@ -2006,7 +2121,9 @@ class Session:
         ring, parameter by parameter where a gradient was there, and only when that step read gradients. Otherwise
         (a loss scaler's update or `ends_step=` ends the step later) it goes into the step still pending, when
         that step reads gradients. A parameter read twice in one step keeps the later read that found a gradient:
-        an optimizer that steps several times in one step leaves its last read. Never raises into training."""
+        an optimizer that steps several times in one step leaves its last read. `parked`: what its closure's read
+        left in a scratch (`_parked_for`), taken in place of `.grad`, which its update may have changed. Never
+        raises into training."""
         try:
             entry = self._held_entry(optimizer)
             indices = entry[1]
@@ -2016,14 +2133,18 @@ class Session:
                 if not (self._ring_grad_seen and self._ring_grad_seen[-1]):
                     return
                 newest = self._newest_row()
-                if len(indices) == 1 and not self._newest_by_hand and self._read_one(indices[0], newest):
+                if (parked is None and len(indices) == 1 and not self._newest_by_hand
+                        and self._read_one(indices[0], newest)):
                     self._mark_held("gradread")
                     return
                 row = self._grad_ring()[newest]
-                self._merge_read(indices, row, self._newest_by_hand, self._held_index(optimizer))
+                self._merge_read(indices, row, self._newest_by_hand, self._held_index(optimizer),
+                                 scratch=None if parked is None else parked[1])
                 self._mark_held("gradread")
             elif self._grads_wanted():
-                if self._by_hand:
+                if parked is not None:
+                    self._merge_read(indices, self._grad, self._by_hand, self._held_index(optimizer), scratch=parked[1])
+                elif self._by_hand:
                     self._merge_read(indices, self._grad, True, self._held_index(optimizer))
                 else:
                     self._read_grads(indices, self._grad, self._held_index(optimizer))
@@ -4499,6 +4620,7 @@ class Session:
                 self._next_step, self._steps_committed, self._probe_off_written = (current, steps_committed,
                                                                                    probe_off_written)
             self._grads_recorded = self._clip_recorded = self._update_recorded = False
+            self._in_closure = None
             self._update_rows_by = {}
             self._update_pending.clear()
             self._owners_now.clear()
@@ -5802,6 +5924,7 @@ class Session:
             return
         try:
             self._closed, self._close_owed = True, False
+            self._in_closure = None
             _open_sessions.discard(self)
             for undo in (
                 lambda: datawait.unwatch(self),
