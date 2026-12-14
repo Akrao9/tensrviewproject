@@ -485,6 +485,8 @@ class BeforeReader:
 FOREIGN = cu.REASONS["foreign"]
 NAN_REFUSED = cu.REASONS["refused_value"].format(name="0.weight")
 RAISED = "its update reader raised ValueError: before broke"
+SGD_UNREAD = ("SGD is not Adam or AdamW: the update size is worked out from the two moments Adam keeps "
+              "(exp_avg and exp_avg_sq), which this optimizer does not have")
 PLANNED = {0: "one", 2: f"one; and from step 2: {FOREIGN}",
            5: f"one; and from step 2: {FOREIGN}; and from step 5: {NAN_REFUSED}"}
 WHERE = {
@@ -493,6 +495,7 @@ WHERE = {
     "flush_between_two_optimizers": PLANNED,
     "before_raises": {1: "early", 3: f"early; and from step 3: {RAISED}"},
     "step_raises_then_close": {1: "early", 2: f"early; and from step 3: {RAISED}"},
+    "an_unread_optimizer_then_a_reader_of_its_class": {0: SGD_UNREAD, 5: f"{SGD_UNREAD}; and from step 5: late"},
 }
 
 
@@ -510,6 +513,26 @@ def _scenario(name, sink, pinned):
             if name == "hand_driven":
                 session.record_updates(opt)
                 session.step()
+        session.close()
+    elif name == "an_unread_optimizer_then_a_reader_of_its_class":
+        params = list(model.parameters())
+        unread, opt = torch.optim.SGD(params[:2], lr=0.1), torch.optim.SGD(params[2:], lr=0.1)
+        calls = []
+
+        def late(optimizer):
+            calls.append(1)
+            values = grad_rms(optimizer)
+            if len(calls) == 6:
+                values[next(iter(values))] = "late"
+            return values
+
+        session = tensorquill.init(model, update_adapters={opt: late}, **options)
+        for _ in range(9):
+            unread.zero_grad()
+            opt.zero_grad()
+            _loss(model).backward()
+            unread.step()
+            opt.step()
         session.close()
     elif name == "flush_between_two_optimizers":
         params = list(model.parameters())
@@ -548,8 +571,10 @@ def test_each_reason_is_written_on_the_record_of_its_step_however_far_the_writer
                                                                                       monkeypatch):
     """The same reasons on the same records with a writer that keeps up and one that lags by several steps, on the
     flush and the pinned flush: on automatic and hand-driven steps, with a `flush()` between two optimizers of one
-    class, with a `before()` that raises, and with a step that raises before `close()`, whose reason has no record
-    of its own and is written on the last one. Two kinds the training thread finds and one the writer finds (the
+    class, with a `before()` that raises, with a step that raises before `close()`, whose reason has no record
+    of its own and is written on the last one, and with an optimizer no reader reads whose built-in reason was
+    written at step 0 before a reader of its class gives one at step 5 (with a lagging writer the built-in reason
+    was written a second time, on a record that moved with the lag). Two kinds the training thread finds and one the writer finds (the
     refused NaN at step 5) fill the three places, so the fourth ("last", step 6) is never said. At 874e9c06 the
     records said each reason on the first record written after it was known, which moved with the writer's lag."""
     if pinned:

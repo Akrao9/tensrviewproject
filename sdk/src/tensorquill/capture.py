@@ -2746,7 +2746,9 @@ class Session:
         What a record says depends only on the steps the reasons were found at, not on how far the writer lags the
         training thread: every reason found at a step is kept before that step's record is handed over (a record is
         held until the next step's hooks have run), and the writer takes them in step order. So the text written
-        later always extends the text written earlier. Only the writer reads and writes `_reasons_placed`. A
+        later always extends the text written earlier. A built-in reason the list was started with (`_update_why`,
+        with no step) is written as the first part of the next text and never alone: it was written as a note
+        already, or comes with the reason that started the list. Only the writer reads and writes `_reasons_placed`. A
         reason found at a step that gets no record is written on the last record at `close()`
         (`_place_late_reasons`); one found after a `flush()` that left no record to write is not written. A
         class's list holds at most `capture_updates.REASONS_PER_OPTIMIZER` kinds, so a record's scan is short."""
@@ -2758,15 +2760,15 @@ class Session:
         for name in list(lists):
             entries = tuple(lists[name])
             taken, kept = placed.get(name, (set(), []))
-            size = len(kept)
+            grew = False
             for index, entry in enumerate(entries):
                 if index not in taken and (entry[3] is None or entry[3] <= step):
                     taken.add(index)
-                    _updates.keep_reason(kept, entry)
+                    grew = _updates.keep_reason(kept, entry) and entry[3] is not None or grew
             for kind, text in found.get(name, ()):
-                _updates.keep_reason(kept, (kind, text, step, step))
+                grew = _updates.keep_reason(kept, (kind, text, step, step)) or grew
             placed[name] = (taken, kept)
-            if len(kept) > size:
+            if grew:
                 record["update_not_read"] = {**record.get("update_not_read", {}), name: _updates.joined_reasons(kept)}
 
     def _unwritten_update_why(self, notes: Mapping[str, str]) -> dict[str, str]:
