@@ -456,26 +456,55 @@ def _caller_frame(depth: int) -> Any:
     return frame
 
 
-def _frame_key(frame: Any) -> tuple[int, Any]:
-    """What a session keeps of the frame of the optimizer step it is in (`_outer_frame`): its `id` and its code, not the
-    frame. A frame cannot be referred to weakly, and one kept after a step that raised (whose post-hook never runs)
-    would keep that step's locals: its arguments, the optimizer, the closure and the hook that refers back to the
-    session, so a closed session would be freed only by a garbage collection (Dec 14, 2026)."""
-    return id(frame), frame.f_code
+def _frame_key(frame: Any, optimizer: Any) -> tuple[int, Any, Any]:
+    """What a session keeps of the optimizer step it is in (`_outer_frame`), to tell a step taken inside it: the step
+    wrapper's frame by its `id` and code, and a weak reference to the stepping optimizer (None for one that cannot be
+    referred to weakly), never the frame or the optimizer. A frame cannot be referred to weakly, and one kept after a
+    step that raised (whose post-hook never runs) would keep that step's locals: its arguments, the optimizer, the
+    closure and the hook that refers back to the session, so a closed session would be freed only by a garbage
+    collection (Dec 14, 2026)."""
+    try:
+        ref = weakref.ref(optimizer)
+    except TypeError:
+        ref = None
+    return id(frame), frame.f_code, ref
 
 
-def _on_stack(key: tuple[int, Any] | None, start: Any, limit: int = 64) -> bool:
-    """Whether the frame `key` names (`_frame_key`) is `start` or a caller of it, within `limit` frames. A frame's `id`
-    is unique while it lives; a frame of a step that raised and was freed can have its `id` taken by a new frame, and
-    this is then wrong only for a new frame of the same code (an optimizer's step wrapper) that is a caller of the step
-    asking, that is, for a step taken inside another optimizer's step."""
+def _on_stack(key: tuple[int, Any, Any] | None, start: Any, limit: int = 64) -> bool:
+    """Whether the step `key` names (`_frame_key`) is still in progress on the stack at `start` or a caller of it,
+    within `limit` frames: a frame of that `id` and code is there, and it is the step of that same optimizer, still
+    alive (its `self`, or the first of its `args`, read from the frame's locals only when `id` and code match). A key
+    left by a step that raised names a frame that may be gone, whose `id` a later frame of the same code can take
+    (PyTorch's step wrapper has one code for every optimizer): that frame matches only if it is a step of the same
+    optimizer, and a step of that optimizer on the stack above is one in progress, so the answer is right whichever
+    frame it is. An optimizer that cannot be referred to weakly (none that subclasses `torch.optim.Optimizer`) never
+    matches, so a step inside its step is counted as a step of its own. The search starts at the caller of the step
+    asking, so a step's own frame, which may take the `id` of its earlier step that raised, is never looked at.
+    Never raises."""
     if key is None:
         return False
+    ident, code, ref = key
     while start is not None and limit > 0:
-        if id(start) == key[0] and start.f_code is key[1]:
-            return True
+        if id(start) == ident and start.f_code is code:
+            return ref is not None and _steps_optimizer(start, ref())
         start, limit = start.f_back, limit - 1
     return False
+
+
+def _steps_optimizer(frame: Any, optimizer: Any) -> bool:
+    """Whether `frame`, a frame of PyTorch's optimizer step wrapper, is the step of `optimizer` (not None): its local
+    `self`, or the first of its `args`. False when neither can be read."""
+    if optimizer is None:
+        return False
+    try:
+        local = frame.f_locals
+        stepping = local.get("self", _UNSET)
+        if stepping is _UNSET:
+            args = local.get("args")
+            stepping = args[0] if isinstance(args, tuple) and args else None
+        return stepping is optimizer
+    except Exception:  # noqa: BLE001
+        return False
 
 
 _last_attempt = 0
@@ -987,7 +1016,7 @@ class Session:
         self._probe_owed = False
         self._held: dict[str, Any] | None = None
         self._step_depth = 0
-        self._outer_frame: tuple[int, Any] | None = None
+        self._outer_frame: tuple[int, Any, Any] | None = None
         self._closed = False
         self._pid = os.getpid()
         self._phase = "train"
@@ -1332,7 +1361,7 @@ class Session:
             if self._step_depth and not self._by_hand:
                 self._grads_recorded = self._grads_partial = self._read_all = False
                 self._read_now.clear()
-            self._step_depth, self._outer_frame = 1, _frame_key(wrapper)
+            self._step_depth, self._outer_frame = 1, _frame_key(wrapper, optimizer)
             self._in_closure = None
             lead = self._lead() if self._lead is not None else None
             if self._ends_step is not None:
