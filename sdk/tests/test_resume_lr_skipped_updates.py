@@ -53,7 +53,8 @@ def _rows(plan, skips=None, *, held=True, rate=_warm, resumed=None):
 def _listed(records):
     found = tensorquill.build_evidence(records)
     lr = [i for i in found["incidents"] if i["kind"] == "resume_lr_change"]
-    return [(n["check"], n["step"]) for n in found.get("not_checked", [])], [c["step"] for i in lr for c in i["changes"]]
+    return ([(n["check"], n.get("step")) for n in found.get("not_checked", [])],
+            [c["step"] for i in lr for c in i["changes"]])
 
 
 TWO = [(1, 0, 6), (2, 6, 8)]
@@ -125,6 +126,27 @@ def test_a_kind_of_skip_no_record_showed_held_stays_listed():
 def test_a_step_whose_update_is_in_doubt_stays_listed(kind):
     """A partial step, or a caller's skip the scaler was seen to apply, leaves the updates applied unknown."""
     assert _listed(_rows(TWO, {(1, 1): "scaler", (1, 3): kind})) == ([("resume_lr", 6)], [])
+
+
+def test_a_skip_whose_extra_json_was_not_read_stays_listed():
+    """Who skipped and whether some optimizers applied travel in `extra_json`: a skip the store's reader could not read
+    it on may be a partial step, so the updates applied are unknown."""
+    from tensorquill.flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
+
+    records = _rows(TWO, SKIPS)
+    records[3][COLUMNS_NOT_READ] = ColumnsNotRead({"extra_json": "extra_json is not JSON text"})
+    listed, raised = _listed(records)
+    assert ("resume_lr", 6) in listed and raised == []
+
+
+def test_scalar_rows_between_the_steps_change_nothing():
+    """A scalar-only row after each skipped step is never a training step and leaves the reading as it was."""
+    records = _rows(TWO, SKIPS)
+    for at in (4, 2):
+        records.insert(at, {"schema_version": 2, "record": "scalars", "run_id": "r", "rank": 0, "attempt": 1,
+                            "step": at - 1, "seq": at, "scalars": {"eval/loss": 0.5}})
+    assert _listed(records) == ([], [])
+    _hold_the_prefix_rule("scalar-rows", records)
 
 
 def test_skips_at_the_start_as_a_scaler_calibrates_are_followed():

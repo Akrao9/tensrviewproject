@@ -14,6 +14,7 @@ import math
 from typing import Any, Iterable, Mapping
 
 from .evidence_system import _number as _finite
+from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .evidence_common import SCALE_FLOOR, SCALE_SKIP_RUN, _is_non_finite, _lr_list, _object, layer_entries
 
 
@@ -265,7 +266,7 @@ class _ResumeLr:
     attempt, kept its rate, while the rate moved across the applied step next to it on each side the history holds,
     for every kind of skip (`caller`, `scaler`, `both`) that lies between the extrapolation's first step and the
     resume, and no skipped step anywhere before the resume followed by a rate that moved. A partial step, a caller's
-    skip the scaler was seen to apply, or a step not recorded between the extrapolation's first step and the resume
+    skip the scaler was seen to apply, a skip whose `extra_json` was not read, or a step not recorded between the extrapolation's first step and the resume
     leaves the update count unknown, so the entry stays. A reading chosen this way never raises and never takes back
     a change: a rate reset to the run's first, or one that differs at the same step, is raised as before, and a
     resume the update reading cannot judge is listed as before.
@@ -399,11 +400,15 @@ def _compare_resume(
 def update_outcome(record: Mapping[str, Any]) -> str:
     """What a record says of its step's update, as `_ResumeLr` reads the schedule by updates applied: `applied`, the
     kind of a whole skip (`skipped_by`'s `caller`, `scaler` or `both`), or `unknown` for a partial step (some
-    optimizers applied, and a scheduler tied to them may have moved) and for a caller's skip the scaler was seen to
-    apply (`scaler_applied`), where whether an update happened is in doubt."""
+    optimizers applied, and a scheduler tied to them may have moved), for a caller's skip the scaler was seen to
+    apply (`scaler_applied`), where whether an update happened is in doubt, and for a skip whose `extra_json` the
+    store's reader could not read (`flight.ColumnsNotRead`), since who skipped and `step_skipped_part` travel there."""
     by = skipped_by(record)
     if by is None:
         return "applied"
+    mark = record.get(COLUMNS_NOT_READ)
+    if isinstance(mark, ColumnsNotRead) and "extra_json" in mark:
+        return "unknown"
     if partial_step(record) or (by == "caller" and record.get("scaler_applied") is True):
         return "unknown"
     return by
