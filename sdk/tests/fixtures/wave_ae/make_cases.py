@@ -275,10 +275,11 @@ for label, value in (("every_optimizer_skipped", {"skipped": 2, "of": 2}), ("no_
          given, {"loss_scale_trouble_step": 9, "reason": "skips", "consecutive_skips": 10,
                  "counters_at_end": {"recorded_steps": 11, "skipped_steps": 11, "streak": 11, "partial_steps": 0}})
 
-given = {"records": full(range(3)) + [partial(3) | {"grad_scale": 1e-9}]}
+given = {"records": [skip(s, grad_scale=8.0) for s in range(3)] + [partial(3) | {"grad_scale": 1e-9}]}
 case("a_low_loss_scale_on_a_partial_step", 4, "pin",
-     "A loss scale below the floor measured on a partial step raises the rule with reason `scale`: the measurement is "
-     "the evidence, as on any step.",
+     "A loss scale that fell below the floor, from 8.0 on the steps before, measured on a partial step raises the rule "
+     "with reason `scale`: the measurement is the evidence, as on any step. (Since Dec 13, 2026 a scale below the floor "
+     "that never fell raises nothing, so the case records the higher scale first.)",
      given, {"loss_scale_trouble_step": 3, "reason": "scale"})
 
 given = {"records": [

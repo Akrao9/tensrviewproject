@@ -2247,23 +2247,26 @@
   "a_low_loss_scale_on_a_partial_step": {
    "section": 4,
    "status": "pin",
-   "says": "A loss scale below the floor measured on a partial step raises the rule with reason `scale`: the measurement is the evidence, as on any step.",
+   "says": "A loss scale that fell below the floor, from 8.0 on the steps before, measured on a partial step raises the rule with reason `scale`: the measurement is the evidence, as on any step. (Since Dec 13, 2026 a scale below the floor that never fell raises nothing, so the case records the higher scale first.)",
    "given": {
     "records": [
      {
       "step": 0,
       "step_skipped": true,
-      "step_skipped_by": "scaler"
+      "step_skipped_by": "scaler",
+      "grad_scale": 8.0
      },
      {
       "step": 1,
       "step_skipped": true,
-      "step_skipped_by": "scaler"
+      "step_skipped_by": "scaler",
+      "grad_scale": 8.0
      },
      {
       "step": 2,
       "step_skipped": true,
-      "step_skipped_by": "scaler"
+      "step_skipped_by": "scaler",
+      "grad_scale": 8.0
      },
      {
       "step": 3,

@@ -59,8 +59,15 @@ def _loss_scale_judged(records: list[dict[str, Any]]) -> tuple[dict[str, Any] | 
 
     The incident is the first step where mixed-precision loss scaling is in trouble:
     SCALE_SKIP_RUN or more consecutive scaler-confirmed skips among observations judged by this rule,
-    or the loss scale below SCALE_FLOOR. Needs `step_skipped` and `grad_scale`, recorded with
-    `init(..., scaler=)`.
+    or the loss scale below SCALE_FLOOR after it fell there: below a higher scale recorded before it in the
+    records fed, of any attempt. Needs `step_skipped` and `grad_scale`, recorded with `init(..., scaler=)`.
+
+    A scale below SCALE_FLOOR that never fell (constant, or rising from the first scale recorded) is the
+    user's setting, not trouble, and raises nothing (since Dec 13, 2026): PyTorch's `GradScaler` takes any
+    positive `init_scale`, and one started at 0.5 that applies every update read unhealthy at step 0 before
+    (the audit of Dec 13, 2026). Such a scale shows in the `grad_scale` series every reader gives. A scale
+    that fell below SCALE_FLOOR from a higher one recorded earlier, a resume's included, raises as before,
+    with reason `scale`; so does a fall while already below it (0.5 to 0.25).
 
     Only a skip the scaler confirmed counts (`step_skipped_by` `scaler` or `both`, or no such
     key: STEP_AND_EVIDENCE_CONTRACT.md, section 1, as the author amended it). A skip only the
@@ -83,11 +90,12 @@ class _LossScale:
     """`_loss_scale_judged`'s state, fed records in step order: the streak and counts so far and
     the first incident."""
 
-    __slots__ = ("streak", "skipped", "total", "partial", "first")
+    __slots__ = ("streak", "skipped", "total", "partial", "first", "high")
 
     def __init__(self) -> None:
         self.streak, self.skipped, self.total, self.partial = 0, 0, 0, 0
         self.first: dict[str, Any] | None = None
+        self.high: float | None = None
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LossScale":
         run, floor = SCALE_SKIP_RUN, SCALE_FLOOR
@@ -108,7 +116,10 @@ class _LossScale:
                 self.streak = self.streak + 1 if by is not None else 0
             scale = _finite(record.get("grad_scale"))
             streak = self.streak
-            if self.first is None and (streak >= run or (scale is not None and scale < floor)):
+            fell = scale is not None and self.high is not None and scale < self.high
+            if scale is not None and (self.high is None or scale > self.high):
+                self.high = scale
+            if self.first is None and (streak >= run or (fell and scale < floor)):
                 self.first = {
                     "kind": "loss_scale_trouble",
                     "step": int(record["step"]),

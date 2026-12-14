@@ -83,7 +83,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "loss_scale_trouble": (
         "gpu",
-        "seeded_kinds.py --case loss_scale_trouble plants the fault at a known step in a real training run and exits 1 unless the planted arm reports loss_scale_trouble inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16)",
+        "seeded_kinds.py --case loss_scale_trouble plants the fault at a known step in a real training run and exits 1 unless the planted arm reports loss_scale_trouble inside its window at the planted place and the matched control, with the kind checked, reports none; it printed PASS on an RTX PRO 6000 Blackwell at 12fe107a (Dec 12, 2026; SmolLM2-360M in BF16). The rule changed after that run: since Dec 13, 2026 a scale below 1 raises only when it fell there from a higher recorded scale, and the planted case has not run on a GPU since that change",
         (
             ("sdk/examples/seeded_kinds.py", "return Verdict(kind, FAIL, f\"the control arm, with nothing planted, reports {kind} at step {hit.get('step')}: \""),
             ("GPU_RUN_SHEET.md", "`seeded_kinds.py --case <kind>` printed PASS for sixteen kinds on an RTX PRO 6000 Blackwell at `12fe107a` (Dec 12, 2026; PyTorch 2.15.0, SmolLM2-360M in BF16, eager)"),

@@ -715,20 +715,21 @@ def test_a_kinds_slowest_rule_reports_on_exactly_the_records_it_needs(name):
 
 
 def test_a_kind_can_report_through_a_faster_rule_before_it_has_enough_history():
-    # A loss scale below 1 is reported on the first record; the run of skips needs ten.
-    evidence = tensorquill.build_evidence(_each([{"step_skipped": False, "grad_scale": 0.5}]))
+    # A loss scale that fell below 1 is reported on the second record; the run of skips needs ten.
+    evidence = tensorquill.build_evidence(_each([{"step_skipped": False, "grad_scale": 2.0},
+                                                 {"step_skipped": False, "grad_scale": 0.5}]))
     assert [(i["kind"], i["reason"]) for i in evidence["incidents"]] == [("loss_scale_trouble", "scale")]
     check = evidence["kind_checks"]["loss_scale_trouble"]
-    assert (check["records"], check["records_needed"], check["enough_history"]) == (1, 10, False)
+    assert (check["records"], check["records_needed"], check["enough_history"]) == (2, 10, False)
     assert evidence["run_state"]["state"] == "unhealthy"
     # The incident stands, and the line and the listing say so beside the count. The loss scale
     # is also `resume_incomplete`'s input since lane W3 (E3), so that kind is checked too.
     assert ev.checked_line(evidence) == (
         "3 of 39 kinds checked, 1 of them without enough history yet"
-        " (loss_scale_trouble 1 of 10 records but reported by a faster rule), 36 not configured"
+        " (loss_scale_trouble 2 of 10 records but reported by a faster rule), 36 not configured"
     )
     assert ev.kinds_by_value(evidence)["not_enough_history"] == {
-        "loss_scale_trouble": {"records": 1, "records_needed": 10, "reported": True},
+        "loss_scale_trouble": {"records": 2, "records_needed": 10, "reported": True},
     }
     # The total's gradient spike needs eleven records, the kind thirteen.
     spiked = tensorquill.build_evidence(_each([{"grad_norm": 1.0}] * 10 + [{"grad_norm": 80.0}]))

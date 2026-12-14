@@ -58,8 +58,10 @@ def test_loss_scale_trouble_detector():
         r["step_skipped"] = True
     hit = _loss_scale(base)
     assert hit["step"] == 19 and hit["reason"] == "skips" and hit["skipped_steps"] == 15
-    collapsed = [{"run_id": "s", "step": 0, "step_skipped": False, "grad_scale": 0.5}]
+    collapsed = [{"run_id": "s", "step": 0, "step_skipped": False, "grad_scale": 2.0},
+                 {"run_id": "s", "step": 1, "step_skipped": False, "grad_scale": 0.5}]
     assert _loss_scale(collapsed)["reason"] == "scale"
+    assert _loss_scale(collapsed[1:]) is None
     summary = tensorquill.incident_summary(tensorquill.build_evidence(base))
     assert "Loss scaling in trouble at step 19" in summary
 

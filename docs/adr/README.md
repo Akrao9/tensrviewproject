@@ -323,6 +323,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [How the all-ranks view turns each judged rank's kind_checks into the run's (run_kind_checks)](sdk-evidence/run-kind-checks-rule.md)
 - [How the cross-rank replica object is read from a status: not_made says why, and the view drops the whole withheld lists](sdk-evidence/replica-object-from-status.md)
 - [How the store's part files are listed: by rank folder, by name with ASCII digits, with os.scandir](sdk-evidence/store-parts-listing.md)
+- [loss_scale_trouble raises a scale below 1 only when it fell there from a higher recorded scale](sdk-evidence/loss-scale-below-one-only-after-a-fall.md)
 - [Modules the capture cannot read are named once for the run under layers_not_read; coverage decides whether the activation kinds stay checked](sdk-evidence/layers-not-read-coverage.md)
 - [Observation settings mappings are pooled by their JSON text and compared by identity](sdk-evidence/replica-settings-pooled.md)
 - [Parquet parts are read with partitioning=None](sdk-evidence/pyarrow-partitioning-none.md)

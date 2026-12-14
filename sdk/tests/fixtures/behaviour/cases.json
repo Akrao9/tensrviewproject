@@ -1508,10 +1508,15 @@
   "a_low_loss_scale_on_a_skip_only_the_caller_reported": {
    "section": 1,
    "status": "pin",
-   "says": "A loss scale below the floor is recorded on a step whose skip only the caller reported. The scale is still read: it is the scale's own reading, not the skip's.",
+   "says": "A loss scale that fell below the floor from 2.0 a step before is recorded on a step whose skip only the caller reported. The scale is still read: it is the scale's own reading, not the skip's. (Since Dec 13, 2026 a scale below the floor that never fell raises nothing, so the case records the higher scale first.)",
    "detector": "build_evidence",
    "kind": "loss_scale_trouble",
    "records": [
+    {
+     "step": 2,
+     "step_skipped": false,
+     "grad_scale": 2.0
+    },
     {
      "step": 3,
      "step_skipped": true,
