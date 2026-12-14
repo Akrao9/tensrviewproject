@@ -1029,7 +1029,8 @@ def test_every_case_a_step_names_is_collected_from_what_it_runs(job_name, step):
     run = block_after(step_text(job(job_name), step), "run: |").splitlines()[0]
     words = [word for word in shlex.split(run)[1:] if word not in ("-ra", "-o", "junit_family=xunit1")]
     paths = [word for word in words if not word.startswith("--junitxml=")]
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(SDK / "src"), os.environ.get("PYTHONPATH", "")])}
+    env = {key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"}
+    env["PYTHONPATH"] = os.pathsep.join([str(SDK / "src"), os.environ.get("PYTHONPATH", "")])
     done = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-rs", "-p", "no:cacheprovider",
                            *paths], cwd=SDK, env=env, capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
