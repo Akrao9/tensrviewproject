@@ -203,7 +203,7 @@ def _expected(session, block, state):
         if update is not None and update_seen and update_seen[i]:
             measured = {name: row[0] for name, row in zip(names, update[i]) if row[1] == 1.0}
             said = [(index, kinds[row[1]]) for index, row in enumerate(update[i]) if row[1] in kinds]
-            if measured or not said:
+            if measured:
                 record["update_rms"] = measured
             for index, kind in said:
                 owner = session._update_owner.get(index, "")
@@ -394,7 +394,7 @@ def test_a_block_built_by_hand_equals_the_row_by_row_reading():
         assert records[1]["update_not_read"] == {"": (
             f"{cu.REASONS['refused_value'].format(name=names[1])}; and from step 2: "
             f"{cu.REASONS['stale'].format(name=names[2])}; and from step 2: {cu.REASONS['shared'].format(name=names[3])}")}
-        assert list(records[2]["update_rms"]) == [] and "update_not_read" not in records[2]
+        assert "update_rms" not in records[2] and "update_not_read" not in records[2]
         assert "update_rms" not in records[3] and "update_not_read" not in records[3]
         assert reached["update_rms"] and reached["update_not_read"]
         assert records[3]["weights_unchanged"] == [names[0]] and "weights_unchanged" not in records[0]
