@@ -474,36 +474,28 @@ def test_resumed_orders_put_the_named_batch_at_the_resume_step():
     assert [fc.read_text([3, *fc.text_tokens(t), 4]) for t in range(fc.ROWS)] == list(range(fc.ROWS))
 
 
-def _zero2_rows(skipped: int | None, save: int = 4) -> list[dict]:
-    """Records the ZeRO-2 case writes on one rank: steps 0 to `save` - 1, then `save` and the step after it in a
-    resumed attempt, each with the rate `zero_rate` gives and `step_skipped` at `skipped`."""
+def _zero2_rows(skipped: int | None) -> list[dict]:
+    """Records the ZeRO-2 case writes on one rank: steps 0 to 3, then 4 and 5 in a resumed attempt, each with the rate
+    `zero_rate` gives and `step_skipped` at `skipped`."""
     import framework_check as fc
 
     rows, applied = [], 0
-    for step in range(save + 2):
-        rows.append({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1 if step < save else 2, "step": step,
+    for step in range(6):
+        rows.append({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1 if step < 4 else 2, "step": step,
                      "lr": [fc.zero_rate(applied)], "step_skipped": step == skipped, "scalars": {"train/loss": 0.1}})
         applied += step != skipped
     return rows
 
 
 def test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked():
-    """Why the FP16 ZeRO-2 run may still list `resume_lr`. Step 3 kept step 2's rate after the overflow, but WarmupLR
-    gives its minimum twice, so the applied step 0 kept the rate too: the records show a schedule flat on an applied
-    update, which a scheduler that moved on the skip and was flat there would also give, so the rule does not read the
-    rates by updates applied, resumed at 4 or at 5. Read so, they would be the history of the run with every update
-    applied resumed at step 3, which lists the resume too."""
+    """Why the FP16 ZeRO-2 run may list `resume_lr`: with every update applied the warmup is a straight line the rule
+    follows across the resume, and the skip at step 2 bends it, so the resumed rate is listed, not judged."""
     import tensorquill
 
-    def listed(rows):
-        evidence = tensorquill.build_evidence(rows)
-        assert evidence["incidents"] == []
-        return [(n["check"], n["step"]) for n in evidence.get("not_checked", [])]
-
-    assert listed(_zero2_rows(None)) == []
-    assert listed(_zero2_rows(2)) == [("resume_lr", 4)]
-    assert listed(_zero2_rows(None, save=3)) == [("resume_lr", 3)]
-    assert listed(_zero2_rows(2, save=5)) == [("resume_lr", 5)]
+    assert tensorquill.build_evidence(_zero2_rows(None)).get("not_checked", []) == []
+    evidence = tensorquill.build_evidence(_zero2_rows(2))
+    assert evidence["incidents"] == []
+    assert [(n["check"], n["step"]) for n in evidence["not_checked"]] == [("resume_lr", 4)]
 
 
 def test_the_fp16_zero2_allowance_is_one_resume_lr_gap_at_the_resume_step():

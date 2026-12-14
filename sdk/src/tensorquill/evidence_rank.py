@@ -43,7 +43,6 @@ from .evidence_moe import (
 )
 from .evidence_steps import (
     _LayerOverflow, _LossScale, _NonFinite, _RepeatedSteps, _ResumeLr, _SkippedUpdates, _lr_values, resume_lr_incident,
-    update_outcome,
 )
 from .evidence_gradients import (
     _GradSpikes, _UpdateSpikes, grads_not_read_entry, name_gradients_not_judged, update_not_read_entry,
@@ -629,7 +628,7 @@ class RankJudge:
 
     def _resume_row(self, attempt: Any, step: int, record: Mapping[str, Any]) -> None:
         self.resume_state.row(attempt, step, record)
-        self.resume_lr.row(attempt, step, _lr_values(record), self.resume_state.placed, update_outcome(record))
+        self.resume_lr.row(attempt, step, _lr_values(record), self.resume_state.placed)
         self.resume_config.row(attempt, step, record)
 
     def _refused(self, records: list[dict[str, Any]]) -> str | None:
