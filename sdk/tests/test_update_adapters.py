@@ -1,4 +1,4 @@
-"""`examples/custom_optimizer_check.py` (checklist item 8): a custom optimizer, Lion, read through its own method and
+"""`examples/custom_optimizer_check.py`: a custom optimizer, Lion, read through its own method and
 through an external adapter, beside a class with no reader. Each claim of the example is held here on the CPU; the
 CUDA case runs where CUDA is present.
 """

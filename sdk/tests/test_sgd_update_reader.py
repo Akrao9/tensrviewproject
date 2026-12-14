@@ -1,4 +1,4 @@
-"""`capture_updates.SGDReader`: torch.optim.SGD's update size from its group settings (lane update-readers, item 7,
+"""`capture_updates.SGDReader`: torch.optim.SGD's update size from its group settings (lane update-readers,
 Dec 14, 2026).
 
 Each setting is checked on its own against the update the step applied, measured as the parameter's change: in

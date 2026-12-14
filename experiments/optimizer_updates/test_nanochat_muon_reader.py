@@ -1,5 +1,5 @@
-"""`update_spike`'s verdict on nanochat's `MuonAdamW` read through TensorQuill's reader interface (checklist item 11's
-owed verdict, lane update-readers, Dec 14, 2026).
+"""`update_spike`'s verdict on nanochat's `MuonAdamW` read through TensorQuill's reader interface (lane
+update-readers, Dec 14, 2026).
 
 `nanochat_muon.update_rms` (one detached 0-d tensor per parameter, no host read) is given to `tensorquill.init` as
 `update_adapters={optimizer: update_rms}`, and the tiny two-layer GPT of `nanochat_muon.py` is trained for

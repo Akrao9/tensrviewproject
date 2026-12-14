@@ -1,4 +1,4 @@
-"""What the capture says when an update reader leaves a parameter out (lane update-readers, item 5, Dec 14, 2026).
+"""What the capture says when an update reader leaves a parameter out (lane update-readers, Dec 14, 2026).
 
 One reason per optimizer class, each new kind of reason said once: a later kind is written on the first record after
 it is known, under the same key, joined to the earlier text with the step it was first seen, at most

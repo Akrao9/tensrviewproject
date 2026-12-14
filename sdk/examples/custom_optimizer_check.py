@@ -1,4 +1,4 @@
-"""A custom optimizer's update size through TensorQuill's update readers (checklist item 8): its own method, an
+"""A custom optimizer's update size through TensorQuill's update readers: its own method, an
 external adapter, and a class with no reader.
 
 The optimizer is Lion (Chen et al., 2023, "Symbolic Discovery of Optimization Algorithms"): `c = beta1 * m + (1 - beta1)

@@ -1,4 +1,4 @@
-"""The overhead harness's arms for the update readers (lane update-readers, item 13, Dec 14, 2026): an arm's
+"""The overhead harness's arms for the update readers (lane update-readers, Dec 14, 2026): an arm's
 `optimizer` and the reader named in its `init`, the `update_readers` set, and what an arm reports of its records.
 """
 

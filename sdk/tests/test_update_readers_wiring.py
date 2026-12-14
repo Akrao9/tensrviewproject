@@ -1,4 +1,4 @@
-"""How `update_adapters=` reaches a session (lane update-readers, item 4, Dec 14, 2026): taken and ignored when capture is
+"""How `update_adapters=` reaches a session (lane update-readers, Dec 14, 2026): taken and ignored when capture is
 off, a reader given for a type used for that type's subclasses that leave the step alone and refused by name for one that
 changes it, an AdamW subclass that declares its own reader read by it, and nothing of the extension looked up with
 `updates=False`. The contract's rows are held in `test_update_readers_contract.py`.

@@ -1,4 +1,4 @@
-"""The update readers' contract (lane update-readers, item 3, Dec 14, 2026): what an opt-in reader of the update size
+"""The update readers' contract (lane update-readers, Dec 14, 2026): what an opt-in reader of the update size
 (`update_rms`) for an optimizer other than Adam and AdamW must do, row by row of the contract's fault model
 (planning/contracts/UPDATE_READERS_CONTRACT.md, section 5), and the parity that holds today's records.
 

@@ -32,7 +32,7 @@ not yet built (a pinned flush, a new detector) needs no change here.
 Nesterov and coupled decay: the SGD reader's path that reads before the step) or Lion from
 `custom_optimizer_check.py`, plain (`lion`) or with its own `tensorquill_updates()` (`lion-method`); and its `init`
 may name a reader as `"update_adapters": "sgd"` or `"lion"` (`capture_updates.SGDReader`, the example's external
-`SignReader`), built in the arm's process. The set `update_readers` (lane update-readers, item 13, Dec 14, 2026) has
+`SignReader`), built in the arm's process. The set `update_readers` (lane update-readers, Dec 14, 2026) has
 the default capture over capture off; AdamW's update sizes over the default capture; and for SGD, Lion with an external
 reader and Lion with its own method, capture off, the default capture over it, and the reader over the default capture,
 reported without a limit. Every arm's result also gives its peak memory (`peak_memory`: CUDA's most allocated during the

@@ -7103,7 +7103,7 @@ def init(
             needs (per-parameter gradient norms, unless clipping was seen that step). Any
             other optimizer is not read, and the evidence says so (`not_checked`), unless it
             declares a reader (`tensorquill_updates()`) or one is given in `update_adapters`.
-        update_adapters: proposed, opt-in: readers of the update size for optimizers other than
+        update_adapters: opt-in: readers of the update size for optimizers other than
             Adam and AdamW, as a mapping from an optimizer, or an optimizer class, to a reader
             (`tensorquill.capture_updates`: what a reader gives, and the order an explicit
             reader, the optimizer's own `tensorquill_updates()` and Adam's reading are tried in).

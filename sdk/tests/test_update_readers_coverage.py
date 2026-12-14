@@ -1,4 +1,4 @@
-"""Coverage of the update size with readers, before the run and in it (lane update-readers, item 6, Dec 14, 2026).
+"""Coverage of the update size with readers, before the run and in it (lane update-readers, Dec 14, 2026).
 
 `scan(..., update_adapters=)` answers, from the session's own resolver and without calling a reader or taking a step,
 which reader each optimizer would be read with, or why none, and the run then agrees with it. The evidence of a run

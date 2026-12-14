@@ -46,7 +46,8 @@ nanochat at 92d63d4, float32 compute, a two-layer model of width 128 with 21 par
   every nonzero direction): Muon+ sets the Frobenius norm and the variance reduction keeps it. So a seeded learning
   rate spike of 30 times showed as 30 times on all 21 parameters, while a seeded gradient spike (loss times 1000)
   left every Muon parameter's RMS unchanged (ratio 1 within 1e-6) and moved the AdamW ones by 0.88 to 2.1 times.
-  `update_spike`'s verdict on these series is still owed: it needs the reader interface.
+  `update_spike`'s verdict on these series, read through an update reader, is held in `test_nanochat_muon_reader.py`:
+  no incident on the healthy run, one at its step for the rate spike, none for the gradient spike.
 - For a bfloat16 parameter in an AdamW group the measured RMS was within 1.3e-6 of the reference, while the stored
   change (what a reader after the step sees) was off by up to 1.3% at a rate of 0.01 and 0.16% at 0.2.
 - TensorQuill on and off (`updates=True`, every step) gave the same final parameters and gradients, steps 0 to 5,
