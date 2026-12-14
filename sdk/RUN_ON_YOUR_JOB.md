@@ -188,28 +188,30 @@ With `routers=`, a `TopKRouter`'s output `(probs, routing_map)` is counted from 
 
 ### DeepSpeed
 
-With ZeRO stage 1 or 2, DeepSpeed's optimizer steps flattened float32 copies of the weights, so automatic step counting sees no step on the model and records nothing. TensorQuill warns after 10 such steps. Pass `auto_step=False`, keep your own count of micro-batches to know when an update was due, and call `session.record_step(...)`:
+With ZeRO stage 1 or 2, the optimizer steps flattened copies of the weights. Use manual step recording. Under DeepSpeed's default managed accumulation, read the boundary and current optimizer learning rates **before** calling `engine.step()`. Read the outcome and global norm afterwards.
 
 ```python
 engine, optimizer, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
-session = tensorquill.init(engine.module, routers=routers, auto_step=False, start_step=engine.global_steps)
-accumulation, micro = engine.gradient_accumulation_steps(), 0
+session = tensorquill.init(engine.module, auto_step=False, start_step=engine.global_steps,
+                           grads=False, weights=False)
 ...
 loss = engine(batch)
 engine.backward(loss)
+boundary = engine.is_gradient_accumulation_boundary()
+rates = engine.get_lr()
 engine.step()
-micro += 1
-if micro % accumulation == 0:  # your own count: this micro-batch ended an update
-    session.record_step(step=engine.global_steps - 1, loss=loss, grad_norm=engine.get_global_grad_norm(),
+if boundary:
+    session.record_step(step=engine.global_steps - 1, loss=loss, lr=rates,
+                        grad_norm=engine.get_global_grad_norm(),
                         update_successful=engine.was_step_applied())
 ```
 
-- **Why your own count.** `engine.was_step_applied()` is false at an ordinary accumulation micro-batch as well as after an overflow, so it says whether an update was skipped only at a micro-batch that ended one. And `engine.step()` advances DeepSpeed's own micro-batch counter as it finishes, so `engine.is_gradient_accumulation_boundary()` asked after it is about the next micro-batch (DeepSpeed 0.20.1's `engine.py`, read, not run). The count above fits DeepSpeed's default, where it counts micro-batches itself. With `managed_gradient_accumulation` off, every `engine.step()` is an update, and with `engine.set_gradient_accumulation_boundary()` you decide the boundary yourself: then call `session.record_step` where your own code ends an update.
+- **Update boundaries.** An ordinary microbatch and a skipped update can both return false from `was_step_applied()`. Check it only at the end of an accumulation window. The example records the final microbatch's loss. If your loop manages the boundary itself, use the boundary your loop selected. When resuming, load the checkpoint before reading `engine.global_steps`.
 - **Skipped steps.** After an overflow the step is still recorded, numbered as DeepSpeed numbers it (its `global_steps` goes up on an overflow too), and marked `step_skipped_by: "caller"`.
 - **Without ZeRO (stage 0)** the default `tensorquill.init(engine.module)` counts steps and reads per-layer gradient norms. DeepSpeed clips with its own function there, so `clip_grad_norm` is not recorded.
 - **Per-layer gradient norms and weight checks** are not recorded in the recipe above; `clip_grad_norm` carries DeepSpeed's global norm, which the gradient-spike detector uses.
 
-An earlier form of this recipe, without gradient accumulation or `skipped=`, was run on CPU, one process, with DeepSpeed 0.20.1 at stages 0, 1 and 2. The recipe as written here has been run only with a stand-in engine on CPU, not with DeepSpeed. Not run: stage 3, fp16 or bf16, several ranks, a GPU.
+The [framework check](examples/FRAMEWORK_CHECKS.md) ran the ZeRO-2 recipe with DeepSpeed 0.20.1 on two CPU ranks using FP32, accumulation and checkpoint restart. The GPU, overflow and ZeRO-3 paths need separate validation.
 
 ### Hugging Face Accelerate, in your own loop
 
@@ -227,7 +229,7 @@ watch_accelerator(session)
 - **Clipping a single tensor** (`accelerator.clip_grad_norm_(weight, max_norm)`) is not recorded. Accelerate, unlike PyTorch, iterates a bare tensor into its rows and returns 0 for it, so there is no real norm to record. Pass a list (`[weight]`) or `model.parameters()`.
 - Watching stops when the session closes. It wraps two `Accelerator` methods for the whole process in the meantime.
 
-Tested on CPU, one process, with Accelerate 1.15.0 and 1.16.0.dev0, with gradient accumulation and a learning-rate scheduler. Not run: mixed precision, several ranks, a GPU.
+Tested on CPU, one process, with Accelerate 1.15.0 and 1.16.0.dev0, with gradient accumulation and a learning-rate scheduler. The [framework check](examples/FRAMEWORK_CHECKS.md) also passed on CPU with Accelerate 1.16.0 in BF16 on one process and FP32 on two ranks. GPU validation is pending.
 
 ### Steps you count yourself, and skipped steps
 

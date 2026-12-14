@@ -1,6 +1,6 @@
 """`stalled_weights` under a learning rate of 0 (the audit of Dec 13, 2026): a weight check whose interval had every
 recorded rate at 0 is passed over, its streaks start again, and `not_checked` says so (`zero_lr`). Real SGD loops on the
-CPU, and records written by hand where the edges of the interval are the point.
+CPU and CUDA, and records written by hand where the edges of the interval are the point.
 """
 
 from __future__ import annotations
@@ -12,21 +12,21 @@ from tensorquill import evidence as ev
 from test_rank_judge import _hold_the_prefix_rule
 
 
-def _loop(rates, steps=210, groups=None):
+def _loop(rates, steps=210, groups=None, device="cpu"):
     """A loop of `steps` SGD steps on a linear layer, its weight and bias in two groups at `rates` (`groups` of 2) or
     one weight in one group at `rates[0]`; the default weight check every 50 steps."""
     torch.manual_seed(0)
     if groups == 2:
-        model = torch.nn.Linear(1, 1)
+        model = torch.nn.Linear(1, 1, device=device)
         opt = torch.optim.SGD([{"params": [model.weight], "lr": rates[0]}, {"params": [model.bias], "lr": rates[1]}])
     else:
-        model = torch.nn.Linear(1, 1, bias=False)
+        model = torch.nn.Linear(1, 1, bias=False, device=device)
         opt = torch.optim.SGD(model.parameters(), lr=rates[0])
     sink = tq.MemorySink()
     with tq.init(model, sink=sink, run_id="zero", heartbeat_seconds=None, stack_seconds=None):
         for _ in range(steps):
             opt.zero_grad()
-            model(torch.ones(1, 1)).sum().backward()
+            model(torch.ones(1, 1, device=device)).sum().backward()
             opt.step()
     assert len(sink.records) == steps
     return sink.records
@@ -39,8 +39,8 @@ def _judged(records):
     return found, stalls, entries
 
 
-def test_every_group_at_zero_for_the_whole_run_raises_nothing_and_says_the_weights_were_not_judged():
-    records = _loop([0.0])
+def test_every_group_at_zero_for_the_whole_run_raises_nothing_and_says_the_weights_were_not_judged(optimizer_device):
+    records = _loop([0.0], device=optimizer_device)
     assert {tuple(r["lr"]) for r in records} == {(0.0,)}
     found, stalls, entries = _judged(records)
     assert stalls == []
@@ -56,8 +56,8 @@ def test_every_group_at_zero_for_the_whole_run_raises_nothing_and_says_the_weigh
     assert "Not checked (zero_lr): every learning rate recorded since the weight check before was 0" in text
 
 
-def test_a_positive_rate_is_judged_as_before():
-    found, stalls, entries = _judged(_loop([0.001]))
+def test_a_positive_rate_is_judged_as_before(optimizer_device):
+    found, stalls, entries = _judged(_loop([0.001], device=optimizer_device))
     assert (stalls, entries, found["run_state"]["state"]) == ([], [], "healthy")
 
 

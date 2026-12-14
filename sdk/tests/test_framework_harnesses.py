@@ -40,6 +40,28 @@ def _run(args: list[str], cwd: Path, timeout: float = 300) -> subprocess.Complet
     return subprocess.run([sys.executable, *args], cwd=cwd, env=_env(), capture_output=True, text=True, timeout=timeout)
 
 
+@pytest.mark.parametrize("case,packages", [
+    ("accelerate", ("accelerate",)),
+    ("lightning", ("lightning",)),
+    ("trainer", ("transformers", "accelerate")),
+    ("trl", ("trl", "peft", "datasets", "transformers", "accelerate")),
+])
+def test_framework_resume_and_capture_parity(tmp_path, case, packages):
+    for package in packages:
+        pytest.importorskip(package)
+    out = tmp_path / case
+    done = _run([str(EXAMPLES / "framework_check.py"), "--case", case, "--device", "cpu",
+                 "--out", str(out)], cwd=tmp_path)
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+    rank = out / "rank-0"
+    result = json.loads((rank / "result.json").read_text())
+    assert result["case"] == case and result["passed"] and result["device"] == "cpu"
+    records = [json.loads(line) for line in (rank / "records.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in records] == list(range(6))
+    assert [r["step"] for r in records if "load" in r.get("checkpoint", {})] == [4]
+    assert json.loads((rank / "evidence.json").read_text())["incidents"] == []
+
+
 # ---- Megatron's routing map ---------------------------------------------------------------------
 
 

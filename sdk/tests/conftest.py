@@ -162,6 +162,14 @@ class Router(nn.Module):
         return logits, logits.argmax(dim=-1)
 
 
+@pytest.fixture(params=["cpu", "cuda"])
+def optimizer_device(request):
+    """Run the optimizer regression cases on CPU and, on the release VM, CUDA."""
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA optimizer check requires a GPU")
+    return request.param
+
+
 @pytest.fixture
 def toy_moe() -> ToyMoE:
     torch.manual_seed(0)
