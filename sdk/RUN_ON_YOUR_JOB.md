@@ -6,18 +6,17 @@ TensorQuill only records and reports: it does not stop your training. A call you
 
 ## 1. Install
 
-From a clone of this repository, in the training job's Python environment:
+Use the training job's environment with Python 3.11 or later. From the repository root, run these commands in bash or zsh.
 
 ```bash
-python -c "import tomllib" 2>/dev/null || python -m pip install tomli   # Python 3.10 only
-python -m pip install -r <(python sdk/packaging/requirements.py rerun)
+python -m pip install -r <(python sdk/packaging/requirements.py torch rerun)
 ```
 
 ```bash
 python -m pip install --no-deps -e sdk
 ```
 
-The first command needs bash or zsh, for `<(...)`. Two steps are needed for now. The SDK depends on the `tensorquill-server` package, which is not on PyPI yet, so `pip install -e 'sdk[rerun]'` cannot resolve. The first command installs what the SDK needs without that package; the second installs the SDK itself.
+The first command installs the capture and viewer dependencies. The second installs the SDK from the checkout. Reading local recordings requires no server.
 
 Add extras by naming them in the first command, for example `requirements.py rerun flight lightning`:
 

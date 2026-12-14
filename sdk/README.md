@@ -19,6 +19,8 @@ for batch in loader:
 session.close()
 ```
 
+When resuming, keep the same `run_id` and set `start_step` to the next optimizer step recorded in the checkpoint. If step 499 was the last completed update, pass `start_step=500`. Without it, step numbering starts again at zero.
+
 To add TensorQuill to your own training job, follow [Run TensorQuill on your own job](RUN_ON_YOUR_JOB.md).
 
 Each optimizer step becomes one JSON line in `tensorquill-out/<run_id>.rank<rank>.jsonl` (or, with `init(compress="gzip")`, in `<run_id>.rank<rank>.jsonl.gz`: "A records file in the gzip form" under Things to know). On rank 0, `init` says on standard error (never standard output) which file it writes and the command that reads it, and `close()` names the file again and prints the command that serves the UI page over its folder (`python -m tensorquill serve --records <folder> --ui`); `init(quiet=True)` or `TENSORQUILL_QUIET=1` leaves the two lines out. `python -m tensorquill tensorquill-out`, given the folder rather than a file, reads the run written to last in it (the one whose latest `init` started last, so a resumed run counts from its resume; `runs` lists by first start instead), rank 0 or `--rank N`, and says which file it read.

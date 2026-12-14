@@ -45,6 +45,8 @@ for batch in loader:
 session.close()                            # one JSON line a step in tensorquill-out/<run_id>.rank<rank>.jsonl
 ```
 
+**Resuming from a checkpoint?** Keep the same run ID and pass the next optimizer step to `tensorquill.init`. After 500 completed updates numbered 0 through 499, use `tensorquill.init(model, run_id=run_id, start_step=500)`. Omitting `start_step` restarts numbering at zero.
+
 ## Reading a run
 
 With the command line, on a records file or a run folder in a server's store:
