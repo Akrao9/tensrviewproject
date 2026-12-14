@@ -86,6 +86,16 @@ def test_a_resume_whose_first_scale_is_below_one_after_an_earlier_attempt_record
     assert _trouble(records[5:])[0] == []
 
 
+def test_a_rollback_resume_whose_first_scale_is_below_one_raises():
+    """Attempt 1 resumes at step 5, below attempt 0's last step: the earlier attempt's scale before the resume point
+    is still a higher scale recorded before."""
+    records = _hand([1024.0] * 10, attempts=[0] * 10) + [dict(r, step=5 + k) for k, r in enumerate(
+        _hand([0.5] * 5, attempts=[1] * 5))]
+    [hit], _ = _trouble(records)
+    assert (hit["step"], hit["reason"], hit["grad_scale"]) == (5, "scale", 0.5)
+    assert _hold_the_prefix_rule("rollback", records, sizes=(1, 3, "all")) > 0
+
+
 def test_caller_skips_on_a_low_scale_that_never_fell_raise_nothing():
     records = [dict(r, step_skipped=True, step_skipped_by="caller") for r in _hand([0.5] * 12)]
     assert _trouble(records)[0] == []

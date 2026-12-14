@@ -89,17 +89,26 @@ def test_a_clipped_gradient_spike_on_a_flat_history_raises_no_update_spike():
     assert _spikes(records) == ([], "checked")
 
 
-def test_a_history_flat_to_float32_spacing_is_flat():
-    """Under Adam's default betas a constant gradient writes updates that differ by a float32 spacing or so: a baseline
-    within FLAT_TOLERANCE of the level is flat. An unclipped gradient 1000 times too large moves Adam's update by about
-    8 percent, which is no spike (`grad_spike` reports the gradient); before the tolerance the noise was the baseline
-    and the 8 percent rise was raised."""
-    records = _run([0.001] * 150, betas=(0.9, 0.999), scale=lambda step: 1000.0 if step == 120 else 1.0)
-    assert len({r["update_rms"]["weight"] for r in records[100:120]}) > 1
-    before, after = records[119]["update_rms"]["weight"], records[120]["update_rms"]["weight"]
-    assert 1.01 < after / before < 1.2
-    assert _spikes(records) == ([], "checked")
-    assert [i["kind"] for i in ev.build_evidence(records)["incidents"]] == ["grad_spike"]
+def _spaced(spacings, then):
+    """Records of 110 updates alternating between 0.001 in float32 and the float32 `spacings` above it, then `then`."""
+    low = torch.tensor(0.001, dtype=torch.float32)
+    high = low
+    for _ in range(spacings):
+        high = torch.nextafter(high, torch.tensor(1.0, dtype=torch.float32))
+    sizes = [float(low if step % 2 else high) for step in range(110)] + [then]
+    return [{"run_id": "spaced", "rank": 0, "step": step, "grad_norm": 1.0, "update_rms": {"w": size}}
+            for step, size in enumerate(sizes)]
+
+
+def test_a_history_that_moves_by_one_float32_spacing_is_flat_and_two_spacings_are_not():
+    """Updates that alternate by one float32 spacing (what a constant gradient under Adam's default betas writes) give a
+    baseline within FLAT_TOLERANCE of the level: a rise of 8 percent is no spike. Two spacings are spread, judged as
+    before: there the same rise is past 20 times the usual change and raised."""
+    assert _spikes(_spaced(1, 0.00108)) == ([], "checked")
+    hits, value = _spikes(_spaced(2, 0.00108))
+    assert value == "checked" and [(h["step"], "flat_history" in h) for h in hits] == [(110, False)]
+    flat, _ = _spikes(_spaced(1, 0.1))
+    assert [(h["step"], h.get("flat_history")) for h in flat] == [(110, True)]
 
 
 def test_an_optimizer_that_is_not_adam_still_reads_unavailable_on_a_flat_history():

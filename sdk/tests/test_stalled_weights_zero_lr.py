@@ -131,3 +131,5 @@ def test_a_zero_rate_holds_the_prefix_rule():
     assert _hold_the_prefix_rule("zero", whole, sizes=(1, 7, "all"), every=7) > 0
     edge = _hand(lambda s: 0.0 if 101 <= s <= 150 else 0.1)
     assert _hold_the_prefix_rule("edge", edge, sizes=(1, 7, "all"), every=7) > 0
+    mixed = _hand(lambda s: 0.1 if s % 50 == 1 else 0.0)
+    assert _hold_the_prefix_rule("mixed", mixed, sizes=(1, 7, 64, "all"), every=7) > 0
