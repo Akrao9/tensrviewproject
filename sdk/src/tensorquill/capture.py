@@ -456,9 +456,23 @@ def _caller_frame(depth: int) -> Any:
     return frame
 
 
-def _on_stack(frame: Any, start: Any, limit: int = 64) -> bool:
+def _frame_key(frame: Any) -> tuple[int, Any]:
+    """What a session keeps of the frame of the optimizer step it is in (`_outer_frame`): its `id` and its code, not the
+    frame. A frame cannot be referred to weakly, and one kept after a step that raised (whose post-hook never runs)
+    would keep that step's locals: its arguments, the optimizer, the closure and the hook that refers back to the
+    session, so a closed session would be freed only by a garbage collection (Dec 14, 2026)."""
+    return id(frame), frame.f_code
+
+
+def _on_stack(key: tuple[int, Any] | None, start: Any, limit: int = 64) -> bool:
+    """Whether the frame `key` names (`_frame_key`) is `start` or a caller of it, within `limit` frames. A frame's `id`
+    is unique while it lives; a frame of a step that raised and was freed can have its `id` taken by a new frame, and
+    this is then wrong only for a new frame of the same code (an optimizer's step wrapper) that is a caller of the step
+    asking, that is, for a step taken inside another optimizer's step."""
+    if key is None:
+        return False
     while start is not None and limit > 0:
-        if start is frame:
+        if id(start) == key[0] and start.f_code is key[1]:
             return True
         start, limit = start.f_back, limit - 1
     return False
@@ -962,7 +976,6 @@ class Session:
         self._grads_after_step = False
         self._in_closure: dict[str, Any] | None = None
         self._parked_scratch: torch.Tensor | None = None
-        self._closure_read = torch.compiler.disable(self._read_in_closure)
         self._stepped = False
         self._foreign_stepped = False
         self._weight_check_owed = False
@@ -974,7 +987,7 @@ class Session:
         self._probe_owed = False
         self._held: dict[str, Any] | None = None
         self._step_depth = 0
-        self._outer_frame: Any = None
+        self._outer_frame: tuple[int, Any] | None = None
         self._closed = False
         self._pid = os.getpid()
         self._phase = "train"
@@ -1319,7 +1332,7 @@ class Session:
             if self._step_depth and not self._by_hand:
                 self._grads_recorded = self._grads_partial = self._read_all = False
                 self._read_now.clear()
-            self._step_depth, self._outer_frame = 1, wrapper
+            self._step_depth, self._outer_frame = 1, _frame_key(wrapper)
             self._in_closure = None
             lead = self._lead() if self._lead is not None else None
             if self._ends_step is not None:
@@ -1393,7 +1406,9 @@ class Session:
         (`Optimizer.profile_hook_step`), and hands the same ones to the post-hooks. Under `step(closure)` the backward
         runs inside the step, and an optimizer may change `.grad` in place before its step returns (PyTorch's foreach
         SGD with Nesterov momentum adds `momentum * buf` into it: 1.9 times the gradient on the first step at 0.9), so
-        a read after the step is not the gradient's (Dec 14, 2026). The read is made each time the closure returns,
+        a read after the step is not the gradient's (Dec 14, 2026). The step's state on the session (`_in_closure`)
+        names the optimizer by its `id` and holds neither it, the closure nor the wrapper, which only the step's own
+        arguments hold, so none of them outlives the step through the session, also when the closure raised. The read is made each time the closure returns,
         before the optimizer goes on (`_read_in_closure`), so a closure called several times in one step (LBFGS)
         leaves its last call's gradient. The user's closure is called with the arguments it is given, outside any
         handler: what it returns is returned and what it raises goes on unchanged. Only the read is kept from
@@ -1401,14 +1416,14 @@ class Session:
         its step ended, or after `close()`, is only the user's. An optimizer that never calls its closure is read
         after its step, as before. Every step with a closure is wrapped, and whether to read is judged when the
         closure returns, since what the closure does (a clipping call, a read by hand) can change it."""
-        state: dict[str, Any] = {"optimizer": optimizer, "leading": self._leading, "read": False, "parked": None}
+        state: dict[str, Any] = {"optimizer": id(optimizer), "leading": self._leading, "read": False, "parked": None}
         self._in_closure = state
-        read = self._closure_read
+        read = _closure_reader()
 
         def closure_then_read(*given: Any, **named: Any) -> Any:
             out = closure(*given, **named)
             if self._in_closure is state:
-                read(optimizer, state)
+                read(self, optimizer, state)
             return out
 
         if callable(kwargs.get("closure")):
@@ -1469,7 +1484,7 @@ class Session:
         since (the post-hook then reads `.grad`, as before). Ends the step's closure state, so a closure called
         later reads nothing. Host work only."""
         state, self._in_closure = self._in_closure, None
-        if state is None or state["optimizer"] is not optimizer or state["parked"] is None:
+        if state is None or state["optimizer"] != id(optimizer) or state["parked"] is None:
             return None
         parked = self._parked_scratch
         if parked is None or parked.shape[0] != len(self._params) or self._held_entry(optimizer)[1] != state["parked"]:
@@ -6679,6 +6694,17 @@ def _own_step(cls: type) -> bool:
 
 
 _PRE_HOOK_IDS: set[int] = set()
+_CLOSURE_READER: list[Callable[..., Any]] = []
+
+
+def _closure_reader() -> Callable[..., Any]:
+    """`Session._read_in_closure` kept from `torch.compile` (`torch.compiler.disable`), made once a process at the first
+    step taken with a closure and called with the session as its first argument. It is kept here, not on the session:
+    a session that held a wrapper of its own bound method would be in a reference cycle, and a closed session would
+    then be freed only by a garbage collection."""
+    if not _CLOSURE_READER:
+        _CLOSURE_READER.append(torch.compiler.disable(Session._read_in_closure))
+    return _CLOSURE_READER[0]
 
 
 def _torch_step(cls: type) -> bool:
