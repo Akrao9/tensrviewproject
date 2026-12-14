@@ -317,6 +317,23 @@ def test_an_optimizer_that_keeps_the_two_moments_in_some_groups_is_not_told_it_l
         "from them by Adam's formula")}}
 
 
+def test_a_reader_that_reads_before_the_step_does_not_fix_another_optimizers_reason_before_its_first_step():
+    from tensorquill.capture_updates import SGDReader
+
+    model = _model()
+    opt = HalfAdam([model[0].weight, model[0].bias], [model[2].weight, model[2].bias])
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(),
+                          update_adapters={torch.optim.SGD: SGDReader()}):
+        for _ in range(2):
+            opt.zero_grad()
+            model(torch.randn(8, 4)).sum().backward()
+            opt.step()
+    assert _said_at(sink.records) == {0: {"HalfAdam": (
+        "HalfAdam is not Adam or AdamW: it keeps exp_avg and exp_avg_sq, but its update is not known to be worked out "
+        "from them by Adam's formula")}}
+
+
 def test_torchs_adam_variants_get_one_sentence_before_and_after_their_first_step():
     from tensorquill.capture import _not_adam
 

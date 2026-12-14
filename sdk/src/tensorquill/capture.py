@@ -2738,7 +2738,7 @@ class Session:
             except TypeError:
                 return
             why = self._update_readable[optimizer] if known else self._resolve_reader(optimizer)
-            if not known:
+            if not known and why is _BY_READER:
                 self._update_readable[optimizer] = why
             if why is not _BY_READER or optimizer in self._readers_off:
                 return
