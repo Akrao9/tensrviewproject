@@ -218,3 +218,21 @@ def test_a_store_report_or_a_view_of_observations_only_has_no_line():
     from_store = {**store, "incidents": [spike]}
     found = ev.combine_rank_evidence({0: ev.build_evidence(_rank(_stalled(), 0)), 1: from_store})["compute_at_risk"]
     assert (found["rank_hours"], found["ranks_without_incident"]) == (360.0 / HOUR, [1])
+
+
+def test_a_stall_still_puts_compute_at_risk_though_it_is_an_observation():
+    """A stalled job and a silent rank are observations, and compute at risk counts from them as before Dec 13, 2026:
+    a hang is where device hours go while nothing is sent (`no_compute_at_risk_kinds`)."""
+    assert {"job_stalled", "rank_silent"} <= ev.observation_kinds()
+    assert not {"job_stalled", "rank_silent"} & ev.no_compute_at_risk_kinds() and "grad_spike" in ev.no_compute_at_risk_kinds()
+    status = {"schema_version": 1, "summary": "stalled", "server_running": True, "refresh_seconds": 1.0,
+              "written_at_ms": 1, "world_size": 1,
+              "ranks": [{"rank": 0, "state": "silent", "last_step": 20, "attempt": 1, "severity": "critical"}]}
+    found = ev.build_evidence(_stalled(stall_at=100), watchdog=status)
+    assert [(i["kind"], i["step"]) for i in found["incidents"]] == [("job_stalled", 20)]
+    assert (found["compute_at_risk"]["incident"], found["compute_at_risk"]["since_step"]) == ("job_stalled", 20)
+    store = {"detection": {"source": "server"}}
+    assert ev.compute_at_risk_line({**store, "incidents": [{"kind": "job_stalled", "step": 20}]}) == (
+        "Compute at risk: not available from a store's report.")
+    assert ev.run_compute_at_risk_line({"incident_groups": [], "run_incidents": [{"kind": "job_stalled", "step": 20}]}) == (
+        "Compute at risk: not available from a store's report.")

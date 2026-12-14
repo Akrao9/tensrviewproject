@@ -24,7 +24,7 @@ from .evidence_common import (
     ACT_RECENT, ACT_WINDOW, ALL_RANKS_VIEW, AT_RISK_UNIT, ATTN_KINDS, FROM_A_STORES_REPORT, SPIKE_FACTOR, STALL_STEPS,
     STARVE_WINDOW, _rank_ranges, _with_score, first_of_incidents, score_words,
 )
-from .evidence_kinds import INCIDENT_CLASS_NAMES, incident_class
+from .evidence_kinds import INCIDENT_CLASS_NAMES, incident_class, no_compute_at_risk_kinds
 from .evidence_records import lines_left_out_line
 from .evidence_moe import MOE_START_GRACE, _flagged_sample, moe_source_words
 from .evidence_steps import PARTIAL_STEP_WORDS
@@ -983,10 +983,10 @@ def compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
     Evidence with incidents and no such key read from a store's report (`detection.source` `server`), which carries
     none, says it is not available there, never a number; other evidence without the key (written before it) gets no
     line. Never says "wasted". None with no incident, and none for a store's report whose only incidents are
-    observations, which put no compute at risk (`compute_at_risk`)."""
+    observations other than a stall, which put no compute at risk (`no_compute_at_risk_kinds`)."""
     if "compute_at_risk" not in evidence:
-        if not any(not isinstance(i, Mapping) or incident_class(i.get("kind")) != "observation"
-                   for i in evidence.get("incidents") or ()):
+        passed_over = no_compute_at_risk_kinds()
+        if not any(not isinstance(i, Mapping) or i.get("kind") not in passed_over for i in evidence.get("incidents") or ()):
             return None
         if (evidence.get("detection") or {}).get("source") == "server":
             return f"Compute at risk: {FROM_A_STORES_REPORT}."
@@ -1004,13 +1004,14 @@ def compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
 def run_compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
     """The cross-rank summary's line for a run's `compute_at_risk` (`run_compute_at_risk`); for a view with incidents
     and no such key (the all-ranks view reads the ranks' reports, which carry none), that it is not available. The
-    ranks' incidents count only when one is not an observation, as in `compute_at_risk`; a run-level incident (a
-    stalled or silent job) counts whatever its class, as before Dec 13, 2026, since a hang is where device hours go."""
+    ranks' incidents count only when one is of a kind compute at risk does not pass over (`no_compute_at_risk_kinds`);
+    a run-level incident counts whatever its class, as before Dec 13, 2026, since a hang is where device hours go."""
     found = evidence.get("compute_at_risk")
     if "compute_at_risk" not in evidence:
         listed = [group.get("incident") if isinstance(group, Mapping) else group for group in evidence.get("incident_groups") or ()]
+        passed_over = no_compute_at_risk_kinds()
         has = bool(evidence.get("run_incidents")) or any(
-            not isinstance(i, Mapping) or incident_class(i.get("kind")) != "observation" for i in listed)
+            not isinstance(i, Mapping) or i.get("kind") not in passed_over for i in listed)
         return f"Compute at risk: {FROM_A_STORES_REPORT}." if has else None
     if not isinstance(found, Mapping):
         return None

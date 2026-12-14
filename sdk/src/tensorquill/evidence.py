@@ -103,7 +103,7 @@ from .evidence_common import (
 )
 from .evidence_kinds import (
     COLUMN_KINDS, INCIDENT_CLASSES, INCIDENT_CLASS_NAMES, INPUT_NEEDS, KIND_CHECK_VALUES, KIND_INPUTS, RECORDS_NEEDED,
-    SERVER_KINDS, _CHECK_KINDS, _class_key, incident_class, observation_kinds, with_classes,
+    SERVER_KINDS, _CHECK_KINDS, _class_key, incident_class, no_compute_at_risk_kinds, observation_kinds, with_classes,
 )
 from .evidence_records import (
     ATTEMPT_ORDER_FILE, _PART_NAME, _RANK_FOLDER, _SAMPLES_HERE, _SCALARS_NAME, _Superseded, _Tail, _WHOLE,

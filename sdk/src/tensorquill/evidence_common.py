@@ -528,9 +528,9 @@ def compute_at_risk(incidents: Iterable[Any], stamps: _Stamps,
     it counts as wasted only once the run is abandoned or rolled back past it, which nothing in the records says, so
     the word is never used here.
 
-    `observations` are the kinds of the class `observation` (`evidence_kinds.observation_kinds`, given by the caller,
-    since this module imports no later one): an observation claims no failure, so no compute is at risk since one, and
-    a rank whose only incidents are observations has none (Dec 13, 2026, when `grad_spike` became an observation;
+    `observations` are the kinds of the class `observation` but a stalled job and a silent rank
+    (`evidence_kinds.no_compute_at_risk_kinds`, given by the caller, since this module imports no later one): an
+    observation claims no failure, so no compute is at risk since one, and a rank whose only incidents are such has none (Dec 13, 2026, when `grad_spike` became an observation;
     docs/adr/sdk-evidence/grad-spike-an-observation.md). Until then the first incident of any class started the span.
 
     None with no incident. `hours` is None, with `reason`, where the first incident has no whole step, no record of the

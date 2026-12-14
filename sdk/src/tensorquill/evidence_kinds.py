@@ -85,6 +85,13 @@ def observation_kinds() -> frozenset[str]:
     return frozenset(kind for kind, found in INCIDENT_CLASSES.items() if found == "observation")
 
 
+def no_compute_at_risk_kinds() -> frozenset[str]:
+    """The kinds compute at risk passes over (Dec 13, 2026): the observations, which claim no failure, but a stalled
+    job and a silent rank, observations too, since a hang is where device hours go while nothing is sent, and their
+    compute at risk is counted as it was before (docs/adr/sdk-evidence/grad-spike-an-observation.md)."""
+    return observation_kinds() - {"job_stalled", "rank_silent"}
+
+
 def _class_key(kind: Any) -> dict[str, str]:
     found = incident_class(kind)
     return {"class": found} if found is not None else {}
