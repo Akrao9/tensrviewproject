@@ -1,0 +1,6 @@
+accelerate==1.16.0
+datasets==5.2.0
+lightning==2.6.6
+peft==0.22.0
+transformers==5.23.0
+trl==1.19.0

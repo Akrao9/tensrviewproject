@@ -131,7 +131,7 @@
 "sdk/tests/test_checkpoint_safetensors.py": 12,
 "sdk/tests/test_checkpoint_tensor_contract.py": 2,
 "sdk/tests/test_checkpoint_tensors.py": 22,
-"sdk/tests/test_ci_workflow.py": 60,
+"sdk/tests/test_ci_workflow.py": 59,
 "sdk/tests/test_cleartext_token.py": 2,
 "sdk/tests/test_clip_groups_resumes_and_partial_skips.py": 13,
 "sdk/tests/test_clipping_norm_seeds_in_python.py": 1,
