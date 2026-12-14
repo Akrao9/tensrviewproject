@@ -924,3 +924,164 @@ def test_adam_and_adamw_are_both_read_whichever_way_pytorch_relates_them():
     assert _not_adam(OwnStep(params(), lr=0.01)).startswith("OwnStep changes Adam's step")
     assert _not_adam(_Lookahead(params(), lr=0.01)).startswith("_Lookahead changes Adam's step")
     assert _not_adam(Adam(params(), lr=0.01)).startswith("Adam is not Adam or AdamW")
+
+
+AMP_STEPS, AMP_SKIPS = 8, (0, 4)
+AMP_GROUPS = ({"lr": 1e-2, "weight_decay": 0.1}, {"lr": 3e-3, "weight_decay": 0.0})
+AUTOCAST = {"fp32": None, "bf16 autocast": torch.bfloat16, "fp16 scaler": torch.float16}
+
+
+def _amp_reference(grads: dict[str, torch.Tensor], state: dict, group: dict, betas: tuple[float, float], amsgrad: bool) -> dict:
+    """One step of AdamW in float64 from the gradients the optimizer was given, with its decoupled
+    decay left out: the RMS of `lr * m_hat / (sqrt(v_hat) + eps)` for each parameter, where AMSGrad
+    takes the running maximum of the second moment. `state` is carried from step to step."""
+    beta1, beta2 = betas
+    out = {}
+    for name, grad in grads.items():
+        own = state.setdefault(name, {"t": 0, "m": torch.zeros_like(grad), "v": torch.zeros_like(grad), "vmax": torch.zeros_like(grad)})
+        own["t"] += 1
+        own["m"] = beta1 * own["m"] + (1 - beta1) * grad
+        own["v"] = beta2 * own["v"] + (1 - beta2) * grad * grad
+        own["vmax"] = torch.maximum(own["vmax"], own["v"])
+        second = own["vmax"] if amsgrad else own["v"]
+        lr = group[name]["lr"]
+        update = lr / (1 - beta1 ** own["t"]) * own["m"] / (second.sqrt() / math.sqrt(1 - beta2 ** own["t"]) + 1e-8)
+        out[name] = (update.norm() / math.sqrt(update.numel())).item()
+    return out
+
+
+def _fused_amp_run(device: str, precision: str, *, amsgrad: bool = False, clip: float | None = None,
+                   storage: torch.dtype = torch.float32, steps: int = AMP_STEPS) -> tuple[list[dict], list[dict]]:
+    """Fused AdamW as Hugging Face Trainer's `adamw_torch_fused` builds it (`AdamW(..., fused=True)`,
+    `trainer_optimizer._get_adamw_torch`), over two groups at different rates and decays, under
+    `precision`: FP32, BF16 autocast or FP16 autocast with a GradScaler whose steps `AMP_SKIPS` are
+    forced to overflow. Returns the records and, for each step, whether the scaler skipped it, the
+    float64 reference of the update and, for float32 weights, the RMS of the change the step made with
+    the decay taken out. The data is drawn on the CPU, so both devices train on the same batches."""
+    torch.manual_seed(0)
+    model = small().to(device=device, dtype=storage)
+    params = dict(model.named_parameters())
+    halves = (list(model[0].parameters()), list(model[2].parameters()))
+    betas = (0.9, 0.5) if amsgrad else (0.9, 0.999)
+    opt = ADAMW([{"params": half, **group} for half, group in zip(halves, AMP_GROUPS)], fused=True, amsgrad=amsgrad, betas=betas)
+    group_of = {name: g for g in opt.param_groups for name, p in params.items() if any(p is q for q in g["params"])}
+    scaler = torch.amp.GradScaler(device, init_scale=1024.0) if precision == "fp16 scaler" else None
+    cast = AUTOCAST[precision]
+    draw = torch.Generator().manual_seed(1)
+    state: dict = {}
+    seen: list[dict] = []
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, run_id="amp", sink=sink, every=2, updates=True, weights=False, layers=(), scaler=scaler):
+        for at in range(steps):
+            inputs = torch.randn(32, 8, generator=draw).to(device=device, dtype=storage)
+            opt.zero_grad()
+            with torch.autocast(device_type=device, dtype=cast or torch.bfloat16, enabled=cast is not None):
+                loss = model(inputs).float().pow(2).mean()
+            (scaler.scale(loss) if scaler else loss).backward()
+            if scaler and at in AMP_SKIPS:
+                params["0.weight"].grad[0, 0] = float("inf")
+            scale = scaler.get_scale() if scaler else 1.0
+            if clip:
+                if scaler:
+                    scaler.unscale_(opt)
+                    scale = 1.0
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+            grads = {name: p.grad.detach().cpu().double() / scale for name, p in params.items()}
+            skipped = not all(bool(g.isfinite().all()) for g in grads.values())
+            before = {name: p.detach().cpu().double() for name, p in params.items()}
+            if scaler:
+                scaler.step(opt)
+                scaler.update()
+            else:
+                opt.step()
+            after = {name: p.detach().cpu().double() for name, p in params.items()}
+            seen.append({
+                "skipped": skipped,
+                "unchanged": all(torch.equal(before[name], after[name]) for name in params),
+                "reference": None if skipped else _amp_reference(grads, state, group_of, betas, amsgrad),
+                "applied": {name: ((before[name] * (1 - group_of[name]["lr"] * group_of[name]["weight_decay"]) - after[name]).norm()
+                                   / math.sqrt(after[name].numel())).item() for name in params},
+                "spacing": {name: _half_spacing(after[name], storage) for name in params},
+            })
+    return sink.records, seen
+
+
+def _half_spacing(values: torch.Tensor, dtype: torch.dtype) -> float:
+    """The RMS of half the distance from each value to the next one `dtype` holds: the most that
+    rounding an element to `dtype` moves it, so the most it moves the RMS of a change."""
+    info = torch.finfo(dtype)
+    exponent = torch.floor(torch.log2(values.abs().clamp(min=info.tiny)))
+    half = torch.pow(2.0, exponent - _MANTISSA[dtype]) / 2
+    return (half.norm() / math.sqrt(values.numel())).item()
+
+
+_MANTISSA = {torch.bfloat16: 7, torch.float16: 10, torch.float32: 23}
+
+
+@pytest.mark.parametrize("clip", [None, 0.05], ids=["no clipping", "clipped"])
+@pytest.mark.parametrize("amsgrad", [False, True], ids=["adam", "amsgrad"])
+@pytest.mark.parametrize("precision", list(AUTOCAST))
+def test_fused_adamw_under_amp_records_the_update_it_applied(optimizer_device, precision, amsgrad, clip):
+    """Native fused AdamW with float32 weights, under FP32, BF16 autocast and FP16 with a GradScaler,
+    with and without AMSGrad and clipping, two groups at different rates. On CPU the fused step keeps
+    its count on the CPU and the read works it out on the host; on CUDA the count is a tensor on the
+    GPU (`adam.py`, `_init_group`: `capturable or fused`) and the read stays on the device. Each
+    applied step's recorded size is the float64 reference within 1e-4, and the change the step made
+    to the float32 weights with the decay taken out within 2e-4. A step the scaler skipped is still
+    handed to the fused optimizer (`grad_scaler.py`: `_step_supports_amp_scaling`), whose kernel
+    returns at once on `found_inf` and whose count is taken back (`adam.py`, `_fused_adam`), so the
+    post-step read finds the state unchanged: today the skipped record holds the sizes of the step
+    before it, all zero on a first step, and is marked `step_skipped` (equal to within 1e-6 rather than
+    bit for bit, so that a GPU's reduction order cannot fail it; an update applied moves the sizes far
+    more)."""
+    records, seen = _fused_amp_run(optimizer_device, precision, amsgrad=amsgrad, clip=clip)
+    names = [name for name, _ in small().named_parameters()]
+    skips = [at in AMP_SKIPS and precision == "fp16 scaler" for at in range(AMP_STEPS)]
+    assert [r["step"] for r in records] == list(range(AMP_STEPS))
+    assert [s["skipped"] for s in seen] == skips
+    if precision == "fp16 scaler":
+        assert [r["step_skipped"] for r in records] == skips
+    else:
+        assert all("step_skipped" not in r for r in records)
+    assert all("update_not_read" not in r for r in records)
+    for at, (record, step) in enumerate(zip(records, seen)):
+        assert list(record["update_rms"]) == names, at
+        if step["skipped"]:
+            stale = records[at - 1]["update_rms"] if at else dict.fromkeys(names, 0.0)
+            assert record["update_rms"] == pytest.approx(stale, rel=1e-6, abs=0.0), at
+            assert step["unchanged"], at
+            continue
+        assert record["update_rms"] == pytest.approx(step["reference"], rel=1e-4), (at, precision)
+        assert record["update_rms"] == pytest.approx(step["applied"], rel=2e-4), (at, precision)
+
+
+def test_a_skipped_fused_step_adds_no_update_evidence(optimizer_device):
+    """The sizes a skipped fused step's record holds (the step before's, or zeros) reach no reader of
+    the evidence: `update_spike`, its count of records and `update_trends` read the run the same
+    whether those sizes are what the capture wrote, wild, or not there."""
+    records, _ = _fused_amp_run(optimizer_device, "fp16 scaler", steps=24)
+    skipped = [r["step"] for r in records if r["step_skipped"]]
+    assert skipped == list(AMP_SKIPS)
+    wild = [{**r, "update_rms": dict.fromkeys(r["update_rms"], 9.0)} if r["step_skipped"] else r for r in records]
+    bare = [{k: v for k, v in r.items() if k != "update_rms"} if r["step_skipped"] else r for r in records]
+    judged = [tensorquill.build_evidence(rows, update_window=4) for rows in (records, wild, bare)]
+    assert judged[0] == judged[1] == judged[2]
+    check = judged[0]["kind_checks"]["update_spike"]
+    assert (check["value"], check["records"]) == ("checked", 24 - len(AMP_SKIPS))
+    assert ev.detect_update_spikes(wild, window=4) == ev.detect_update_spikes(bare, window=4)
+
+
+def test_bf16_weights_under_fused_adamw_record_their_update_within_bf16_rounding(optimizer_device):
+    """Weights stored as BF16 (the fused kernel works in float32 and stores the weights and both
+    moments in BF16). The change read back from the weights is the update rounded to BF16, so it
+    differs from the recorded size by at most the RMS of half the weights' BF16 spacing, plus what
+    reading the moments after they were rounded to BF16 moves the size (three roundings of 2^-9 at most
+    each, 1 percent with room). Against the float64 reference, which keeps its moments unrounded,
+    each step rounds the stored moments by up to 2^-9 again: within `AMP_STEPS` steps at most
+    3 percent."""
+    records, seen = _fused_amp_run(optimizer_device, "fp32", storage=torch.bfloat16)
+    assert [r["step"] for r in records] == list(range(AMP_STEPS))
+    for at, (record, step) in enumerate(zip(records, seen)):
+        for name, size in record["update_rms"].items():
+            assert abs(size - step["applied"][name]) <= step["spacing"][name] + 1e-2 * size, (at, name)
+            assert size == pytest.approx(step["reference"][name], rel=3e-2), (at, name)
