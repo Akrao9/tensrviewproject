@@ -14,6 +14,7 @@ import math
 from typing import Any, Iterable, Mapping
 
 from .evidence_system import _number as _finite
+from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .evidence_common import SCALE_FLOOR, SCALE_SKIP_RUN, _is_non_finite, _lr_list, _object, layer_entries
 
 
@@ -252,6 +253,24 @@ class _ResumeLr:
     purpose, and a record cannot show the intent. A resume with no learning rate recorded
     on either side is added to `not_checked`.
 
+    A skipped update before the resume (Dec 14, 2026): frameworks disagree on whether the scheduler moves on a step
+    whose update was skipped. The Hugging Face Trainer (`if not self.accelerator.optimizer_step_was_skipped` before
+    `lr_scheduler.step()` in `_inner_training_loop`), Accelerate's `AcceleratedScheduler.step` (it returns when any
+    of its optimizers' `step_was_skipped`) and DeepSpeed's `_take_model_step` (the scheduler steps only when the
+    optimizer did not overflow) hold it; Lightning's `_update_learning_rates` steps it after every batch whatever the
+    AMP plugin's `scaler.step` did, and a hand-written loop that calls `scheduler.step()` after `scaler.step()` moves
+    it too (PyTorch warns only when the very first update was skipped). Where the step reading lists an extrapolated
+    resume under `not_checked`, the history is read again as a function of the updates applied
+    (`_continues_by_updates`), and the resume continues the run when that reading fits the records before it and the
+    resumed rate lies on it. It fits only when the records show it: a skipped step whose next step, of the same
+    attempt, kept its rate, while the rate moved across the applied step next to it on each side the history holds,
+    for every kind of skip (`caller`, `scaler`, `both`) that lies between the extrapolation's first step and the
+    resume, and no skipped step anywhere before the resume followed by a rate that moved. A partial step, a caller's
+    skip the scaler was seen to apply, a skip whose `extra_json` was not read, or a step not recorded between the extrapolation's first step and the resume
+    leaves the update count unknown, so the entry stays. A reading chosen this way never raises and never takes back
+    a change: a rate reset to the run's first, or one that differs at the same step, is raised as before, and a
+    resume the update reading cannot judge is listed as before.
+
     A checkpoint loaded inside an attempt is compared too, at the step it resumes at, where that step is known exactly
     (`data_checks.ResumeState.placed`: a save of this run the load is, or the checkpoint's `global_step`; lane H1).
 
@@ -266,23 +285,28 @@ class _ResumeLr:
         self.run_start = 0
         self.first_lr: list[float] | None = None
         self.history: dict[int, tuple[list[float], Any]] = {}
+        self.outcomes: dict[int, tuple[str, Any]] = {}
         self.changes: list[dict[str, Any]] = []
         self.skipped: list[dict[str, Any]] = []
 
-    def row(self, attempt: Any, step: int, lr: list[float] | None, placed: Mapping[str, Any] | None = None) -> None:
+    def row(self, attempt: Any, step: int, lr: list[float] | None, placed: Mapping[str, Any] | None = None,
+            outcome: str = "applied") -> None:
         """`placed`: `{"step", "from"}`, the step a checkpoint loaded on this row inside the attempt resumes at
         (`ResumeState.placed`, lane H1: a recorded save it repeats, or its `global_step`), where the rate is compared
-        with the history's as at a resume."""
+        with the history's as at a resume. `outcome`: the row's update, `update_outcome`'s."""
         if self.attempt is _NO_ATTEMPT:
             self.attempt, self.run_start, self.first_lr = attempt, step, lr
         elif attempt == self.attempt and placed is not None:
             before = {k: v for k, v in self.history.items() if k < step}
-            result = _compare_resume(before, lr, int(placed["step"]), self.first_lr)
+            at = int(placed["step"])
+            result = _compare_resume(before, lr, at, self.first_lr)
             if isinstance(result, str):
                 self._skip(step, result)
             elif result is not None and result["basis"] == "extrapolated" and not result["equals_first_lr"]:
-                self._skip(step, "the history recorded no learning rate at the step the load resumes at, so it"
-                           " cannot be compared there", expected_lr=result["expected_lr"], resumed_lr=result["resumed_lr"])
+                if not _continues_by_updates(before, {k: v for k, v in self.outcomes.items() if k < step}, lr, at):
+                    self._skip(step, "the history recorded no learning rate at the step the load resumes at, so it"
+                               " cannot be compared there", expected_lr=result["expected_lr"],
+                               resumed_lr=result["resumed_lr"])
             elif result is not None:
                 self.changes.append({"step": step, "rank": self.rank, "attempt": attempt, "inside": True,
                                      "position": dict(placed), **result})
@@ -293,17 +317,20 @@ class _ResumeLr:
                 if isinstance(result, str):
                     self._skip(resumed_at, result)
                 elif result is not None and result["basis"] == "extrapolated" and not result["equals_first_lr"]:
-                    self._skip(
-                        resumed_at,
-                        "the earlier attempts ended before the resume step, so the learning rate cannot be"
-                        " compared at the same step; a schedule that changes there looks the same",
-                        expected_lr=result["expected_lr"], resumed_lr=result["resumed_lr"],
-                    )
+                    if not _continues_by_updates(self.history, self.outcomes, lr, resumed_at):
+                        self._skip(
+                            resumed_at,
+                            "the earlier attempts ended before the resume step, so the learning rate cannot be"
+                            " compared at the same step; a schedule that changes there looks the same",
+                            expected_lr=result["expected_lr"], resumed_lr=result["resumed_lr"],
+                        )
                 elif result is not None:
                     self.changes.append({"step": resumed_at, "rank": self.rank, "attempt": attempt, **result})
             self.history = {k: v for k, v in self.history.items() if k < resumed_at}
+            self.outcomes = {k: v for k, v in self.outcomes.items() if k < resumed_at}
         if lr is not None:
             self.history[step] = (lr, attempt)
+        self.outcomes[step] = (outcome, attempt)
 
     def _skip(self, step: int, reason: str, **numbers: Any) -> None:
         self.skipped.append({"check": "resume_lr", "step": step, "rank": self.rank, "reason": reason, **numbers})
@@ -368,6 +395,105 @@ def _compare_resume(
         "first_lr": first_lr,
         "equals_first_lr": resets,
     }
+
+
+def update_outcome(record: Mapping[str, Any]) -> str:
+    """What a record says of its step's update, as `_ResumeLr` reads the schedule by updates applied: `applied`, the
+    kind of a whole skip (`skipped_by`'s `caller`, `scaler` or `both`), or `unknown` for a partial step (some
+    optimizers applied, and a scheduler tied to them may have moved), for a caller's skip the scaler was seen to
+    apply (`scaler_applied`), where whether an update happened is in doubt, and for a skip whose `extra_json` the
+    store's reader could not read (`flight.ColumnsNotRead`), since who skipped and `step_skipped_part` travel there."""
+    by = skipped_by(record)
+    if by is None:
+        return "applied"
+    mark = record.get(COLUMNS_NOT_READ)
+    if isinstance(mark, ColumnsNotRead) and "extra_json" in mark:
+        return "unknown"
+    if partial_step(record) or (by == "caller" and record.get("scaler_applied") is True):
+        return "unknown"
+    return by
+
+
+def _lr_moved(before: list[float], after: list[float]) -> bool:
+    """Whether a learning rate changed between two records: another number of groups, or a group that differs by more
+    than `RESUME_LR_TOLERANCE` relative to the earlier value."""
+    return len(before) != len(after) or any(
+        abs(a - b) > RESUME_LR_TOLERANCE * abs(b) for b, a in zip(before, after))
+
+
+def _held_kinds(
+    history: Mapping[int, tuple[list[float], Any]], outcomes: Mapping[int, tuple[str, Any]], resumed_at: int,
+) -> set[str] | None:
+    """The kinds of skip the records before `resumed_at` show holding the schedule, or None when a skip moved it.
+
+    A skipped step A whose next step B, of the same attempt, has a rate recorded on both is a witness: B's rate equal
+    to A's says the scheduler did not move on the skip, a different one that it did, and one that moved refutes the
+    reading by updates for the whole run. A held witness shows its kind only where the rate moved across the applied
+    step next to it on each side the history holds (from A - 1 to A, and from B to B + 1, each of that attempt and
+    with the rates recorded), so a schedule flat there, or a constant rate, shows nothing."""
+    shown: set[str] = set()
+    for a, (kind, attempt) in outcomes.items():
+        b = a + 1
+        if kind not in SKIPPED_BY or b >= resumed_at or a not in history or b not in history:
+            continue
+        if history[a][1] != attempt or history[b][1] != attempt or outcomes.get(b, (None, None))[1] != attempt:
+            continue
+        if _lr_moved(history[a][0], history[b][0]):
+            return None
+        sides = []
+        before, after = a - 1, b + 1
+        if before in history and history[before][1] == attempt and outcomes.get(before) == ("applied", attempt):
+            sides.append(_lr_moved(history[before][0], history[a][0]))
+        if (after < resumed_at and after in history and history[after][1] == attempt
+                and outcomes.get(b) == ("applied", attempt)):
+            sides.append(_lr_moved(history[b][0], history[after][0]))
+        if sides and all(sides):
+            shown.add(kind)
+    return shown
+
+
+def _continues_by_updates(
+    history: Mapping[int, tuple[list[float], Any]],
+    outcomes: Mapping[int, tuple[str, Any]],
+    new: list[float] | None,
+    resumed_at: int,
+) -> bool:
+    """Whether a resume the step reading could not judge continues the schedule read as a function of the updates
+    applied (`_ResumeLr`'s docstring says when that reading fits).
+
+    The steps are the extrapolation's own: the last ten with a rate recorded before `resumed_at`. Each is placed by
+    the updates applied from the first of them, so every step from there to the resume must be recorded with an
+    outcome that is `applied` or a whole skip, and at least one a skip, since with none the two readings are the
+    same. The rate is continued along the slope from the first to the last of them, per update, to the updates
+    applied before the resume, with the step reading's tolerance (`RESUME_LR_TOLERANCE` relative, or half the slope
+    times the updates between); after a last step that was skipped no update comes between, so the resumed rate must
+    equal the last one recorded."""
+    recent = sorted(k for k in history if k < resumed_at)[-10:]
+    if new is None or not recent:
+        return False
+    span = range(recent[0], resumed_at)
+    if any(k not in outcomes or outcomes[k][0] not in ("applied", *SKIPPED_BY) for k in span):
+        return False
+    kinds = {outcomes[k][0] for k in span} - {"applied"}
+    if not kinds:
+        return False
+    shown = _held_kinds(history, outcomes, resumed_at)
+    if shown is None or not kinds <= shown:
+        return False
+    updates, count = {}, 0
+    for k in span:
+        updates[k] = count
+        count += outcomes[k][0] == "applied"
+    first, last = recent[0], recent[-1]
+    expected = list(history[last][0])
+    slope = [0.0] * len(expected)
+    if updates[last] > updates[first] and len(history[first][0]) == len(expected):
+        slope = [(a - b) / (updates[last] - updates[first]) for a, b in zip(expected, history[first][0])]
+    between = count - updates[last]
+    expected = [a + m * between for a, m in zip(expected, slope)]
+    tolerance = 0.5 * max((abs(m) for m in slope), default=0.0) * between
+    return len(new) == len(expected) and all(
+        abs(n - e) <= max(RESUME_LR_TOLERANCE * abs(e), tolerance) for n, e in zip(new, expected))
 
 
 def _non_finite_gradients(record: Mapping[str, Any]) -> list[str]:

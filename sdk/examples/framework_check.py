@@ -305,8 +305,8 @@ def continuity_failures(args, rows, evidence, seen_off, seen_on):
 def unexpected_gaps(case, precision, expected, not_checked):
     """The checks among a run's `not_checked` entries that the run may not list. `resume_data` may be listed where the
     resume has no batch to compare with (`expected` is "unavailable"). The FP16 ZeRO-2 case may list `resume_lr` once,
-    at step `SAVE`, since its overflow before the resume bends the warmup (`deepspeed_loop`); listed at another step,
-    twice, or under another case or precision it is a gap like any other."""
+    at step `SAVE`: read by the updates applied, its history before the resume is too short for the rule to follow
+    (`deepspeed_loop`); listed at another step, twice, or under another case or precision it is a gap like any other."""
     allowed = {"resume_data"} if expected == "unavailable" else set()
     bent = [item.get("step") for item in not_checked if item["check"] == "resume_lr"]
     if case == "deepspeed" and precision == "fp16" and bent == [SAVE]:
@@ -449,11 +449,15 @@ def deepspeed_loop(args, folder, sink):
     resume, and against the control arm's. `engine.get_lr()` reads the same groups, so the warmup and the control are
     the comparisons that can disagree.
 
-    Under FP16 the overflow at step 2 leaves the scheduler where it was, so the rates before the resume are not a
-    straight line and `resume_lr` cannot place the resumed rate: records built with these rates list `resume_lr` under
-    `not_checked` at step 4 (`test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked`), so an FP16 run may
-    list it there, once (`unexpected_gaps`). That is worked out from the rule, not seen: FP16 needs a GPU, and no FP16
-    ZeRO-2 run has been made."""
+    Under FP16 the overflow at step 2 leaves the scheduler where it was. `resume_lr` reads such a history by the
+    updates applied where the records show the scheduler held on a skip, as step 3's rate, equal to step 2's, does
+    here (since Dec 14, 2026). Read so, the rates before the resume are WarmupLR's minimum twice and one step up, the
+    history of an FP32 run resumed at step 3, whose resumed rate the rule's straight line from the first rate does not
+    reach either: records built with these rates list `resume_lr` under `not_checked` at step 4, as the FP32 ones
+    resumed at 3 do (`test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked`), so an FP16 run may list it
+    there, once (`unexpected_gaps`). The skip is not the cause: resumed one step later, the same records continue the
+    run with nothing listed. That is worked out from the rule, not seen: FP16 needs a GPU, and no FP16 ZeRO-2 run has
+    been made."""
     import deepspeed
 
     config = dict(train_micro_batch_size_per_gpu=2, gradient_accumulation_steps=ACCUM,
