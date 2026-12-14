@@ -1,7 +1,7 @@
 """`update_spike` and `grad_spike` are judged apart: each is raised without the other, neither is read from the other or
 from the learning rate, and neither one's incident changes the other's (Dec 14, 2026).
 
-Under an orthogonalised step (Muon and its variants) the two part ways on real runs: a gradient 1,024 times larger left
+Under an orthogonalised step (Muon and its variants) the two part ways: in a 110-step run a gradient 1,024 times larger left
 Microsoft Dion's update unchanged and gave a `grad_spike` observation only, and two of Dion's updates at one rate
 differed 32.18 times for a 1024 by 1024 matrix whose gradient changed rank (measured by the repository's owner on
 Dec 14, 2026, Dion at commit 7692479; not run by this repository's tests). These records stand in for both: plain
