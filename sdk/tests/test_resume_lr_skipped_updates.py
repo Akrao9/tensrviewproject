@@ -180,6 +180,7 @@ def test_skips_at_the_start_as_a_scaler_calibrates_stay_listed():
     plan = [(1, 0, 8), (2, 8, 10)]
     records = _rows(plan, {(1, 0): "scaler", (1, 1): "scaler", (1, 2): "scaler"})
     assert _listed(records) == ([("resume_lr", 8)], [])
+    _hold_the_prefix_rule("calibrating", records)
 
 
 def test_a_flat_start_shows_nothing_and_a_constant_rate_reads_as_before():
@@ -215,6 +216,88 @@ def test_a_rollback_is_read_on_the_history_it_leaves():
     whole = _rows([(1, 0, 12), (2, 9, 10), (3, 10, 11)], SKIPS)
     assert _listed(whole) == ([], [])
     _hold_the_prefix_rule("rollback-whole", whole)
+
+
+def _law(stop, skips=(), flats=()):
+    """Rates for steps 0 to `stop` - 1, in units of 1e-3, rising by one on each step that is neither skipped nor in
+    `flats` (an applied update on which the schedule itself stayed flat), and the rate after the last of them."""
+    rates, rate = [], 1.0
+    for step in range(stop):
+        rates.append(rate)
+        rate += step not in skips and step not in flats
+    return rates, rate
+
+
+def _hand(rates, skips, starts, resumed):
+    """Records of the rates (units of 1e-3) for steps 0 on, skips at `skips`, a new attempt at each step of `starts`,
+    and a last attempt resumed at the next step with the rate `resumed`."""
+    attempt, out = 1, []
+    for step, rate in enumerate([*rates, resumed]):
+        if step in starts or step == len(rates):
+            attempt += 1
+        out.append({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": attempt, "step": step,
+                    "lr": [rate * 1e-3], "scalars": {"train/loss": 0.1}, "step_skipped": step in skips,
+                    **({"step_skipped_by": "scaler"} if step in skips else {})})
+    return out
+
+
+LONG_SKIPS = (4, 15, 16, 17)
+
+
+def test_a_held_skip_long_before_the_resume_is_followed():
+    """The layout of the two tests below without their flat: the skip at 4 has two moving updates on each side, far
+    before the steps the rule reads (10 to 19), and the three skips at 15 to 17 among them are held. It continues."""
+    rates, after = _law(20, LONG_SKIPS)
+    records = _hand(rates, LONG_SKIPS, (), after)
+    assert _listed(records) == ([], [])
+    _hold_the_prefix_rule("held-long", records)
+
+
+@pytest.mark.parametrize(("flat", "side"), [(2, "two before"), (6, "one after the next")])
+def test_a_flat_update_two_steps_from_the_skip_refuses_it(flat, side):
+    """The update two steps before the skip (2 to 3) or the one after the skip's next step (6 to 7) kept the rate, out
+    of the steps the rule reads, so nothing else refuses: a scheduler that moved on the skip in a schedule flat at 2
+    and 4, or at 4 and 6, gives the same records, and the rate on the reading by updates stays listed."""
+    rates, after = _law(20, LONG_SKIPS, flats=(flat,))
+    records = _hand(rates, LONG_SKIPS, (), after)
+    assert _listed(records) == ([("resume_lr", 20)], [])
+    _hold_the_prefix_rule(f"flat-{side}", records)
+
+
+def test_a_resumed_attempts_first_rate_is_never_part_of_the_proof():
+    """The skip at 5 is attempt 1's last step, and attempt 2's first rate, at 6, equals it: that is the rate the resume
+    at 6 is judged on, so it shows nothing, though the updates at 3, 4, 6 and 7 all moved. Attempt 2's skips at 9 to 11
+    are held, and the resume at 13 at the rate the reading by updates would give stays listed, as does the one at 6."""
+    skips = (5, 9, 10, 11)
+    rates, after = _law(13, skips)
+    records = _hand(rates, skips, (6,), after)
+    assert _listed(records) == ([("resume_lr", 6), ("resume_lr", 13)], [])
+    _hold_the_prefix_rule("resumed-first-rate", records)
+
+
+def test_a_skip_past_the_resume_step_shows_nothing():
+    """Attempt 1 ran to step 26 with no rate recorded at 20, and attempt 2 resumes at 20. The skip at 23, its updates
+    moving on each side, lies past the resume, in the steps the resume rolls back: only the steps before the resume
+    are read, so with no skip before 20 shown held the resume stays listed."""
+    skips = (15, 16, 17, 23)
+    rates, _ = _law(27, skips)
+    records = _hand(rates, skips, (), 0.0)[:-1]
+    del records[20]["lr"]
+    records.append({**records[19], "attempt": 2, "step": 20, "lr": [rates[20] * 1e-3], "step_skipped": False})
+    records[-1].pop("step_skipped_by", None)
+    assert _listed(records) == ([("resume_lr", 20)], [])
+    _hold_the_prefix_rule("past-the-resume", records)
+
+
+def test_a_one_step_flat_where_a_cosine_turns_is_not_a_held_skip():
+    """The review's one-cycle cosine under Lightning's order (the scheduler moves on the skip), its trough a half step
+    off so the rate is flat for one step at 11, where the skip falls: the rate falls on the updates before the skip and
+    rises after it, so the flat is the schedule's turn. A rate 34% below the true one at the resume at 16 is listed."""
+    cosine = lambda u: [1e-3 * (0.5 + 0.5 * math.cos(math.pi * (u + 0.5 - 6) / 6))]
+    records = _rows([(1, 0, 16), (2, 16, 17)], {(1, 11): "scaler"}, held=False, rate=cosine,
+                    resumed={2: [cosine(16)[0] * 0.66]})
+    assert _listed(records) == ([("resume_lr", 16)], [])
+    _hold_the_prefix_rule("cosine-turn", records)
 
 
 def _rule(records, by_updates=True):
@@ -292,4 +375,68 @@ def test_no_stair_of_the_reviewers_sweep_reads_cleaner_than_before():
                         cases.append(_rows([(1, 0, end), (2, end, end + 1)], skips, held=False, rate=_stair(length),
                                            resumed={2: [true * (1 + k / 100)]}))
     assert len(cases) == 7533
+    assert [_rule(records) for records in cases] == [_rule(records, by_updates=False) for records in cases]
+
+
+def _second_sweep():
+    """The review's second sweep (Dec 14, 2026), every shape under Lightning's order (the scheduler moves on each
+    skip): stairs of 2, 3 and 4 steps, exact and with a slope too small (5e-8) or large enough (2e-6, 1e-4) to read as
+    moving inside a stair, with one to three skips anywhere; a warmup of 3 or 5 steps, then stairs of two; triangles
+    of half-period 3, 4 and 5 and one-cycle cosines of 5, 6 and 7 steps, each turning a half step off so the rate is
+    flat for a step at a turn, one skip anywhere; two groups, one rising every step and one in stairs; a whole skip
+    beside a partial step; and a rollback over stairs. Each at resumed rates from 40% below to 40% above the true
+    one, in steps of 2%, and 1% either side."""
+    cases = []
+
+    def add(rate, plan, skips, true):
+        for k in [*range(-40, 41, 2), -1, 1]:
+            cases.append(_rows(plan, skips, held=False, rate=rate,
+                               resumed={plan[-1][0]: [t * (1 + k / 100) for t in true]}))
+
+    for length in (2, 3, 4):
+        for eps in (0.0, 5e-8, 2e-6, 1e-4):
+            stair = (lambda n, e: (lambda s: [1e-3 * (1 + s // n) * (1 + e * (s % n))]))(length, eps)
+            for end in (10, 14, 20):
+                for count in (1, 2, 3):
+                    for first in range(1, end - 1):
+                        chosen = list(range(first, end, length))[:count] if count > 1 else [first]
+                        if len(chosen) == count:
+                            add(stair, [(1, 0, end), (2, end, end + 1)], {(1, s): "scaler" for s in chosen},
+                                stair(end))
+    for warm in (3, 5):
+        rate = (lambda w: (lambda s: [1e-3 * (s + 1) / w if s < w else 1e-3 * (1 + (s - w) // 2)]))(warm)
+        for end in (12, 16):
+            for at in range(1, end - 1):
+                add(rate, [(1, 0, end), (2, end, end + 1)], {(1, at): "scaler"}, rate(end))
+    for half in (3, 4, 5):
+        rate = (lambda h: (lambda s: [1e-3 * (1 + h - abs(((s + 0.5) % (2 * h)) - h))]))(half)
+        for end in (12, 16, 20):
+            for at in range(1, end - 1):
+                add(rate, [(1, 0, end), (2, end, end + 1)], {(1, at): "scaler"}, rate(end))
+    for period in (5, 6, 7):
+        rate = (lambda p: (lambda s: [1e-3 * (0.5 + 0.5 * math.cos(math.pi * (s + 0.5 - p) / p))]))(period)
+        for end in (12, 16):
+            for at in range(1, end - 1):
+                add(rate, [(1, 0, end), (2, end, end + 1)], {(1, at): "scaler"}, rate(end))
+    for length in (2, 3):
+        rate = (lambda n: (lambda s: [1e-3 * (1 + s), 1e-3 * (1 + s // n)]))(length)
+        for end in (12, 16):
+            for at in range(1, end - 1):
+                add(rate, [(1, 0, end), (2, end, end + 1)], {(1, at): "scaler"}, rate(end))
+    stair = _stair(2)
+    for end in (12, 16):
+        for at in range(2, end - 2):
+            add(stair, [(1, 0, end), (2, end, end + 1)], {(1, at): "scaler", (1, at + 1): "partial"}, stair(end))
+    for length in (2, 3):
+        rate = _stair(length)
+        for at in range(1, 12):
+            skips = {(1, at): "scaler", (2, at + 8): "scaler"} if at + 8 < 16 else {(1, at): "scaler"}
+            add(rate, [(1, 0, 14), (2, 8, 16), (3, 16, 17)], skips, rate(16))
+    return cases
+
+
+def test_no_shape_of_the_reviews_second_sweep_reads_cleaner_than_before():
+    """Every case of `_second_sweep` gives the same verdict with the reading by updates applied as without it."""
+    cases = _second_sweep()
+    assert len(cases) > 60_000
     assert [_rule(records) for records in cases] == [_rule(records, by_updates=False) for records in cases]
