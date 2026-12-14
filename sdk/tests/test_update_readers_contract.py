@@ -174,6 +174,80 @@ def test_adams_update_rms_is_bit_for_bit_the_reference_of_71589701(path, dtype):
     assert [r["update_rms"] for r in sink.records] == expected
 
 
+
+def _device_for_parity():
+    if torch.cuda.is_available():
+        return "cuda"
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return "mps"
+    return None
+
+
+@torch.no_grad()
+def _reference_on_device_71589701(optimizer, names: dict) -> dict:
+    """The device branch of `Session._read_updates` as it stands at 71589701 (a step count, or a rate, held as a tensor on
+    the device: fused and capturable Adam), op for op, with the float32 the ring keeps."""
+    out = {}
+    for group in optimizer.param_groups:
+        lr, (beta1, beta2), eps = group["lr"], group["betas"], group["eps"]
+        second = "max_exp_avg_sq" if group.get("amsgrad") else "exp_avg_sq"
+        for param in group["params"]:
+            state = optimizer.state.get(param)
+            if not state or param.grad is None:
+                continue
+            first, moment = state["exp_avg"], state[second]
+            update = torch.sqrt(moment)
+            steps = state["step"].clamp(min=1)
+            if steps.device.type != "mps":
+                steps = steps.double()
+            update.div_(((1 - beta2**steps) ** 0.5).to(update.dtype)).add_(eps)
+            torch.div(first, update, out=update)
+            norm = torch.linalg.vector_norm(update)
+            rms = norm * torch.as_tensor(lr / (1 - beta1**steps)).to(norm.dtype) / math.sqrt(update.numel())
+            out[names[id(param)]] = torch.stack([rms.reshape(())]).to(torch.float32).abs_().cpu().tolist()[0]
+    return out
+
+
+DEVICE_PATHS = {
+    "adamw, fused": lambda p: ADAMW(p, lr=1e-2, weight_decay=0.1, fused=True),
+    "adam, capturable": lambda p: ADAM(p, lr=1e-2, capturable=True, foreach=False),
+    "adamw, capturable amsgrad": lambda p: ADAMW(p, lr=1e-2, capturable=True, amsgrad=True, foreach=False),
+}
+
+
+@pytest.mark.skipif(_device_for_parity() is None, reason="the device branch needs CUDA or MPS")
+@pytest.mark.parametrize("path", DEVICE_PATHS)
+def test_adams_update_rms_on_a_device_is_the_reference_of_71589701(path):
+    """The device branch of Adam's reading, which the CPU test above does not reach, against its frozen copy within
+    1e-6 of itself (the same operations on the same device; the tolerance only allows for a kernel that orders a
+    reduction differently between two calls). Runs on CUDA, else on Apple MPS; an MPS pass is not GPU evidence."""
+    device = _device_for_parity()
+    model = _model().to(device)
+    try:
+        opt = DEVICE_PATHS[path](list(model.parameters()))
+        opt.zero_grad()
+        model(torch.randn(8, 4, device=device)).pow(2).mean().backward()
+        opt.step()
+    except (RuntimeError, NotImplementedError, AssertionError) as error:
+        pytest.skip(f"{path} does not run on {device} in this PyTorch: {type(error).__name__}")
+    model = _model().to(device)
+    opt = DEVICE_PATHS[path](list(model.parameters()))
+    names = {id(p): name for name, p in model.named_parameters()}
+    sink = tensorquill.MemorySink()
+    expected = []
+    with tensorquill.init(model, sink=sink, every=2, updates=True, weights=False, layers=()):
+        for _ in range(4):
+            opt.zero_grad()
+            model(torch.randn(8, 4, device=device)).pow(2).mean().backward()
+            opt.step()
+            assert isinstance(next(iter(opt.state.values()))["step"], torch.Tensor)
+            assert next(iter(opt.state.values()))["step"].device.type == device
+            expected.append(_reference_on_device_71589701(opt, names))
+    assert [list(r["update_rms"]) for r in sink.records] == [NAMES] * 4
+    for record, sizes in zip(sink.records, expected):
+        assert record["update_rms"] == pytest.approx(sizes, rel=1e-6)
+
+
 class _OwnStep(torch.optim.AdamW):
     def step(self, closure=None):
         return super().step(closure)
@@ -444,7 +518,6 @@ def row(number: str, what: str):
     return pytest.mark.xfail(strict=True, reason=f"contract {number}: {what} (not built yet)")
 
 
-@row("5.24", "adapters that do not apply leave Adam's values bit for bit")
 def test_adapters_that_do_not_apply_leave_adams_values_bit_for_bit():
     plain, _, _ = _run(lambda m: ADAMW(m.parameters(), lr=1e-2, weight_decay=0.1), steps=4)
     given, _, _ = _run(lambda m: ADAMW(m.parameters(), lr=1e-2, weight_decay=0.1), steps=4,
@@ -453,7 +526,6 @@ def test_adapters_that_do_not_apply_leave_adams_values_bit_for_bit():
     assert all("update_not_read" not in r for r in given)
 
 
-@row("2.3", "a reader's values are the update applied")
 @pytest.mark.parametrize("how", ["explicit", "method", "buffer"])
 def test_a_readers_values_are_recorded_and_match_the_update_applied(how):
     make = {"explicit": lambda m: Plain(m.parameters()), "method": lambda m: Provided(m.parameters()),
@@ -477,7 +549,6 @@ def test_a_readers_values_are_recorded_and_match_the_update_applied(how):
     assert _said(sink.records) == {}
 
 
-@row("5.1", "a reader that raises is caught and named")
 def test_a_reader_that_raises_leaves_training_running_and_is_named():
     calls = []
 
@@ -491,7 +562,6 @@ def test_a_reader_that_raises_leaves_training_running_and_is_named():
     assert all("update_rms" not in r for r in records)
 
 
-@row("5.2, 5.3", "a value that is not 0-d is refused")
 @pytest.mark.parametrize("shape", ["one-element", "matrix", "parameter-shaped"])
 def test_a_value_of_the_wrong_shape_is_refused(shape):
     def reader(optimizer):
@@ -505,7 +575,6 @@ def test_a_value_of_the_wrong_shape_is_refused(shape):
     assert "not a 0-d tensor" in _said(records)["Plain"] and "0.weight" in _said(records)["Plain"]
 
 
-@row("5.4", "a value on another device is refused")
 def test_a_value_on_another_device_is_refused():
     def reader(optimizer):
         out = grad_rms(optimizer)
@@ -518,7 +587,6 @@ def test_a_value_on_another_device_is_refused():
     assert "on meta, not on the parameter's device cpu" in _said(records)["Plain"]
 
 
-@row("5.5", "a value for a tensor that is not a held parameter")
 def test_a_value_for_a_tensor_that_is_not_a_held_parameter_is_refused():
     stranger = torch.zeros(3)
 
@@ -530,7 +598,6 @@ def test_a_value_for_a_tensor_that_is_not_a_held_parameter_is_refused():
     assert _said(records) == {"Plain": cu.REASONS["foreign"]}
 
 
-@row("5.5", "a parameter of the optimizer that another model holds is passed over silently")
 def test_a_parameter_of_another_model_in_the_same_optimizer_is_passed_over_silently():
     other = nn.Linear(2, 1)
     model = _model()
@@ -539,12 +606,12 @@ def test_a_parameter_of_another_model_in_the_same_optimizer_is_passed_over_silen
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: grad_rms}):
         for _ in range(2):
             opt.zero_grad()
-            (model(torch.randn(8, 4)).sum() + other(torch.randn(8, 2)).sum()).backward()
+            (model(torch.randn(8, 4)).sum() + 1e6 * other(torch.randn(8, 2)).sum()).backward()
             opt.step()
     assert all(list(r["update_rms"]) == NAMES for r in sink.records) and _said(sink.records) == {}
+    assert all(size < 10 for r in sink.records for size in r["update_rms"].values())
 
 
-@row("5.6", "a value that is not a real float is refused")
 @pytest.mark.parametrize("dtype", [torch.int64, torch.bool, torch.complex64])
 def test_a_value_that_is_not_a_real_float_is_refused(dtype):
     def reader(optimizer):
@@ -558,7 +625,6 @@ def test_a_value_that_is_not_a_real_float_is_refused(dtype):
     assert "not a real floating-point one" in _said(records)["Plain"]
 
 
-@row("5.6", "a value that requires grad is refused")
 def test_a_value_that_requires_grad_is_refused():
     def reader(optimizer):
         out = grad_rms(optimizer)
@@ -619,7 +685,6 @@ def test_partial_results_record_the_measured_and_name_the_rest():
     assert _said(records) == {"Plain": cu.REASONS["omitted"].format(count=1, name="0.weight")}
 
 
-@row("5.23", "a genuine zero is kept apart from missing")
 def test_a_genuine_zero_is_recorded_and_missing_values_are_absent():
     def reader(optimizer):
         out = grad_rms(optimizer)
@@ -679,7 +744,6 @@ def test_a_step_that_raised_leaves_no_reading_behind():
     assert [list(r.get("update_rms", {})) for r in sink.records] == [NAMES, NAMES]
 
 
-@row("5.11", "a scaler skip calls no reader")
 def test_a_scaler_skip_calls_no_reader_and_records_no_update():
     calls = []
 
@@ -705,7 +769,6 @@ def test_a_scaler_skip_calls_no_reader_and_records_no_update():
     assert ["update_rms" in r for r in sink.records] == [True, False, True, True]
 
 
-@row("5.12", "a closure called twice is read once")
 def test_a_closure_called_twice_is_read_once_after_the_step():
     calls = []
 
@@ -764,7 +827,6 @@ def test_a_reader_that_reads_before_the_step_is_refused_under_a_closure():
     assert _said(sink.records) == {"Plain": cu.REASONS["closure"]}
 
 
-@row("5.13", "accumulated gradients are read once per optimizer step")
 def test_accumulated_gradients_are_read_once_per_optimizer_step():
     calls = []
 
@@ -806,7 +868,6 @@ def _two_optimizers(lead_first=True, shared=False, adapters=None):
     return sink.records
 
 
-@row("5.14", "two optimizers are each read by their own reader")
 def test_two_optimizers_are_each_read_by_their_own_reader():
     records = _two_optimizers(adapters=lambda first, second: {first: grad_rms})
     assert all(sorted(r["update_rms"]) == sorted(NAMES) for r in records) and _said(records) == {}
@@ -819,7 +880,6 @@ def test_a_parameter_two_optimizers_step_is_not_read_as_one_update():
     assert any("2.bias is stepped by two optimizers" in why for why in _said(records).values())
 
 
-@row("5.16", "an optimizer that steps after the lead is read onto the lead's record")
 def test_an_optimizer_that_steps_after_the_lead_is_read_onto_the_leads_record():
     records = _two_optimizers(lead_first=True, adapters=lambda first, second: {first: grad_rms})
     late = _two_optimizers(lead_first=False, adapters=lambda first, second: {first: grad_rms})
@@ -828,7 +888,6 @@ def test_an_optimizer_that_steps_after_the_lead_is_read_onto_the_leads_record():
     assert [sorted(r["update_rms"]) for r in late] == [sorted(r["update_rms"]) for r in records]
 
 
-@row("5.17", "a resumed session reads from its first step")
 def test_a_resumed_session_reads_from_its_first_step(tmp_path):
     model = _model()
     opt = Buffered(model.parameters())
@@ -845,7 +904,6 @@ def test_a_resumed_session_reads_from_its_first_step(tmp_path):
     assert all(list(r["update_rms"]) == NAMES for records in out for r in records)
 
 
-@row("5.18", "no reader is called after close")
 def test_no_reader_is_called_after_close():
     Provided.calls = 0
     model = _model()
@@ -867,7 +925,6 @@ def test_no_reader_is_called_after_close():
     assert all(list(r["update_rms"]) == NAMES for r in sink.records)
 
 
-@row("5.19", "two sessions read one provider")
 def test_two_sessions_read_one_provider_without_calling_it_stale():
     left, right = _model(), nn.Linear(4, 1)
     opt = Buffered([*left.parameters(), *right.parameters()])
@@ -885,7 +942,6 @@ def test_two_sessions_read_one_provider_without_calling_it_stale():
     assert _said(sinks[0].records) == {} and _said(sinks[1].records) == {}
 
 
-@row("5.20", "a reader adds no graph break or recompile")
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
 def test_a_reader_adds_no_graph_break_or_recompile_to_a_compiled_model(backend):
     model = _model()
@@ -905,7 +961,6 @@ def test_a_reader_adds_no_graph_break_or_recompile_to_a_compiled_model(backend):
     assert all(list(r["update_rms"]) == NAMES for r in sink.records)
 
 
-@row("5.21", "manual record_updates goes through the same reader and checks")
 def test_manual_record_updates_uses_the_same_reader_and_checks():
     model = _model()
     opt = Provided(model.parameters())
@@ -946,7 +1001,6 @@ def test_a_reader_that_reads_before_the_step_is_refused_on_the_manual_path():
     assert _said(sink.records).get("Plain") == cu.REASONS["manual_pre_step"]
 
 
-@row("5.22", "an explicit reader wins over the optimizer's method in a run")
 def test_an_explicit_reader_wins_over_the_optimizers_method_in_a_run():
     Provided.calls = 0
     used = []
@@ -960,7 +1014,6 @@ def test_an_explicit_reader_wins_over_the_optimizers_method_in_a_run():
     assert all(list(r["update_rms"]) == NAMES for r in records)
 
 
-@row("5.22", "update_adapters are checked at init")
 @pytest.mark.parametrize("given", ["a-class-name", "updates-off"])
 def test_update_adapters_are_checked_at_init(given, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

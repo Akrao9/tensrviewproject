@@ -112,6 +112,7 @@ from .system import SystemPart, SystemReadings
 from . import manifest as _manifest
 from . import resume_config as _resume_config
 from . import router_registry as _router_registry
+from . import capture_updates as _updates
 from .identity import BOUNDS as _BOUNDS
 from .tracker import LaunchRead, RunInfo, _placement, _world_size, resolve_run, tracker_labels
 from .tracker import pass_exchange as _tracker_pass_exchange
@@ -170,6 +171,7 @@ _SCALER_LATE = "scaler_verdict_late"
 _CLIP_CALLS = "clip_calls"
 _SKIPPED_OPTIMIZERS = "scaler_skipped_optimizers"
 _SCALED_OPTIMIZERS = "scaler_optimizers"
+_BY_READER = "\x00update reader"
 _UPDATE_ROWS = "update_rows_by_optimizer"
 _UPDATE_SKIPPED = "update_skipped_optimizer_"
 
@@ -670,6 +672,7 @@ class Session:
         optimizers: Any = None,
         frozen_check: Any = False,
         frozen_samples: int = FROZEN_SAMPLES,
+        update_adapters: Any = None,
         _plan: _Plan | None = None,
         _beat_seconds: float | None = None,
     ) -> None:
@@ -679,8 +682,9 @@ class Session:
             replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
             replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
             mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
-            replica_probe=replica_probe, optimizers=optimizers,
+            replica_probe=replica_probe, optimizers=optimizers, updates=updates, update_adapters=update_adapters,
         )
+        self._update_table = plan.update_table if plan.update_table is not None else _updates.EMPTY
         self._given: list[Callable[[], Any]] = [_weak_or_strong(opt) for opt in (optimizers or ())]
         every, start_step = int(every), int(start_step)
         self._ends_step: weakref.ref[Any] | None = weakref.ref(ends_step) if ends_step is not None else None
@@ -795,6 +799,10 @@ class Session:
         self._update_why_written: set[str] = set()
         self._update_readable: weakref.WeakKeyDictionary[Any, str | None] = weakref.WeakKeyDictionary()
         self._update_rows_by: dict[int, set[int]] = {}
+        self._update_readers: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+        self._readers_off: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
+        self._update_reasons: dict[str, list[tuple[str, int | None]]] = {}
+        self._update_reasons_lock = threading.Lock()
         self._ring_spread: torch.Tensor | None = None
         self._ring_spread_seen: list[int] = []
         self._obs_group: list[int] | None = None
@@ -2563,21 +2571,24 @@ class Session:
             return
         if not self.updates:
             raise RuntimeError("pass updates=True to tensorquill.init to record update sizes")
-        self._read_updates(optimizer)
+        self._read_updates(optimizer, manual=True)
 
     @torch.no_grad()
-    def _read_updates(self, optimizer: Any) -> None:
+    def _read_updates(self, optimizer: Any, *, closure: bool = False, manual: bool = False) -> None:
         try:
             known = optimizer in self._update_readable
         except TypeError:
             known = False
-        why = self._update_readable[optimizer] if known else _not_adam(optimizer)
+        why = self._update_readable[optimizer] if known else self._resolve_reader(optimizer)
         name = type(optimizer).__name__
         if not known:
             try:
                 self._update_readable[optimizer] = why
             except TypeError:
                 pass
+        if why is _BY_READER:
+            self._read_by_reader(optimizer, closure=closure, manual=manual)
+            return
         if why is not None:
             self._update_why.setdefault(name, why)
             return
@@ -2647,6 +2658,84 @@ class Session:
                 self._update_readable[optimizer] = self._update_why[name]
             except TypeError:
                 pass
+
+    def _resolve_reader(self, optimizer: Any) -> str | None:
+        """What `_read_updates` reads `optimizer` with, by `capture_updates.resolve`: None for Adam's own reading,
+        `_BY_READER` for a reader (kept in `_update_readers`), else the reason it is not read. With no
+        `update_adapters` and no `tensorquill_updates` on the optimizer's class, the answer is `_not_adam`'s."""
+        found = _updates.resolve(optimizer, self._update_table)
+        if found.source in (_updates.EXPLICIT, _updates.PROVIDER):
+            try:
+                self._update_readers[optimizer] = found
+            except TypeError:
+                return f"{type(optimizer).__name__} cannot be held by a weak reference, so its update reader is not used"
+            return _BY_READER
+        return found.why
+
+    def _say_update(self, name: str, reason: str) -> None:
+        """Say `reason` under `update_not_read[name]` on the next record written, as the capture says why an
+        optimizer's update size is not read."""
+        self._update_why.setdefault(name, reason)
+
+    def _read_by_reader(self, optimizer: Any, *, closure: bool = False, manual: bool = False) -> None:
+        """Read `optimizer`'s update sizes from its reader (`capture_updates`) after its step. A reader that raises
+        is said once and not called again in this session; what it gives is checked (`_stage_from_reader`)."""
+        name = type(optimizer).__name__
+        try:
+            if optimizer in self._readers_off:
+                return
+            found = self._update_readers[optimizer]
+        except (TypeError, KeyError):
+            return
+        reader = found.reader
+        try:
+            if found.source == _updates.PROVIDER:
+                values = reader()
+            elif callable(getattr(reader, "after", None)):
+                values = reader.after(optimizer, None)
+            else:
+                values = reader(optimizer)
+            items = list(values.items()) if isinstance(values, Mapping) else [tuple(pair) for pair in values]
+        except Exception as error:  # noqa: BLE001
+            if _from_signal_handler(error):
+                raise
+            self._readers_off[optimizer] = True
+            self._say_update(name, _updates.REASONS["raised"].format(error=_short(error)))
+            return
+        self._stage_from_reader(optimizer, name, items)
+
+    def _stage_from_reader(self, optimizer: Any, name: str, items: list[Any]) -> None:
+        """A reader's values, each checked on the host from its attributes alone (`capture_updates.value_refusal`)
+        and matched to this session's parameters by identity, staged into `_update` as Adam's are: one stack per
+        device, moved to the session's device, a flag of 1 where measured. No value is read here."""
+        group_ids: set[int] | None = None
+        by_device: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
+        for pair in items:
+            key, value = pair
+            index = self._param_index.get(id(key)) if isinstance(key, torch.Tensor) else None
+            if index is None or self._params[index] is not key:
+                if group_ids is None:
+                    group_ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
+                if not (isinstance(key, torch.Tensor) and id(key) in group_ids):
+                    self._say_update(name, _updates.REASONS["foreign"])
+                continue
+            if value is None:
+                continue
+            if isinstance(value, str):
+                self._say_update(name, value)
+                continue
+            refused = _updates.value_refusal(value, key)
+            if refused is not None:
+                self._say_update(name, _updates.REASONS[refused[0]].format(name=self.param_names[index], **refused[1]))
+                continue
+            by_device.setdefault(value.device, []).append((index, value))
+        for staged in by_device.values():
+            values = torch.stack([value for _, value in staged]).to(self._update)
+            ok = torch.isfinite(values) & (values >= 0)
+            rows = torch.stack((torch.where(ok, values, torch.zeros_like(values)), ok.to(values.dtype)), dim=1)
+            _copy_rows(self._update, self._index(tuple(index for index, _ in staged)), rows, self._rows_by_put)
+            self._update_recorded = True
+            self._update_rows_by.setdefault(id(optimizer), set()).update(index for index, _ in staged)
 
     @torch.no_grad()
     def record_grad_norm(self, norm: torch.Tensor | float) -> None:
@@ -6541,6 +6630,7 @@ def init(
     enabled: bool | None = None,
     quiet: bool | None = None,
     role: str | None = None,
+    update_adapters: Any = None,
 ) -> Session | DisabledSession:
     """Start capturing `model`. Call after `model.to(device)` and before `torch.compile`.
 
@@ -6799,7 +6889,13 @@ def init(
             every parameter's two moment tensors on every step, and that cost is not measured
             on a GPU. It also records the total gradient norm on every step, which the rule
             needs (per-parameter gradient norms, unless clipping was seen that step). Any
-            other optimizer is not read, and the evidence says so (`not_checked`).
+            other optimizer is not read, and the evidence says so (`not_checked`), unless it
+            declares a reader (`tensorquill_updates()`) or one is given in `update_adapters`.
+        update_adapters: proposed, opt-in: readers of the update size for optimizers other than
+            Adam and AdamW, as a mapping from an optimizer, or an optimizer class, to a reader
+            (`tensorquill.capture_updates`: what a reader gives, and the order an explicit
+            reader, the optimizer's own `tensorquill_updates()` and Adam's reading are tried in).
+            Needs `updates=True`; checked before anything is opened. Ignored when capture is off.
         mirror_scalars: also record, as `session.log` would, the plain numbers this process logs
             through `wandb.log` / `wandb.Run.log` and `mlflow.log_metric` / `mlflow.log_metrics`,
             on the step `session.log` would give them (W&B's `step` and `commit` and MLflow's
@@ -6953,7 +7049,7 @@ def init(
         replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
         replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
         mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
-        replica_probe=replica_probe, optimizers=optimizers,
+        replica_probe=replica_probe, optimizers=optimizers, updates=updates, update_adapters=update_adapters,
     )
     undo: list[Callable[[], Any]] = []
     try:
