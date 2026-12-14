@@ -269,3 +269,180 @@ def test_lightning_expects_the_watched_wrapper_of_a_wrapped_block():
     wrapped.layers = nn.ModuleList(Wrapper(layer) for layer in layers)
     assert watched_block(wrapped, layers[2]) == "layers.2"
     assert watched_block(wrapped, nn.Linear(1, 1)) is None
+
+
+HF_PACKAGES = {"trainer": ("transformers", "accelerate"), "trl": ("trl", "peft", "datasets", "transformers", "accelerate")}
+CONTINUITY = [(True, "none"), (True, "repeat"), (True, "skip"), (True, "new"), (True, "second"), (True, "text"),
+              (False, "new"), (False, "repeat")]
+
+
+def _read_rank(out: Path, rank: int = 0) -> dict:
+    folder = out / f"rank-{rank}"
+    return dict(result=json.loads((folder / "result.json").read_text()),
+                evidence=json.loads((folder / "evidence.json").read_text()),
+                seen=json.loads((folder / "seen.json").read_text()),
+                records=[json.loads(line) for line in (folder / "records.jsonl").read_text().splitlines()])
+
+
+def _assert_continuity(run: dict, overlap: bool, fault: str, rank: int = 0, world: int = 1) -> None:
+    """What the harness's own judge holds, read again from the files it wrote: the texts trained on, each attempt's steps
+    and hashes, the rolled-back history and the finding at step 4."""
+    import framework_check as fc
+    from tensorquill.data import batch_hash
+    from tensorquill.evidence import resolve_attempts
+
+    args = type("A", (), {"overlap": overlap, "fault": fault, "rank": rank, "world": world})()
+    assert [tuple(s[:3]) + (s[3],) for s in run["seen"]] == fc.expected_seen(args)
+    records, evidence = run["records"], run["evidence"]
+    first, second = list(dict.fromkeys(r["attempt"] for r in records))
+    assert [r["step"] for r in records if r["attempt"] == first] == list(range(6 if overlap else 4))
+    assert [r["step"] for r in records if r["attempt"] == second] == [4, 5]
+    trained = {}
+    for attempt, step, _, texts in run["seen"]:
+        trained.setdefault((attempt, step), []).append([fc.text_of(attempt, fault, t) for t in texts])
+    for r in records:
+        assert r["data"]["batch_hash"] == batch_hash(*trained[int(r["attempt"] == second), r["step"]])
+        assert r["data"]["batches"] == 2
+    history = resolve_attempts(records)
+    assert [(r["step"], r["attempt"]) for r in history] == [(s, first if s < 4 else second) for s in range(6)]
+    found = [i for i in evidence["incidents"] if i["kind"] == "resume_data_mismatch"]
+    listed = [n for n in evidence.get("not_checked", []) if n["check"] == "resume_data"]
+    assert [i["kind"] for i in evidence["incidents"] if i["kind"] != "resume_data_mismatch"] == []
+    wanted = fc.expected_resume(overlap, fault)
+    if wanted is None:
+        assert found == [] and listed == [] and run["result"]["not_checked"] == []
+        assert evidence["kind_checks"]["resume_data_mismatch"]["value"] == "checked"
+    elif wanted == "unavailable":
+        assert found == [] and [n["step"] for n in listed] == [4]
+        assert "drew the resumed batch nowhere" in listed[0]["reason"]
+        assert evidence["kind_checks"]["resume_data_mismatch"]["value"] == "unavailable"
+        assert evidence["run_state"]["state"] == "degraded"
+    else:
+        [incident] = found
+        [change] = incident["changes"]
+        assert incident["step"] == 4 and listed == []
+        assert {k: change[k] for k in wanted} == wanted
+        assert (change["attempt"], change["previous_attempt"]) == (second, first)
+        resumed = next(r for r in records if r["attempt"] == second and r["step"] == 4)
+        assert change["resumed_hash"] == resumed["data"]["batch_hash"]
+        if overlap:
+            replaced = next(r for r in records if r["attempt"] == first and r["step"] == 4)
+            assert change["expected_hash"] == replaced["data"]["batch_hash"] != change["resumed_hash"]
+    if overlap and fault == "text":
+        at = {a: next(r for r in records if r["attempt"] == a and r["step"] == 4) for a in (first, second)}
+        assert at[first]["data"]["batch_hash"] == at[second]["data"]["batch_hash"]
+        texts = {a: [s[3] for s in run["seen"] if s[:2] == [a, 4]] for a in (0, 1)}
+        assert texts[0] != texts[1]
+
+
+@pytest.mark.parametrize("overlap,fault", CONTINUITY, ids=[f"{'overlap' if o else 'no-overlap'}-{f}" for o, f in CONTINUITY])
+@pytest.mark.parametrize("case", ["trainer", "trl"])
+def test_batch_continuity_across_a_resume(tmp_path, case, overlap, fault):
+    """Item 9: distinct examples in an injected order. With overlap the first attempt trains through steps 4 and 5
+    before the step-4 checkpoint is loaded again; each fault changes what the resumed attempt is given."""
+    for package in HF_PACKAGES[case]:
+        pytest.importorskip(package)
+    out = tmp_path / case
+    done = _run([str(EXAMPLES / "framework_check.py"), "--case", case, "--device", "cpu", "--fault", fault,
+                 *(["--overlap"] if overlap else []), "--out", str(out)], cwd=tmp_path)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    run = _read_rank(out)
+    assert run["result"]["passed"] and (run["result"]["overlap"], run["result"]["fault"]) == (overlap, fault)
+    _assert_continuity(run, overlap, fault)
+
+
+@needs_distributed
+@pytest.mark.parametrize("case,fault", [("trainer", "repeat"), ("trl", "skip")])
+def test_batch_continuity_on_two_cpu_ranks(tmp_path, case, fault):
+    """The same under torchrun: each rank reads its own rows of the injected order (Accelerate's `BatchSamplerShard`)."""
+    for package in HF_PACKAGES[case]:
+        pytest.importorskip(package)
+    out = tmp_path / case
+    done = run_with_a_port(
+        lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node", "2", "--master-addr",
+                      "127.0.0.1", "--master-port", str(port), str(EXAMPLES / "framework_check.py"), "--case", case,
+                      "--device", "cpu", "--overlap", "--fault", fault, "--out", str(out)],
+        cwd=tmp_path, env=_env(), timeout=300, folders=[tmp_path])
+    assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-4000:]
+    seen = []
+    for rank in (0, 1):
+        run = _read_rank(out, rank)
+        assert run["result"]["world_size"] == 2
+        _assert_continuity(run, True, fault, rank=rank, world=2)
+        seen.append({t for s in run["seen"] for t in s[3]})
+    assert not seen[0] & seen[1]
+
+
+def _synthetic(fault: str, overlap: bool = True):
+    """Records and seen texts a correct capture gives for `fault`, made from the harness's own expectation."""
+    import framework_check as fc
+    from tensorquill.data import batch_hash
+
+    args = type("A", (), {"overlap": overlap, "fault": fault, "rank": 0, "world": 1, "case": "trainer"})()
+    seen = fc.expected_seen(args)
+    rows = []
+    for attempt, start in ((0, 0), (1, 4)):
+        steps = sorted({s for a, s, _, _ in seen if a == attempt})
+        for step in steps:
+            indices = [[fc.text_of(attempt, fault, t) for t in texts] for a, s, _, texts in seen if (a, s) == (attempt, step)]
+            rows.append({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1000 + attempt, "step": step,
+                         "data": {"batches": 2, "batch_hash": batch_hash(*indices)}})
+    return args, rows, seen
+
+
+@pytest.mark.parametrize("fault", ["none", "repeat", "skip", "new", "second", "text"])
+def test_continuity_judge_passes_the_capture_the_injected_order_gives(fault):
+    import framework_check as fc
+    import tensorquill
+
+    args, rows, seen = _synthetic(fault)
+    assert fc.continuity_failures(args, rows, tensorquill.build_evidence(rows), seen, seen) == []
+
+
+def test_continuity_judge_fails_each_way_continuity_can_break():
+    import framework_check as fc
+    import tensorquill
+
+    args, rows, seen = _synthetic("none")
+
+    def judge(records, off=seen, on=seen):
+        return fc.continuity_failures(args, records, tensorquill.build_evidence(records), off, on)
+
+    other = [*seen[:-1], (*seen[-1][:3], [99])]
+    assert any("different texts" in f for f in judge(rows, off=other))
+    assert any("not the injected order" in f for f in judge(rows, off=other, on=other))
+    wrong = [dict(r, data=dict(r["data"], batch_hash=rows[0]["data"]["batch_hash"])) if (r["attempt"], r["step"]) == (1001, 5)
+             else r for r in rows]
+    assert any(f.startswith("attempt 1 step 5: recorded") for f in judge(wrong))
+    late = [r for r in rows if not (r["attempt"] == 1001 and r["step"] == 4)]
+    failures = judge(late)
+    assert any("attempt 1 recorded steps [5]" in f for f in failures)
+    assert any(f.startswith("rolled-back history [") for f in failures)
+    args.fault = "repeat"
+    assert any("expected {'finding': 'repeated'" in f for f in judge(rows))
+    args.fault, args.overlap = "none", False
+    assert any("a resume with no reference read" in f for f in judge(rows))
+
+
+def test_resumed_orders_put_the_named_batch_at_the_resume_step():
+    import framework_check as fc
+
+    groups = fc.groups_for(1)
+    at = fc.SAVE * fc.ACCUM
+
+    def step(order, s):
+        return order[s * fc.ACCUM:(s + 1) * fc.ACCUM]
+
+    assert step(fc.resumed_groups(groups, "none"), 4) == step(groups, 4)
+    assert step(fc.resumed_groups(groups, "repeat"), 4) == step(groups, 1)
+    assert step(fc.resumed_groups(groups, "skip"), 4) == step(groups, 5)
+    drawn = [g for s in range(fc.END) for g in step(groups, s)]
+    assert not set(map(tuple, step(fc.resumed_groups(groups, "new"), 4))) & set(map(tuple, drawn))
+    second = step(fc.resumed_groups(groups, "second"), 4)
+    assert second[0] == groups[at] and tuple(second[1]) not in set(map(tuple, drawn))
+    for fault in fc.FAULTS:
+        order = fc.resumed_groups(groups, fault)
+        assert len(order) == len(groups) and order[:at] == groups[:at]
+        if fault != "repeat":
+            assert sorted(i for g in order for i in g) == list(range(fc.ROWS))
+    assert [fc.read_text([3, *fc.text_tokens(t), 4]) for t in range(fc.ROWS)] == list(range(fc.ROWS))

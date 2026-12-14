@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader, DistributedSampler, IterableDataset, Te
 import tensorquill
 from tensorquill.data import batch_hash, checkpoint_manifest, files_manifest
 from tensorquill.data_checks import detect_duplicate_batches
+from tensorquill.evidence import resolve_attempts
 
 
 def hx(tag: object) -> str:
@@ -190,6 +191,49 @@ def test_a_later_attempt_rolls_back_what_it_replaced_before_the_next_resume_is_j
     hit, skipped = data_changes(run(1, range(30)) + run(2, range(10, 15), tag=lambda s: f"b-{s}") + run(3, range(20, 25)))
     assert [(c["step"], c["finding"]) for c in hit["changes"]] == [(10, "differs")]
     assert [s["step"] for s in skipped] == [20]
+
+
+def pair(step: int, second: int | None = None) -> dict:
+    """The data of a step that drew two microbatches of one sample each, samples `2 * step` and `2 * step + 1` (or
+    `second` in place of the second), hashed as capture hashes them."""
+    return {"batches": 2, "batch_hash": batch_hash([2 * step], [2 * step + 1 if second is None else second])}
+
+
+def test_a_deliberate_replay_is_judged_against_each_attempt_and_the_rolled_back_history():
+    """Item 9's overlap: the first attempt went on through steps 4 and 5, then the step-4 checkpoint was loaded again and
+    the same batches drawn."""
+    first = [rec(s, 1, data=pair(s)) for s in range(6)]
+    replay = [rec(s, 2, data=pair(s)) for s in (4, 5)]
+    evidence = tensorquill.build_evidence(first + replay)
+    assert data_changes(first + replay) == (None, [])
+    assert evidence["kind_checks"]["resume_data_mismatch"]["value"] == "checked"
+    assert [(r["step"], r["attempt"]) for r in resolve_attempts(first + replay)] == [
+        (0, 1), (1, 1), (2, 1), (3, 1), (4, 2), (5, 2)]
+    assert data_changes(first) == (None, []) and data_changes(replay) == (None, [])
+
+
+@pytest.mark.parametrize("drawn,finding,matched", [
+    (pair(4, second=99), "differs", None),
+    (pair(5), "skipped", 5),
+    (pair(1), "repeated", 1),
+], ids=["second-microbatch", "skipped", "repeated"])
+def test_a_replay_that_draws_another_batch_names_it_at_the_resume_step(drawn, finding, matched):
+    first = [rec(s, 1, data=pair(s)) for s in range(6)]
+    hit, listed = data_changes(first + [rec(4, 2, data=drawn), rec(5, 2, data=pair(5))])
+    [change] = hit["changes"]
+    assert hit["step"] == 4 and listed == []
+    assert (change["basis"], change["finding"], change["matched_step"]) == ("same_step", finding, matched)
+    assert (change["attempt"], change["previous_attempt"], change["expected_hash"]) == (2, 1, pair(4)["batch_hash"])
+
+
+def test_a_new_batch_with_no_reference_reads_unavailable_and_degraded():
+    records = [rec(s, 1, data=pair(s)) for s in range(4)] + [rec(s, 2, data=pair(s + 40)) for s in (4, 5)]
+    evidence = tensorquill.build_evidence(records)
+    [listed] = [n for n in evidence["not_checked"] if n["check"] == "resume_data"]
+    assert listed["step"] == 4 and "drew the resumed batch nowhere" in listed["reason"]
+    assert not [i for i in evidence["incidents"] if i["kind"] == "resume_data_mismatch"]
+    assert evidence["kind_checks"]["resume_data_mismatch"]["value"] == "unavailable"
+    assert evidence["run_state"]["state"] == "degraded"
 
 
 def test_a_restart_of_the_numbering_and_a_run_without_data_are_not_judged():
