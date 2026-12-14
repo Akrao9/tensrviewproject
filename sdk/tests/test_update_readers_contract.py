@@ -206,10 +206,21 @@ def test_the_reason_for_an_optimizer_with_no_reader_is_word_for_word(name):
     assert all("update_rms" not in r for r in records)
 
 
-def test_with_updates_off_no_reader_method_is_called_and_nothing_is_allocated():
-    Provided.calls = 0
+class Watched(Plain):
+    """Plain, counting every lookup of the method the contract names, called or not."""
+
+    looked = 0
+
+    @property
+    def tensorquill_updates(self):
+        type(self).looked += 1
+        return lambda: grad_rms(self)
+
+
+def test_with_updates_off_no_reader_method_is_looked_up_and_nothing_is_allocated():
+    Watched.looked = 0
     model = _model()
-    opt = Provided(model.parameters())
+    opt = Watched(model.parameters())
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full")
     for _ in range(3):
@@ -217,7 +228,7 @@ def test_with_updates_off_no_reader_method_is_called_and_nothing_is_allocated():
         model(torch.randn(8, 4)).sum().backward()
         opt.step()
     session.close()
-    assert Provided.calls == 0
+    assert Watched.looked == 0
     assert session._update.numel() == 0 and session._ring_update.numel() == 0
     assert all("update_rms" not in r and "update_not_read" not in r for r in sink.records)
 
@@ -259,6 +270,20 @@ def test_the_coverage_words_read_as_the_contract_says():
     rows[2]["step_skipped"] = True
     skipped = tensorquill.build_evidence(rows)["kind_checks"]["update_spike"]
     assert (skipped["value"], skipped["records"]) == ("checked", 3)
+
+
+def test_a_mixed_run_reports_a_spike_on_its_measured_parameters_and_reads_unavailable():
+    """Some parameters measured and an optimizer named under update_not_read: the spike on a measured parameter is
+    reported, and the kind reads unavailable with records above 0 (the contract, section 4)."""
+    needs = tensorquill.build_evidence(_quiet(1))["kind_checks"]["update_spike"]["records_needed"]
+    rows = _quiet(needs)
+    rows[0]["update_not_read"] = {"Plain": "Plain is not Adam or AdamW"}
+    rows.append({**rows[-1], "step": needs, "ts": float(needs), "update_rms": {"w": 0.5}})
+    evidence = tensorquill.build_evidence(rows)
+    spikes = [i for i in evidence["incidents"] if i["kind"] == "update_spike"]
+    assert [(s["step"], s["parameters"][0]["name"]) for s in spikes] == [(needs, "w")]
+    check = evidence["kind_checks"]["update_spike"]
+    assert (check["value"], check["check"], check["records"]) == ("unavailable", "update_size", needs + 1)
 
 
 def _reader(optimizer):
@@ -937,11 +962,12 @@ def test_an_explicit_reader_wins_over_the_optimizers_method_in_a_run():
 
 @row("5.22", "update_adapters are checked at init")
 @pytest.mark.parametrize("given", ["a-class-name", "updates-off"])
-def test_update_adapters_are_checked_at_init(given, tmp_path):
+def test_update_adapters_are_checked_at_init(given, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     model = _model()
     adapters = {"Plain": grad_rms} if given == "a-class-name" else {Plain: grad_rms}
-    with pytest.raises(ValueError):
-        tensorquill.init(model, out_dir=tmp_path, updates=given != "updates-off", update_adapters=adapters)
+    with pytest.raises(ValueError, match="update_adapters"):
+        tensorquill.init(model, run_id="checked", updates=given != "updates-off", update_adapters=adapters)
     assert not list(tmp_path.iterdir())
     with tensorquill.init(model, sink=tensorquill.MemorySink(), updates=True, update_adapters={Plain: grad_rms}) as s:
         assert s.updates
