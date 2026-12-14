@@ -1,7 +1,7 @@
 """What the capture says when an update reader leaves a parameter out (lane update-readers, Dec 14, 2026).
 
-One reason per optimizer class, each new kind of reason said once: a later kind is written on the first record after
-it is known, under the same key, joined to the earlier text with the step it was first seen, at most
+One reason per optimizer class, each new kind of reason said once: a later kind is written on the record of the step
+it was found at, under the same key, joined to the earlier text with that step, at most
 `capture_updates.REASONS_PER_OPTIMIZER` kinds a session. A buffer the optimizer left unwritten on a step the
 GradScaler skipped for it is no fault and is not said; the same buffer on a step that was applied is. Also: a reader
 whose output cannot be read is turned off and capture goes on, the session keeps no optimizer alive, and the reason
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import math
+import time
 import weakref
 
 import pytest
@@ -87,15 +88,15 @@ def _plan_two_kinds(n, values):
     return values
 
 
-def test_a_later_reason_is_joined_to_the_first_on_the_first_record_after_it():
-    """Said in the hook after step 4's update, while step 3's record is still held for an optimizer that may step
-    after the lead: step 3's record is the first written after it is known, and the text gives step 4."""
+def test_a_later_reason_is_joined_to_the_first_on_the_record_of_its_step():
+    """Said in the hook after step 4's update: the writer takes it when it builds step 4's record, and the text
+    gives step 4."""
     model = _model()
     opt = Plain(model.parameters())
     records = _train(opt, model, 6, update_adapters={opt: _changing_reader(_plan_two_kinds)})
     assert _said_at(records) == {
         0: {"Plain": "this reader reads no first matrix"},
-        3: {"Plain": f"this reader reads no first matrix; and from step 4: {FOREIGN}"},
+        4: {"Plain": f"this reader reads no first matrix; and from step 4: {FOREIGN}"},
     }
 
 
@@ -134,7 +135,21 @@ def test_a_record_with_one_reason_reads_as_it_did():
                      "reason": "SGD: SGD is not Adam or AdamW: why", "step": 1}
 
 
-def test_at_most_three_kinds_of_reason_are_said_and_a_kind_is_said_once():
+class SlowSink(tensorquill.MemorySink):
+    """A sink whose every write takes 50 ms, so the writer lags the training thread by several steps."""
+
+    def write(self, records):
+        time.sleep(0.05)
+        super().write(records)
+
+
+@pytest.mark.parametrize("writer", ["prompt", "lagging"])
+def test_at_most_three_kinds_of_reason_are_said_and_a_kind_is_said_once(writer):
+    """The value refused on the device at step 3 is found by the writer, the reason "four" at step 5 by the training
+    thread. Which of them takes the third place depended on whether the writer had built step 3's record before
+    step 5's hooks ran (it failed once on a loaded machine, and always with the writer lagging); the writer now takes
+    each reason at the record of its step, so the record is the same however far the writer lags."""
+
     def plan(n, values):
         first = _first_param(values)
         if n == 0:
@@ -149,10 +164,12 @@ def test_at_most_three_kinds_of_reason_are_said_and_a_kind_is_said_once():
 
     model = _model()
     opt = Plain(model.parameters())
-    records = _train(opt, model, 7, update_adapters={opt: _changing_reader(plan)})
+    sink = SlowSink() if writer == "lagging" else None
+    records = _train(opt, model, 7, sink=sink, update_adapters={opt: _changing_reader(plan)})
     nan = cu.REASONS["refused_value"].format(name="0.weight")
     assert _said_at(records) == {
-        0: {"Plain": "one; and from step 1: two"},
+        0: {"Plain": "one"},
+        1: {"Plain": "one; and from step 1: two"},
         3: {"Plain": f"one; and from step 1: two; and from step 3: {nan}"},
     }
 

@@ -1,5 +1,5 @@
 """Update readers: the opt-in extension that reads the update size (`update_rms`) from optimizers other than Adam
-and AdamW (lane update-readers, Dec 14, 2026; the contract is planning/contracts/UPDATE_READERS_CONTRACT.md).
+and AdamW (Dec 14, 2026): what a reader gives, the order readers are tried in, and the checks made of what it gives.
 
 The measurement, for a parameter `p` of `n` elements updated on step `t` with the learning rate `lr_t` applied to it,
 is `|| lr_t * d_t(p) ||_2 / sqrt(n)`, worked out in float32 or wider before the result is rounded into the parameter's
@@ -19,15 +19,17 @@ A reader gives, for each parameter of its optimizer's groups, keyed by the param
 tensor on the parameter's device (measured, a 0 included), None (not updated on this step), or a string (not readable,
 with the reason). `value_refusal` holds the checks made on the host, from Python-side attributes only (no value is
 read, so no device sync). A value that is not finite or is below 0 is refused on the device by the session, with no
-sync, and said when the record is built.
+sync (held by a test that needs CUDA), and said when the record is built.
 
 The session (`capture.Session`) keeps a flag beside each staged value: `MEASURED`, `REFUSED_ON_DEVICE`, `STALE` (the
 tensor given on an earlier step, unwritten since) and `SHARED` (a parameter two optimizers stepped on one step, one of
 them read by a reader). Only `MEASURED` reaches `update_rms`; the others are said under `update_not_read` when the
-record is built, except on a record whose step the GradScaler skipped for that optimizer, where nothing was applied
-and nothing is said. Each optimizer class says each kind of reason once, at most `REASONS_PER_OPTIMIZER` kinds a
-session: a later kind is written on the first record after it is known, joined to the earlier ones with the step it
-was first seen ("R1; and from step S: R2").
+record is built (any other value is no flag the session writes and reads as not measured, with nothing said,
+whatever the rest of the block holds), except on a record whose step the GradScaler skipped for that optimizer, where
+nothing was applied and nothing is said. Each optimizer class says each kind of reason once, at most
+`REASONS_PER_OPTIMIZER` kinds a session: a later kind is written on the record of the step it was found at, joined to
+the earlier ones with that step ("R1; and from step S: R2"), so which record says it does not depend on how far the
+writer lags; a reason found at a step that gets no record is written on the last record at close.
 
 An optimizer whose direction is orthogonalised (Muon and its variants) has an update size pinned by that step to
 `lr * max(1, rows/cols)**0.5 / sqrt(max(rows, cols))` for each matrix (measured within 5.2e-7 by the optimizer-experiments
@@ -46,6 +48,8 @@ import torch
 PROVIDER_METHOD = "tensorquill_updates"
 
 NOT_MEASURED, MEASURED, REFUSED_ON_DEVICE, STALE, SHARED = 0.0, 1.0, 2.0, 3.0, 4.0
+
+SAID_FLAGS = (REFUSED_ON_DEVICE, STALE, SHARED)
 
 REASONS_PER_OPTIMIZER = 3
 
@@ -69,7 +73,9 @@ REASONS: dict[str, str] = {
     "ambiguous": ("{cls} is an instance of {types}, each given a reader in update_adapters and none a subclass of the "
                   "others: give a reader for {cls} itself"),
     "own_step": "{cls} changes the step of {base}, whose reader was given: give a reader for {cls} itself",
-    "pending": "its update reader's before() gave something other than one 0-d tensor per parameter",
+    "pending": ("its update reader's before() gave something other than a detached 0-d tensor, None or a reason for "
+                "each parameter"),
+    "not_mapping": "its update reader gave {kind}, not a mapping of parameters to values",
     "unreadable": "what its update reader gave could not be read ({error})",
 }
 
@@ -127,7 +133,8 @@ def check_adapters(update_adapters: Any, updates: bool) -> AdapterTable:
     """`init`'s `update_adapters=` checked before anything is opened. Returns the table; raises ValueError for a value
     that is not a mapping, a key that is neither a `torch.optim.Optimizer` instance nor a subclass of it (a class name
     is not taken), a reader that is not one (`_callable_reader`), and readers given with `updates=False`, which would
-    be passed over without a word."""
+    be passed over without a word. A reader that holds its optimizer (a bound method of it) keeps that optimizer
+    alive as long as the session is: the table holds each reader for the session's life."""
     if update_adapters is None:
         return AdapterTable(weakref.WeakKeyDictionary(), ())
     if not isinstance(update_adapters, Mapping):
@@ -172,8 +179,8 @@ def _step_changed_below(cls: type, base: type) -> type | None:
 
 
 def resolve(optimizer: Any, table: AdapterTable = EMPTY) -> Resolved:
-    """The reader for `optimizer`, by the contract's precedence (the module docstring). Pure: it reads classes and the
-    table, calls no reader and takes no step; the optimizer's method is found in its class's namespace and bound, never
+    """The reader for `optimizer`, by the precedence the module docstring gives. It reads classes, the table and, for
+    an optimizer with no reader, the keys of its `state` (`capture._not_adam`); it calls no reader and takes no step; the optimizer's method is found in its class's namespace and bound, never
     looked up on the instance, so a property of that name is not run (and is not a reader). With an empty table and an optimizer without `tensorquill_updates`, the
     answer is the one `capture._not_adam` gives, word for word."""
     from .capture import _not_adam
@@ -227,6 +234,36 @@ def value_refusal(value: Any, param: torch.Tensor) -> tuple[str, dict[str, Any]]
     if value.device != param.device:
         return "device", {"device": str(value.device), "param_device": str(param.device)}
     return None
+
+
+def pending_refused(before: Any) -> bool:
+    """Whether what a reader's `before()` gave is refused (`REASONS["pending"]`): anything but None or a mapping
+    whose every value is None, a reason string, or a plain detached 0-d tensor, so that no full-size tensor is held
+    from the step's pre-hook to its post-hook. Reads only Python-side attributes (the type, `dim()`,
+    `requires_grad`), no value."""
+    if before is None:
+        return False
+    if not isinstance(before, Mapping):
+        return True
+    return not all(value is None or isinstance(value, str)
+                   or (type(value) is torch.Tensor and value.dim() == 0 and not value.requires_grad)
+                   for value in before.values())
+
+
+def keep_reason(kept: list[Any], entry: Any) -> bool:
+    """Add `entry`, a reason as `(kind, text, step)`, to `kept`, the reasons written for one optimizer class in
+    the order they were taken, unless one of its kind is there or `REASONS_PER_OPTIMIZER` kinds are; whether it was
+    added."""
+    if len(kept) >= REASONS_PER_OPTIMIZER or any(known[0] == entry[0] for known in kept):
+        return False
+    kept.append(entry)
+    return True
+
+
+def joined_reasons(kept: Any) -> str:
+    """The text written under `update_not_read` for reasons `keep_reason` kept: the first as it is, each later one
+    joined to it with the step it was first seen ("R1; and from step S: R2")."""
+    return kept[0][1] + "".join(f"; and from step {entry[2]}: {entry[1]}" for entry in kept[1:])
 
 
 def version_of(value: torch.Tensor) -> tuple[torch.Tensor, int | None]:

@@ -6,11 +6,15 @@ Python. Held here: for sessions with layers watched and none, gradients read eve
 step, weight checks inside a block and across blocks, updates, a router, logged values, a parameter that
 is frozen, one unused in the forward, a gradient that is not finite, a weight changed by the job's own code
 and one whose `main_grad` reads zero, every record holds what a plain reading of each row of the same
-block gives for `layers`, `grad_norms`, `grad_norm`, `weight_norms`, `weights_unchanged`, `update_rms`
-and `grads_not_read`: the same keys in the same order and the same float bits. A block built by hand
-adds a seen flag that is NaN (seen, as the truth of a Python float has it), one that is -0.0 (not seen),
-a weight check at a step whose gradients were not read, and norms whose sum of squares depends on its
-order, so that `grad_norm` holds Python's `sum` over the norms in dictionary order on every interpreter.
+block gives for `layers`, `grad_norms`, `grad_norm`, `weight_norms`, `weights_unchanged`, `update_rms`,
+`update_not_read` and `grads_not_read`: the same keys in the same order and the same float bits. A block
+built by hand adds a seen flag that is NaN (seen, as the truth of a Python float has it), one that is -0.0
+(not seen), a weight check at a step whose gradients were not read, and norms whose sum of squares depends
+on its order, so that `grad_norm` holds Python's `sum` over the norms in dictionary order on every
+interpreter. The update flag column is not a seen flag: since the update readers (Dec 14, 2026) it holds a
+code (`capture_updates`): 1 is measured, 2, 3 and 4 are said under `update_not_read` (refused on the
+device, stale, shared; each kind once for an optimizer class, at most three), and any other value, -0.0, NaN
+and infinity among them, is not measured and not said, row by row whatever else the block holds.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import torch
 from torch import nn
 
 import tensorquill
+from tensorquill import capture_updates as cu
 from tensorquill.capture import _BLOCK_FIELDS
 from tensorquill.capture_stats import _SEEN, STATS
 
@@ -155,7 +160,8 @@ def _moved(session, names, steps, grad, grad_seen, weight_seen, state, written):
 
 
 def _fresh_state():
-    return {"had": set(), "every": True, "since": None, "said": set(), "nonzero": set(), "read_at_step": frozenset()}
+    return {"had": set(), "every": True, "since": None, "said": set(), "nonzero": set(), "read_at_step": frozenset(),
+            "update_said": {}}
 
 
 def _expected(session, block, state):
@@ -172,6 +178,7 @@ def _expected(session, block, state):
         grad = floats[split:].reshape(n, n_params, -1).tolist()
     updates, update_seen = args.get("updates"), args.get("update_seen")
     update = updates.reshape(n, n_params, 2).tolist() if updates is not None and n_params > 0 else None
+    kinds = {2.0: "refused_value", 3.0: "stale", 4.0: "shared"}
     records = []
     for i in range(n):
         layers = {}
@@ -194,8 +201,20 @@ def _expected(session, block, state):
             if any(row[3] >= 0 for row in grad[i]):
                 record["weights_unchanged"] = [name for name, row in zip(names, grad[i]) if row[3] > 0]
         if update is not None and update_seen and update_seen[i]:
-            record["update_rms"] = {name: row[0] for name, row in zip(names, update[i]) if row[1]}
+            measured = {name: row[0] for name, row in zip(names, update[i]) if row[1] == 1.0}
+            said = [(index, kinds[row[1]]) for index, row in enumerate(update[i]) if row[1] in kinds]
+            if measured or not said:
+                record["update_rms"] = measured
+            for index, kind in said:
+                owner = session._update_owner.get(index, "")
+                kept = state["update_said"].setdefault(owner, [])
+                if len(kept) < 3 and kind not in [k for k, _, _ in kept]:
+                    kept.append((kind, cu.REASONS[kind].format(name=names[index]), steps[i]))
+                    text = kept[0][1] + "".join(f"; and from step {s}: {t}" for _, t, s in kept[1:])
+                    record["update_not_read"] = {**record.get("update_not_read", {}), owner: text}
         records.append(record)
+    if args.get("update_why"):
+        records[0]["update_not_read"] = {**args["update_why"], **records[0].get("update_not_read", {})}
     if args.get("grad_why"):
         records[0]["grads_not_read"] = dict(args["grad_why"])
     for i, moved in _moved(session, names, steps, grad, grad_seen, weight_seen, state, block["written"]).items():
@@ -210,7 +229,7 @@ def _held(session, blocks):
     """Every caught record against the reference, block after block with the reference's state carried
     across them; what was compared, to show the case was reached."""
     state = _fresh_state()
-    reached = {key: 0 for key in (*TOUCHED, "grads_not_read", "unseen")}
+    reached = {key: 0 for key in (*TOUCHED, "grads_not_read", "unseen", "update_not_read")}
     for block in blocks:
         expected = _expected(session, block, state)
         records = block["records"][: len(expected)]
@@ -225,6 +244,8 @@ def _held(session, blocks):
                     assert json.dumps(got[key]) == json.dumps(want[key]), key
                     assert repr(got[key]) == repr(want[key]), key
                     reached[key] += bool(want[key])
+            assert got.get("update_not_read") == want.get("update_not_read")
+            reached["update_not_read"] += "update_not_read" in want
             unread = got.get("grads_not_read", {})
             assert list(unread) == list(want.get("grads_not_read", {}))
             for name, why in want.get("grads_not_read", {}).items():
@@ -323,6 +344,7 @@ def test_a_block_built_by_hand_equals_the_row_by_row_reading():
         first, second = first + [0.0] * (n_params - len(first)), second + [0.0] * (n_params - len(second))
         ones = [1.0] * n_params
         partial_seen = [1.0, NAN, 0.0, -0.0, float("inf"), 1.0, 1.0] + [0.0] * (n_params - 7)
+        codes = [1.0, 2.0, 3.0, 4.0, NAN, -0.0, float("inf"), 0.5, 1.0, 2.0] + [0.0] * (n_params - 10)
         changed = [0.0] * n_params
         block = _hand_block(
             names, n_layers, [1, 2, 3, 4],
@@ -335,7 +357,7 @@ def test_a_block_built_by_hand_equals_the_row_by_row_reading():
             ],
             weight_seen=[_check(names), False, False, _check(names)],
             grad_seen=[True, True, True, False],
-            update_cols=[(ones, ones), (ones, partial_seen), (ones, [0.0] * n_params), (ones, [NAN] * n_params)],
+            update_cols=[(ones, partial_seen), (first, codes), (ones, [0.0] * n_params), (ones, [2.0, 3.0] + [NAN] * (n_params - 2))],
         )
         later = _hand_block(
             names, n_layers, [5, 6],
@@ -367,7 +389,14 @@ def test_a_block_built_by_hand_equals_the_row_by_row_reading():
         assert "blocks.0" in records[1]["layers"] and "blocks.1" not in records[1]["layers"]
         assert records[3]["layers"] and "weight_norms" in records[3] and records[3]["grad_norms"] == {}
         assert list(records[2]["grad_norms"]) == [names[0], names[1], names[4], names[5], names[6]]
-        assert list(records[2]["update_rms"]) == [] and list(records[1]["update_rms"]) == list(records[2]["grad_norms"])
+        assert list(records[0]["update_rms"]) == [names[0], names[5], names[6]]
+        assert list(records[1]["update_rms"]) == [names[0], names[8]]
+        assert records[1]["update_not_read"] == {"": (
+            f"{cu.REASONS['refused_value'].format(name=names[1])}; and from step 2: "
+            f"{cu.REASONS['stale'].format(name=names[2])}; and from step 2: {cu.REASONS['shared'].format(name=names[3])}")}
+        assert list(records[2]["update_rms"]) == [] and "update_not_read" not in records[2]
+        assert "update_rms" not in records[3] and "update_not_read" not in records[3]
+        assert reached["update_rms"] and reached["update_not_read"]
         assert records[3]["weights_unchanged"] == [names[0]] and "weights_unchanged" not in records[0]
         assert "grads_not_read" not in records[5]
         unread = records[7]["grads_not_read"]

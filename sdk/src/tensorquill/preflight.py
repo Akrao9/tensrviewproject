@@ -349,7 +349,9 @@ UPDATE_READER_NOT_PROOF = ("a reader declared or given is not proof that it give
 def _update_reader_check(m: _Model, optimizers: Any, update_adapters: Any) -> dict[str, Any]:
     """`update_reader`: for each optimizer given, which reader the session would read its update size with
     (`capture_updates.resolve`, the session's own resolver, with `update_adapters` checked as `init` checks them), or
-    why it would read none. Calls no reader and no method of the optimizer, and takes no step. An observation: a run
+    why it would read none. Calls no reader and takes no step; of the optimizer it reads its class and the keys of its
+    `state` (`capture._not_adam`), which runs a property of that name where the optimizer's class defines one, and
+    calls none of its methods. An observation: a run
     of an optimizer with no reader is normal, and says so in `update_not_read`."""
     from . import capture_updates as _updates
 

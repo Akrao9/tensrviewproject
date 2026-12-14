@@ -1,6 +1,9 @@
-"""The update readers' contract (lane update-readers, Dec 14, 2026): what an opt-in reader of the update size
-(`update_rms`) for an optimizer other than Adam and AdamW must do, row by row of the contract's fault model
-(planning/contracts/UPDATE_READERS_CONTRACT.md, section 5), and the parity that holds today's records.
+"""The update readers (Dec 14, 2026): what an opt-in reader of the update size (`update_rms`) for an optimizer other
+than Adam and AdamW must do, one fault at a time (a reader that raises; a value of the wrong shape, device or dtype,
+that requires grad, that is not finite or is below 0, or that is the stale buffer of an earlier step; a tensor that is
+not the optimizer's parameter; a parameter left out; a step that raised, a scaler skip, a closure, accumulated
+gradients, two optimizers, a follower, a resume, close, two sessions, a compiled model, the manual path, precedence
+and a genuine zero), and the parity that holds the records of a run given no reader.
 
 The parity tests and the tests of `capture_updates`'s pure parts passed from the start. Each test of a row that needs the
 session wired to a reader was marked `xfail(strict=True)` with its row until items 4 and 5 built it, and asserts the
@@ -55,7 +58,7 @@ def grad_rms(optimizer) -> dict:
 
 
 class Provided(Plain):
-    """Plain, declaring its reader by the method the contract names."""
+    """Plain, declaring its reader by `tensorquill_updates()`."""
 
     calls = 0
 
@@ -281,7 +284,7 @@ def test_the_reason_for_an_optimizer_with_no_reader_is_word_for_word(name):
 
 
 class Watched(Plain):
-    """Plain, counting every lookup of the method the contract names, called or not."""
+    """Plain, counting every lookup of `tensorquill_updates`, called or not."""
 
     looked = 0
 
@@ -313,7 +316,7 @@ def _quiet(count, start=0, **extra):
 
 
 def test_the_coverage_words_read_as_the_contract_says():
-    """Disabled, warming up, missing and skipped, each on the fields that exist (the contract, section 4)."""
+    """Disabled, warming up, missing and skipped, each on the fields that exist."""
     needs = tensorquill.build_evidence(_quiet(1))["kind_checks"]["update_spike"]["records_needed"]
 
     disabled = tensorquill.build_evidence([{k: v for k, v in r.items() if k != "update_rms"} for r in _quiet(5)])
@@ -348,7 +351,7 @@ def test_the_coverage_words_read_as_the_contract_says():
 
 def test_a_mixed_run_reports_a_spike_on_its_measured_parameters_and_reads_unavailable():
     """Some parameters measured and an optimizer named under update_not_read: the spike on a measured parameter is
-    reported, and the kind reads unavailable with records above 0 (the contract, section 4)."""
+    reported, and the kind reads unavailable with records above 0."""
     needs = tensorquill.build_evidence(_quiet(1))["kind_checks"]["update_spike"]["records_needed"]
     rows = _quiet(needs)
     rows[0]["update_not_read"] = {"Plain": "Plain is not Adam or AdamW"}
