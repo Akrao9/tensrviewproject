@@ -65,7 +65,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "stalled_weights": (
         "gpu",
-        "seeded_failures.py exits 1 unless the incident lists the planted parameter with an onset within 50 steps of the first step the freeze could show; on an A100 its stalled-weight lines exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
+        "seeded_failures.py exits 1 unless the incident lists the planted parameter with an onset within 50 steps of the first step the freeze could show; on an A100 its stalled-weight lines exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026). The rule changed after those runs: since Dec 13, 2026 a weight check whose interval had every recorded learning rate at 0 is not judged and is listed under not_checked as zero_lr, and the seeded stalled-weight case has not run on a GPU since that change",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == \"stalled_weights\"), None)"),
             ("sdk/README.md", "Run on a GPU: the six SmolLM2 lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),

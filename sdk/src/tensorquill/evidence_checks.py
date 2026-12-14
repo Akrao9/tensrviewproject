@@ -6,7 +6,7 @@ record that could not be read (`_unread_entry`).
 
 Split from `evidence.py` on Dec 6, 2026, its code moved unchanged; `evidence.py` imports every name here again, so
 `tensorquill.evidence.<name>` still finds it. Of the evidence modules it imports `evidence_common`,
-`evidence_kinds`, `evidence_moe`, `evidence_steps`. It must not import `evidence`, nor a module after it in the
+`evidence_kinds`, `evidence_moe`, `evidence_steps`, `evidence_weights`. It must not import `evidence`, nor a module after it in the
 order `evidence.py`'s docstring gives.
 """
 
@@ -33,6 +33,7 @@ from .evidence_moe import (
     ENTROPY_CHECK, MOE_ROUTING_CHECK, MOE_START_GRACE, _RoutingEntropy, _entropy_refusals, _router_sizes,
 )
 from .evidence_steps import _lr_values, skipped_by
+from .evidence_weights import ZERO_LR_CHECK
 
 
 COLUMNS_NOT_READ_CHECK = "columns_not_read"
@@ -266,12 +267,13 @@ class _RowsUnread(_ColumnsUnread):
     __slots__ = ()
 
 
-_PARTIAL_CHECKS = frozenset({"clip_groups", ENTROPY_CHECK})
+_PARTIAL_CHECKS = frozenset({"clip_groups", ENTROPY_CHECK, ZERO_LR_CHECK})
 
 
 def _partial_check(item: Mapping[str, Any]) -> bool:
     """Whether a `not_checked` entry leaves the kinds it names `checked` (`_PARTIAL_CHECKS`): some
-    of their judgments were made. A `clip_groups` entry whose `compared` is 0 says none was, and
+    of their judgments were made. A `zero_lr` entry (`stalled_weights`'s weight checks passed over at a learning rate
+    of 0) leaves its kind checked while its `judged` is above zero. A `clip_groups` entry whose `compared` is 0 says none was, and
     makes `update_spike` `unavailable` (WAVE_AE_CONTRACT.md, section 1, the author's second word);
     one without the key, written before it, reads as before it."""
     if item.get("check") not in _PARTIAL_CHECKS:
@@ -279,6 +281,9 @@ def _partial_check(item: Mapping[str, Any]) -> bool:
     if item.get("check") == ENTROPY_CHECK:
         read = item.get("routers_read")
         return type(read) is int and read > 0
+    if item.get("check") == ZERO_LR_CHECK:
+        judged = item.get("judged")
+        return type(judged) is int and judged > 0
     compared = item.get("compared")
     return not (type(compared) is int and compared == 0)
 _STATUS_NEEDS = "the server's progress status (watchdog.json)"

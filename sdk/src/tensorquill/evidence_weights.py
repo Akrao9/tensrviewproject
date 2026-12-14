@@ -15,7 +15,7 @@ from typing import Any, Iterable, Mapping
 
 from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .evidence_system import _number as _finite
-from .evidence_common import STALL_ONSETS, STALL_STEPS, _UNCARRIED, _object, _unchanged_names, _wire_float
+from .evidence_common import STALL_ONSETS, STALL_STEPS, _UNCARRIED, _lr_list, _object, _unchanged_names, _wire_float
 from .evidence_steps import skipped_by
 
 
@@ -93,6 +93,19 @@ def detect_stalled_weights(
     WAVE_AE_CONTRACT.md, section 4): the record does not say whose update was applied. Within
     one attempt a row without the list is no weight check, and every streak holds across it.
 
+    **A learning rate of 0** (since Dec 13, 2026). A weight check is not judged when every record since the
+    weight check before, this one included, carries `lr` (one rate a parameter group of the optimizer whose step
+    ends the step) with every rate 0, in consecutive steps: the weights were not expected to move. Every streak
+    starts again there, so a stall is counted from the first check whose interval had a positive rate. The records
+    do not say which group holds a parameter, so only an interval where every recorded group's rate is 0 is passed
+    over: a group at 0 beside a group above 0 is judged as before, and so is an interval with a record without
+    `lr`, a gap in its steps, or one positive rate anywhere in it. `lr` holds the rates of one optimizer, so with
+    several, a parameter of another optimizer is passed over with the lead's. The checks passed over are said, not
+    silent: `not_checked` gets a `zero_lr` entry (`zero_lr_entry`) and the run reads `degraded`, as for any
+    check not made; `stalled_weights` stays `checked` while some check was judged and reads `unavailable` when
+    none was. A scheduler stuck at 0 for the whole run reads that way, not `healthy`. Before, SGD at a learning
+    rate of 0 for 210 steps raised the kind at step 199 and the run read unhealthy (the audit of Dec 13, 2026).
+
     A resume starts every streak again (WAVE_AE_CONTRACT.md, section 2, amending contract 2 on
     the author's word): over the records in step order, when a record's attempt differs from the
     attempt of the record before it (a record without `attempt` is of attempt 0), every
@@ -147,6 +160,18 @@ def detect_stalled_weights(
     if below_precision not in BELOW_PRECISION_VALUES:
         raise ValueError(f"below_precision must be one of {', '.join(BELOW_PRECISION_VALUES)}, got {below_precision!r}")
     return _StalledWeights(steps).feed(sorted(records, key=lambda r: r["step"])).result(below_precision)
+
+
+ZERO_LR_CHECK = "zero_lr"
+ZERO_LR_REASON = (
+    "every learning rate recorded since the weight check before was 0, so weights were not expected to move and"
+    " {n} weight check(s) of stalled_weights were not judged (steps {first} to {last})"
+)
+ZERO_LR_NONE_REASON = (
+    "every learning rate recorded since the weight check before was 0, so weights were not expected to move and"
+    " {n} weight check(s) of stalled_weights were not judged (steps {first} to {last}); none of the weight checks of"
+    " stalled_weights was judged, so nothing was judged"
+)
 
 
 class _StallTrack:
@@ -274,6 +299,11 @@ class _StalledWeights:
         self.attempt_before: Any = None
         self.index = 0
         self.made: dict[str, Any] = {}
+        self.rate_zero: bool | None = None
+        self.rate_step: int | None = None
+        self.zero_checks = 0
+        self.judged_checks = 0
+        self.zero_steps: list[int] = []
 
     def _settle(self, name: str, value: str, record: Mapping[str, Any] | None) -> None:
         """A waiting parameter classed: `sixteen` or `other` from `record`, or `unread` (no record said)."""
@@ -306,11 +336,15 @@ class _StalledWeights:
         for index, record in enumerate(records, self.index):
             attempt = record.get("attempt", 0)
             if index and attempt != attempt_before:
+                self.rate_zero, self.rate_step = None, None
                 for name in streak:
                     streak[name] = 0
                 for name in self._pending() if self.waits else ():
                     self._settle(name, "unread", None)
             attempt_before = attempt
+            at, rates = int(record["step"]), _lr_list(record)
+            zero = rates is not None and not any(rates) and (self.rate_step is None or at == self.rate_step + 1)
+            self.rate_zero, self.rate_step = zero and self.rate_zero is not False, at
             unchanged = _unchanged_names(record)
             if unchanged is None:
                 continue
@@ -332,6 +366,16 @@ class _StalledWeights:
                 if name in streak and name not in self.order:
                     self.order[name] = len(self.order)
             changed.update(name for name in streak if name not in unchanged_set)
+            exempt, self.rate_zero = self.rate_zero is True, None
+            if exempt:
+                for name in streak:
+                    streak[name] = 0
+                self.zero_checks += 1
+                self.zero_steps[1:] = [at]
+                if len(self.zero_steps) == 1:
+                    self.zero_steps.insert(0, at)
+            else:
+                self.judged_checks += 1
             readable = not _class_not_read(record)
             for name in self._pending() if self.waits else ():
                 if streak.get(name, 0) < steps:
@@ -371,6 +415,19 @@ class _StalledWeights:
         self.index += len(records)
         self.attempt_before = attempt_before
         return self
+
+    def zero_lr_entry(self) -> dict[str, Any] | None:
+        """The `zero_lr` entry of `not_checked`: the weight checks passed over because every learning rate the records
+        gave since the check before was 0 (`detect_stalled_weights`), with how many were judged, the first and last
+        such check's step and the reason; None when none was passed over. While `judged` is above zero
+        `stalled_weights` stays `checked` (`_PARTIAL_CHECKS`); at zero it reads `unavailable`."""
+        if not self.zero_checks:
+            return None
+        first, last = self.zero_steps[0], self.zero_steps[-1]
+        reason = (ZERO_LR_REASON if self.judged_checks else ZERO_LR_NONE_REASON).format(
+            n=self.zero_checks, first=first, last=last)
+        return {"check": ZERO_LR_CHECK, "kinds": ["stalled_weights"], "weight_checks": self.zero_checks,
+                "judged": self.judged_checks, "first_step": first, "last_step": last, "reason": reason}
 
     def _pending(self) -> list[str]:
         """The parameters whose stall waits for a row that can say their dtype, by onset and place in the order."""

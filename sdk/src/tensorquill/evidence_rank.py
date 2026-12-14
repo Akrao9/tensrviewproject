@@ -836,6 +836,9 @@ class RankJudge:
         clip_groups = update_spike_not_checked(update_judged[1])
         if clip_groups is not None:
             not_checked.append(clip_groups)
+        zero_lr = self.stalled.zero_lr_entry()
+        if zero_lr is not None:
+            not_checked.append(zero_lr)
         grads_unread = grads_not_read_entry(self.said["grads_not_read"])
         if grads_unread is not None:
             not_checked.append(grads_unread)

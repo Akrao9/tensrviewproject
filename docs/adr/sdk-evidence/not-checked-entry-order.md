@@ -8,7 +8,7 @@ Status: accepted. Recorded Dec 10, 2026 from the comments of the files below, wh
 
 ## Decision
 
-`clip_groups` goes right after `update_size` and before `gradients`. The entries for stored columns that could not be read (`flight.ColumnsNotRead`) go last, so that a kind another entry names keeps that entry's reason.
+`clip_groups` goes right after `update_size` and before `gradients`, and `zero_lr` (since Dec 13, 2026) right after `clip_groups`. The entries for stored columns that could not be read (`flight.ColumnsNotRead`) go last, so that a kind another entry names keeps that entry's reason.
 
 ## Consequences
 

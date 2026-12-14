@@ -337,6 +337,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [Rows whose cross-rank column could not be read make the cross-rank kind unavailable, from the judge's own count, said once](sdk-evidence/cross-rank-columns-not-read.md)
 - [Scalar-only records are never judged as training steps, yet are read and checked to be of the one run](sdk-evidence/scalar-only-records-set-apart.md)
 - [Some not_checked entries leave their kinds checked because only part of the judgments were missed](sdk-evidence/partial-checks-stay-checked.md)
+- [stalled_weights passes over a weight check whose interval had every recorded learning rate at 0, and says so under not_checked](sdk-evidence/stalled-weights-zero-learning-rate.md)
 - [Stopped ranks' stacks are grouped by function, normalized file and, for the job's own frames only, line, over the whole kept depth](sdk-evidence/stopped-stacks-grouping.md)
 - [The MoE summary reads the moe_imbalance incident first, not the samples](sdk-evidence/moe-summary-reads-incident-first.md)
 - [The Rerun export always releases its recording and writes a table for every step](sdk-evidence/rerun-export-det-14.md)

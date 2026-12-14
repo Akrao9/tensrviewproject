@@ -613,8 +613,8 @@ def _run_with_optimizer(toy_moe, make_optimizer, **init_kwargs):
 
 
 def test_a_stalled_parameter_an_optimizer_holds_points_away_from_the_optimizer(toy_moe):
-    # Every parameter is held but the learning rate is zero: the cause is not ownership.
-    sink = _run_with_optimizer(toy_moe, lambda m: torch.optim.SGD(m.parameters(), lr=0.0))
+    # Every parameter is held but each update rounds away in float32: the cause is not ownership.
+    sink = _run_with_optimizer(toy_moe, lambda m: torch.optim.SGD(m.parameters(), lr=1e-30))
     hit = tensorquill.detect_stalled_weights(sink.records)
     assert hit["optimizer"] == {"state": "known", "not_held": [], "not_held_count": 0, "held_count": hit["stalled"]}
     assert "an optimizer holds all of them" in tensorquill.incident_summary(tensorquill.build_evidence(sink.records))
