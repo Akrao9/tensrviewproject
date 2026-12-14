@@ -8,7 +8,7 @@ GradScaler skips a few steps in a row at the start while it halves its initial 6
 
 ## Decision
 
-Only a run of SCALE_SKIP_RUN (10) skips, or a scale below SCALE_FLOOR (1.0, where gradients overflow even unscaled), is reported. Since Dec 13, 2026 the scale counts only when it fell below SCALE_FLOOR from a higher recorded scale (loss-scale-below-one-only-after-a-fall.md).
+Report ten consecutive scaler skips or a nonpositive scale. A positive scale below 1 triggers the rule only after a higher recorded scale. See [the amended loss-scale rule](loss-scale-below-one-only-after-a-fall.md).
 
 ## Consequences
 

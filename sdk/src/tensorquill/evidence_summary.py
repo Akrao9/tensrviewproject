@@ -856,11 +856,12 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             " Each rank should read its own share: a sampler without the rank, or an IterableDataset not split by rank or worker"
         )
     if kind == "loss_scale_trouble":
-        why = (
-            f"{incident['consecutive_skips']} consecutive scaler-confirmed skips among observations judged by this rule"
-            if incident["reason"] == "skips"
-            else f"loss scale fell to {incident['grad_scale']:g}"
-        )
+        if incident["reason"] == "skips":
+            why = f"{incident['consecutive_skips']} consecutive scaler-confirmed skips among observations judged by this rule"
+        elif incident["grad_scale"] <= 0:
+            why = f"loss scale must be positive, recorded {incident['grad_scale']:g}"
+        else:
+            why = f"loss scale fell to {incident['grad_scale']:g}"
         partial = incident.get("partial_steps")
         return (
             f"Loss scaling in trouble at step {incident['step']}: {why}; "

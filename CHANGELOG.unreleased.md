@@ -46,7 +46,11 @@ What a user of the SDK or the server sees change since protocol 5 (Nov 24, 2026)
 
 ## SDK
 
-- **A loss scale that started below 1 is not called trouble** (Dec 13, 2026): `loss_scale_trouble` raised for any recorded scale below 1, so a `GradScaler` started at 0.5 that applied every update read unhealthy at step 0. A scale below 1 now raises only when it fell there, below a higher scale recorded earlier in the run, an earlier attempt's included; one that is constant or rising from the first scale recorded raises nothing and shows in the `grad_scale` series. Ten scaler skips in a row raise as before, and a scale driven below 1 by overflows from 65536 raises as before.
+- **Lightning resumes after checkpoint restoration** (Dec 14, 2026). With FSDP, DeepSpeed or model parallel, the callback now starts capture at `on_train_start`. This keeps the restored step number and records the load on the first resumed step. An explicit `start_step=` still takes precedence.
+
+- **Zero and negative loss scales raise immediately** (Dec 14, 2026). A tiny initial scale can round to zero on the first step. `loss_scale_trouble` now catches this even when gradient, weight and layer capture are off.
+
+- **A positive loss scale that started below 1 is not called trouble** (Dec 13, 2026): `loss_scale_trouble` raised for any recorded scale below 1, so a `GradScaler` started at 0.5 that applied every update read unhealthy at step 0. A positive scale below 1 now raises only when it fell there, below a higher scale recorded earlier in the run, an earlier attempt's included; one that is constant or rising from the first scale recorded raises nothing and shows in the `grad_scale` series. Ten scaler skips in a row raise as before, and a scale driven below 1 by overflows from 65536 raises as before.
 
 - **Weights at a learning rate of 0 are not called stalled** (Dec 13, 2026): a weight check of `stalled_weights` is passed over when every learning rate recorded since the check before was 0, and the streaks start again where a rate is above 0. SGD at a rate of 0 for 210 steps raised the kind at step 199 and read unhealthy; it now raises nothing and reads `degraded`, with a `not_checked` entry `zero_lr` that says how many weight checks were not judged and between which steps, so a scheduler stuck at 0 is not reported as clean. The records give one rate a parameter group and do not say which group holds a parameter, so a group at 0 beside a group above 0 is judged as before, and so is an interval with a record without `lr`, a gap in its steps or one positive rate.
 

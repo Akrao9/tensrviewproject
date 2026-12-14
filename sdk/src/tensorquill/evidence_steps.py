@@ -59,10 +59,14 @@ def _loss_scale_judged(records: list[dict[str, Any]]) -> tuple[dict[str, Any] | 
 
     The incident is the first step where mixed-precision loss scaling is in trouble:
     SCALE_SKIP_RUN or more consecutive scaler-confirmed skips among observations judged by this rule,
-    or the loss scale below SCALE_FLOOR after it fell there: below a higher scale recorded before it in the
-    records fed, of any attempt. Needs `step_skipped` and `grad_scale`, recorded with `init(..., scaler=)`.
+    a nonpositive loss scale, or a positive scale below SCALE_FLOOR after a higher recorded scale in
+    any attempt. Needs `step_skipped` and `grad_scale`, recorded with `init(..., scaler=)`.
 
-    A scale below SCALE_FLOOR that never fell (constant, or rising from the first scale recorded) is the
+    A scale of zero or below raises at its own record and needs no higher scale before it: a tiny positive
+    `init_scale` (1e-50) is recorded as 0 on the first step, and that first update left the weights NaN in a
+    CPU loop (the recheck of Dec 14, 2026).
+
+    A positive scale below SCALE_FLOOR that never fell (constant, or rising from the first scale recorded) is the
     user's setting, not trouble, and raises nothing (since Dec 13, 2026): PyTorch's `GradScaler` takes any
     positive `init_scale`, and one started at 0.5 that applies every update read unhealthy at step 0 before
     (the audit of Dec 13, 2026). Such a scale shows in the `grad_scale` series every reader gives. A scale
@@ -75,8 +79,8 @@ def _loss_scale_judged(records: list[dict[str, Any]]) -> tuple[dict[str, Any] | 
     it is passed over: it neither adds to the streak nor ends it, and is in neither
     `skipped_steps` nor `recorded_steps`, so a streak can span more training steps than it
     counts. Where the SDK observed the scaler apply that update (`scaler_applied: true`) it ends
-    the streak, as a recorded applied update does, and counts in `recorded_steps`. A loss scale recorded on a caller's skip is still read against SCALE_FLOOR,
-    and raises with reason `scale` and the skip counts unchanged.
+    the streak, as a recorded applied update does, and counts in `recorded_steps`. The same scale checks
+    apply on a caller's skip, with reason `scale` and the skip counts unchanged.
 
     A step on which the scaler skipped some optimizers and applied others (`partial_step`,
     WAVE_AE_CONTRACT.md, section 4, amending section 1 of STEP_AND_EVIDENCE_CONTRACT.md on the
@@ -116,10 +120,12 @@ class _LossScale:
                 self.streak = self.streak + 1 if by is not None else 0
             scale = _finite(record.get("grad_scale"))
             streak = self.streak
-            fell = scale is not None and self.high is not None and scale < self.high
+            bad_scale = scale is not None and (
+                scale <= 0 or (scale < floor and self.high is not None and scale < self.high)
+            )
             if scale is not None and (self.high is None or scale > self.high):
                 self.high = scale
-            if self.first is None and (streak >= run or (fell and scale < floor)):
+            if self.first is None and (streak >= run or bad_scale):
                 self.first = {
                     "kind": "loss_scale_trouble",
                     "step": int(record["step"]),

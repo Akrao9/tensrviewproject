@@ -25,7 +25,9 @@ class TensorQuillCallback(L.Callback):
       on rank 0 and passes it to `init`, which shares rank 0's run ID with every rank through
       the process group's store, so every rank writes under the tracker's run. A `run_id=`
       given to the callback wins over the logger's; with several ranks, rank 0's wins.
-    - **Steps** start at `trainer.global_step`, so a resumed fit continues the numbering.
+    - **Steps** start at the restored global step unless you pass `start_step=`.
+      Strategies that restore after setup (FSDP, DeepSpeed and model parallel) start
+      capture at `on_train_start`, after checkpoint restoration and sanity validation.
       They are counted from optimizer steps, as Lightning's `global_step` is.
     - **Mixed precision.** With `precision="16-mixed"`, the plugin's `GradScaler` is passed
       as `scaler=`, so steps the scaler skips are counted and marked. Lightning gives
@@ -57,6 +59,19 @@ class TensorQuillCallback(L.Callback):
         self._loaded_step = 0
 
     def on_fit_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        """Starts capture here unless the strategy restores the checkpoint after setup (FSDP, DeepSpeed, model
+        parallel: `restore_checkpoint_after_setup`). Those have yet to call `on_load_checkpoint`, so starting now
+        would number a resume from zero and miss the load even with an explicit `start_step`; `on_train_start`
+        starts them."""
+        strategy = getattr(trainer, "strategy", None)
+        if not getattr(strategy, "restore_checkpoint_after_setup", False):
+            self._start(trainer, pl_module)
+
+    def on_train_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        if self.session is None:
+            self._start(trainer, pl_module)
+
+    def _start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
         kwargs = dict(self.init_kwargs)
         if kwargs.get("run_id") is None and trainer.is_global_zero:
             kwargs["run_id"] = _logger_run_id(trainer)
@@ -132,7 +147,10 @@ class TensorQuillCallback(L.Callback):
         self._close(exception)
 
     def _close(self, exception: BaseException | None = None) -> None:
+        """Closes the session and lets go of a checkpoint load still pending: a checkpoint already complete or a
+        restore that failed can end the fit before `on_train_start`, and the load must not reach a later fit."""
         self._loss = None
+        self._loaded, self._loaded_step = None, 0
         if self.session is not None:
             session, self.session = self.session, None
             session.close(_exception=exception)

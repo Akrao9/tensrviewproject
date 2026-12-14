@@ -1,4 +1,4 @@
-"""`loss_scale_trouble` on a scale that started low (the audit of Dec 13, 2026): a scale below 1 that never fell is the
+"""`loss_scale_trouble` on a scale that started low (the audit of Dec 13, 2026): a positive scale below 1 that never fell is the
 user's setting and raises nothing; one that fell below 1 from a higher scale recorded before it, of any attempt, still
 raises with reason `scale`, and ten scaler skips in a row still raise with reason `skips`. Real CPU `GradScaler`s
 where the scaler's own behaviour is the point, records by hand where the shape of the scale series is.
@@ -13,7 +13,7 @@ from tensorquill import evidence as ev
 from test_rank_judge import _hold_the_prefix_rule
 
 
-def _scaled(steps, init_scale, overflow_at=()):
+def _scaled(steps, init_scale, overflow_at=(), **options):
     """Records of `steps` SGD steps under a CPU `GradScaler` from `init_scale`, a gradient made infinite at
     `overflow_at` (the scaler skips that step and halves its scale)."""
     torch.manual_seed(0)
@@ -21,7 +21,7 @@ def _scaled(steps, init_scale, overflow_at=()):
     opt = torch.optim.SGD(model.parameters(), lr=0.01)
     scaler = torch.amp.GradScaler("cpu", init_scale=init_scale)
     sink = tq.MemorySink()
-    with tq.init(model, sink=sink, run_id="scale", scaler=scaler, heartbeat_seconds=None, stack_seconds=None):
+    with tq.init(model, sink=sink, run_id="scale", scaler=scaler, heartbeat_seconds=None, stack_seconds=None, **options):
         for step in range(steps):
             opt.zero_grad()
             scaler.scale(model(torch.ones(2, 4)).sum()).backward()
@@ -44,6 +44,16 @@ def test_a_scaler_started_at_half_that_applies_every_update_raises_nothing():
     hits, found = _trouble(records)
     assert hits == [] and found["run_state"]["state"] == "healthy"
     assert found["kind_checks"]["loss_scale_trouble"]["value"] == "checked"
+
+
+def test_an_initial_scale_that_underflows_to_zero_is_caught_from_the_scaler_alone():
+    records = _scaled(12, 1e-50, grads=False, weights=False, layers=[])
+    assert records[0]["grad_scale"] == 0.0
+    hits, found = _trouble(records)
+    assert [(h["step"], h["reason"], h["grad_scale"]) for h in hits] == [(0, "scale", 0.0)]
+    assert found["run_state"]["state"] == "unhealthy"
+    assert "loss scale must be positive" in tq.incident_summary(found)
+    assert _hold_the_prefix_rule("zero", records, sizes=(1, 3, "all")) > 0
 
 
 def test_a_scale_from_65536_driven_below_one_by_overflow_skips_raises_where_it_falls_below_one():
@@ -77,6 +87,14 @@ def test_the_shape_of_the_scale_series_decides():
     assert [(h["step"], h["reason"]) for h in _trouble(_hand([0.5, 0.5, 0.25, 0.25]))[0]] == [(2, "scale")]
     assert [(h["step"], h["reason"]) for h in _trouble(_hand([0.5, 2.0, 0.5]))[0]] == [(2, "scale")]
     assert [(h["step"], h["reason"]) for h in _trouble(_hand([4.0, 4.0, 1.0, 0.5, 2.0, 4.0]))[0]] == [(3, "scale")]
+
+
+def test_nonpositive_scales_need_no_baseline_and_skip_streaks_keep_priority():
+    for scale in (0.0, -1.0):
+        [hit], _ = _trouble(_hand([scale, 0.5]))
+        assert (hit["step"], hit["reason"], hit["grad_scale"]) == (0, "scale", scale)
+    [hit], _ = _trouble(_hand([1.0] * 9 + [0.0], step_skipped=True))
+    assert (hit["step"], hit["reason"]) == (9, "skips")
 
 
 def test_a_resume_whose_first_scale_is_below_one_after_an_earlier_attempt_recorded_a_higher_one_raises():

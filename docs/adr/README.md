@@ -323,7 +323,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [How the all-ranks view turns each judged rank's kind_checks into the run's (run_kind_checks)](sdk-evidence/run-kind-checks-rule.md)
 - [How the cross-rank replica object is read from a status: not_made says why, and the view drops the whole withheld lists](sdk-evidence/replica-object-from-status.md)
 - [How the store's part files are listed: by rank folder, by name with ASCII digits, with os.scandir](sdk-evidence/store-parts-listing.md)
-- [loss_scale_trouble raises a scale below 1 only when it fell there from a higher recorded scale](sdk-evidence/loss-scale-below-one-only-after-a-fall.md)
+- [A positive loss scale below 1 needs a prior higher reading to trigger loss_scale_trouble](sdk-evidence/loss-scale-below-one-only-after-a-fall.md)
 - [Modules the capture cannot read are named once for the run under layers_not_read; coverage decides whether the activation kinds stay checked](sdk-evidence/layers-not-read-coverage.md)
 - [Observation settings mappings are pooled by their JSON text and compared by identity](sdk-evidence/replica-settings-pooled.md)
 - [Parquet parts are read with partitioning=None](sdk-evidence/pyarrow-partitioning-none.md)
@@ -478,7 +478,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 - [A one-element loss is reshaped to 0-dim before the callback adds it to the losses kept](sdk-lightning/lightning-loss-zero-dim.md)
 - [A registered model found inside another registered match is dropped, so an alias does not make the search ambiguous](sdk-lightning/lightning-registered-module-alias.md)
-- [A resumed Lightning fit takes its start step and loaded manifest from on_load_checkpoint, which runs before on_fit_start](sdk-lightning/lightning-resume-order.md)
+- [Lightning capture starts after checkpoint restoration](sdk-lightning/lightning-resume-order.md)
 - [Lightning validation sets the "eval" phase and ticks each batch so the server does not call it a hang](sdk-lightning/lightning-validation-not-a-hang.md)
 - [The Lightning callback reads the logger's run ID on rank 0 only and lets init share it, with no collective in the callback](sdk-lightning/lightning-run-id-from-rank0.md)
 

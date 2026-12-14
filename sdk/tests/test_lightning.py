@@ -204,21 +204,29 @@ def test_losses_on_two_devices_before_one_optimizer_step_are_summed_without_rais
     callback.session.close()
 
 
-def test_a_resumed_fit_over_the_runs_records_is_not_warned_of(tmp_path, monkeypatch):
-    """Lightning restores the callbacks (`on_load_checkpoint`, which keeps the checkpoint's global step) before
-    `on_fit_start` under the default strategy, so the callback passes that step as `start_step` and `init`'s
-    warning of a numbering started again from 0 stays silent on a resume."""
+class LateRestore(L.strategies.SingleDeviceStrategy):
+    """Use the checkpoint hook order of FSDP, DeepSpeed and model parallel on one CPU."""
+
+    @property
+    def restore_checkpoint_after_setup(self):
+        return True
+
+
+@pytest.mark.parametrize("late, start_step", [(False, None), (True, None), (True, 20)])
+def test_a_resumed_fit_over_the_runs_records_is_not_warned_of(tmp_path, monkeypatch, late, start_step):
+    """Both restoration orders must attach the load to the first resumed step, even with an override."""
     import warnings
 
     monkeypatch.chdir(tmp_path)
     for name in ("TENSORQUILL_DIR", "RANK", "WORLD_SIZE", "LOCAL_RANK"):
         monkeypatch.delenv(name, raising=False)
 
-    def fit(max_steps, ckpt_path=None):
+    def fit(max_steps, ckpt_path=None, **options):
         trainer = L.Trainer(
             default_root_dir=tmp_path, max_steps=max_steps, logger=False, enable_checkpointing=False,
             enable_progress_bar=False, enable_model_summary=False, accelerator="cpu", devices=1,
-            callbacks=[TensorQuillCallback(run_id="pl-resume", quiet=True)],
+            strategy=LateRestore("cpu") if late else "auto",
+            callbacks=[TensorQuillCallback(run_id="pl-resume", quiet=True, **options)],
         )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -228,7 +236,39 @@ def test_a_resumed_fit_over_the_runs_records_is_not_warned_of(tmp_path, monkeypa
     trainer, said = fit(4)
     assert said == []
     trainer.save_checkpoint(tmp_path / "four.ckpt")
-    _, said = fit(6, tmp_path / "four.ckpt")
+    options = {} if start_step is None else {"start_step": start_step}
+    resumed, said = fit(6, tmp_path / "four.ckpt", **options)
+    assert resumed.global_step == 6
     assert said == []
     path = tmp_path / "tensorquill-out" / "pl-resume.rank0.jsonl"
-    assert [r["step"] for r in tensorquill.load_records(path, all_attempts=True)] == [0, 1, 2, 3, 4, 5]
+    rows = tensorquill.load_records(path, all_attempts=True)
+    first = 4 if start_step is None else start_step
+    assert [r["step"] for r in rows] == [0, 1, 2, 3, first, first + 1]
+    assert [r["step"] for r in rows if "load" in r.get("checkpoint", {})] == [first]
+    assert rows[4]["checkpoint"]["load"]["counters"]["global_step"] == 4
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_pending_load_does_not_leak_into_a_new_fit_if_training_never_starts(tmp_path, abort):
+    class RestoreCallback(TensorQuillCallback):
+        def on_load_checkpoint(self, trainer, pl_module, checkpoint):
+            super().on_load_checkpoint(trainer, pl_module, checkpoint)
+            if abort:
+                raise RuntimeError("restore failed")
+
+    first = _trainer(tmp_path, TensorQuillCallback(enabled=False), logger=False)
+    first.fit(Module())
+    path = tmp_path / "complete.ckpt"
+    first.save_checkpoint(path)
+    sink = tensorquill.MemorySink()
+    callback = RestoreCallback(sink=sink)
+    trainer = _trainer(tmp_path, callback, logger=False, strategy=LateRestore("cpu"))
+    if abort:
+        with pytest.raises(RuntimeError, match="restore failed"):
+            trainer.fit(Module(), ckpt_path=path)
+    else:
+        trainer.fit(Module(), ckpt_path=path)
+    assert callback.session is None and not sink.records
+    _trainer(tmp_path, callback, logger=False).fit(Module())
+    assert [r["step"] for r in sink.records] == [0, 1, 2, 3]
+    assert not any("load" in r.get("checkpoint", {}) for r in sink.records)

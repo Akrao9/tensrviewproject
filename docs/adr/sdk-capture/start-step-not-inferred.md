@@ -47,8 +47,8 @@ raises, and under `python -W error` it is logged instead, as capture's other war
 - A new run under a reused run ID is warned of too, which is true: its steps repeat the earlier run's.
 - The number given is the last step written, which is not the highest when an earlier start already numbered from 0
   again.
-- Under Lightning strategies that restore the checkpoint after setup (FSDP, DeepSpeed, model parallel), the callback
-  reads a global step of 0 at `on_fit_start` on a resume, so it numbers from 0 and this warning is given.
+- Since Dec 14, 2026, Lightning strategies that restore after setup start capture at `on_train_start`.
+  This lets the callback use the restored step and manifest. See [Lightning resume order](../sdk-lightning/lightning-resume-order.md).
 
 ## Where
 

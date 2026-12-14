@@ -1,19 +1,27 @@
-# A resumed Lightning fit takes its start step and loaded manifest from on_load_checkpoint, which runs before on_fit_start
+# Lightning capture starts after checkpoint restoration
 
-Status: accepted. Recorded Dec 10, 2026 from the comments of the files below, which were then deleted.
+Accepted Dec 10, 2026. Amended Dec 14, 2026 for strategies that restore after setup.
 
 ## Context
 
-Lightning calls on_load_checkpoint before on_fit_start, where the session begins, and restores the loops' progress only after on_fit_start, so trainer.global_step still reads 0 there on a resumed fit. The checkpoint loader's entry follows CHECKPOINT_TENSOR_CONTRACT.md (provenance).
+The default strategy calls `on_load_checkpoint` before `on_fit_start` and restores loop progress later.
+FSDP, DeepSpeed and model parallel call both restoration steps after `on_fit_start`. Opening a session too
+early numbered resumed steps from zero and left the load manifest pending even with an explicit step.
 
 ## Decision
 
-on_load_checkpoint builds the loaded manifest and keeps it (with the checkpoint's global_step) until on_fit_start. It is compared there with the module `init` is given, since Lightning loads the checkpoint's `state_dict` into that module, so that state_dict is the loader's entry. start_step defaults to max(trainer.global_step, the loaded step).
+`on_load_checkpoint` compares the checkpoint's `state_dict` with the module and keeps the resulting manifest
+and checkpoint step. When `strategy.restore_checkpoint_after_setup` is true, wait for `on_train_start`
+to open the session. Otherwise open it at `on_fit_start`. Both paths default to the larger of the trainer's
+global step and the loaded step. An explicit `start_step` overrides the numbering only. Clear pending
+state at fit end or on exception, even if training never starts.
 
 ## Consequences
 
-Without it a resumed fit would number its steps from 0 again.
+The first resumed record carries the load exactly once. With late restoration the initial sanity validation
+precedes capture, and a fit already at its step limit can finish without opening a session.
 
 ## Where
 
 - sdk/src/tensorquill/lightning.py
+- sdk/tests/test_lightning.py
