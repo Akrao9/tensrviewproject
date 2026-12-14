@@ -328,3 +328,81 @@ def test_another_runs_records_are_not_this_runs(tmp_path):
     path.write_text(json.dumps({"schema_version": 1, "run_id": "other", "rank": 0, "attempt": 1, "step": 9}) + "\n")
     assert capture_files._last_training_step(path, RUN, 0) is None
     assert capture_files._last_training_step(path, "other", 0) == 9
+
+
+def test_with_auto_step_false_a_first_record_step_numbered_0_warns_there_once(here, first_attempt):
+    _place(here, first_attempt)
+    _, session, said = _start(run_id=RUN, auto_step=False)
+    assert said == []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session.record_step(loss=1.0)
+        session.record_step(loss=1.0, step=0)
+        session.close()
+    said = [w for w in caught if SAID in str(w.message)]
+    assert len(said) == 1 and "the last written being step 749" in str(said[0].message)
+    assert Path(said[0].filename) == Path(__file__)
+
+
+def test_a_second_writer_of_the_rank_reads_nothing(here, first_attempt, reads):
+    path = _place(here, first_attempt)
+    second = path.with_name(f"{RUN}.rank0.{os.getpid()}.jsonl")
+    second.write_bytes(first_attempt)
+    holder = JsonlSink(path)
+    try:
+        _, session, said = _start(run_id=RUN)
+        written = Path(session._sink.path).resolve()
+        session.close()
+        assert written == second.resolve()
+    finally:
+        holder.close()
+    assert said == [] and reads == []
+
+
+def test_a_subclass_of_jsonl_sink_is_not_read(here, first_attempt, reads):
+    path = _place(here, first_attempt)
+
+    class Sub(JsonlSink):
+        pass
+
+    _, session, said = _start(run_id=RUN, sink=Sub(path))
+    session.close()
+    assert said == [] and reads == []
+
+
+def test_a_file_shared_unlocked_with_another_writer_is_not_read(here, first_attempt, reads):
+    path = _place(here, first_attempt)
+    sink = JsonlSink(path)
+    sink.shared_with_another = True
+    _, session, said = _start(run_id=RUN, sink=sink)
+    session.close()
+    assert said == [] and reads == []
+
+
+def test_another_ranks_records_are_not_this_ranks(tmp_path):
+    path = tmp_path / "run.jsonl"
+    path.write_text(json.dumps({"schema_version": 1, "run_id": RUN, "rank": 1, "attempt": 1, "step": 9}) + "\n")
+    assert capture_files._last_training_step(path, RUN, 0) is None
+    assert capture_files._last_training_step(path, RUN, 1) == 9
+
+
+@pytest.mark.parametrize("auto_step", [True, False])
+def test_a_compiled_model_over_the_runs_records_has_no_graph_break_or_recompile(here, first_attempt, auto_step):
+    _place(here, first_attempt)
+    torch._dynamo.reset()
+    model, session, said = _start(run_id=RUN, auto_step=auto_step)
+    compiled = torch.compile(model, backend="eager")
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    torch._dynamo.utils.counters.clear()
+    with warnings.catch_warnings(record=True) as caught, torch._dynamo.config.patch(error_on_recompile=True):
+        warnings.simplefilter("always")
+        for _ in range(5):
+            optimizer.zero_grad()
+            compiled(torch.randn(4, 2)).pow(2).mean().backward()
+            optimizer.step()
+            if not auto_step:
+                session.step()
+        session.close()
+    assert dict(torch._dynamo.utils.counters["graph_break"]) == {}
+    assert torch._dynamo.utils.counters["frames"]["ok"] >= 1
+    assert len(said) + len([w for w in caught if SAID in str(w.message)]) == 1

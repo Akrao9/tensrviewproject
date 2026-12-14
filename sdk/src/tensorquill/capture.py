@@ -3693,6 +3693,15 @@ class Session:
                   "have no lr in their record. Pass it as a Python float, or as a tensor on the CPU.",
                   stacklevel=stacklevel)
 
+    def _say_numbering(self, step: int | None, stacklevel: int) -> None:
+        """At the first `step()` or `record_step()` of a session `init` found numbering from 0 over a rank's records
+        of its run ID (`_restart_held`, with `auto_step=False` only): the one warning when this step is numbered 0,
+        else nothing, and the finding let go of either way, so it is said at most once. A host comparison and no I/O.
+        `stacklevel` counts from this method, as `_warn`'s does."""
+        held, self._restart_held = self._restart_held, None
+        if held is not None and (self._next_step if step is None else step) == 0:
+            _warn(_numbering_restarts(*held), stacklevel=stacklevel)
+
     def step(
         self,
         step: int | None = None,
@@ -3751,9 +3760,7 @@ class Session:
             rates = None
             self._say_lr_on_device(stacklevel=4)
         if self._restart_held is not None:
-            held, self._restart_held = self._restart_held, None
-            if (self._next_step if step is None else step) == 0:
-                _warn(_numbering_restarts(*held), stacklevel=2)
+            self._say_numbering(step, stacklevel=3)
         try:
             if not self._grads_recorded and self._should_record_grads():
                 self.record_grads()
@@ -3826,6 +3833,8 @@ class Session:
         if rates is _ON_A_DEVICE:
             rates = None
             self._say_lr_on_device(stacklevel=4)
+        if self._restart_held is not None:
+            self._say_numbering(step, stacklevel=3)
         try:
             if grad_norm is not None:
                 self.record_grad_norm(grad_norm)
@@ -6721,8 +6730,8 @@ def init(
             or a string raises `TypeError`, a negative integer `ValueError`. Left at 0 when the
             rank's records file already holds training steps of this run ID, it is warned of once,
             on rank 0, with the last step written there: at `init`, or with `auto_step=False` at
-            the first `session.step()` and only when that step is numbered 0 (no `step=`, or
-            `step=0`). The step is never inferred from the file or a checkpoint
+            the first `session.step()` or `session.record_step()` and only when that step is
+            numbered 0 (no `step=`, or `step=0`). The step is never inferred from the file or a checkpoint
             (docs/adr/sdk-capture/start-step-not-inferred.md). Only the last 1 MiB of a plain
             `JsonlSink`'s file is read; with a gzip file, another sink, a second writer's file or a
             file whose last 1 MiB holds no training step of this run nothing is said

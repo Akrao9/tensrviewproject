@@ -29,8 +29,8 @@ At the start, when the session would number its first step 0 and the rank's reco
 steps of this run ID, one warning says so, with the last step written there, and says what to do in each of the two
 cases it cannot tell apart: a resume (pass the next optimizer step as `start_step=`) and a new run (use a new run
 ID). It is evaluated where the first step's number becomes final: at `init` with automatic steps, whose numbering
-only `start_step` sets, and at the first `session.step()` with `auto_step=False`, whose `step=` may number it, and
-then only when that step is 0. The Hugging Face `Trainer` restores its state before `on_train_begin`, and
+only `start_step` sets, and at the first `session.step()` or `session.record_step()` with `auto_step=False`, whose `step=` may
+number it, and then only when that step is 0. The Hugging Face `Trainer` restores its state before `on_train_begin`, and
 Lightning restores its callbacks before `on_fit_start` under the default strategy, so a resume through either
 callback passes a step above 0 and is not warned of.
 
@@ -53,5 +53,5 @@ raises, and under `python -W error` it is logged instead, as capture's other war
 ## Where
 
 - sdk/src/tensorquill/capture_files.py (`_numbering_found`, `_last_training_step`, `_numbering_restarts`)
-- sdk/src/tensorquill/capture.py (`init`, `Session.step`)
+- sdk/src/tensorquill/capture.py (`init`, `Session._say_numbering`, `Session.step`, `Session.record_step`)
 - sdk/tests/test_resume_numbering_warning.py
