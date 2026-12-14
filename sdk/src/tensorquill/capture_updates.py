@@ -37,6 +37,7 @@ for such an optimizer `update_spike` can see a change of the rate only.
 
 from __future__ import annotations
 
+import math
 import weakref
 from typing import Any, Mapping, NamedTuple
 
@@ -248,3 +249,109 @@ def is_stale(value: torch.Tensor, last: tuple[Any, int | None] | None) -> bool:
     if last[0]() is not owner:
         return False
     return version is None or version == last[1]
+
+
+SGD_REASONS: dict[str, str] = {
+    "sparse": "SGDReader does not read a sparse gradient ({name}): its update is not worked out here",
+    "fused": ("SGDReader does not read SGD with fused=True: its step unscales the gradient inside the kernel, so the "
+              "gradient read after it is not the one applied"),
+    "not_sgd": "SGDReader reads torch.optim.SGD's groups; this group has no {key}",
+}
+
+
+class SGDReader(UpdateReader):
+    """The update size of `torch.optim.SGD` (PyTorch 2.6 to 2.15), worked out from the group's own settings for each
+    parameter, in float32 or wider, as `lr * ||d|| / sqrt(n)` with SGD's direction `d`:
+
+    - `g = ±grad + weight_decay * p` (`-grad` under `maximize`, `p` before the step);
+    - without momentum, `d = g`;
+    - with momentum, `buf = g` on the parameter's first step (no dampening), else `momentum * buf + (1 - dampening) * g`,
+      and `d = buf`, or `g + momentum * buf` with `nesterov`.
+
+    Read after the step where the values after it give `d` exactly: no decay and no momentum (`d = ±grad`, the gradient
+    is not changed by the step) and momentum without Nesterov (`d` is the buffer after the step, decay and dampening
+    included). Decay without momentum needs `p` before the step, and Nesterov needs the gradient before it (the
+    foreach step adds `momentum * buf` into `p.grad` in place when there is no decay and no `maximize`, seen on
+    PyTorch 2.15, Dec 14, 2026): their norm is worked out in `before()`, on the device, as one 0-d tensor per parameter,
+    with `d = (1 + momentum * (1 - dampening)) * g + momentum**2 * buf` from the buffer before the step, and
+    `(1 + momentum) * g` on a parameter's first step. So this reader reads before the step, and a step with a closure
+    is not read (`capture_updates.REASONS["closure"]`).
+
+    Not read, said by name: a sparse gradient, and `fused=True` (the fused step unscales a GradScaler's gradient inside
+    its kernel). Register it for SGD explicitly: `update_adapters={torch.optim.SGD: SGDReader()}`. Each combination
+    of momentum (and its first step), dampening, `maximize`, `nesterov` and coupled `weight_decay` is checked against
+    the parameter's actual float32 change in `tests/test_sgd_update_reader.py` (CPU, Dec 14, 2026)."""
+
+    reads_before_step = True
+
+    @staticmethod
+    def _refusal(group: Mapping[str, Any]) -> str | None:
+        for key in ("lr", "momentum", "dampening", "weight_decay", "nesterov", "maximize"):
+            if key not in group:
+                return SGD_REASONS["not_sgd"].format(key=key)
+        if group.get("fused"):
+            return SGD_REASONS["fused"]
+        return None
+
+    @staticmethod
+    def _real(tensor: torch.Tensor) -> torch.Tensor:
+        tensor = tensor.detach()
+        tensor = torch.view_as_real(tensor) if tensor.is_complex() else tensor
+        return tensor.to(torch.promote_types(tensor.dtype, torch.float32))
+
+    @classmethod
+    def _signed(cls, group: Mapping[str, Any], p: torch.Tensor) -> torch.Tensor:
+        grad = cls._real(p.grad)
+        return grad.neg() if group["maximize"] else grad
+
+    @staticmethod
+    def _size(direction: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+        n = p.numel() * (2 if p.is_complex() else 1)
+        return torch.linalg.vector_norm(direction) / math.sqrt(n)
+
+    @torch.no_grad()
+    def before(self, optimizer: Any) -> dict[torch.Tensor, torch.Tensor]:
+        out: dict[torch.Tensor, torch.Tensor] = {}
+        for group in optimizer.param_groups:
+            if self._refusal(group) is not None:
+                continue
+            momentum, decay = group["momentum"], group["weight_decay"]
+            if (momentum == 0 and decay == 0) or (momentum != 0 and not group["nesterov"]):
+                continue
+            for p in group["params"]:
+                if p.grad is None or p.grad.is_sparse:
+                    continue
+                g = self._signed(group, p).add(self._real(p), alpha=decay)
+                if momentum != 0:
+                    buf = optimizer.state.get(p, {}).get("momentum_buffer")
+                    if buf is None:
+                        g = g.mul(1 + momentum)
+                    else:
+                        g = g.mul(1 + momentum * (1 - group["dampening"])).add(self._real(buf), alpha=momentum**2)
+                out[p] = self._size(g, p)
+        return out
+
+    @torch.no_grad()
+    def after(self, optimizer: Any, before: Mapping[torch.Tensor, torch.Tensor] | None) -> dict[torch.Tensor, Any]:
+        out: dict[torch.Tensor, Any] = {}
+        before = before or {}
+        for group in optimizer.param_groups:
+            why = self._refusal(group)
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                if why is not None:
+                    out[p] = why
+                    continue
+                if p.grad.is_sparse:
+                    out[p] = SGD_REASONS["sparse"].format(name=tuple(p.shape))
+                    continue
+                lr, momentum = group["lr"], group["momentum"]
+                if p in before:
+                    size = before[p]
+                elif momentum == 0:
+                    size = self._size(self._signed(group, p), p)
+                else:
+                    size = self._size(self._real(optimizer.state[p]["momentum_buffer"]), p)
+                out[p] = (size * lr).float().detach()
+        return out
