@@ -27,7 +27,7 @@ from .evidence_common import (
     ALL_RANKS_VIEW, ATTN_KINDS, DRIFT_TOLERANCE, NO_PEER_WORDS, _rank_key, _rank_ranges, run_compute_at_risk,
 )
 from .evidence_kinds import (
-    INCIDENT_CLASSES, INPUT_NEEDS, KIND_CHECK_VALUES, KIND_INPUTS, SERVER_KINDS, _class_key, with_classes,
+    INCIDENT_CLASSES, INPUT_NEEDS, KIND_CHECK_VALUES, KIND_INPUTS, SERVER_KINDS, _class_key, observation_kinds, with_classes,
 )
 from .evidence_records import (
     _newest_part, _newest_stamp, _own_rank, _read_part, _whole_attempt, in_attempt_order, rank_number,
@@ -799,7 +799,8 @@ def combine_rank_evidence(
         **({"thresholds_by_rank": by_thresholds} if differing else {}),
         "incident_groups": groups,
         "run_incidents": run_incidents,
-        "compute_at_risk": run_compute_at_risk({n: per_rank[n] for n in counted}, unknown),
+        "compute_at_risk": run_compute_at_risk({n: per_rank[n] for n in counted}, unknown,
+                                               observations=observation_kinds()),
         **({"stopped_stacks": stacks} if (stacks := group_stopped_stacks(status)) else {}),
         **({"head_trends_by_rank": heads} if (heads := _head_trends_by_rank(
             {n: per_rank[n].get("head_trends") for n in judged})) else {}),

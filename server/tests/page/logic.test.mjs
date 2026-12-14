@@ -192,9 +192,9 @@ export const tests = {
       replica: { replica_drift: [{ step: 5, parameters: ["w"], group: [0, 1] }, { step: 1, parameters: ["w"], group: [0, 1] }],
         probe: { incidents: [{ step: 2, blocks: ["b"] }] } },
     };
-    const merged = L.mergeIncidents([{ kind: "grad_spike", class: "anomaly", step: 5, rank: 0 }, null, "text"], status);
+    const merged = L.mergeIncidents([{ kind: "grad_spike", class: "observation", step: 5, rank: 0 }, null, "text"], status);
     equal(merged.length, 5, "the two that are not incidents are left out");
-    const kinds = L.mergeIncidents([{ kind: "grad_spike", class: "anomaly", step: 5, rank: 0 }], status).map((i) => i.kind + "@" + i.step);
+    const kinds = L.mergeIncidents([{ kind: "grad_spike", class: "observation", step: 5, rank: 0 }], status).map((i) => i.kind + "@" + i.step);
     equal(kinds, ["replica_drift@1", "replica_activation_mismatch@2", "replica_drift@5", "grad_spike@5", "rank_silent@90"]);
     equal(L.mergeIncidents([], null), []);
     equal(L.rankText({ group: [0, 1] }), "ranks 0, 1");
@@ -777,7 +777,7 @@ export const tests = {
     v = L.verdictLines(Object.assign({ ranks: whole, status: null }, base));
     equal(v.standing.mark, "not_checked", "no status: not called healthy");
     // Incidents lead as before.
-    v = L.verdictLines(Object.assign({ ranks: whole, status: state("unhealthy") }, base, { incidents: [{ kind: "grad_spike", class: "anomaly", step: 5 }] }));
+    v = L.verdictLines(Object.assign({ ranks: whole, status: state("unhealthy") }, base, { incidents: [{ kind: "activation_spike", class: "anomaly", step: 5 }] }));
     equal(v.lead, "Unhealthy: 1 anomaly, the first at step 5.");
     // No judge at all.
     v = L.verdictLines(Object.assign({ ranks: [rank(0, 349, null)], status: null }, base));
@@ -813,7 +813,7 @@ export const tests = {
     equal(view.words, "Last known, read 30 s ago: Judged, nothing fired; the latest read failed");
     equal(view.note, "The latest read failed (./v1/runs/r/status answered 503); shown as last known, read 30 s ago.");
     // One that needed a look keeps its class: what was known is not made healthier.
-    const bad = Object.assign({}, kept, { incidents: [{ kind: "grad_spike", class: "anomaly", step: 3 }], failed: { error: {}, at: now } });
+    const bad = Object.assign({}, kept, { incidents: [{ kind: "activation_spike", class: "anomaly", step: 3 }], failed: { error: {}, at: now } });
     equal([L.rowView({ run, kept: bad, now }).category, L.rowView({ run, kept: bad, now }).mark], ["look", "anomaly"]);
     // Not read yet: no judgement shown.
     view = L.rowView({ run, kept: undefined, now });
@@ -857,7 +857,7 @@ export const tests = {
     const parts = { fired: [], clear: ["a"], notChecked: [] };
     const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [] };
     const ranks = [{ rank: 0, last_step: 299, report: { last_step: 150 } }];
-    const v = L.verdictLines({ incidents: [{ kind: "grad_spike", class: "anomaly", step: 120 }], parts, first: 0, last: 299, ranks, status: healthy });
+    const v = L.verdictLines({ incidents: [{ kind: "activation_spike", class: "anomaly", step: 120 }], parts, first: 0, last: 299, ranks, status: healthy });
     equal(v.lead, "Unhealthy: 1 anomaly, the first at step 120; steps 151 to 299 not judged yet.");
     const stalled = { summary: "stalled", incidents: [{ kind: "job_stalled", step: 299 }], run_state: { state: "unknown", reasons: [] },
       ranks: [{ rank: 0, state: "lost", last_step: 299 }] };
@@ -998,13 +998,13 @@ export const tests = {
 
   "what was checked is split in three from every rank's report"() {
     const reports = [
-      { rank: 0, kind_checks: { grad_spike: { value: "checked" }, update_spike: { value: "not_configured", needs: "update_rms (updates=True)" },
+      { rank: 0, kind_checks: { activation_spike: { value: "checked" }, update_spike: { value: "not_configured", needs: "update_rms (updates=True)" },
         stalled_weights: { value: "checked" } }, not_checked: [{ kinds: ["collective_hang"], reason: "dumps stay on the nodes" }] },
-      { rank: 1, kind_checks: { grad_spike: { value: "checked" }, update_spike: { value: "not_configured", needs: "update_rms (updates=True)" },
+      { rank: 1, kind_checks: { activation_spike: { value: "checked" }, update_spike: { value: "not_configured", needs: "update_rms (updates=True)" },
         stalled_weights: { value: "unavailable", reason: "no weight check yet" } } },
     ];
-    const parts = L.checkedParts(reports, [{ kind: "grad_spike", class: "anomaly", step: 3 }, { kind: "replica_drift", step: 4 }]);
-    equal(parts.fired, [{ kind: "grad_spike", cls: "anomaly" }, { kind: "replica_drift", cls: "invariant" }]);
+    const parts = L.checkedParts(reports, [{ kind: "activation_spike", class: "anomaly", step: 3 }, { kind: "replica_drift", step: 4 }]);
+    equal(parts.fired, [{ kind: "activation_spike", cls: "anomaly" }, { kind: "replica_drift", cls: "invariant" }]);
     equal(parts.clear, []);
     equal(parts.notChecked, [
       { kind: "collective_hang", reason: "dumps stay on the nodes", value: "not_checked", ranks: [0] },
@@ -1020,9 +1020,24 @@ export const tests = {
     const parts = { fired: [], clear: ["a", "b", "c"], notChecked: [{ kind: "d" }] };
     equal(L.verdictSentence({ incidents: [], parts, first: 0, last: 649 }), "Nothing fired in 3 kinds checked over steps 0 to 649; 1 kind was not checked.");
     equal(L.verdictSentence({ incidents: [], parts: { fired: [], clear: ["a"], notChecked: [] }, first: 0, last: 0 }), "Nothing fired in 1 kind checked over step 0.");
-    const incidents = [{ kind: "stalled_weights", step: 900 }, { kind: "grad_spike", class: "anomaly", step: 450 }, { kind: "starved_experts", step: 500 }];
+    const incidents = [{ kind: "stalled_weights", step: 900 }, { kind: "activation_spike", class: "anomaly", step: 450 }, { kind: "starved_experts", step: 500 }];
     equal(L.verdictSentence({ incidents, parts }), "Unhealthy: 1 invariant broken and 2 anomalies, the first at step 450.");
     equal(L.verdictSentence({ incidents: [{ kind: "gpu_throttled", step: 3 }], parts }), "Observations only: 1 observation, the first at step 3.");
+  },
+
+  "a gradient spike alone is an observation, and beside an invariant the run is unhealthy"() {
+    const parts = { fired: [], clear: ["a"], notChecked: [] };
+    equal(L.classOf({ kind: "grad_spike" }), "observation");
+    equal(L.verdictSentence({ incidents: [{ kind: "grad_spike", step: 10 }], parts }), "Observations only: 1 observation, the first at step 10.");
+    equal(L.verdictSentence({ incidents: [{ kind: "grad_spike", step: 10 }, { kind: "non_finite", step: 40 }], parts }),
+      "Unhealthy: 1 invariant broken and 1 observation, the first at step 10.");
+    equal(L.verdictSentence({ incidents: [{ kind: "activation_spike", step: 10 }], parts }), "Unhealthy: 1 anomaly, the first at step 10.");
+    const status = { run_state: { state: "healthy", reasons: [{ state: "healthy", code: "observations", kinds: ["grad_spike"],
+      detail: "1 observation listed, not counted as failures: grad_spike" }] } };
+    const ranks = [{ rank: 0, attempt: 1, state: "finished", last_step: 20, report: { attempt: 1, last_step: 20 } }];
+    const standing = L.runStanding({ incidents: [{ kind: "grad_spike", step: 10, rank: 0 }], ranks, status, first: 0, last: 20 });
+    equal([standing.mark, standing.runState], ["observation", "healthy"]);
+    equal(L.runStanding({ incidents: [{ kind: "activation_spike", step: 10, rank: 0 }], ranks, status, first: 0, last: 20 }).mark, "anomaly");
   },
 
   "the judged step is held back only by a rank whose report is behind its own steps"() {
@@ -1089,7 +1104,7 @@ export const tests = {
     equal(L.reportsReadNote(reading(3, [], 0)), "");
     equal(L.reportsReadNote({ total: 3, read: 3, failed: [], pending: 0, omitted: 4 }), "The run's summary leaves out 4 ranks, whose reports were not read.");
     // An incident leads as before; the reading does not hide it.
-    const spike = { kind: "grad_spike", class: "anomaly", step: 4, rank: 0 };
+    const spike = { kind: "activation_spike", class: "anomaly", step: 4, rank: 0 };
     equal(L.verdictLines(Object.assign(options(reading(1, [], 2)), { incidents: [spike] })).lead, "Unhealthy: 1 anomaly, the first at step 4.");
   },
 

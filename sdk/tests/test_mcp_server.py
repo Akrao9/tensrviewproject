@@ -375,12 +375,18 @@ def test_a_session_changes_no_file(start, store, tmp_path):
 def diagnose(client: Client) -> dict:
     """What a client can say about a run's first failure with the four tools alone, in the
     answer key's words. The step is the incident's, and is then found again in the series of
-    the router, parameter or module the incident names, read from stride-1 points."""
+    the router, parameter or module the incident names, read from stride-1 points. A run whose only
+    incident is a gradient spike reads healthy since Dec 13, 2026, the spike an observation: the
+    client then reports that spike, as AGENT_INSTRUCTIONS.md says to, with its numbers."""
     with pytest.raises(AssertionError):
         client.call("get_all_ranks_status")  # one rank's capture has none, and says so
     listed = client.call("list_incidents")
-    assert listed["run_state"]["state"] == "unhealthy"
     failures = [i for i in listed["incidents"] if i["class"] in ("invariant", "anomaly")]
+    if failures:
+        assert listed["run_state"]["state"] == "unhealthy"
+    else:
+        assert listed["run_state"]["state"] == "healthy"
+        failures = [i for i in listed["incidents"] if i["kind"] == "grad_spike" and i["class"] == "observation"]
     first = min(failures, key=lambda incident: incident["step"])
     found = client.call("get_incident", id=first["id"])
     incident, where = found["incident"], found["where"]
@@ -535,9 +541,9 @@ def test_an_older_evidence_file_gets_its_classes_and_says_it_has_no_run_state(st
     client = start(old)
     listed = client.call("list_incidents")
     assert [(i["id"], i["class"]) for i in listed["incidents"]] == [
-        ("grad_spike@5", "anomaly"), ("resume_lr_change@3", "observation"), ("made_up@9", "unclassified"),
+        ("grad_spike@5", "observation"), ("resume_lr_change@3", "observation"), ("made_up@9", "unclassified"),
     ]
-    assert listed["by_class"] == {"anomaly": ["grad_spike"], "observation": ["resume_lr_change"], "unclassified": ["made_up"]}
+    assert listed["by_class"] == {"observation": ["grad_spike", "resume_lr_change"], "unclassified": ["made_up"]}
     assert listed["run_state"] is None and "no run_state" in listed["run_state_note"]
     assert client.call("get_incident", id="grad_spike@5")["incident"]["ratio"] == "nan"  # NaN is not JSON
     assert "claims no failure" in client.call("get_incident", id="resume_lr_change@3")["class_meaning"]
@@ -738,7 +744,7 @@ def test_a_rank_whose_report_is_not_current_is_unknown_and_never_clean(start, st
     status = json.loads((store / "watchdog.json").read_text())
     (store / "watchdog.json").write_text(json.dumps({**status, "summary": "active", "world_size": 3}))
     after = client.call("get_all_ranks_status")
-    assert after["run_state"]["state"] == "unhealthy"
+    assert after["run_state"]["state"] == "unknown"
     assert "ranks_unknown" in [reason["code"] for reason in after["run_state"]["reasons"]]
     assert after["ranks"]["judged"] == {"count": 1, "ranks": "0"} and after["ranks"]["unknown"] == {"count": 2, "ranks": "1-2"}
     assert after["ranks"]["clean"]["count"] == 0
@@ -942,7 +948,7 @@ def test_list_runs_gives_the_runs_beside_this_one_by_project(start, kept):
     assert listed["projects"] == {"granite": 2, "llama": 1, "uncategorized": 1}
     rows = {row["run_id"]: row for row in listed["runs"]}
     assert (rows["run-2"]["name"], rows["run-2"]["run_state"], rows["run-2"]["first_incident"]) == (
-        "after-the-fix", "unhealthy", {"kind": "grad_spike", "step": 40})
+        "after-the-fix", "healthy", {"kind": "grad_spike", "step": 40})
     assert rows["run-1"]["incidents"] == {} and rows["run-1"]["kinds_checked"]["of"] == 39
     # No evidence file was written for run-3: nothing is said of it, and that is not "clean".
     assert (rows["run-3"]["run_state"], rows["run-3"]["incidents"], rows["run-3"]["evidence"]["state"]) == (None, None, "missing")
@@ -959,7 +965,7 @@ def test_list_runs_reads_an_evidence_file_whose_run_state_is_not_an_object_as_un
     (kept / "old-run.rank0.evidence.json").write_text(json.dumps({"run_state": "healthy", "incidents": []}))
     client = start(kept / "run-2.rank0.jsonl")
     rows = {row["run_id"]: row for row in client.call("list_runs")["runs"]}
-    assert rows["old-run"]["evidence"]["state"] == "unreadable" and rows["run-2"]["run_state"] == "unhealthy"
+    assert rows["old-run"]["evidence"]["state"] == "unreadable" and rows["run-2"]["run_state"] == "healthy"
 
 
 def test_list_runs_does_not_count_a_file_of_several_ranks_as_one(start, tmp_path):
@@ -1013,7 +1019,7 @@ def test_list_runs_and_compare_runs_read_every_rank_of_a_run_of_several(start, k
     rows = {row["run_id"]: row for row in client.call("list_runs")["runs"]}
     assert (rows["run-4"]["rank_count"], rows["run-4"]["ranks_with_incidents"], rows["run-4"]["first_incident"]) == (
         2, [1], {"kind": "grad_spike", "step": 40})
-    assert rows["run-1"]["rank_count"] == 1 and rows["run-4"]["run_state"] == "unhealthy"
+    assert rows["run-1"]["rank_count"] == 1 and rows["run-4"]["run_state"] == "healthy"
     result = client.call("compare_runs", runs=["run-1", "two-ranks"])
     (entry,) = result["incidents"]["entries"]
     assert (entry["kind"], entry["in"], entry["ranks"], entry["absent_from"]) == ("grad_spike", ["B"], {"B": [1]}, {"A": "checked"})

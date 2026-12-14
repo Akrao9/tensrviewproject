@@ -276,6 +276,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [A cross-rank kind with one rank observed is compared with nothing and is never said to agree](sdk-evidence/one-rank-cross-kind-never-agrees.md)
 - [A failed probe puts the attention kinds under not_checked](sdk-evidence/failed-probe-unchecks-attention.md)
 - [A gathered spread on a row whose extra_json was not read is not raised and the kind stays unavailable there](sdk-evidence/replica-spread-not-raised-unread-extra-json.md)
+- [A gradient spike is an observation: it is listed and shown everywhere, and never makes a run unhealthy on its own](sdk-evidence/grad-spike-an-observation.md)
 - [A hang is confirmed only by a second source: a complete flight-recorder dump newer than the last recorded step](sdk-evidence/hang-confirmed-by-second-source.md)
 - [A job can stall before its first batch is stored, and the summary says so](sdk-evidence/stall-before-first-batch.md)
 - [A malformed record in the all-ranks CLI path is raised to main, never turned into a usage error](sdk-evidence/malformed-record-not-usage-error.md)

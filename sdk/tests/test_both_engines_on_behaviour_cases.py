@@ -52,11 +52,11 @@ VERDICTS = {
         ["grad_spike", "loss_scale_trouble", "non_finite", "repeated_steps"],
         None),
     "a_spike_on_an_applied_step": (
-        [("grad_spike", 40)], "unhealthy", [], [],
+        [("grad_spike", 40)], "healthy", [], [],
         ["grad_spike", "loss_scale_trouble", "non_finite", "repeated_steps"],
         None),
     "a_spike_with_nothing_said": (
-        [("grad_spike", 40)], "unhealthy", [], [],
+        [("grad_spike", 40)], "healthy", [], [],
         ["grad_spike", "non_finite", "repeated_steps"],
         None),
     "a_gradient_not_finite_on_a_skipped_step": (
@@ -160,7 +160,7 @@ VERDICTS = {
         ["activation_drift", "activation_spike", "dead_activations", "non_finite", "repeated_steps"],
         None),
     "a_spike_beside_an_unread_gradient": (
-        [("grad_spike", 40)], "unhealthy", ["gradients"], ["grad_spike"],
+        [("grad_spike", 40)], "degraded", ["gradients"], ["grad_spike"],
         ["non_finite", "repeated_steps"],
         None),
     "a_stall_beside_an_unread_gradient": (

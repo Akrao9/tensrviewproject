@@ -28,7 +28,7 @@ function serveRun() {
   const status = { run_state: { state: "healthy", reasons: [] }, incidents: [], ranks: [{ rank: 0, attempt: 1, state: "active", last_step: 9 }] };
   server.bodies = {
     "./v1/runs/r/status": status,
-    "./v1/runs/r/incidents": { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }], proven: "gpu" }] },
+    "./v1/runs/r/incidents": { incidents: [{ rank: 0, kind: "grad_spike", class: "observation", step: 4, parameters: [{ name: "w" }], proven: "gpu" }] },
     "./v1/runs/r/ranks/0/report": { rank: 0, kind_checks: { grad_spike: { value: "checked" }, stalled_weights: { value: "checked" } } },
     "./v1/runs/r/ranks/0/rows": { rows: [{ step: 0, scalars: {} }] },
     "./v1/runs/r/ranks/0/series": { points: [[0, 1], [4, 9], [9, 1]], downsampled: false, of: 3 },
@@ -150,7 +150,7 @@ export const tests = {
       check(target.querySelector(".ribbon-age").textContent.startsWith("Last known, read 30 s ago"), "the age beside the caption with its resume");
       // An incident's proven label is drawn as when fresh: it says how the kind's rule was tried, nothing of the run's health.
       target = element("div");
-      run.draw(target, Object.assign({}, live, { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, proven: "gpu" }] }),
+      run.draw(target, Object.assign({}, live, { incidents: [{ rank: 0, kind: "grad_spike", class: "observation", step: 4, proven: "gpu" }] }),
         { view: "run", run: "r" }, stale);
       assertLastKnown(target, "run with a proven label");
       const rowLabel = target.querySelector(".incident-row .proven-label");
@@ -173,7 +173,7 @@ export const tests = {
       check(target.textContent.includes("Show more ranks"), "more ranks offered when fresh");
 
       target = element("div");
-      const keys = L.incidentKeys([{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }] }]);
+      const keys = L.incidentKeys([{ rank: 0, kind: "grad_spike", class: "observation", step: 4, parameters: [{ name: "w" }] }]);
       await incidentView.render(target, { view: "incident", run: "r", key: keys[0] }, STAND_IN_CTX, false);
       check(target.querySelector(".ribbon-caption").textContent.startsWith("Every stored step judged."), "the fresh incident's caption");
       incidentView.stale(target, stale);
@@ -214,7 +214,7 @@ export const tests = {
     const shell = makeShell({ main, crumbs: element("ol"), forRoute: () => run, visible: () => false, clock: () => "8:00:00 PM" });
     const token = await shell.show({ view: "run", run: "r" });
     const lead = () => token.target.querySelector("h1").textContent;
-    check(lead().startsWith("Unhealthy"), lead());
+    check(lead().startsWith("Observations only"), lead());
     server.down = true;
     await shell.refresh();
     check(lead().startsWith("Last known"), "stale after a failed read: " + lead());
@@ -225,7 +225,7 @@ export const tests = {
     check(lead().startsWith("Last known"), "still last known after a tick");
     server.down = false;
     await shell.refresh();
-    check(lead().startsWith("Unhealthy"), "drawn whole again: " + lead());
+    check(lead().startsWith("Observations only"), "drawn whole again: " + lead());
     check(token.trouble.hidden && token.trouble.textContent === "", "the trouble line cleared");
     shell.leave();
   },
@@ -261,7 +261,7 @@ export const tests = {
     serveRun();
     server.down = false;
     const target = element("div");
-    const keys = L.incidentKeys([{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }] }]);
+    const keys = L.incidentKeys([{ rank: 0, kind: "grad_spike", class: "observation", step: 4, parameters: [{ name: "w" }] }]);
     await incidentView.render(target, { view: "incident", run: "r", key: keys[0] }, STAND_IN_CTX, false);
     incidentView.stale(target, { lastGood: Date.now() - 20000 });
     const caption = target.querySelector(".ribbon-caption");
@@ -278,7 +278,7 @@ export const tests = {
   },
 
   "no offer of more incidents or more runs while last known"() {
-    const many = Array.from({ length: 12 }, (_, at) => ({ rank: 0, kind: "grad_spike", class: "anomaly", step: at, parameters: [{ name: "w" + at }] }));
+    const many = Array.from({ length: 12 }, (_, at) => ({ rank: 0, kind: "grad_spike", class: "observation", step: at, parameters: [{ name: "w" + at }] }));
     const data = Object.assign(runData([{ rank: 0, attempt: 1, last_step: 20, report: { attempt: 1, last_step: 20 } }], HEALTHY, 20), { incidents: many });
     let target = element("div");
     run.draw(target, data, { view: "run", run: "r" }, null);
@@ -474,7 +474,7 @@ export const tests = {
     check(document.activeElement !== link && document.activeElement.getAttribute("href") === href, "focus on the same incident after the last-known rebuild");
     server.down = false;
     await shell.refresh();
-    check(token.target.querySelector("h1").textContent.startsWith("Unhealthy"), "drawn whole again");
+    check(token.target.querySelector("h1").textContent.startsWith("Observations only"), "drawn whole again");
     check(document.activeElement.getAttribute("href") === href && token.target.contains(document.activeElement), "focus on the same incident after recovery");
     // An element with no address that is gone: the focus goes to the view, never to the body.
     const button = element("button");

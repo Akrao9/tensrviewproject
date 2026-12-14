@@ -79,12 +79,12 @@ def test_a_running_or_finished_server_s_stall_kinds_are_checked(summary):
 
 
 def test_an_incident_is_unhealthy_and_wins_over_everything_else():
-    assert state(incidents=[{"kind": "grad_spike", "step": 3}]) == ("unhealthy", ["incidents"])
-    found = ev.run_state(incidents=[{"kind": "grad_spike"}, {"kind": "grad_spike"}, {"kind": "non_finite"}],
+    assert state(incidents=[{"kind": "activation_spike", "step": 3}]) == ("unhealthy", ["incidents"])
+    found = ev.run_state(incidents=[{"kind": "activation_spike"}, {"kind": "activation_spike"}, {"kind": "non_finite"}],
                          steps_judged=False, status=None, not_checked=[{"check": "traincheck"}])
     assert found["state"] == "unhealthy"
     assert [r["code"] for r in found["reasons"]] == ["incidents", "no_steps", "no_status", "not_checked"]
-    assert found["reasons"][0]["kinds"] == ["grad_spike", "non_finite"]
+    assert found["reasons"][0]["kinds"] == ["activation_spike", "non_finite"]
 
 
 @pytest.mark.parametrize("given, code", [
@@ -162,7 +162,9 @@ def test_build_evidence_carries_it_and_schema_version_stays_1(tmp_path):
     assert evidence["run_state"] == {"state": "healthy", "reasons": []}
     # A status that was named and is not there: nothing watches for stalls where something should.
     assert tensorquill.build_evidence(records(), watchdog=tmp_path / "watchdog.json")["run_state"]["state"] == "degraded"
-    assert tensorquill.build_evidence(records(spike_at=20))["run_state"]["state"] == "unhealthy"
+    spiked = tensorquill.build_evidence(records(spike_at=20))["run_state"]
+    assert (spiked["state"], [(r["code"], r["kinds"]) for r in spiked["reasons"]]) == (
+        "healthy", [("observations", ["grad_spike"])])
     assert tensorquill.build_evidence([])["run_state"]["state"] == "unknown"
 
 
@@ -196,7 +198,7 @@ def test_the_cli_prints_it(tmp_path):
     path.write_text("".join(json.dumps(r) + "\n" for r in records(spike_at=20)))
     out = subprocess.run([sys.executable, "-m", "tensorquill", str(path)], capture_output=True, text=True, check=True,
                          env={**__import__("os").environ, "PYTHONPATH": str(Path(ev.__file__).parents[1])}).stdout
-    assert "Run state: unhealthy (1 incident listed: grad_spike)" in out
+    assert "Run state: healthy (1 observation listed, not counted as failures: grad_spike)" in out
 
 
 # --- through the server -----------------------------------------------------------------------------
@@ -252,12 +254,13 @@ def test_the_server_and_the_all_ranks_view_agree(tmp_path):
     evidence, _ = twa.look(run, tmp_path / "a")
     assert comparable(evidence["run_state"]) == comparable(found) == ("healthy", [])
     # An incident on rank 1.
-    run.file(1).open("a").write("".join(json.dumps({**r, "rank": 1}) + "\n" for r in twa.steady(120, spike=(100, 9.0))[60:]))
+    run.file(1).open("a").write("".join(json.dumps({**r, "rank": 1}) + "\n"
+                                        for r in twa.steady(120, spike=(100, 9.0), nan_at=(110, "blk"))[60:]))
     run.wait_for(1, twa.steady(120)[-1])
     found = wait_for_state(run, "unhealthy")
     evidence, _ = twa.look(run, tmp_path / "b")
     assert comparable(evidence["run_state"]) == comparable(found)
-    assert found["reasons"][0]["kinds"] == ["grad_spike"]
+    assert [(r["code"], r["kinds"]) for r in found["reasons"]] == [("incidents", ["non_finite"]), ("observations", ["grad_spike"])]
     for sender in senders:
         sender.close()
     # Stopped with nothing left open: the run finished and keeps its verdict.

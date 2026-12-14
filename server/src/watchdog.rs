@@ -1352,7 +1352,7 @@ impl Watchdog {
 pub const INCIDENT_CLASSES: [(&str, &str); 39] = [
     ("moe_imbalance", "anomaly"),
     ("starved_experts", "anomaly"),
-    ("grad_spike", "anomaly"),
+    ("grad_spike", "observation"),
     ("update_spike", "anomaly"),
     ("stalled_weights", "invariant"),
     ("repeated_steps", "invariant"),

@@ -88,7 +88,7 @@ def test_two_runs_of_one_project_are_listed_under_it_by_name_and_an_older_run_un
     assert (baseline["run_state"], baseline["last_step"], baseline["incidents"], baseline["first_incident"]) == (
         "healthy", 59, {}, None)
     assert (fixed["run_state"], fixed["incidents"], fixed["first_incident"]) == (
-        "unhealthy", {"anomaly": 1}, {"kind": "grad_spike", "step": 40})
+        "healthy", {"observation": 1}, {"kind": "grad_spike", "step": 40})
     assert fixed["kinds_checked"]["of"] == 39 and 0 < fixed["kinds_checked"]["checked"] < 39
     assert (baseline["started"], baseline["has_manifest"], baseline["source"]) == ("2026-11-17T10:00:00Z", True, "local")
     assert baseline["evidence"]["state"] == "current"
@@ -176,7 +176,7 @@ def test_a_servers_store_is_listed_from_its_small_files_without_opening_a_part(t
             ("uncategorized", "old-run", "old-run", "store")]
         fixed = rows[1]
         assert (fixed["run_state"], fixed["last_step"], fixed["incidents"], fixed["first_incident"], fixed["ranks"]) == (
-            "unhealthy", 59, {"anomaly": 1, "invariant": 1}, {"kind": "grad_spike", "step": 40}, [0])
+            "unhealthy", 59, {"observation": 1, "invariant": 1}, {"kind": "grad_spike", "step": 40}, [0])
     assert [r["run_id"] for r in tensorquill.list_runs(store / "runs" / "run-2")] == ["run-2"]
     # A folder may hold local files and a store both; a run in both is one row, read from its
     # local files, which says where its store copy is (lane V4, CLI-21: it was two rows).
@@ -192,7 +192,7 @@ def test_the_printed_listing_groups_by_project_and_the_json_option_gives_the_row
     text = listed.stdout
     assert text.index("project granite (2 runs)") < text.index("baseline") < text.index("after-the-fix") < text.index(
         "project uncategorized (1 run)")
-    assert "grad_spike at step 40" in text and "1 anomaly" in text and "old-run: no run manifest" in text
+    assert "grad_spike at step 40" in text and "1 observation" in text and "old-run: no run manifest" in text
     # The default folder is tensorquill-out, where init writes.
     assert cli("runs", cwd=out.parent).stdout == text.replace(str(out), "tensorquill-out")
     only = cli("runs", str(out), "--project", "uncategorized", "--json", cwd=out.parent)
@@ -409,7 +409,7 @@ def test_incidents_are_matched_by_kind_and_what_they_name_with_each_runs_first_s
     assert result["incidents"]["only_in"] == {"A": [], "B": [result["incidents"]["entries"].index(only_b)],
                                               "C": [result["incidents"]["entries"].index(only_c)]}
     assert result["incidents"]["in_all"] == []
-    assert "A, B: grad_spike (anomaly), first at A step 40, B step 55: parameters blocks.1.weight" in result["summary"]
+    assert "A, B: grad_spike (observation), first at A step 40, B step 55: parameters blocks.1.weight" in result["summary"]
 
     both = tensorquill.compare_runs("a", "b", source=folder)
     assert "3. Incidents: 0 in A only, 1 in B only, 1 in both" in both["summary"]
@@ -451,7 +451,8 @@ def test_a_healthy_run_and_a_seeded_run_compare_as_one_incident_in_the_second_on
     result = tensorquill.compare_runs(healthy, planted)
     assert [(run["name"], run["run_id"], run["project"], run["incidents"]) for run in result["runs"]] == [
         ("healthy", "seeded-healthy", "seeded-failures", 0), (case, f"seeded-{case}", "seeded-failures", 1)]
-    assert result["runs"][0]["run_state"] == "healthy" and result["runs"][1]["run_state"] == "unhealthy"
+    assert result["runs"][0]["run_state"] == "healthy"
+    assert result["runs"][1]["run_state"] == {"grad_spike": "healthy", "stalled_weights": "unhealthy"}[case]
     (entry,) = result["incidents"]["entries"]
     assert (entry["kind"], entry["in"], entry["first_step"]) == (case, ["B"], {"B": step})
     assert entry["where"]["B"] == {"parameters": [SEEDED]}
@@ -632,7 +633,7 @@ def test_the_listing_reads_every_ranks_evidence_file_and_a_rank_without_one_is_u
     assert "grad_spike" in json.loads(rank1.with_suffix(".evidence.json").read_text())["incidents"][0]["kind"]
     row = {r["run_id"]: r for r in tensorquill.list_runs(folder)}["two"]
     assert (row["run_state"], row["incidents"], row["first_incident"], row["ranks_with_incidents"]) == (
-        "unhealthy", {"anomaly": 1}, {"kind": "grad_spike", "step": 40}, [1])
+        "healthy", {"observation": 1}, {"kind": "grad_spike", "step": 40}, [1])
     assert row["evidence"]["state"] == "current" and "rank" not in row["kinds_checked"] and row["kinds_checked"]["of"] == 39
     # A run of one rank is listed as before, with its rank count.
     one = rows["one"]
@@ -757,7 +758,7 @@ def test_runs_of_several_ranks_in_a_store_are_compared_and_listed_from_the_all_r
 
     rows = {row["run_id"]: row for row in tensorquill.list_runs(store)}
     assert (rows["run-2"]["rank_count"], rows["run-2"]["incidents"], rows["run-2"]["ranks_with_incidents"]) == (
-        2, {"anomaly": 1, "invariant": 1}, [1])
+        2, {"observation": 1, "invariant": 1}, [1])
     # What was checked is the whole run's, by the all-ranks rule, and names no rank.
     assert "rank" not in rows["run-2"]["kinds_checked"] and rows["run-2"]["kinds_checked"]["of"] == 39
     view = ev.all_ranks_evidence(store / "runs" / "run-2")
@@ -1092,7 +1093,7 @@ def test_a_file_of_several_ranks_is_listed_with_its_ranks_and_never_as_one(tmp_p
     assert cli(str(both), "--rank", "1", cwd=folder).returncode == 0
     (row,) = tensorquill.list_runs(folder)
     assert (row["run_state"], row["incidents"], row["first_incident"]) == (
-        "unhealthy", {"anomaly": 1}, {"kind": "grad_spike", "step": 40})
+        "unknown", {"observation": 1}, {"kind": "grad_spike", "step": 40})
 
     # `compare` reads every rank of the file, and its count agrees with the listing's.
     result = tensorquill.compare_runs(both, local_run(tmp_path / "other", "one"))
@@ -1446,11 +1447,14 @@ def test_a_local_run_with_fewer_rank_files_than_its_world_size_has_the_missing_r
     assert "rank 1 has no file: the run manifest says world size 2" in row["evidence"]["detail"]
     assert row["end"]["state"] == "not_closed" and 1 in row["end"]["not_closed_ranks"]
     assert " 2 " in runs_module.listing_text([row], folder).splitlines()[2]
-    # An incident on the rank that has a file still makes the run unhealthy.
+    # A failure on the rank that has a file still makes the run unhealthy; the spike beside it is an observation.
     spiky = tmp_path / "spiky"
-    local_run(spiky, "s", spiked("s"), project="p", name="s", world_size=2, evidence=True)
+    broken = spiked("s")
+    broken[45]["layers"]["blocks.0"]["mean"] = "nan"
+    local_run(spiky, "s", broken, project="p", name="s", world_size=2, evidence=True)
     (row,) = tensorquill.list_runs(spiky)
-    assert (row["run_state"], row["incidents"], row["ranks_with_incidents"]) == ("unhealthy", {"anomaly": 1}, [0])
+    assert (row["run_state"], row["incidents"], row["ranks_with_incidents"]) == (
+        "unhealthy", {"invariant": 1, "observation": 1}, [0])
 
     # `compare` reads the run whole, with rank 1 unknown, and part 4 compares rank 0 only.
     for rank in (0, 1):
@@ -1501,7 +1505,7 @@ def test_in_a_run_of_several_files_a_file_of_several_ranks_is_not_read_as_one_ra
         (row,) = tensorquill.list_runs(folder)
     assert (row["ranks"], row["rank_count"]) == ([0, 1, 2], 3)
     # Its incidents are listed with no rank, and its ranks are not judged.
-    assert (row["run_state"], row["incidents"], row["first_incident"]) == ("unhealthy", {"anomaly": 1}, {"kind": "grad_spike", "step": 40})
+    assert (row["run_state"], row["incidents"], row["first_incident"]) == ("unknown", {"observation": 1}, {"kind": "grad_spike", "step": 40})
     assert row["ranks_with_incidents"] == []
     assert (row["evidence"]["state"], row["evidence"]["judged_ranks"], row["evidence"]["unknown_ranks"]) == ("ranks_unknown", 1, 2)
     assert "extra.jsonl holds ranks 1, 2, and its evidence file is rank 2's: its incidents are listed with no rank" in row["evidence"]["detail"]
@@ -1521,7 +1525,7 @@ def test_in_a_run_of_several_files_a_file_of_several_ranks_is_not_read_as_one_ra
     local_run(folder, "v", spiked("v"), project="p", name="v", world_size=3, evidence=True)
     judged(shared_file(folder, "extra.jsonl", (1, 2), run="v", spike_on=2), rank=2)
     (row,) = tensorquill.list_runs(folder)
-    assert (row["run_state"], row["incidents"], row["ranks_with_incidents"]) == ("unhealthy", {"anomaly": 1}, [0])
+    assert (row["run_state"], row["incidents"], row["ranks_with_incidents"]) == ("unknown", {"observation": 1}, [0])
     # `compare` reads every rank of both files and judges each.
     result = tensorquill.compare_runs("w", local_run(tmp_path / "ref", "r"), source=named.parent)
     assert result["runs"][0]["read_from"]["judged_ranks"] == [0, 1, 2]

@@ -1626,7 +1626,7 @@ fn the_run_state_is_healthy_only_when_every_rank_is_judged_and_clean() {
 #[test]
 fn an_incident_on_a_rank_or_in_the_stream_is_unhealthy() {
     let none: &[&str] = &[];
-    let spike: &[&str] = &["grad_spike"];
+    let spike: &[&str] = &["activation_spike"];
     let (state, codes) = state_of(&two_ranks("active"), &[(0, none, none), (1, spike, none)]);
     assert_eq!((state.as_str(), codes), ("unhealthy", vec!["incidents".to_string()]));
     let mut stalled = two_ranks("stalled");
@@ -1675,7 +1675,7 @@ fn observations_are_listed_and_never_make_a_run_worse() {
         found["reasons"][0]["detail"],
         "3 observations listed, not counted as failures: gpu_throttled, resume_lr_change"
     );
-    let both: &[&str] = &["gpu_throttled", "grad_spike"];
+    let both: &[&str] = &["gpu_throttled", "activation_spike"];
     assert_eq!(
         state_of(&two_ranks("active"), &[(0, both, none), (1, none, none)]),
         ("unhealthy".into(), vec!["incidents".into(), "observations".into()])
@@ -1767,6 +1767,61 @@ fn an_activation_mismatch_in_the_cross_rank_object_is_counted_and_evidence_is_no
 /// `resume_config_mismatch` (Dec 12, 2026) is the first kind added since protocol 7 that is an observation: this
 /// table lists it apart and does not count it as a failure, while a binary of the same protocol built before it reads
 /// the kind as unknown and counts it as one. That is stricter, never healthier, and the judge's reports are the same.
+/// A gradient spike is an observation since Dec 13, 2026 (docs/adr/sdk-evidence/grad-spike-an-observation.md): on
+/// its own it is listed under `observations` and the run stays healthy; beside an invariant (`non_finite`) the run is
+/// unhealthy for the invariant alone; an anomaly kind on its own still makes the run unhealthy.
+#[test]
+fn a_gradient_spike_alone_is_an_observation_and_never_makes_a_run_unhealthy() {
+    assert_eq!(incident_class("grad_spike"), Some("observation"));
+    let none: &[&str] = &[];
+    let spike: &[&str] = &["grad_spike"];
+    let found = run_state(
+        &two_ranks("active"),
+        &[(
+            0,
+            RankReport {
+                kinds: spike.iter().map(|k| k.to_string()).collect(),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .chain([(1, RankReport::default())])
+        .collect(),
+    );
+    assert_eq!(found["state"], "healthy");
+    assert_eq!(found["reasons"][0]["code"], "observations");
+    assert_eq!(found["reasons"][0]["kinds"], json!(["grad_spike"]));
+    assert_eq!(
+        found["reasons"][0]["detail"],
+        "1 observation listed, not counted as failures: grad_spike"
+    );
+    let with_nan: &[&str] = &["grad_spike", "non_finite"];
+    let found = run_state(
+        &two_ranks("active"),
+        &[(
+            0,
+            RankReport {
+                kinds: with_nan.iter().map(|k| k.to_string()).collect(),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .chain([(1, RankReport::default())])
+        .collect(),
+    );
+    assert_eq!(found["state"], "unhealthy");
+    assert_eq!(found["reasons"][0]["kinds"], json!(["non_finite"]));
+    assert_eq!(found["reasons"][1]["kinds"], json!(["grad_spike"]));
+    let anomaly: &[&str] = &["activation_spike"];
+    assert_eq!(
+        state_of(&two_ranks("active"), &[(0, anomaly, none), (1, none, none)]),
+        ("unhealthy".into(), vec!["incidents".into()])
+    );
+    let mut stamped = vec![json!({"kind": "grad_spike", "step": 10, "class": "anomaly"})];
+    with_classes(&mut stamped);
+    assert_eq!(stamped[0]["class"], "observation");
+}
+
 #[test]
 fn the_resume_configuration_kind_is_an_observation() {
     assert_eq!(incident_class("resume_config_mismatch"), Some("observation"));

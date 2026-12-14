@@ -31,12 +31,12 @@ EXPECTED = {
         "collective_hang", "collective_desync", "traincheck_violation", "replica_activation_mismatch",
     ],
     "anomaly": [
-        "moe_imbalance", "starved_experts", "grad_spike", "update_spike", "activation_spike", "activation_drift", "dead_activations",
+        "moe_imbalance", "starved_experts", "update_spike", "activation_spike", "activation_drift", "dead_activations",
         "attention_collapse", "attention_uniform", "attention_logit_growth", "memory_growth", "input_starvation",
         "routing_entropy_collapse",
     ],
     "observation": [
-        "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "resume_config_mismatch", "memory_pressure",
+        "grad_spike", "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "resume_config_mismatch", "memory_pressure",
         "allocator_retries",
         "gpu_throttled", "memory_imbalance", "job_stalled", "rank_silent",
     ],
@@ -74,6 +74,17 @@ def rust_table() -> list[tuple[str, str]]:
 
 def test_the_servers_table_is_this_one():
     assert rust_table() == list(ev.INCIDENT_CLASSES.items())
+
+
+KINDS_JS = WATCHDOG_RS.parents[1] / "ui" / "js" / "logic" / "kinds.js"
+
+
+def test_a_gradient_spike_is_an_observation_in_every_table():
+    """Dec 13, 2026 (docs/adr/sdk-evidence/grad-spike-an-observation.md): pinned in each of the three tables by
+    itself, so that any one of them changed back fails here even when the tables are compared with each other."""
+    assert ev.INCIDENT_CLASSES["grad_spike"] == "observation"
+    assert dict(rust_table())["grad_spike"] == "observation"
+    assert re.search(r'^\s*grad_spike: "observation",$', KINDS_JS.read_text(encoding="utf-8"), re.M)
 
 
 def test_a_kind_this_version_does_not_know_has_no_class():
@@ -136,11 +147,35 @@ def test_observations_never_lift_a_state_either():
     observed = [{"kind": "memory_imbalance", "step": 3}]
     assert state(incidents=observed, status=None) == ("degraded", ["no_status", "observations"])
     assert state(incidents=observed, steps_judged=False) == ("unknown", ["no_steps", "observations"])
-    found = ev.run_state(incidents=[*observed, {"kind": "grad_spike", "step": 4}], steps_judged=True, status=ACTIVE)
+    found = ev.run_state(incidents=[*observed, {"kind": "activation_spike", "step": 4}], steps_judged=True, status=ACTIVE)
     assert found["state"] == "unhealthy"
-    assert [(r["code"], r["kinds"]) for r in found["reasons"]] == [("incidents", ["grad_spike"]),
+    assert [(r["code"], r["kinds"]) for r in found["reasons"]] == [("incidents", ["activation_spike"]),
                                                                  ("observations", ["memory_imbalance"])]
-    assert found["reasons"][0]["detail"] == "1 incident listed: grad_spike"
+    assert found["reasons"][0]["detail"] == "1 incident listed: activation_spike"
+
+
+def test_a_gradient_spike_alone_leaves_a_run_healthy_and_is_listed_as_an_observation():
+    found = ev.run_state(incidents=[{"kind": "grad_spike", "step": 10, "ratio": 100.0}], steps_judged=True, status=ACTIVE)
+    assert found == {"state": "healthy", "reasons": [
+        {"state": "healthy", "code": "observations", "kinds": ["grad_spike"],
+         "detail": "1 observation listed, not counted as failures: grad_spike"}]}
+    evidence = {"incidents": [{"kind": "grad_spike", "step": 10, "grad_norm": 50.0, "baseline": 0.5, "ratio": 100.0,
+                               "parameters": [], "spike_count": 1, "spike_steps": [10]}], "samples": [], "layer_count": 0}
+    assert ("By class: observation grad_spike (observations claim no failure and do not make the run unhealthy)"
+            in tensorquill.incident_summary(evidence).splitlines())
+
+
+def test_a_gradient_spike_beside_an_invariant_is_unhealthy_for_the_invariant():
+    found = ev.run_state(incidents=[{"kind": "grad_spike", "step": 10}, {"kind": "non_finite", "step": 12}],
+                         steps_judged=True, status=ACTIVE)
+    assert found["state"] == "unhealthy"
+    assert [(r["state"], r["code"], r["kinds"]) for r in found["reasons"]] == [
+        ("unhealthy", "incidents", ["non_finite"]), ("healthy", "observations", ["grad_spike"])]
+
+
+@pytest.mark.parametrize("kind", ["activation_spike", "moe_imbalance", "update_spike"])
+def test_an_anomaly_kind_alone_is_still_unhealthy(kind):
+    assert state(incidents=[{"kind": kind, "step": 10}]) == ("unhealthy", ["incidents"])
 
 
 def test_a_kind_this_version_does_not_know_counts_against_the_run():
@@ -161,8 +196,9 @@ def test_a_stall_is_unknown_whatever_its_incidents_say():
 def test_the_class_follows_the_table(monkeypatch):
     monkeypatch.setitem(ev.INCIDENT_CLASSES, "gpu_throttled", "anomaly")
     assert state(incidents=[{"kind": "gpu_throttled"}]) == ("unhealthy", ["incidents"])
-    monkeypatch.setitem(ev.INCIDENT_CLASSES, "grad_spike", "observation")
     assert state(incidents=[{"kind": "grad_spike"}]) == ("healthy", ["observations"])
+    monkeypatch.setitem(ev.INCIDENT_CLASSES, "grad_spike", "anomaly")
+    assert state(incidents=[{"kind": "grad_spike"}]) == ("unhealthy", ["incidents"])
 
 
 # --- in the CLI ---------------------------------------------------------------------------------
@@ -232,16 +268,24 @@ def test_the_server_classes_every_incident_and_an_observation_leaves_both_health
     [group] = evidence["incident_groups"]
     assert (group["class"], group["incident"]["class"]) == ("observation", "observation")
     assert "By class: observation gpu_throttled" in summary
-    # A spike on rank 0: unhealthy, with the observation still listed, in both.
+    # A gradient spike on rank 0 is an observation too (Dec 13, 2026): still healthy, the spike listed, in both.
     with run.file(0).open("a") as file:
         file.write("".join(json.dumps({**r, "rank": 0}) + "\n" for r in twa.steady(120, spike=(100, 9.0))[60:]))
     run.wait_for(0, twa.steady(120)[-1])
-    found = wait_for_reasons(twa, run, "unhealthy", ["incidents", "observations"])
-    assert [(r["code"], r["kinds"]) for r in found["reasons"]] == [("incidents", ["grad_spike"]),
-                                                                 ("observations", ["gpu_throttled"])]
+    found = wait_for_reasons(twa, run, "healthy", ["observations"])
+    assert [(r["code"], r["kinds"]) for r in found["reasons"]] == [("observations", ["grad_spike", "gpu_throttled"])]
     report = json.loads(run.report_file(0).read_text())
-    assert [(i["kind"], i["class"]) for i in report["incidents"]] == [("grad_spike", "anomaly")]
+    assert [(i["kind"], i["class"]) for i in report["incidents"]] == [("grad_spike", "observation")]
     evidence, _ = twa.look(run, tmp_path / "b")
+    assert comparable(evidence["run_state"]) == comparable(found)
+    with run.file(0).open("a") as file:
+        file.write("".join(json.dumps({**r, "rank": 0}) + "\n"
+                           for r in twa.steady(160, spike=(100, 9.0), nan_at=(140, "blk"))[120:]))
+    run.wait_for(0, twa.steady(160)[-1])
+    found = wait_for_reasons(twa, run, "unhealthy", ["incidents", "observations"])
+    assert [(r["code"], r["kinds"]) for r in found["reasons"]] == [("incidents", ["non_finite"]),
+                                                                 ("observations", ["grad_spike", "gpu_throttled"])]
+    evidence, _ = twa.look(run, tmp_path / "c")
     assert comparable(evidence["run_state"]) == comparable(found)
     for sender in senders:
         sender.close()

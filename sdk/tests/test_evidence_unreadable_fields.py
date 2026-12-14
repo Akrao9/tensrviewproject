@@ -63,12 +63,12 @@ def test_bug09_pin_a_carried_clipping_norm_still_switches_the_whole_run(value):
 # for no trend).
 # A carried clipping norm switches the whole run to it, so the other records have no total and no trend is drawn.
 GRADIENT_VERDICTS = {
-    "control": ({}, [("grad_spike", 22)], "unhealthy", "checked", "grad_norm"),
-    "null": ({"clip_grad_norm": None}, [("grad_spike", 22)], "unhealthy", "checked", "grad_norm"),
-    "bool": ({"clip_grad_norm": True}, [("grad_spike", 22)], "unhealthy", "checked", "grad_norm"),
+    "control": ({}, [("grad_spike", 22)], "healthy", "checked", "grad_norm"),
+    "null": ({"clip_grad_norm": None}, [("grad_spike", 22)], "healthy", "checked", "grad_norm"),
+    "bool": ({"clip_grad_norm": True}, [("grad_spike", 22)], "healthy", "checked", "grad_norm"),
     "nan": ({"clip_grad_norm": "nan"}, [("non_finite", 12)], "unhealthy", "checked", None),
     "number": ({"clip_grad_norm": 3.0}, [], "healthy", "checked", None),
-    "grad_norm_bool": ({"grad_norm": True}, [("grad_spike", 22)], "unhealthy", "checked", "grad_norm"),
+    "grad_norm_bool": ({"grad_norm": True}, [("grad_spike", 22)], "healthy", "checked", "grad_norm"),
 }
 
 

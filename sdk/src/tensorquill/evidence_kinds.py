@@ -34,7 +34,7 @@ INCIDENT_CLASS_NAMES = ("invariant", "anomaly", "observation")
 INCIDENT_CLASSES: dict[str, str] = {
     "moe_imbalance": "anomaly",
     "starved_experts": "anomaly",
-    "grad_spike": "anomaly",
+    "grad_spike": "observation",
     "update_spike": "anomaly",
     "stalled_weights": "invariant",
     "repeated_steps": "invariant",
@@ -78,6 +78,11 @@ def incident_class(kind: Any) -> str | None:
     """The class of an incident kind (`INCIDENT_CLASSES`), or None for a kind this version
     does not know. Taken from the kind, never from an incident's own `class`."""
     return INCIDENT_CLASSES.get(kind) if isinstance(kind, str) else None
+
+
+def observation_kinds() -> frozenset[str]:
+    """The kinds whose class is `observation`, read from `INCIDENT_CLASSES` when called."""
+    return frozenset(kind for kind, found in INCIDENT_CLASSES.items() if found == "observation")
 
 
 def _class_key(kind: Any) -> dict[str, str]:

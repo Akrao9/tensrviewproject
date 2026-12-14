@@ -190,7 +190,7 @@ def test_bug2_bounded_report_marks_dropped_kinds_not_checked(tmp_path):
     assert "non_finite" not in by_val["checked"]
     assert "grad_spike" not in by_val["unavailable"]
     assert any(item["kind"] == "grad_spike" for item in evidence["incidents"])
-    assert evidence["run_state"]["state"] == "unhealthy"
+    assert evidence["run_state"]["state"] == "degraded"
     answer: dict = {}
     mcp_render._kinds({"shape": "rank", "evidence": evidence}, answer)
     assert answer["kinds"]["unavailable"]["non_finite"] == "report_over_cap"

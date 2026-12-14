@@ -194,8 +194,9 @@ def test_an_unreadable_extra_json_names_every_kind_it_holds_and_the_spike_found_
     assert got["kind_checks"]["grad_spike"]["check"] == "columns_not_read"
     # A kind whose input has a column of its own and no part in extra_json is judged as before.
     assert got["kind_checks"]["repeated_steps"]["value"] == "checked"
-    # Unhealthy for the spike, and the reason that the run is also degraded, naming the entry.
-    assert got["run_state"]["state"] == "unhealthy"
+    # Degraded, naming the entry; the spike is an observation since Dec 13, 2026, listed and not counted as a failure.
+    assert got["run_state"]["state"] == "degraded"
+    assert any(r["code"] == "observations" and r["kinds"] == ["grad_spike"] for r in got["run_state"]["reasons"])
     assert any(r["code"] == "not_checked" and "columns_not_read" in r["checks"] for r in got["run_state"]["reasons"])
 
 

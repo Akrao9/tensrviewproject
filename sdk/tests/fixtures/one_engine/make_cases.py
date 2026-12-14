@@ -54,8 +54,8 @@ def raw_report(value_at, place):
     head = (b'"schema_version":1,"source":"tensorquill-server","engine":"python","run_id":"judge-run","rank":0,'
             b'"attempt":1,"last_step":9,"not_checked":[],"kind_checks":{}')
     if place == "top":
-        return b'{"x":' + value_at + b',' + head + b',"incidents":[{"kind":"grad_spike","step":3}]}'
-    return b'{' + head + b',"incidents":[{"kind":"grad_spike","step":3,"x":' + value_at + b'}]}'
+        return b'{"x":' + value_at + b',' + head + b',"incidents":[{"kind":"activation_spike","step":3}]}'
+    return b'{' + head + b',"incidents":[{"kind":"activation_spike","step":3,"x":' + value_at + b'}]}'
 
 
 def nested(depth, place):
@@ -85,7 +85,7 @@ def unreadable_steps():
         for name, value in NEIGHBOURS:
             steps += [put(raw_hex=raw_report(value(place), place).hex(), neighbour=f"{name} at {place}"),
                       {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "strict": True}},
-                      {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"]]}},
+                      {"do": "incidents", "expect": {"kinds": [[0, "activation_spike"]]}},
                       put(report=report(last_step=9, incidents=[{"kind": "non_finite", "step": 1}])),
                       {"do": "incidents", "expect": {"kinds": [[0, "non_finite"]]}}]
     steps += [put(raw_hex=raw_report(NEIGHBOURS[2][1]("incident"), "incident").hex()), put(rank=1),
@@ -173,11 +173,11 @@ DUPLICATES = {"step": 3, "ranks": [0, 1], "duplicated_steps": 1, "ranks_compared
 JUDGE_WORDS = "its reports come from the judge"
 # What a judge's report gives each incident as `sentence` (`judge.report_from_evidence`): the line a summary prints for
 # it, here as long as the judge lets one be (1,000 characters, the last an ellipsis), with text that is not ASCII.
-SENTENCE = ("Gradient spike at step 3: the total norm, 41.2, was 37.5× its median, most in "
-            + "layers.0.weight, " * 80)[:999] + "…"
+SENTENCE = ("Activation spike at step 3: abs_max, 41.2, was 37.5× its median, most in "
+            + "layers.0.mlp, " * 80)[:999] + "…"
 # and as `proven`, how the kind's rule has been proven (`kind_support`), a key the intake does not read either.
-SENTENCES = [{"kind": "grad_spike", "step": 3, "sentence": SENTENCE, "proven": "gpu"},
-             {"kind": "grad_spike", "step": 5, "sentence": "Gradient spike at step 5", "proven": "gpu"},
+SENTENCES = [{"kind": "activation_spike", "step": 3, "sentence": SENTENCE, "proven": "gpu"},
+             {"kind": "activation_spike", "step": 5, "sentence": "Activation spike at step 5", "proven": "gpu"},
              {"kind": "non_finite", "step": 4}]
 
 CASES = [
@@ -255,10 +255,10 @@ CASES = [
             " own keys kept, through the catalog's /incidents, and judges its rank in watchdog.json's run_state;"
             " the rank without one is unknown, with words that name the judge.",
      "server": {"token": "ok"},
-     "steps": [put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])),
+     "steps": [put(report=report(incidents=[{"kind": "activation_spike", "step": 3}])),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "behind": False, "engine": "python",
                                                        "attempt_order": "first_seen"}},
-               {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"]]}},
+               {"do": "incidents", "expect": {"kinds": [[0, "activation_spike"]]}},
                watchdog(state="unhealthy", unknown_ranks=[1], reason_has=JUDGE_WORDS),
                put(rank=1),
                watchdog(state="unhealthy", unknown_ranks=[])]},
@@ -269,20 +269,20 @@ CASES = [
      "server": {"token": "ok"},
      "steps": [put(report=report(incidents=SENTENCES)),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "incidents": SENTENCES}},
-               {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"], [0, "non_finite"]],
-                                              "sentences": [[0, "grad_spike", SENTENCE], [0, "non_finite", None]]}},
+               {"do": "incidents", "expect": {"kinds": [[0, "activation_spike"], [0, "non_finite"]],
+                                              "sentences": [[0, "activation_spike", SENTENCE], [0, "non_finite", None]]}},
                {"do": "restart", "token": "ok"},
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "incidents": SENTENCES}},
-               {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"], [0, "non_finite"]],
-                                              "sentences": [[0, "grad_spike", SENTENCE], [0, "non_finite", None]]}},
+               {"do": "incidents", "expect": {"kinds": [[0, "activation_spike"], [0, "non_finite"]],
+                                              "sentences": [[0, "activation_spike", SENTENCE], [0, "non_finite", None]]}},
                put(rank=1, report=report(incidents=[{"kind": "non_finite", "step": 4}])),
-               {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"], [0, "non_finite"], [1, "non_finite"]],
-                                              "sentences": [[0, "grad_spike", SENTENCE], [0, "non_finite", None],
+               {"do": "incidents", "expect": {"kinds": [[0, "activation_spike"], [0, "non_finite"], [1, "non_finite"]],
+                                              "sentences": [[0, "activation_spike", SENTENCE], [0, "non_finite", None],
                                                             [1, "non_finite", None]]}}]},
     {"name": "same_report_again_replaces", "rules": ["I5"],
      "why": "The same (attempt, last_step) again replaces what is held.",
      "server": {"token": "ok"},
-     "steps": [put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])), put(rank=1),
+     "steps": [put(report=report(incidents=[{"kind": "activation_spike", "step": 3}])), put(rank=1),
                watchdog(state="unhealthy", unknown_ranks=[]),
                put(report=report(incidents=[])),
                {"do": "incidents", "expect": {"kinds": []}},
@@ -305,7 +305,7 @@ CASES = [
             " once: its rank is unknown while the report is held.",
      "server": {"token": "ok"},
      "steps": [{"do": "restart", "token": "ok"},
-               put(rank=1, report=report(last_step=5, incidents=[{"kind": "grad_spike", "step": 3}])),
+               put(rank=1, report=report(last_step=5, incidents=[{"kind": "activation_spike", "step": 3}])),
                {"do": "report", "rank": 1, "expect": {"status": 200, "last_step": 5, "behind": True}},
                put(rank=1, report=report(last_step=4), expect=409, code="report_before_held"),
                watchdog(state="unhealthy", unknown_ranks=[0, 1])]},
@@ -324,7 +324,7 @@ CASES = [
      "why": "I5b: a report of an attempt the store holds no part of for the rank is ahead of the store: 409, nothing"
             " held or written, also beside a report held.",
      "server": {"token": "ok"},
-     "steps": [put(report=report(attempt=7, incidents=[{"kind": "grad_spike", "step": 3}]), expect=409,
+     "steps": [put(report=report(attempt=7, incidents=[{"kind": "activation_spike", "step": 3}]), expect=409,
                    code="report_ahead_of_store", names="attempt 7"),
                {"do": "report", "rank": 0, "expect": {"status": 404}},
                watchdog(state="unknown", unknown_ranks=[0, 1]),
@@ -381,7 +381,7 @@ CASES = [
      "why": "After a restart, with no judge call since, an unfinished run's current stored reports judge their ranks"
             " and its status keeps the cross-rank object.",
      "server": {"token": "ok"},
-     "steps": [put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])), put(rank=1),
+     "steps": [put(report=report(incidents=[{"kind": "activation_spike", "step": 3}])), put(rank=1),
                cross({"duplicate_batches": None, "ranks_compared": [0, 1], "replica": REPLICA}),
                watchdog(state="unhealthy", unknown_ranks=[], ranks_compared=[0, 1], replica=True),
                {"do": "restart", "token": "ok"},
@@ -395,7 +395,7 @@ CASES = [
      "steps": [put(), put(rank=1), watchdog(unknown_ranks=[]),
                {"do": "stop"},
                {"do": "edit_stored_report", "rank": 0,
-                "set": {"last_step": 5, "incidents": [{"kind": "grad_spike", "step": 3}]}},
+                "set": {"last_step": 5, "incidents": [{"kind": "activation_spike", "step": 3}]}},
                {"do": "edit_stored_report", "rank": 1,
                 "set": {"attempt": 2, "incidents": [{"kind": "non_finite", "step": 3}]}},
                {"do": "start", "token": "ok"},
@@ -436,7 +436,7 @@ CASES = [
      "server": {"token": "ok", "finished": True},
      "steps": [put(), put(rank=1), watchdog(summary="finished", state="healthy", unknown_ranks=[]),
                {"do": "restart", "token": "ok"},
-               put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])),
+               put(report=report(incidents=[{"kind": "activation_spike", "step": 3}])),
                watchdog(summary="finished", state="unhealthy", unknown_ranks=[])]},
     {"name": "a_report_before_the_stored_one_is_409_with_nothing_held", "rules": ["I5", "I8"],
      "why": "With no report held (a run let go of at a start), a report is compared with the rank's stored"
@@ -452,7 +452,7 @@ CASES = [
      "server": {"token": None, "finished": True},
      "steps": [watchdog(summary="finished", unknown_ranks=[0, 1]),
                {"do": "restart", "token": "ok"},
-               put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])),
+               put(report=report(incidents=[{"kind": "activation_spike", "step": 3}])),
                watchdog(summary="finished", state="unhealthy", unknown_ranks=[1]),
                put(rank=1), watchdog(summary="finished", state="unhealthy", unknown_ranks=[])]},
     # --- Round 2: everything but the two paths is the base's; bodies that never finish -------------------------

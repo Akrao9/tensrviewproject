@@ -5,7 +5,7 @@ export const CLASSES = ["invariant", "anomaly", "observation"];
 export const KIND_CLASS = {
   moe_imbalance: "anomaly",
   starved_experts: "anomaly",
-  grad_spike: "anomaly",
+  grad_spike: "observation",
   update_spike: "anomaly",
   stalled_weights: "invariant",
   repeated_steps: "invariant",

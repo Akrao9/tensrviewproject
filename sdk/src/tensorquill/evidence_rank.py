@@ -32,7 +32,7 @@ from .evidence_common import (
     DRIFT_TOLERANCE, OVERLOAD_THRESHOLD, STARVE_RATIO, STARVE_WINDOW, UPDATE_WINDOW, _ScalarContext, _carried,
     _gradient_key, _held_spread_table, _Stamps, compute_at_risk,
 )
-from .evidence_kinds import INCIDENT_CLASSES, with_classes
+from .evidence_kinds import INCIDENT_CLASSES, observation_kinds, with_classes
 from .evidence_records import (
     _Superseded, _load_counted, run_of, _whole_attempt, check_one_run, in_attempt_order, set_apart_scalars,
 )
@@ -1105,7 +1105,7 @@ def _build_evidence(
             if context:
                 incident["scalars"] = context
     with_classes(incidents)
-    at_risk = compute_at_risk(incidents, parts["stamps"])
+    at_risk = compute_at_risk(incidents, parts["stamps"], observations=observation_kinds())
 
     run_id = parts["run_id"]
     trends = parts["trends"]

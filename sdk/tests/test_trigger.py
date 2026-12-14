@@ -75,7 +75,7 @@ def _with(records, step, **change):
 
 
 NAN = {"grad_norm": "nan"}  # non_finite: an invariant
-SPIKE = {"grad_norm": 100.0}  # grad_spike: an anomaly
+SPIKE = {"grad_norm": 100.0}  # grad_spike: an observation since Dec 13, 2026
 THROTTLED = {"system": {"nvml": {"throttle": ["hw_thermal"], "temperature_c": 95}}}  # gpu_throttled: an observation
 
 
@@ -281,13 +281,20 @@ def test_a_trigger_turns_on_the_compact_evidence_and_the_full_file_is_still_writ
 # --- What fires -------------------------------------------------------------------------------
 
 
+def _layer(abs_max: float) -> dict:
+    return {"layers": {"blk": {"abs_max": abs_max, "mean": 0.0, "std": 1.0, "zero_frac": 0.0}}}
+
+
 def test_an_anomaly_fires_only_with_the_option_and_an_observation_only_by_name(tmp_path, hook):
+    """An activation spike is the anomaly; a gradient spike and a throttled GPU are observations (a gradient spike
+    since Dec 13, 2026), which fire only when named."""
     command, calls = hook
     source = tmp_path / "w.jsonl"
-    _write(source, _with(_with(_records(range(60)), 30, **SPIKE), 40, **THROTTLED))
+    records = [{**r, **_layer(1.0)} for r in _records(range(60))]
+    _write(source, _with(_with(_with(records, 20, **SPIKE), 30, **_layer(100.0)), 40, **THROTTLED))
     built = tensorquill.build_evidence(source)
-    assert [(i["kind"], i["class"]) for i in built["incidents"]] == [
-        ("grad_spike", "anomaly"), ("gpu_throttled", "observation"),
+    assert sorted((i["kind"], i["class"]) for i in built["incidents"]) == [
+        ("activation_spike", "anomaly"), ("gpu_throttled", "observation"), ("grad_spike", "observation"),
     ]
 
     def fire(**options):
@@ -301,10 +308,12 @@ def test_an_anomaly_fires_only_with_the_option_and_an_observation_only_by_name(t
     assert fire() == []
     assert json.loads(state_path_for(tmp_path / "w.evidence.json").read_text())["deliveries"] == []
     # The anomaly with the option; the observation still not.
-    assert fire(anomalies=True) == ["grad_spike"]
-    assert fire(anomalies=True) == ["grad_spike"]  # and once
+    assert fire(anomalies=True) == ["activation_spike"]
+    assert fire(anomalies=True) == ["activation_spike"]  # and once
     # An observation fires only when asked for by name.
-    assert fire(kinds=["gpu_throttled"]) == ["grad_spike", "gpu_throttled"]
+    assert fire(kinds=["gpu_throttled"]) == ["activation_spike", "gpu_throttled"]
+    assert calls()[-1]["payload"]["class"] == "observation"
+    assert fire(kinds=["grad_spike"]) == ["activation_spike", "gpu_throttled", "grad_spike"]
     assert calls()[-1]["payload"]["class"] == "observation"
 
 

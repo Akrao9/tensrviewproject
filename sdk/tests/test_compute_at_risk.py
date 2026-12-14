@@ -185,3 +185,36 @@ def test_the_run_line_gives_the_rank_hours_and_names_the_ranks_not_counted():
 def test_no_rank_with_an_incident_reads_null():
     clean = [record(s, data={"batches": 1, "batch_hash": f"v2:{s:016x}"}) for s in range(10)]
     assert ev.combine_rank_evidence({0: ev.build_evidence(clean)})["compute_at_risk"] is None
+
+
+def _spiked(steps: int = 30, at: int = 15, **more) -> list[dict]:
+    """`_stalled`'s run with a gradient norm of 1 on every step and 100 at `at`: a `grad_spike` there."""
+    return [{**made, "grad_norm": 100.0 if made["step"] == at else 1.0} for made in _stalled(steps=steps, **more)]
+
+
+def test_an_observation_puts_no_compute_at_risk():
+    """Dec 13, 2026 (docs/adr/sdk-evidence/grad-spike-an-observation.md): an observation claims no failure, so a rank
+    whose only incident is a gradient spike has none, and one with a spike before a data stall counts from the stall."""
+    alone = ev.build_evidence(_spiked(stall_at=100))
+    assert [(i["kind"], i["step"], i["class"]) for i in alone["incidents"]] == [("grad_spike", 15, "observation")]
+    assert alone["compute_at_risk"] is None
+    assert not [line for line in ev.incident_summary(alone).splitlines() if line.startswith("Compute at risk")]
+    both = ev.build_evidence(_spiked(stall_at=20))
+    assert sorted((i["kind"], i["step"]) for i in both["incidents"]) == [("data_stalled", 20), ("grad_spike", 15)]
+    assert both["compute_at_risk"] == {
+        "label": "at risk", "hours": (60.0 * 29 - 60.0 * 20) / HOUR, "since_step": 20, "since_ts": 2200.0,
+        "until_step": 29, "until_ts": 2740.0, "incident": "data_stalled"}
+
+
+def test_a_store_report_or_a_view_of_observations_only_has_no_line():
+    spike = {"kind": "grad_spike", "class": "observation", "step": 3}
+    nan = {"kind": "non_finite", "class": "invariant", "step": 4}
+    store = {"detection": {"source": "server"}}
+    assert ev.compute_at_risk_line({**store, "incidents": [spike]}) is None
+    assert ev.compute_at_risk_line({**store, "incidents": [spike, nan]}) == "Compute at risk: not available from a store's report."
+    assert ev.run_compute_at_risk_line({"incident_groups": [{"incident": spike}], "run_incidents": []}) is None
+    assert ev.run_compute_at_risk_line({"incident_groups": [{"incident": spike}, {"incident": nan}]}) == (
+        "Compute at risk: not available from a store's report.")
+    from_store = {**store, "incidents": [spike]}
+    found = ev.combine_rank_evidence({0: ev.build_evidence(_rank(_stalled(), 0)), 1: from_store})["compute_at_risk"]
+    assert (found["rank_hours"], found["ranks_without_incident"]) == (360.0 / HOUR, [1])

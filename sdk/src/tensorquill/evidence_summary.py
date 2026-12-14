@@ -982,9 +982,11 @@ def compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
     """The summary's line for one rank's `compute_at_risk`: its hours since the first incident, or why there are none.
     Evidence with incidents and no such key read from a store's report (`detection.source` `server`), which carries
     none, says it is not available there, never a number; other evidence without the key (written before it) gets no
-    line. Never says "wasted". None with no incident."""
+    line. Never says "wasted". None with no incident, and none for a store's report whose only incidents are
+    observations, which put no compute at risk (`compute_at_risk`)."""
     if "compute_at_risk" not in evidence:
-        if not evidence.get("incidents"):
+        if not any(not isinstance(i, Mapping) or incident_class(i.get("kind")) != "observation"
+                   for i in evidence.get("incidents") or ()):
             return None
         if (evidence.get("detection") or {}).get("source") == "server":
             return f"Compute at risk: {FROM_A_STORES_REPORT}."
@@ -1001,10 +1003,14 @@ def compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
 
 def run_compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
     """The cross-rank summary's line for a run's `compute_at_risk` (`run_compute_at_risk`); for a view with incidents
-    and no such key (the all-ranks view reads the ranks' reports, which carry none), that it is not available."""
+    and no such key (the all-ranks view reads the ranks' reports, which carry none), that it is not available. The
+    ranks' incidents count only when one is not an observation, as in `compute_at_risk`; a run-level incident (a
+    stalled or silent job) counts whatever its class, as before Dec 13, 2026, since a hang is where device hours go."""
     found = evidence.get("compute_at_risk")
     if "compute_at_risk" not in evidence:
-        has = evidence.get("incident_groups") or evidence.get("run_incidents")
+        listed = [group.get("incident") if isinstance(group, Mapping) else group for group in evidence.get("incident_groups") or ()]
+        has = bool(evidence.get("run_incidents")) or any(
+            not isinstance(i, Mapping) or incident_class(i.get("kind")) != "observation" for i in listed)
         return f"Compute at risk: {FROM_A_STORES_REPORT}." if has else None
     if not isinstance(found, Mapping):
         return None

@@ -255,8 +255,7 @@ def test_the_same_fault_with_different_numbers_is_still_one_group_and_says_whose
     assert round(group["incident"]["ratio"]) == 8
     lines = without_count(summary)
     assert lines[2].startswith("  - Gradient spike at step 40: norm 8") and lines[2].endswith("(rank 0's numbers)")
-    assert lines[3:] == ["    Rule proven: caught a planted failure on a GPU run.", "Compute at risk: not available from a store's report.",
-                         "By class: anomaly grad_spike"]
+    assert lines[3:] == ["    Rule proven: caught a planted failure on a GPU run.", "By class: observation grad_spike (observations claim no failure and do not make the run unhealthy)"]
     assert run.server.terminate() == 0
 
 
@@ -268,7 +267,7 @@ def test_an_incident_on_one_rank_only_is_named_and_the_others_are_listed_as_havi
     [group] = evidence["incident_groups"]
     assert (group["ranks"], group["on_all_judged_ranks"]) == ([2], False)
     assert evidence["clean_ranks"] == [0, 1, 3] and evidence["ranks_with_incidents"] == [2]
-    assert entry(evidence, 2)["incidents"] == [{"kind": "grad_spike", "class": "anomaly", "step": 40, "group": 0}]
+    assert entry(evidence, 2)["incidents"] == [{"kind": "grad_spike", "class": "observation", "step": 40, "group": 0}]
     assert entry(evidence, 1)["incidents"] == []
     assert without_count(summary) == [
         "1 distinct incident on 1 of 4 ranks; every rank's report from tensorquill-server is current through step 59.",
@@ -277,8 +276,7 @@ def test_an_incident_on_one_rank_only_is_named_and_the_others_are_listed_as_havi
         "  - rank 2 only: Gradient spike at step 40: norm 8, 8× the median of recent steps (score 85.8)",
         "    Rule proven: caught a planted failure on a GPU run.",
         "No incidents on ranks 0-1, 3 (3 of 4 judged).",
-        "Compute at risk: not available from a store's report.",
-        "By class: anomaly grad_spike",
+        "By class: observation grad_spike (observations claim no failure and do not make the run unhealthy)",
     ]
     assert run.server.terminate() == 0
 

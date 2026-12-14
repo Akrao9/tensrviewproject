@@ -49,7 +49,7 @@ export const tests = {
   "the run view's incident rows draw the label beside the incident, and none where the incident has no value"() {
     const target = element("div");
     const incidents = [
-      { kind: "grad_spike", class: "anomaly", rank: 0, step: 3, proven: "gpu", sentence: "Gradient spike at step 3" },
+      { kind: "grad_spike", class: "observation", rank: 0, step: 3, proven: "gpu", sentence: "Gradient spike at step 3" },
       { kind: "non_finite", class: "invariant", rank: 0, step: 4, proven: "untested" },
       { kind: "stalled_weights", class: "invariant", rank: 0, step: 5 },
       { kind: "update_spike", class: "anomaly", rank: 0, step: 6, proven: "<b>gpu</b>" },
@@ -64,13 +64,13 @@ export const tests = {
   },
 
   "the incident view's line above the sentence draws the label after the class and kind, and none without the key"() {
-    const labelled = incidentView.kicker({ kind: "grad_spike", rank: 0, step: 3, proven: "cpu" }, "anomaly", L.lastKnown(null, 0));
+    const labelled = incidentView.kicker({ kind: "grad_spike", rank: 0, step: 3, proven: "cpu" }, "observation", L.lastKnown(null, 0));
     equal(labels(labelled), ["caught on CPU only"]);
-    equal(labelled.textContent, L.CLASS_HEADINGS.anomaly + ", grad_spikecaught on CPU only");
-    const older = incidentView.kicker({ kind: "grad_spike", rank: 0, step: 3 }, "anomaly", L.lastKnown(null, 0));
+    equal(labelled.textContent, L.CLASS_HEADINGS.observation + ", grad_spikecaught on CPU only");
+    const older = incidentView.kicker({ kind: "grad_spike", rank: 0, step: 3 }, "observation", L.lastKnown(null, 0));
     equal(labels(older), []);
-    equal(older.textContent, L.CLASS_HEADINGS.anomaly + ", grad_spike");
-    equal(labels(incidentView.kicker({ kind: "grad_spike", proven: "somewhere" }, "anomaly", L.lastKnown(null, 0))), []);
+    equal(older.textContent, L.CLASS_HEADINGS.observation + ", grad_spike");
+    equal(labels(incidentView.kicker({ kind: "grad_spike", proven: "somewhere" }, "observation", L.lastKnown(null, 0))), []);
   },
 
   "the incident's record leaves the key out of its fields only when the label shows it"() {

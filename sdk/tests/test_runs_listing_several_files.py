@@ -214,13 +214,17 @@ OBSERVATION = {"kind": "memory_pressure", "step": 10, "class": "observation", "d
 INVARIANT = {"kind": "non_finite", "step": 12, "class": "invariant", "layers": ["blocks.2"], "gradients": []}
 
 
-def mixed_run(folder: Path, *, shared_adds: list[dict], rank2_spike: bool = False) -> None:
+def mixed_run(folder: Path, *, shared_adds: list[dict], rank2_broken: bool = False) -> None:
     """A shared file holding ranks 0 and 1 (with one rank's evidence file beside it) and rank 2's
-    own file, judged clean unless `rank2_spike`."""
+    own file, judged clean unless `rank2_broken`: then a gradient spike at step 40, an observation,
+    and a layer mean that is not a number at step 45, an invariant."""
     zero, one = records(60, run="mixed", rank=0), records(60, run="mixed", rank=1)
     shared = write(folder / "shared.jsonl", [r for pair in zip(zero, one) for r in pair])
     ev.write_evidence(evidence_of(zero, add=shared_adds), shared.with_suffix(".evidence.json"))
-    own = write(folder / "mixed.rank2.jsonl", records(60, run="mixed", rank=2, spike=40 if rank2_spike else None))
+    rows = records(60, run="mixed", rank=2, spike=40 if rank2_broken else None)
+    if rank2_broken:
+        rows[45]["layers"]["blocks.0"]["mean"] = "nan"
+    own = write(folder / "mixed.rank2.jsonl", rows)
     ev.write_evidence(ev.build_evidence(own), own.with_suffix(".evidence.json"))
     manifest(folder, "mixed", world_size=3)
 
@@ -242,10 +246,10 @@ def test_e4_an_invariant_in_a_file_of_several_ranks_still_makes_the_run_unhealth
 
 
 def test_e4_a_rank_already_judged_unhealthy_stays_so_beside_a_shared_observation(tmp_path):
-    mixed_run(tmp_path / "out", shared_adds=[OBSERVATION], rank2_spike=True)
+    mixed_run(tmp_path / "out", shared_adds=[OBSERVATION], rank2_broken=True)
     (row,) = tensorquill.list_runs(tmp_path / "out")
     assert row["run_state"] == "unhealthy"
-    assert row["incidents"] == {"anomaly": 1, "observation": 1}
+    assert row["incidents"] == {"invariant": 1, "observation": 2}
 
 
 # --- E7 / CLI-12 ------------------------------------------------------------------------------
@@ -265,7 +269,7 @@ def test_e7_a_run_with_only_the_compact_evidence_file_is_listed_from_it(tmp_path
     (row,) = tensorquill.list_runs(folder)
     assert row["evidence"]["state"] == "current" and row["evidence"].get("compact") is True
     assert row["evidence"]["path"] == str(written)
-    assert row["first_incident"] == {"kind": "grad_spike", "step": 40} and row["run_state"] == "unhealthy"
+    assert row["first_incident"] == {"kind": "grad_spike", "step": 40} and row["run_state"] == "healthy"
 
 
 def test_e7_each_rank_of_a_run_of_several_ranks_is_read_from_its_compact_evidence_file(tmp_path):
@@ -276,7 +280,7 @@ def test_e7_each_rank_of_a_run_of_several_ranks_is_read_from_its_compact_evidenc
     manifest(folder, "c", world_size=2)
     (row,) = tensorquill.list_runs(folder)
     assert row["evidence"]["judged_ranks"] == 2 and row["evidence"]["unknown_ranks"] == 0
-    assert row["run_state"] == "unhealthy" and row["ranks_with_incidents"] == [1]
+    assert row["run_state"] == "healthy" and row["ranks_with_incidents"] == [1] and row["incidents"] == {"observation": 1}
 
 
 def test_e7_when_both_evidence_files_are_beside_the_records_the_newer_is_read_and_the_full_one_on_a_tie(tmp_path):
@@ -292,7 +296,7 @@ def test_e7_when_both_evidence_files_are_beside_the_records_the_newer_is_read_an
     assert row["evidence"]["path"] == str(small) and row["incidents"] == {}
     os.utime(small, (base, base + 5))
     (row,) = tensorquill.list_runs(folder)
-    assert row["evidence"]["path"] == str(full) and row["incidents"] == {"anomaly": 1}
+    assert row["evidence"]["path"] == str(full) and row["incidents"] == {"observation": 1}
     os.utime(small, (base, base + 10))
     (row,) = tensorquill.list_runs(folder)
     assert row["evidence"]["path"] == str(full)

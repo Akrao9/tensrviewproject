@@ -14,7 +14,7 @@ from __future__ import annotations
 import bisect
 import math
 from array import array
-from typing import Any, Iterable, Mapping
+from typing import Any, Container, Iterable, Mapping
 
 from .flight_rows import _encodable
 from .evidence_system import _median, _number as _finite
@@ -519,19 +519,25 @@ def first_of_incidents(incidents: Iterable[Any]) -> Mapping[str, Any] | None:
     return min(stepped, key=step)
 
 
-def compute_at_risk(incidents: Iterable[Any], stamps: _Stamps) -> dict[str, Any] | None:
+def compute_at_risk(incidents: Iterable[Any], stamps: _Stamps,
+                    observations: Container[str] = ()) -> dict[str, Any] | None:
     """The evidence's `compute_at_risk` for one rank (Dec 10, 2026): the
     hours from the `ts` of the record at the first incident's step (`first_of_incidents`, over the evidence's final
-    incidents) to the `ts` of the rank's last record (the one at its greatest step, not the greatest `ts`, so that a
+    incidents but those whose kind is in `observations`) to the `ts` of the rank's last record (the one at its greatest step, not the greatest `ts`, so that a
     clock gone backwards is seen), as one device's hours, labelled `at risk`. Compute since an incident is at risk:
     it counts as wasted only once the run is abandoned or rolled back past it, which nothing in the records says, so
     the word is never used here.
+
+    `observations` are the kinds of the class `observation` (`evidence_kinds.observation_kinds`, given by the caller,
+    since this module imports no later one): an observation claims no failure, so no compute is at risk since one, and
+    a rank whose only incidents are observations has none (Dec 13, 2026, when `grad_spike` became an observation;
+    docs/adr/sdk-evidence/grad-spike-an-observation.md). Until then the first incident of any class started the span.
 
     None with no incident. `hours` is None, with `reason`, where the first incident has no whole step, no record of the
     rank is at it, either end's `ts` is missing, not a finite number or below the `ts` of the record before it, or the
     last record's `ts` is before the first's: never a number made from such a `ts`. A record's `ts` is Unix seconds
     from its own host's clock."""
-    first = first_of_incidents(incidents)
+    first = first_of_incidents(i for i in incidents if not (isinstance(i, Mapping) and i.get("kind") in observations))
     if first is None:
         return None
     since = first.get("step")
@@ -560,7 +566,8 @@ def compute_at_risk(incidents: Iterable[Any], stamps: _Stamps) -> dict[str, Any]
     return found
 
 
-def run_compute_at_risk(per_rank: Mapping[int, Mapping[str, Any]], unknown: Iterable[int] = ()) -> dict[str, Any] | None:
+def run_compute_at_risk(per_rank: Mapping[int, Mapping[str, Any]], unknown: Iterable[int] = (),
+                        observations: Container[str] = ()) -> dict[str, Any] | None:
     """The run's `compute_at_risk` from one evidence per rank: the ranks' hours summed as rank-hours, one device a
     rank, with the run's first incident (`since_step`, `since_rank`: the smallest `since_step` of the ranks, the lowest
     rank on a tie). Each rank counts from its own first incident: its `ts` are its own host's clock, and two hosts'
@@ -571,7 +578,8 @@ def run_compute_at_risk(per_rank: Mapping[int, Mapping[str, Any]], unknown: Iter
 
     `rank_hours` is None, with `reason` naming each rank, where a rank with an incident has no number: its `hours` is
     None, or its evidence has no `compute_at_risk` (read from a store's report, `detection.source` `server`, which
-    carries none; or another evidence without the key). Never a partial total."""
+    carries none; or another evidence without the key). Never a partial total. A rank whose only incidents are of a
+    kind in `observations` (as `compute_at_risk` takes them) counts as one without an incident."""
     counted: dict[str, float] = {}
     without: list[int] = []
     store: list[int] = []
@@ -580,7 +588,8 @@ def run_compute_at_risk(per_rank: Mapping[int, Mapping[str, Any]], unknown: Iter
     for number in sorted(per_rank):
         evidence = per_rank[number]
         if "compute_at_risk" not in evidence:
-            if not evidence.get("incidents"):
+            if not any(not (isinstance(i, Mapping) and i.get("kind") in observations)
+                       for i in evidence.get("incidents") or ()):
                 without.append(number)
             elif (evidence.get("detection") or {}).get("source") == "server":
                 store.append(number)
