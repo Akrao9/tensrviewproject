@@ -1030,10 +1030,9 @@ def test_fused_adamw_under_amp_records_the_update_it_applied(optimizer_device, p
     to the float32 weights with the decay taken out within 2e-4. A step the scaler skipped is still
     handed to the fused optimizer (`grad_scaler.py`: `_step_supports_amp_scaling`), whose kernel
     returns at once on `found_inf` and whose count is taken back (`adam.py`, `_fused_adam`), so the
-    post-step read finds the state unchanged: today the skipped record holds the sizes of the step
-    before it, all zero on a first step, and is marked `step_skipped` (equal to within 1e-6 rather than
-    bit for bit, so that a GPU's reduction order cannot fail it; an update applied moves the sizes far
-    more)."""
+    post-step read finds the state unchanged. The skipped record is marked `step_skipped` and, since
+    Dec 14, 2026, carries no `update_rms` (it held the sizes of the step before, all zero on a first
+    step): no update was applied on it."""
     records, seen = _fused_amp_run(optimizer_device, precision, amsgrad=amsgrad, clip=clip)
     names = [name for name, _ in small().named_parameters()]
     skips = [at in AMP_SKIPS and precision == "fp16 scaler" for at in range(AMP_STEPS)]
@@ -1045,12 +1044,11 @@ def test_fused_adamw_under_amp_records_the_update_it_applied(optimizer_device, p
         assert all("step_skipped" not in r for r in records)
     assert all("update_not_read" not in r for r in records)
     for at, (record, step) in enumerate(zip(records, seen)):
-        assert list(record["update_rms"]) == names, at
         if step["skipped"]:
-            stale = records[at - 1]["update_rms"] if at else dict.fromkeys(names, 0.0)
-            assert record["update_rms"] == pytest.approx(stale, rel=1e-6, abs=0.0), at
+            assert "update_rms" not in record, at
             assert step["unchanged"], at
             continue
+        assert list(record["update_rms"]) == names, at
         assert record["update_rms"] == pytest.approx(step["reference"], rel=1e-4), (at, precision)
         assert record["update_rms"] == pytest.approx(step["applied"], rel=2e-4), (at, precision)
 
@@ -1063,7 +1061,8 @@ def _skipped_three_ways(device: str) -> tuple[list[dict], list[dict], list[dict]
     on the skipped records, and with no sizes on them."""
     records, _ = _fused_amp_run(device, "fp16 scaler", steps=SKIP_RUN)
     assert [r["step"] for r in records if r["step_skipped"]] == list(AMP_SKIPS)
-    wild = [{**r, "update_rms": dict.fromkeys(r["update_rms"], 9.0)} if r["step_skipped"] else r for r in records]
+    names = [name for name, _ in small().named_parameters()]
+    wild = [{**r, "update_rms": dict.fromkeys(names, 9.0)} if r["step_skipped"] else r for r in records]
     bare = [{k: v for k, v in r.items() if k != "update_rms"} if r["step_skipped"] else r for r in records]
     return records, wild, bare
 
@@ -1085,13 +1084,12 @@ def test_a_skipped_fused_step_adds_no_update_evidence(optimizer_device):
     assert [first_divergence(a, b)["answer"] for a, b in ((records, wild), (records, bare), (bare, wild))] == ["no_divergence"] * 3
 
 
-@pytest.mark.xfail(strict=True, reason="a fused AdamW step the GradScaler skipped is recorded with the step before's update sizes, and the MCP series view shows them as that step's update")
 def test_the_series_view_shows_no_update_on_a_skipped_fused_step(optimizer_device, tmp_path):
     """The MCP server's series of a parameter (`get_series`) is read by an agent as what happened at
     each step. On a step the scaler skipped no update was applied, so the series should hold no
-    update size there, as it holds none when the record carries none. Today the skipped record holds
-    the sizes read from the unchanged state (zeros at step 0, the step before's at step 4), and the
-    series shows them."""
+    update size there, as it holds none when the record carries none. Until Dec 14, 2026 the skipped
+    record held the sizes read from the unchanged state (zeros at step 0, the step before's at step 4),
+    and the series showed them."""
     import json
 
     from tensorquill.mcp_server import Source, get_series
