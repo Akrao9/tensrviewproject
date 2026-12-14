@@ -115,8 +115,6 @@ def test_an_adamw_from_outside_torch_keeps_update_size_unavailable():
     assert list(records[0]["update_not_read"]) == ["AdamW"]
 
 
-@pytest.mark.xfail(strict=True, reason="update_not_read names an optimizer by its bare class name, so bitsandbytes' "
-                                       "AdamW reads 'AdamW is not Adam or AdamW', and says it keeps no two moments")
 def test_the_reason_for_an_adamw_from_outside_torch_does_not_contradict_its_name():
     reason = _stand_in_records()[0]["update_not_read"]["AdamW"]
     assert "AdamW is not Adam or AdamW" not in reason

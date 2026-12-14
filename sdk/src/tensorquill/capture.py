@@ -6392,7 +6392,10 @@ def _not_adam(optimizer: Any) -> str | None:
 
     Only `torch.optim.Adam` and `torch.optim.AdamW` are read, and a subclass of either that
     leaves the step alone: the update is worked out from the two moments by Adam's formula,
-    so an optimizer that keeps other state, or steps another way, would be misread.
+    so an optimizer that keeps other state, or steps another way, would be misread. A class named Adam or AdamW
+    that is not PyTorch's is named with its module, and one whose state holds both moments is not told that it lacks
+    them (Dec 14, 2026: bitsandbytes' AdamW read "AdamW is not Adam or AdamW", and SparseAdam, NAdam, RAdam and
+    nanochat's MuonAdamW were told they keep no exp_avg and exp_avg_sq).
     """
     name = type(optimizer).__name__
     own = (torch.optim.Adam, torch.optim.AdamW)
@@ -6403,10 +6406,28 @@ def _not_adam(optimizer: Any) -> str | None:
             break
     if isinstance(optimizer, own):
         return f"{name} changes Adam's step, so its update is not known to be Adam's"
+    if name in ("Adam", "AdamW"):
+        shown = f"{type(optimizer).__module__}.{type(optimizer).__qualname__} is not torch.optim.Adam or torch.optim.AdamW"
+    else:
+        shown = f"{name} is not Adam or AdamW"
+    if _keeps_moments(optimizer):
+        return (f"{shown}: it keeps exp_avg and exp_avg_sq, but its update is not known to be worked out from them by "
+                "Adam's formula")
     return (
-        f"{name} is not Adam or AdamW: the update size is worked out from the two moments Adam keeps "
+        f"{shown}: the update size is worked out from the two moments Adam keeps "
         "(exp_avg and exp_avg_sq), which this optimizer does not have"
     )
+
+
+def _keeps_moments(optimizer: Any) -> bool:
+    """Whether some entry of `optimizer`'s state holds both `exp_avg` and `exp_avg_sq` (SparseAdam, NAdam, RAdam, an
+    optimizer that runs AdamW on some of its groups): read from the state's keys on the host, no value read. Before
+    the first step the state is empty and this is False."""
+    try:
+        return any(isinstance(entry, Mapping) and "exp_avg" in entry and "exp_avg_sq" in entry
+                   for entry in optimizer.state.values())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 _ON_A_DEVICE: Any = object()

@@ -33,6 +33,15 @@ NOT_ADAM = (
     "{} is not Adam or AdamW: the update size is worked out from the two moments Adam keeps "
     "(exp_avg and exp_avg_sq), which this optimizer does not have"
 )
+KEEPS_MOMENTS = (
+    "{} is not Adam or AdamW: it keeps exp_avg and exp_avg_sq, but its update is not known to be worked out from them "
+    "by Adam's formula"
+)
+WITH_MOMENTS = {"NAdam", "RAdam", "SparseAdam"}
+
+
+def not_read_reason(why: str) -> str:
+    return (KEEPS_MOMENTS if why in WITH_MOMENTS else NOT_ADAM).format(why)
 HISTORY = ev.UPDATE_WINDOW + 2
 MUON = pytest.mark.skipif(not hasattr(torch.optim, "Muon"), reason="this PyTorch has no torch.optim.Muon")
 
@@ -275,7 +284,7 @@ def test_updates_are_read_for_adam_and_adamw_and_every_other_optimizer_is_named_
     if read(name):
         assert all("update_not_read" not in r for r in records)
         return
-    said = NOT_ADAM.format(why)
+    said = not_read_reason(why)
     assert records[0]["update_not_read"] == {why: said}
     assert all("update_not_read" not in r for r in records[1:])
     found = next(n for n in tensorquill.build_evidence(records)["not_checked"] if n["check"] == "update_size")
@@ -295,7 +304,7 @@ def test_with_enough_history_the_update_rule_is_judged_or_says_why_not(name):
         assert entry is None
         return
     why = CASES[name][2]
-    reason = f"{why}: {NOT_ADAM.format(why)}"
+    reason = f"{why}: {not_read_reason(why)}"
     expected = HISTORY if name.startswith("two optimizers") else 0
     assert (check["value"], check["records"], check["reason"]) == ("unavailable", expected, reason)
     assert entry["reason"] == reason and evidence["run_state"]["state"] == "degraded"

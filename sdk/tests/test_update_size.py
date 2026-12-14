@@ -923,7 +923,9 @@ def test_adam_and_adamw_are_both_read_whichever_way_pytorch_relates_them():
         assert _not_adam(cls(params(), lr=0.01)) is None, cls
     assert _not_adam(OwnStep(params(), lr=0.01)).startswith("OwnStep changes Adam's step")
     assert _not_adam(_Lookahead(params(), lr=0.01)).startswith("_Lookahead changes Adam's step")
-    assert _not_adam(Adam(params(), lr=0.01)).startswith("Adam is not Adam or AdamW")
+    said = _not_adam(Adam(params(), lr=0.01))
+    assert said.startswith(f"{Adam.__module__}.{Adam.__qualname__} is not torch.optim.Adam or torch.optim.AdamW: ")
+    assert "Adam is not Adam or AdamW" not in said
 
 
 AMP_STEPS, AMP_SKIPS = 8, (0, 4)
