@@ -692,7 +692,9 @@ def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
 
 
 class _Said:
-    """The first step and reason each name was said under a record's `field` (a map of name to why),
+    """The first step and reason each name was said under a record's `field` (a map of name to why; for
+    `update_not_read`, the first step and the reason as the capture wrote it again with later reasons joined to the
+    first, "R1; and from step S: R2": a later text that does not extend the one kept is passed over, as before),
     fed records in step order: the state of the `not_checked` entries `router`, `update_size`,
     `gradients` and `layers`. `read` says whether a record carried a layer, for `layers` only; for `layers` also
     the modules named in `layers=` that the capture watches (`layers_named`, with the step that said so) and every
@@ -709,6 +711,7 @@ class _Said:
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Said":
         first, field, layers = self.first, self.field, self.field == "layers_not_read"
+        latest = field == "update_not_read"
         for record in records:
             if layers:
                 entries = layer_entries(record)
@@ -722,7 +725,9 @@ class _Said:
             if not isinstance(said, Mapping):
                 continue
             for name, why in said.items():
-                first.setdefault(str(name), (int(record["step"]), str(why)))
+                kept = first.setdefault(str(name), (int(record["step"]), str(why)))
+                if latest and str(why).startswith(kept[1] + "; and from step "):
+                    first[str(name)] = (kept[0], str(why))
         return self
 
 MOE_ROUTING_CHECK = "moe_routing"

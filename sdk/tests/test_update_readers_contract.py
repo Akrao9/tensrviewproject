@@ -514,10 +514,6 @@ def test_is_stale_sees_an_in_place_write_in_a_compiled_function():
     assert not cu.is_stale(buffer, last)
 
 
-def row(number: str, what: str):
-    return pytest.mark.xfail(strict=True, reason=f"contract {number}: {what} (not built yet)")
-
-
 def test_adapters_that_do_not_apply_leave_adams_values_bit_for_bit():
     plain, _, _ = _run(lambda m: ADAMW(m.parameters(), lr=1e-2, weight_decay=0.1), steps=4)
     given, _, _ = _run(lambda m: ADAMW(m.parameters(), lr=1e-2, weight_decay=0.1), steps=4,
@@ -638,7 +634,6 @@ def test_a_value_that_requires_grad_is_refused():
     assert "requires grad" in _said(records)["Plain"]
 
 
-@row("5.7", "a nonfinite or negative value is left out on the device and said")
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0])
 def test_a_nonfinite_or_negative_value_is_left_out_and_said(bad):
     def reader(optimizer):
@@ -653,7 +648,6 @@ def test_a_nonfinite_or_negative_value_is_left_out_and_said(bad):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the sync check needs CUDA")
-@row("5.7", "a reader adds no device sync")
 def test_a_reader_adds_no_sync():
     model = _model().cuda()
     opt = Buffered(model.parameters())
@@ -671,7 +665,6 @@ def test_a_reader_adds_no_sync():
     assert all(list(r["update_rms"]) == NAMES for r in sink.records)
 
 
-@row("5.8", "partial results")
 def test_partial_results_record_the_measured_and_name_the_rest():
     def reader(optimizer):
         out = grad_rms(optimizer)
@@ -699,22 +692,21 @@ def test_a_genuine_zero_is_recorded_and_missing_values_are_absent():
     assert _said(records) == {"Plain": "this reader reads no matrices"}
 
 
-@row("5.9", "a stale buffer is refused")
 def test_a_buffer_the_optimizer_did_not_write_this_step_is_refused_as_stale():
     records, _, _ = _run(lambda m: Buffered(m.parameters(), unwritten={2}), steps=4)
     assert [sorted(r.get("update_rms", {})) for r in records] == [sorted(NAMES), sorted(NAMES), [], sorted(NAMES)]
     assert "unwritten since" in _said(records)["Buffered"]
 
 
-@row("5.10", "a step that raised leaves no reading behind")
 def test_a_step_that_raised_leaves_no_reading_behind():
-    seen = []
+    seen, made = [], []
 
     class Before(cu.UpdateReader):
         reads_before_step = True
 
         def before(self, optimizer):
-            return grad_rms(optimizer)
+            made.append(grad_rms(optimizer))
+            return made[-1]
 
         def after(self, optimizer, before):
             seen.append(before)
@@ -740,7 +732,7 @@ def test_a_step_that_raised_leaves_no_reading_behind():
                 opt.step()
             except RuntimeError:
                 pass
-    assert len(seen) == 2 and seen[0] is not seen[1]
+    assert len(made) == 3 and len(seen) == 2 and seen[0] is made[0] and seen[1] is made[2]
     assert [list(r.get("update_rms", {})) for r in sink.records] == [NAMES, NAMES]
 
 
@@ -799,7 +791,6 @@ def test_a_closure_called_twice_is_read_once_after_the_step():
     assert len(calls) == 3 and all(list(r["update_rms"]) == NAMES for r in sink.records)
 
 
-@row("5.12", "a reader that reads before the step is refused under a closure")
 def test_a_reader_that_reads_before_the_step_is_refused_under_a_closure():
     class Before(cu.UpdateReader):
         reads_before_step = True
@@ -873,7 +864,6 @@ def test_two_optimizers_are_each_read_by_their_own_reader():
     assert all(sorted(r["update_rms"]) == sorted(NAMES) for r in records) and _said(records) == {}
 
 
-@row("5.15", "a parameter two optimizers step is not read as one update")
 def test_a_parameter_two_optimizers_step_is_not_read_as_one_update():
     records = _two_optimizers(shared=True, adapters=lambda first, second: {first: grad_rms})
     assert all(sorted(r["update_rms"]) == ["0.bias", "0.weight", "2.weight"] for r in records)
@@ -976,7 +966,6 @@ def test_manual_record_updates_uses_the_same_reader_and_checks():
     assert all(list(r["update_rms"]) == NAMES for r in sink.records)
 
 
-@row("5.21", "a reader that reads before the step is refused on the manual path")
 def test_a_reader_that_reads_before_the_step_is_refused_on_the_manual_path():
     class Before(cu.UpdateReader):
         reads_before_step = True
@@ -1024,3 +1013,46 @@ def test_update_adapters_are_checked_at_init(given, tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
     with tensorquill.init(model, sink=tensorquill.MemorySink(), updates=True, update_adapters={Plain: grad_rms}) as s:
         assert s.updates
+
+
+
+def test_a_step_taken_back_drops_what_its_reader_staged(monkeypatch):
+    """Contract 5.17: a cut in `_commit` (a signal handler's exception) takes the step back whole; what the reader
+    staged for it is gone, so the next record holds only the next step's own values. Its reader gives 1000 for every
+    parameter on the cut step and nothing for `0.weight` after it."""
+    from tensorquill import capture
+
+    calls, commits = [], []
+    real = capture.Session._commit
+
+    def cut_once(self, *args, **kwargs):
+        commits.append(1)
+        if len(commits) == 2:
+            raise KeyboardInterrupt
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(capture.Session, "_commit", cut_once)
+
+    def reader(optimizer):
+        calls.append(1)
+        values = grad_rms(optimizer)
+        if len(calls) == 2:
+            return {p: torch.full((), 1000.0) for p in values}
+        if len(calls) > 2:
+            values[next(iter(values))] = None
+        return values
+
+    model = _model()
+    opt = Plain(model.parameters())
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: reader}):
+        for _ in range(3):
+            opt.zero_grad()
+            model(torch.randn(8, 4)).pow(2).mean().backward()
+            try:
+                opt.step()
+            except KeyboardInterrupt:
+                pass
+    assert [r["step"] for r in sink.records] == [0, 1]
+    assert list(sink.records[1]["update_rms"]) == NAMES[1:]
+    assert all(size < 10 for r in sink.records for size in r["update_rms"].values())

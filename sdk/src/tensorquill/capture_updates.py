@@ -21,8 +21,18 @@ with the reason). `value_refusal` holds the checks made on the host, from Python
 read, so no device sync). A value that is not finite or is below 0 is refused on the device by the session, with no
 sync, and said when the record is built.
 
-Nothing in the session calls this module yet (stage 1 of the lane): it holds the contract's pure parts, so that their
-tests hold them before the session is wired to them.
+The session (`capture.Session`) keeps a flag beside each staged value: `MEASURED`, `REFUSED_ON_DEVICE`, `STALE` (the
+tensor given on an earlier step, unwritten since) and `SHARED` (a parameter two optimizers stepped on one step, one of
+them read by a reader). Only `MEASURED` reaches `update_rms`; the others are said under `update_not_read` when the
+record is built, except on a record whose step the GradScaler skipped for that optimizer, where nothing was applied
+and nothing is said. Each optimizer class says each kind of reason once, at most `REASONS_PER_OPTIMIZER` kinds a
+session: a later kind is written on the first record after it is known, joined to the earlier ones with the step it
+was first seen ("R1; and from step S: R2").
+
+An optimizer whose direction is orthogonalised (Muon and its variants) has an update size pinned by that step to
+`lr * max(1, rows/cols)**0.5 / sqrt(max(rows, cols))` for each matrix (measured within 5.2e-7 by the optimizer-experiments
+lane, Dec 14, 2026, `experiments/optimizer_updates/nanochat_muon.py`): a 1000x gradient spike leaves it unchanged, so
+for such an optimizer `update_spike` can see a change of the rate only.
 """
 
 from __future__ import annotations
@@ -34,7 +44,9 @@ import torch
 
 PROVIDER_METHOD = "tensorquill_updates"
 
-NOT_MEASURED, MEASURED, REFUSED_ON_DEVICE = 0.0, 1.0, 2.0
+NOT_MEASURED, MEASURED, REFUSED_ON_DEVICE, STALE, SHARED = 0.0, 1.0, 2.0, 3.0, 4.0
+
+REASONS_PER_OPTIMIZER = 3
 
 EXPLICIT, PROVIDER, BUILTIN = "explicit", "provider", "builtin"
 
@@ -57,6 +69,7 @@ REASONS: dict[str, str] = {
                   "others: give a reader for {cls} itself"),
     "own_step": "{cls} changes the step of {base}, whose reader was given: give a reader for {cls} itself",
     "pending": "its update reader's before() gave something other than one 0-d tensor per parameter",
+    "unreadable": "what its update reader gave could not be read ({error})",
 }
 
 
