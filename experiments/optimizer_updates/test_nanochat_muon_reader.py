@@ -6,8 +6,9 @@ update-readers, Dec 14, 2026).
 `UPDATE_WINDOW + 8` steps three ways: healthy, with every rate times 30 at step `UPDATE_WINDOW + 4` (after warm-up), and
 with the loss times 1000 at that step. Measured on the CPU of this machine (Apple M-series, PyTorch 2.15 and 2.6), Dec 14,
 2026: the healthy run has no `update_spike`; the rate spike is an `update_spike` anomaly at its step; the gradient spike is
-none, since Muon's orthogonalisation pins each matrix's update size (the limit the reader documentation states) and AdamW
-divides by the second moment, while `grad_spike` counts that step. The CUDA case is written, not run.
+none, since nanochat's Muon step holds each matrix's update at a size set by the rate and the shape and AdamW divides by
+the second moment, while `grad_spike` counts that step. That size is a property of nanochat's step, not of every
+orthogonalised one: `torch.optim.Muon`'s update follows the gradient's rank at one rate (`test_torch_muon_rank.py`). The CUDA case is written, not run.
 
 Run from `sdk/`: `pytest -ra ../experiments/optimizer_updates/test_nanochat_muon_reader.py`. nanochat is loaded from its
 clone (`NANOCHAT_PATH`, or a `nanochat` folder beside the project), never edited or copied. The measured copy of

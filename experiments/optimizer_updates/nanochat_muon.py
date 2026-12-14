@@ -21,8 +21,7 @@ weight decay of 0.28, and nanochat stores the embeddings in bfloat16 when it com
 
 `update_rms(optimizer)` is the measurement: a plain function from the instrumented optimizer to one detached
 0-dimensional tensor per parameter, on the parameter's device, read from what the last step kept, with no host read.
-It can be registered as a reader once TensorQuill has a reader interface; until then the spike it shows has not
-been judged by `update_spike`.
+It is given to TensorQuill as the optimizer's update reader in `test_nanochat_muon_reader.py`.
 
 Commands (CPU here, CUDA unchanged; single rank only, it refuses a process group of more than one rank):
 
@@ -46,6 +45,9 @@ nanochat at 92d63d4, float32 compute, a two-layer model of width 128 with 21 par
   every nonzero direction): Muon+ sets the Frobenius norm and the variance reduction keeps it. So a seeded learning
   rate spike of 30 times showed as 30 times on all 21 parameters, while a seeded gradient spike (loss times 1000)
   left every Muon parameter's RMS unchanged (ratio 1 within 1e-6) and moved the AdamW ones by 0.88 to 2.1 times.
+  A dense and a rank-one gradient of one norm at one rate (`rank_steps`, four shapes, six steps) gave the same level
+  within 1.1e-6. This is nanochat's step, not every orthogonalised one: `torch.optim.Muon`'s update follows the
+  gradient's singular values, 0.10 to 0.26 times for rank-one against dense (`test_torch_muon_rank.py`).
   `update_spike`'s verdict on these series, read through an update reader, is held in `test_nanochat_muon_reader.py`:
   no incident on the healthy run, one at its step for the rate spike, none for the gradient spike.
 - For a bfloat16 parameter in an AdamW group the measured RMS was within 1.3e-6 of the reference, while the stored
@@ -615,9 +617,35 @@ def storage_rounding(nano: types.SimpleNamespace, lr: float = 0.2, steps: int = 
     return dict(dtype=str(param.dtype), lr=lr, rows=rows, same_as_stock=torch.equal(param.detach(), twin.detach()))
 
 
+def rank_steps(nano: types.SimpleNamespace, shape: tuple[int, int], steps: int = 1, lr: float = 0.01,
+               device: str = "cpu") -> dict[str, Any]:
+    """Two fresh stock `MuonAdamW`, each with one Muon group over a zero float32 matrix of `shape` (momentum 0.95, five
+    steps of Polar Express, beta2 0.9, no decay), one given a dense gradient and one a rank-one gradient of the same norm
+    on each of `steps` steps (`torch.manual_seed(3)`, `torch.randn`, and every element equal, scaled to that norm: the
+    construction `torch_muon.rank_gradients` makes). Per optimizer and step the RMS of the parameter's change, which is
+    the direction at a decay of 0 for a float32 parameter."""
+    torch.manual_seed(3)
+    dense = torch.randn(*shape)
+    gradients = dict(dense=dense, rank_one=torch.ones_like(dense) * dense.norm() / math.sqrt(dense.numel()))
+    out: dict[str, Any] = {"shape": list(shape), "lr": lr}
+    for name, grad in gradients.items():
+        param = torch.nn.Parameter(torch.zeros(shape, device=device))
+        optimizer = nano.optim.MuonAdamW([dict(kind="muon", params=[param], lr=lr, momentum=0.95, ns_steps=5, beta2=0.9,
+                                               weight_decay=0.0)])
+        change = []
+        for _ in range(steps):
+            before = param.detach().clone()
+            param.grad = grad.to(device).clone()
+            optimizer.step()
+            change.append(float((param.detach() - before).square().mean().sqrt()))
+        out[name] = dict(change=change, norm=float(grad.norm()))
+    return out
+
+
 def muon_level(rows: int, cols: int, lr: float) -> float:
-    """The RMS a Muon direction of a nonzero gradient comes to: the Frobenius norm is set to `sqrt(min(rows, cols))`
-    and the variance reduction keeps it, so the RMS is the adjusted rate over `sqrt(max(rows, cols))`."""
+    """The RMS nanochat's Muon direction of a nonzero gradient comes to, whatever the gradient's rank: its step sets the
+    Frobenius norm to `sqrt(min(rows, cols))` and the variance reduction keeps it, so the RMS is the adjusted rate over
+    `sqrt(max(rows, cols))`. `torch.optim.Muon` sets no such norm."""
     return lr * max(1.0, rows / cols) ** 0.5 * math.sqrt(min(rows, cols) / (rows * cols))
 
 

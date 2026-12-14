@@ -112,6 +112,19 @@ def test_each_stacked_matrix_is_reduced_on_its_own_and_mapped_back_to_its_parame
     assert measured[5] / measured[4] == pytest.approx(math.sqrt(2), rel=1e-4)
 
 
+@pytest.mark.parametrize("shape", [(8, 32), (32, 32), (64, 64), (32, 8)], ids=["8x32", "32x32", "64x64", "32x8"])
+def test_a_change_of_the_gradients_rank_leaves_the_muon_matrix_update_at_its_level(nano, device, shape):
+    """Dense and rank-one gradients of one norm at one rate, the construction under which `torch.optim.Muon`'s update
+    differs by 0.10 to 0.26 times (`test_torch_muon_rank.py`): nanochat's Muon step gives both the level of
+    `muon_level` within 1e-5, on the first step and over six steps of momentum (measured within 1.1e-6 on the CPU,
+    Dec 14, 2026)."""
+    found = nm.rank_steps(nano, shape, steps=6, device=device)
+    assert found["rank_one"]["norm"] == pytest.approx(found["dense"]["norm"], rel=1e-5)
+    level = nm.muon_level(*shape, found["lr"])
+    for name in ("dense", "rank_one"):
+        assert found[name]["change"] == pytest.approx([level] * 6, rel=1e-5), name
+
+
 @pytest.mark.parametrize("lr", [0.2, 0.01])
 def test_the_adamw_direction_is_taken_before_bfloat16_storage_rounding(nano, device, lr):
     found = nm.storage_rounding(nano, lr=lr, device=device)
