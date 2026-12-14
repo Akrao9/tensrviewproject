@@ -4,7 +4,8 @@ Dec 14, 2026).
 Each setting is checked on its own against the update the step applied, measured as the parameter's change: in
 float64 to 1e-6 (the formula; the record keeps float32), and in float32 to 2e-4 (the field as a run records it). The settings: plain SGD,
 momentum (its first step initialises the buffer with no dampening), dampening, `maximize`, Nesterov, coupled weight
-decay, and the pairs that read before the step (decay with Nesterov, decay with momentum). A sparse gradient and
+decay, and the pairs that read before the step (decay with Nesterov, decay with momentum); then every dense combination
+SGD accepts (sixteen: none, momentum, momentum with dampening or Nesterov, each with and without decay and `maximize`). A sparse gradient and
 `fused=True` are not read and are said by name; a step with a closure is not read (the reader reads before the step).
 A healthy run has no `update_spike`; the rate times 30 after warm-up is one, at its step.
 """
@@ -34,6 +35,22 @@ CASES = {
     "plain, maximize": {"maximize": True},
 }
 FOREACH = [False, True]
+
+
+def _grid() -> dict[str, dict]:
+    """Every dense combination SGD accepts: momentum or none, dampening (momentum without Nesterov), Nesterov
+    (momentum, no dampening), coupled decay and `maximize`: sixteen."""
+    kinds = {"no momentum": {}, "momentum": {"momentum": 0.9}, "momentum, dampening": {"momentum": 0.9, "dampening": 0.3},
+             "nesterov": {"momentum": 0.9, "nesterov": True}}
+    grid = {}
+    for kind, base in kinds.items():
+        for decay in (0.0, 0.1):
+            for maximize in (False, True):
+                grid[f"{kind}, decay {decay}, maximize {maximize}"] = {**base, "weight_decay": decay, "maximize": maximize}
+    return grid
+
+
+GRID = _grid()
 
 
 def _model(dtype=torch.float32) -> nn.Module:
@@ -70,6 +87,51 @@ def test_each_setting_reads_the_update_the_step_applied(case, foreach, dtype, re
     assert not any("update_not_read" in r for r in records)
     for record, sizes in zip(records, applied):
         assert record["update_rms"] == pytest.approx(sizes, rel=rel)
+
+
+@pytest.mark.parametrize("foreach", FOREACH, ids=["for-loop", "foreach"])
+@pytest.mark.parametrize("case", GRID)
+@pytest.mark.parametrize(("dtype", "rel"), [(torch.float64, 1e-6), (torch.float32, 2e-4)], ids=["float64", "float32"])
+def test_every_combination_the_reader_reads_is_the_update_the_step_applied(case, foreach, dtype, rel):
+    records, applied = _run(GRID[case], dtype=dtype, foreach=foreach)
+    assert len(GRID) == 16
+    assert not any("update_not_read" in r for r in records)
+    for record, sizes in zip(records, applied):
+        assert record["update_rms"] == pytest.approx(sizes, rel=rel)
+
+
+def _closure_grad_norms(foreach):
+    torch.manual_seed(0)
+    model = _model()
+    opt = torch.optim.SGD(model.parameters(), lr=0.05, momentum=0.9, nesterov=True, foreach=foreach)
+    sink, formed, x = tensorquill.MemorySink(), [], torch.randn(8, 4)
+    with tensorquill.init(model, sink=sink, weights=False, layers=()):
+        for _ in range(3):
+            def closure():
+                opt.zero_grad()
+                loss = model(x).pow(2).mean()
+                loss.backward()
+                formed.append({name: p.grad.norm().item() for name, p in model.named_parameters()})
+                return loss
+
+            opt.step(closure)
+    return [r["grad_norms"] for r in sink.records], formed
+
+
+def test_under_a_closure_the_for_loop_nesterov_step_leaves_the_gradient_norms_as_formed():
+    recorded, formed = _closure_grad_norms(False)
+    for got, want in zip(recorded, formed):
+        assert got == pytest.approx(want, rel=1e-5)
+
+
+@pytest.mark.xfail(strict=True, reason="open, found by the update-reader lane on Dec 14, 2026: under step(closure) "
+                                       "the gradient is read after the step, and PyTorch's foreach Nesterov step has "
+                                       "added momentum * buf into p.grad in place by then (1.9 times the gradient on "
+                                       "the first step)")
+def test_under_a_closure_the_foreach_nesterov_step_leaves_the_gradient_norms_as_formed():
+    recorded, formed = _closure_grad_norms(True)
+    for got, want in zip(recorded, formed):
+        assert got == pytest.approx(want, rel=1e-5)
 
 
 def test_the_rate_is_the_groups_on_the_step_it_was_applied():

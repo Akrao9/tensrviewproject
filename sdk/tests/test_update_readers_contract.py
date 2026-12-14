@@ -2,9 +2,9 @@
 (`update_rms`) for an optimizer other than Adam and AdamW must do, row by row of the contract's fault model
 (planning/contracts/UPDATE_READERS_CONTRACT.md, section 5), and the parity that holds today's records.
 
-The parity tests and the tests of `capture_updates`'s pure parts pass from the start. Each test of a row that needs the
-session wired to a reader is marked `xfail(strict=True)` with its row until that is built, and asserts the new
-behaviour (a value recorded, a reason said), so none passes before it is.
+The parity tests and the tests of `capture_updates`'s pure parts passed from the start. Each test of a row that needs the
+session wired to a reader was marked `xfail(strict=True)` with its row until items 4 and 5 built it, and asserts the
+new behaviour (a value recorded, a reason said); since then every row's test passes, and none is marked.
 """
 
 from __future__ import annotations
