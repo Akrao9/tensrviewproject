@@ -174,7 +174,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [The writer sleeps at most one second on an empty queue before it looks again](sdk-capture/writer-wakes-each-second.md)
 - [Token entropy has its own float buffers beside the int64 router counts, made only with token_entropy=True, and the writer owns the refused map after init](sdk-capture/token-entropy-buffers.md)
 - [Token entropy is read from logits the router already returns, computed without NaN from masked experts, and refused by name where it cannot be read](sdk-capture/token-entropy-from-router-logits.md)
-- [Under a GradScaler the scaler's update ends the step, an interrupted update takes nothing back, and a late verdict never says the scaler applied a caller's skip](sdk-capture/gradscaler-step-accounting.md)
+- [Under a GradScaler the scaler's update ends the step, an interrupted update takes nothing back, and a verdict read at session.step() is read once](sdk-capture/gradscaler-step-accounting.md)
 - [Under a loss scaler the lead reads only what it holds, and scaler.update() reads the rest, including a skipped step's gradients](sdk-capture/gradients-under-a-loss-scaler.md)
 - [Under a loss scaler, scaler.update() ends the step only after an optimizer went through the scaler, and the scaler's verdict is kept on the device](sdk-capture/scaler-update-ends-the-step.md)
 - [Under torch.compile hooks read only plain tensors and Parameters](sdk-capture/compiled-hooks-read-plain-tensors.md)

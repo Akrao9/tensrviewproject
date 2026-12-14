@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -203,3 +204,95 @@ sys.exit(19)
 """, marker)
     assert done.returncode == 19, done.stderr
     assert marker.exists(), done.stderr
+
+
+def test_the_connect_bound_doubles_after_a_connect_that_ran_out_of_time_and_not_after_one_refused(tmp_path, monkeypatch):
+    """A link whose handshake is slower than the starting bound must still be reached: the bound doubles, up to the
+    cap, after a stream that got no answer and lasted its bound; a connection refused at once leaves it; a closing
+    sender gives the starting bound again."""
+    import pyarrow.flight as flight
+
+    monkeypatch.setattr(fs._flight_shutdown, "CONNECT_SECONDS", 0.05)
+    monkeypatch.setattr(fs._flight_shutdown, "CONNECT_MAX_SECONDS", 0.2)
+    bounds, slow, quick_seen, slow_seen = [], [False], threading.Event(), threading.Event()
+
+    class Client:
+        def __init__(self, location, **kwargs):
+            options = dict(kwargs["generic_options"])
+            bounds.append((options["grpc.dns_ares_query_timeout"], options["grpc.min_reconnect_backoff_ms"]))
+
+        def do_put(self, *args):
+            if slow[0]:
+                time.sleep(bounds[-1][0] / 1000 + 0.01)
+                if bounds[-2:] == [(200, 200), (200, 200)]:
+                    slow_seen.set()
+            elif len(bounds) >= 4:
+                quick_seen.set()
+            raise flight.FlightUnavailableError("no route")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(flight, "FlightClient", Client)
+    path = tmp_path / "r.jsonl"
+    path.write_text('{"run_id":"r","rank":0,"step":0,"loss":1.0}\n')
+    sender = fs.FlightSender(path, "grpc://127.0.0.1:1", "r", batch_steps=1, backoff_base=0.001, backoff_cap=0.001)
+    try:
+        assert quick_seen.wait(10)
+        assert set(bounds) == {(50, 50)}
+        start = len(bounds)
+        slow[0] = True
+        assert slow_seen.wait(10)
+        grown = [b for b in bounds[start:] if b != (50, 50)]
+        assert grown[:3] == [(100, 100), (200, 200), (200, 200)]
+        slow[0] = False
+    finally:
+        sender.close(0.2)
+        sender._thread.join(5)
+    assert not sender._thread.is_alive()
+    assert bounds[-1] == (50, 50)
+
+
+def test_the_connect_bound_returns_to_its_start_once_the_server_answers(tmp_path, monkeypatch):
+    monkeypatch.setattr(fs.FlightSender, "_stream", lambda self: None)
+    sender = fs.FlightSender(tmp_path / "r.jsonl", "grpc://127.0.0.1:1", "r")
+    sender._thread.join(10)
+    start = float(fs._flight_shutdown.CONNECT_SECONDS)
+    sender._connecting = (time.monotonic() - 10 * start, start)
+    sender._note_connect()
+    assert sender._connect_seconds == 2 * start and sender._connecting is None
+    sender._connecting = (time.monotonic(), 2 * start)
+    sender._note_connect()
+    assert sender._connect_seconds == 2 * start
+    sender._connecting = (time.monotonic() - 100 * start, 16 * start)
+    sender._note_connect()
+    assert sender._connect_seconds == float(fs._flight_shutdown.CONNECT_MAX_SECONDS)
+    sender._progress = True
+    sender._connecting = (time.monotonic() - 100 * start, 16 * start)
+    sender._note_connect()
+    assert sender._connect_seconds == start
+
+
+def test_exit_stops_a_heartbeat_and_waits_for_its_beat(tmp_path):
+    """A heartbeat never closed, or one whose close gave up after 2 seconds, is inside an Arrow call of its own at
+    exit: the exit wait tells it to stop and waits for the beat under way."""
+    marker = tmp_path / "beat"
+    done = _child("""
+import sys, threading, time
+from pathlib import Path
+from tensorquill.flight_heartbeat import Heartbeat
+path = Path(sys.argv[1])
+entered = threading.Event()
+class Slow(Heartbeat):
+    def _beat(self, flight, client, headers, timeout):
+        entered.set()
+        self._stopped.wait(5)
+        time.sleep(0.10)
+        path.write_text("finished")
+        return None
+beat = Slow("grpc://127.0.0.1:1", "r", 0, token="t")
+assert entered.wait(8)
+sys.exit(17)
+""", marker)
+    assert done.returncode == 17, done.stderr
+    assert marker.read_text() == "finished"

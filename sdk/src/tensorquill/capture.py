@@ -954,6 +954,7 @@ class Session:
         self._ring_amp: list[dict[str, Any]] = []
         self._pending_amp: dict[str, Any] = {}
         self._consumed_verdicts: set[int] = set()
+        self._consumed_now: set[int] = set()
         self._skip_found: dict[int, tuple[list[torch.Tensor], torch.device, frozenset[int]]] = {}
         self._last_update_rows: dict[int, set[int]] = {}
         self._pending_scalars: dict[str, Any] = {}
@@ -1960,6 +1961,7 @@ class Session:
             self._pending_amp[_SCALED_OPTIMIZERS] = len(verdicts)
         self._note_skipped_updates(states, scale.device)
         if manual:
+            self._consumed_now = set(states)
             self._consumed_verdicts.update(states)
         return True
 
@@ -4353,8 +4355,10 @@ class Session:
             if rates is not None:
                 self._pending_lr = rates
             if self._scaler is not None:
+                self._consumed_now = set()
                 self._record_scaler(self._scaler, manual=True)
             self._commit(step, caller_skipped=skipped)
+            self._consumed_now = set()
         except BaseException as error:
             self._take_back_step()
             if not isinstance(error, Exception) or _from_signal_handler(error):
@@ -4781,7 +4785,9 @@ class Session:
         the flush that follows it) leaves the step written; what is thrown away then is only the next step's
         start, so its record has no `step_time`. Not covered: a cut in the training code itself (the forward, the backward) or in PyTorch's own code between
         the optimizer's update and its hooks, whose partial values are carried into the step that ends next, as
-        before; and a cut in `step()` before its arguments are checked and converted. Also limits: with two sessions on one
+        before; and a cut in `step()` before its arguments are checked and converted. A scaler verdict that the cut
+        `session.step()` had read is given back (`_consumed_now`), so the call that ends the step next reads it again
+        and the record says the scaler's skip. Also limits: with two sessions on one
         optimizer only the session whose hook the exception came through takes its
         step back; and a rank that takes a step back and goes on is numbered one step behind the other ranks from
         then on (the drift check pairs ranks by step number). A handler's `close()` that lands just outside the
@@ -4806,6 +4812,8 @@ class Session:
             self._in_closure = None
             self._update_rows_by = {}
             self._skip_found, self._last_update_rows = {}, {}
+            self._consumed_verdicts -= self._consumed_now
+            self._consumed_now = set()
             self._update_pending.clear()
             self._owners_now.clear()
             self._grads_partial = self._read_all = self._by_hand = False

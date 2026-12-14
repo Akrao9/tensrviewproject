@@ -3,8 +3,8 @@ attempt it is in and, once work has stood still, where its threads are (`thread_
 of `flight.py`, which still exports every name defined here. It stays beside the package's other modules, not in a
 folder of its own: `_PACKAGE` is this file's folder, which marks the frames of TensorQuill's own code.
 
-Imports `flight_endpoint`, `flight_errors`, `flight_proxy` and `flight_auth`, never `flight_sender` or `flight`,
-which import it. `pyarrow` is imported only inside the functions that need it.
+Imports `flight_endpoint`, `flight_errors`, `flight_proxy`, `flight_auth` and `_flight_shutdown` (which follows this
+thread at the interpreter's exit), never `flight_sender` or `flight`, which import it. `pyarrow` is imported only inside the functions that need it.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any
 
+from . import _flight_shutdown
 from .flight_endpoint import _location
 from .flight_errors import ProxyUnusable, _close_quietly, _closed_at_once, _scrubbed, _without_traceback
 from .flight_proxy import (
@@ -147,6 +148,7 @@ class Heartbeat:
         self.last_error: BaseException | None = None
         self._said_closed = False
         self._thread = threading.Thread(target=self._run, name=f"tensorquill-heartbeat-rank{rank}", daemon=True)
+        _flight_shutdown.track_beat(self)
         self._thread.start()
 
     @property

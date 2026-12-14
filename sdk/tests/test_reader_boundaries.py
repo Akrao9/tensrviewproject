@@ -136,3 +136,103 @@ def test_unscale_alone_does_not_consume_a_skip():
         scaler.update()
         session.step()
     assert [r.get("step_skipped") for r in sink.records] == [None, True, None]
+
+
+def test_a_manual_step_cut_and_called_again_keeps_the_scalers_skip():
+    """A `session.step()` cut by Ctrl-C after it read the scaler's verdict is taken back; the call that ends the
+    step next must read that verdict again (it was lost: the retried record held neither the skip nor the scale)."""
+    model = nn.Linear(2, 1, bias=False)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    scaler = torch.amp.GradScaler("cpu", init_scale=4.0)
+    sink = tq.MemorySink()
+    session = tq.init(model, sink=sink, auto_step=False, scaler=scaler, layers=(), weights=False)
+    commit, calls = session._commit, []
+
+    def cut_once(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return commit(*args, **kwargs)
+
+    session._commit = cut_once
+    for n in range(3):
+        opt.zero_grad()
+        scaler.scale(model(torch.ones(1, 2)).sum()).backward()
+        if n == 1:
+            model.weight.grad.fill_(float("inf"))
+        scaler.step(opt)
+        try:
+            session.step()
+        except KeyboardInterrupt:
+            session.step()
+        scaler.update()
+    session.close()
+    assert [r["step"] for r in sink.records] == [0, 1, 2]
+    assert [r.get("step_skipped") for r in sink.records] == [False, True, False]
+    assert [r.get("grad_scale") for r in sink.records] == [4.0, 4.0, 2.0]
+
+
+@pytest.mark.parametrize("reader", ["provider", "adapter"])
+def test_a_row_two_optimizers_wrote_stays_unread_on_every_step_when_the_second_ends_the_step(reader):
+    """With `ends_step` the lead's step does not start a new record, so the claims on a record's rows must outlive
+    it: cleared there, Adam's size for the shared weight was recorded from the second step on."""
+    from tensorquill.capture_updates import SGDReader
+
+    model = nn.Linear(2, 1, bias=False)
+    adam = torch.optim.AdamW(model.parameters())
+    if reader == "provider":
+        other, extra = Provider(model.parameters(), lr=0.1), {}
+    else:
+        other, extra = torch.optim.SGD(model.parameters(), lr=0.1), {"update_adapters": {torch.optim.SGD: SGDReader()}}
+    sink = tq.MemorySink()
+    with tq.init(model, sink=sink, updates=True, layers=(), weights=False, ends_step=other, **extra):
+        for _ in range(3):
+            model.weight.grad = torch.ones_like(model.weight)
+            adam.step()
+            other.step()
+    assert len(sink.records) == 3
+    assert all("update_rms" not in r for r in sink.records)
+    assert "two optimizers" in str(sink.records[0]["update_not_read"])
+
+
+def test_a_reading_made_before_a_step_that_raised_is_not_given_to_the_next_step():
+    """A closure returned, the reader's `before()` ran, and the optimizer's step then raised: what was read is of an
+    update never applied, and a next step whose closure is not called must not be given it."""
+    from tensorquill import capture_updates as cu
+
+    class Flaky(torch.optim.SGD):
+        fail = True
+
+        def step(self, closure=None):
+            if self.fail:
+                closure()
+                raise RuntimeError("the step failed after its closure")
+            return super().step()
+
+    class Before(cu.UpdateReader):
+        reads_before_step = True
+
+        def before(self, optimizer):
+            return {p: p.grad.detach().abs().mean() for g in optimizer.param_groups for p in g["params"]}
+
+        def after(self, optimizer, before):
+            return before
+
+    model = nn.Linear(2, 1, bias=False)
+    opt = Flaky(model.parameters(), lr=0.1)
+    sink = tq.MemorySink()
+
+    def closure():
+        opt.zero_grad()
+        loss = model(torch.ones(1, 2)).sum()
+        loss.backward()
+        return loss
+
+    with tq.init(model, sink=sink, updates=True, layers=(), weights=False, update_adapters={opt: Before()}):
+        with pytest.raises(RuntimeError, match="after its closure"):
+            opt.step(closure)
+        opt.fail = False
+        opt.step(closure)
+    assert len(sink.records) == 1
+    assert "update_rms" not in sink.records[0]
+    assert sink.records[0]["update_not_read"] == {"Flaky": cu.REASONS["closure"]}
