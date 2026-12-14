@@ -1,0 +1,235 @@
+"""Update readers: the opt-in extension that reads the update size (`update_rms`) from optimizers other than Adam
+and AdamW (lane update-readers, Dec 14, 2026; the contract is planning/contracts/UPDATE_READERS_CONTRACT.md).
+
+The measurement, for a parameter `p` of `n` elements updated on step `t` with the learning rate `lr_t` applied to it,
+is `|| lr_t * d_t(p) ||_2 / sqrt(n)`, worked out in float32 or wider before the result is rounded into the parameter's
+storage. The direction `d_t(p)` holds whatever the optimizer folds into the gradient or its moments (coupled weight
+decay, momentum, dampening, Nesterov's look-ahead, bias corrections, an orthogonalisation) and leaves out a decoupled
+decay applied beside it (AdamW's, Muon's masked one). For Adam and AdamW it is the number recorded since the field
+existed. A stored weight delta, an estimate, a norm over several parameters, an L2 norm not divided by `sqrt(n)` and a
+shard's RMS are not this number, and a reader that can give only one of them gives nothing.
+
+A reader is found for each optimizer by `resolve`, in this order: an explicit reader given to the session for that
+optimizer instance, one given for a type the optimizer is an instance of, the optimizer's own `tensorquill_updates()`
+method, the built-in Adam and AdamW reading, and none. A type key matches a subclass only when no class between them
+changes the step, the guard `capture._not_adam` applies to Adam's subclasses. Two registered types that both match,
+neither a subclass of the other, are ambiguous: the optimizer is not read, and the reason says so.
+
+A reader gives, for each parameter of its optimizer's groups, keyed by the parameter tensor itself: a detached real 0-d
+tensor on the parameter's device (measured, a 0 included), None (not updated on this step), or a string (not readable,
+with the reason). `value_refusal` holds the checks made on the host, from Python-side attributes only (no value is
+read, so no device sync). A value that is not finite or is below 0 is refused on the device by the session, with no
+sync, and said when the record is built.
+
+Nothing in the session calls this module yet (stage 1 of the lane): it holds the contract's pure parts, so that their
+tests hold them before the session is wired to them.
+"""
+
+from __future__ import annotations
+
+import weakref
+from typing import Any, Mapping, NamedTuple
+
+import torch
+
+PROVIDER_METHOD = "tensorquill_updates"
+
+NOT_MEASURED, MEASURED, REFUSED_ON_DEVICE = 0.0, 1.0, 2.0
+
+EXPLICIT, PROVIDER, BUILTIN = "explicit", "provider", "builtin"
+
+REASONS: dict[str, str] = {
+    "raised": "its update reader raised {error}",
+    "shape": "its update reader gave a value that is not a 0-d tensor (shape {shape}) for {name}",
+    "device": "its update reader gave a value on {device}, not on the parameter's device {param_device}, for {name}",
+    "dtype": "its update reader gave a {dtype} value, not a real floating-point one, for {name}",
+    "requires_grad": "its update reader gave a value that requires grad for {name}: a reader gives detached values",
+    "not_plain": "its update reader gave a {kind}, not a plain torch.Tensor, for {name}",
+    "foreign": "its update reader gave a value for a tensor that is not a parameter of this optimizer",
+    "omitted": "its update reader gave no value for {count} parameter(s) that have a gradient, the first {name}",
+    "stale": "its update reader gave the tensor it gave on an earlier step, unwritten since, for {name}",
+    "refused_value": "its update reader gave a value that is not a finite number of 0 or more for {name}",
+    "closure": "its update reader reads before the step, and step(closure) forms the gradient inside the step",
+    "manual_pre_step": ("its update reader reads before the step, which only the optimizer hooks do (auto_step=True); "
+                        "session.record_updates(optimizer) is called after it"),
+    "shared": "{name} is stepped by two optimizers on one step, so neither one's update is the update applied",
+    "ambiguous": ("{cls} is an instance of {types}, each given a reader in update_adapters and none a subclass of the "
+                  "others: give a reader for {cls} itself"),
+    "own_step": "{cls} changes the step of {base}, whose reader was given: give a reader for {cls} itself",
+    "pending": "its update reader's before() gave something other than one 0-d tensor per parameter",
+}
+
+
+class UpdateReader:
+    """The base of an object reader. `after(optimizer, before)` is called after each step of the optimizer it was
+    given for and returns the values (the module docstring). When `reads_before_step` is True, `before(optimizer)` is
+    called before the step, and what it returns (None, or a mapping from parameter to a 0-d tensor, None or a reason)
+    is handed to that step's `after`; a reader that needs the gradient and the parameter as they were before the step
+    (plain SGD, Nesterov with coupled decay) works out its numbers there, as scalars, and keeps no tensor of its own.
+    A plain callable `reader(optimizer)` is taken as `after` alone."""
+
+    reads_before_step: bool = False
+
+    def before(self, optimizer: Any) -> Any:
+        return None
+
+    def after(self, optimizer: Any, before: Any) -> Any:
+        raise NotImplementedError
+
+
+class Resolved(NamedTuple):
+    """What `resolve` found for one optimizer: `source` is `EXPLICIT`, `PROVIDER` or `BUILTIN` with the reader (None
+    for the built-in reading, which the session makes itself), or None with `why`, the reason it is not read."""
+
+    source: str | None
+    reader: Any
+    why: str | None
+
+
+class AdapterTable(NamedTuple):
+    """`update_adapters` as `check_adapters` took it: readers by optimizer instance (held weakly, as the session holds
+    optimizers) and by type, in the order given."""
+
+    instances: "weakref.WeakKeyDictionary[Any, Any]"
+    types: tuple[tuple[type, Any], ...]
+
+
+EMPTY = AdapterTable(weakref.WeakKeyDictionary(), ())
+
+
+def _callable_reader(reader: Any) -> str | None:
+    if isinstance(reader, UpdateReader) or callable(getattr(reader, "after", None)):
+        if getattr(reader, "reads_before_step", False) and not callable(getattr(reader, "before", None)):
+            return "reads_before_step is true and it has no callable before()"
+        return None
+    if callable(reader):
+        if getattr(reader, "reads_before_step", False):
+            return "reads_before_step is true and it has no callable before()"
+        return None
+    return f"a {type(reader).__name__} is neither callable nor has a callable after()"
+
+
+def check_adapters(update_adapters: Any, updates: bool) -> AdapterTable:
+    """`init`'s `update_adapters=` checked before anything is opened. Returns the table; raises ValueError for a value
+    that is not a mapping, a key that is neither a `torch.optim.Optimizer` instance nor a subclass of it (a class name
+    is not taken), a reader that is not one (`_callable_reader`), and readers given with `updates=False`, which would
+    be passed over without a word."""
+    if update_adapters is None:
+        return AdapterTable(weakref.WeakKeyDictionary(), ())
+    if not isinstance(update_adapters, Mapping):
+        raise ValueError(f"update_adapters must be a mapping of optimizers or optimizer types to readers, "
+                         f"not a {type(update_adapters).__name__}")
+    if update_adapters and not updates:
+        raise ValueError("update_adapters= reads update sizes, which updates=True turns on: pass updates=True")
+    instances: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+    types: list[tuple[type, Any]] = []
+    for key, reader in update_adapters.items():
+        if isinstance(key, type) and issubclass(key, torch.optim.Optimizer):
+            kind = f"the reader for {key.__name__}"
+        elif isinstance(key, torch.optim.Optimizer):
+            kind = f"the reader for this {type(key).__name__}"
+        else:
+            raise ValueError(f"update_adapters keys must be torch.optim.Optimizer instances or subclasses, "
+                             f"not {key!r} (a {type(key).__name__})")
+        wrong = _callable_reader(reader)
+        if wrong is not None:
+            raise ValueError(f"update_adapters: {kind} is not a reader: {wrong}")
+        if isinstance(key, type):
+            types.append((key, reader))
+        else:
+            instances[key] = reader
+    return AdapterTable(instances, tuple(types))
+
+
+def _changes_step(cls: type) -> bool:
+    from .capture import _own_step
+
+    return "_init_group" in vars(cls) or _own_step(cls)
+
+
+def _step_changed_below(cls: type, base: type) -> type | None:
+    """The first class from `cls` up to, and not including, `base` in `cls`'s MRO that changes the step, or None."""
+    for klass in cls.__mro__:
+        if klass is base:
+            return None
+        if _changes_step(klass):
+            return klass
+    return None
+
+
+def resolve(optimizer: Any, table: AdapterTable = EMPTY) -> Resolved:
+    """The reader for `optimizer`, by the contract's precedence (the module docstring). Pure: it reads classes and the
+    table, calls no reader and takes no step. With an empty table and an optimizer without `tensorquill_updates`, the
+    answer is the one `capture._not_adam` gives, word for word."""
+    from .capture import _not_adam
+
+    cls = type(optimizer)
+    try:
+        found = table.instances.get(optimizer)
+    except TypeError:
+        found = None
+    if found is not None:
+        return Resolved(EXPLICIT, found, None)
+    matches = [(base, reader) for base, reader in table.types if isinstance(optimizer, base)]
+    if matches:
+        best = [(base, reader) for base, reader in matches if all(issubclass(base, other) for other, _ in matches)]
+        if len(best) != 1:
+            names = ", ".join(sorted(base.__name__ for base, _ in matches))
+            return Resolved(None, None, REASONS["ambiguous"].format(cls=cls.__name__, types=names))
+        base, reader = best[0]
+        changed = _step_changed_below(cls, base)
+        if changed is not None:
+            return Resolved(None, None, REASONS["own_step"].format(cls=changed.__name__, base=base.__name__))
+        return Resolved(EXPLICIT, reader, None)
+    owner = next((klass for klass in cls.__mro__ if PROVIDER_METHOD in vars(klass)), None)
+    if owner is not None and callable(getattr(optimizer, PROVIDER_METHOD, None)):
+        changed = _step_changed_below(cls, owner)
+        if changed is not None:
+            return Resolved(None, None, REASONS["own_step"].format(cls=changed.__name__, base=owner.__name__))
+        return Resolved(PROVIDER, getattr(optimizer, PROVIDER_METHOD), None)
+    why = _not_adam(optimizer)
+    if why is None:
+        return Resolved(BUILTIN, None, None)
+    return Resolved(None, None, why)
+
+
+def value_refusal(value: Any, param: torch.Tensor) -> tuple[str, dict[str, Any]] | None:
+    """Why a reader's value for `param` is refused on the host, as a key of `REASONS` and the words that fill it
+    (`name` is left to the caller), or None. Reads only Python-side attributes: the type, `dim()`, `dtype`,
+    `requires_grad` and `device`, never a value, so it adds no device sync. Whether the value is finite and 0 or more
+    is decided on the device by the session."""
+    if not isinstance(value, torch.Tensor):
+        return "not_plain", {"kind": type(value).__name__}
+    if type(value) is not torch.Tensor:
+        return "not_plain", {"kind": type(value).__name__}
+    if value.dim() != 0:
+        return "shape", {"shape": tuple(value.shape)}
+    if not value.dtype.is_floating_point:
+        return "dtype", {"dtype": str(value.dtype).replace("torch.", "")}
+    if value.requires_grad:
+        return "requires_grad", {}
+    if value.device != param.device:
+        return "device", {"device": str(value.device), "param_device": str(param.device)}
+    return None
+
+
+def version_of(value: torch.Tensor) -> tuple[torch.Tensor, int | None]:
+    """The tensor whose storage `value` is (its `_base` when it is a view) and that tensor's version counter, which an
+    in-place write moves, compiled or not; None for an inference-mode tensor, which keeps no counter."""
+    owner = value._base if value._base is not None else value
+    try:
+        return owner, owner._version
+    except RuntimeError:
+        return owner, None
+
+
+def is_stale(value: torch.Tensor, last: tuple[Any, int | None] | None) -> bool:
+    """Whether `value` is the tensor this session accepted last for its parameter (`last`: a weak reference to the
+    owner `version_of` gave and its version then), unwritten since. A new tensor is never stale; an inference-mode
+    tensor is stale when it is the same object."""
+    if last is None:
+        return False
+    owner, version = version_of(value)
+    if last[0]() is not owner:
+        return False
+    return version is None or version == last[1]
