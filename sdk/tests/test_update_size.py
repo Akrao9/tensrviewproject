@@ -1055,20 +1055,56 @@ def test_fused_adamw_under_amp_records_the_update_it_applied(optimizer_device, p
         assert record["update_rms"] == pytest.approx(step["applied"], rel=2e-4), (at, precision)
 
 
-def test_a_skipped_fused_step_adds_no_update_evidence(optimizer_device):
-    """The sizes a skipped fused step's record holds (the step before's, or zeros) reach no reader of
-    the evidence: `update_spike`, its count of records and `update_trends` read the run the same
-    whether those sizes are what the capture wrote, wild, or not there."""
-    records, _ = _fused_amp_run(optimizer_device, "fp16 scaler", steps=24)
-    skipped = [r["step"] for r in records if r["step_skipped"]]
-    assert skipped == list(AMP_SKIPS)
+SKIP_RUN = 40
+
+
+def _skipped_three_ways(device: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """A fused FP16 run whose scaler skipped steps `AMP_SKIPS`: its records as written, with wild sizes
+    on the skipped records, and with no sizes on them."""
+    records, _ = _fused_amp_run(device, "fp16 scaler", steps=SKIP_RUN)
+    assert [r["step"] for r in records if r["step_skipped"]] == list(AMP_SKIPS)
     wild = [{**r, "update_rms": dict.fromkeys(r["update_rms"], 9.0)} if r["step_skipped"] else r for r in records]
     bare = [{k: v for k, v in r.items() if k != "update_rms"} if r["step_skipped"] else r for r in records]
+    return records, wild, bare
+
+
+def test_a_skipped_fused_step_adds_no_update_evidence(optimizer_device):
+    """The sizes a skipped fused step's record holds (the step before's, or zeros) reach none of the
+    evidence: `build_evidence` (`update_spike`, its count of records, `update_trends`) reads the run
+    the same whether those sizes are what the capture wrote, wild, or not there. A run comparison
+    (`divergence.first_divergence`) finds no divergence between the three either, though it reads
+    those sizes: a single point cannot sustain a departure there."""
+    from tensorquill.divergence import first_divergence
+
+    records, wild, bare = _skipped_three_ways(optimizer_device)
     judged = [tensorquill.build_evidence(rows, update_window=4) for rows in (records, wild, bare)]
     assert judged[0] == judged[1] == judged[2]
     check = judged[0]["kind_checks"]["update_spike"]
-    assert (check["value"], check["records"]) == ("checked", 24 - len(AMP_SKIPS))
+    assert (check["value"], check["records"]) == ("checked", SKIP_RUN - len(AMP_SKIPS))
     assert ev.detect_update_spikes(wild, window=4) == ev.detect_update_spikes(bare, window=4)
+    assert [first_divergence(a, b)["answer"] for a, b in ((records, wild), (records, bare), (bare, wild))] == ["no_divergence"] * 3
+
+
+@pytest.mark.xfail(strict=True, reason="a fused AdamW step the GradScaler skipped is recorded with the step before's update sizes, and the MCP series view shows them as that step's update")
+def test_the_series_view_shows_no_update_on_a_skipped_fused_step(optimizer_device, tmp_path):
+    """The MCP server's series of a parameter (`get_series`) is read by an agent as what happened at
+    each step. On a step the scaler skipped no update was applied, so the series should hold no
+    update size there, as it holds none when the record carries none. Today the skipped record holds
+    the sizes read from the unchanged state (zeros at step 0, the step before's at step 4), and the
+    series shows them."""
+    import json
+
+    from tensorquill.mcp_server import Source, get_series
+
+    records, _, bare = _skipped_three_ways(optimizer_device)
+    shown = {}
+    for label, rows in (("written", records), ("bare", bare)):
+        path = tmp_path / f"{label}.rank0.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        shown[label] = get_series(Source(path), {"kind": "parameter", "name": "0.weight"})
+    sizes = shown["bare"]["values"]["update_rms"]
+    assert [sizes[at] for at in AMP_SKIPS] == [None, None]
+    assert shown["written"]["values"]["update_rms"] == sizes
 
 
 def test_bf16_weights_under_fused_adamw_record_their_update_within_bf16_rounding(optimizer_device):

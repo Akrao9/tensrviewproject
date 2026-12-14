@@ -128,6 +128,11 @@ CASES = {
         lambda model: [OPT.AdamW(model.head.parameters(), lr=1e-2, weight_decay=DECAY), OPT.SGD(model.body.parameters(), lr=1e-2)],
         "SGD",
     ),
+    "two optimizers, SGD leads": (
+        Dense,
+        lambda model: [OPT.SGD(model.body.parameters(), lr=1e-2), OPT.AdamW(model.head.parameters(), lr=1e-2, weight_decay=DECAY)],
+        "SGD",
+    ),
 }
 PARAMS = [pytest.param(name, marks=MUON) if name == "Muon" else name for name in CASES]
 
@@ -192,10 +197,11 @@ def read(name: str) -> bool:
 
 def update_names(name: str, run: dict) -> list[str]:
     """The parameters whose update is read: every one for Adam and AdamW, the head's alone when AdamW
-    shares the model with SGD, none otherwise."""
+    shares the model with SGD, none otherwise. Where SGD steps first it leads, AdamW's read is merged
+    into the step's record after the lead ended it, and the recorded rates are SGD's."""
     if read(name):
         return run["names"]
-    if name == "two optimizers":
+    if name.startswith("two optimizers"):
         return ["head.weight", "head.bias"]
     return []
 
@@ -290,6 +296,6 @@ def test_with_enough_history_the_update_rule_is_judged_or_says_why_not(name):
         return
     why = CASES[name][2]
     reason = f"{why}: {NOT_ADAM.format(why)}"
-    expected = HISTORY if name == "two optimizers" else 0
+    expected = HISTORY if name.startswith("two optimizers") else 0
     assert (check["value"], check["records"], check["reason"]) == ("unavailable", expected, reason)
     assert entry["reason"] == reason and evidence["run_state"]["state"] == "degraded"
