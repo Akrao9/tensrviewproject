@@ -19,8 +19,10 @@ import weakref
 import pytest
 import torch
 from torch import nn
+from torch.optim.optimizer import register_optimizer_step_pre_hook
 
 import tensorquill
+from tensorquill import capture
 
 SGD = {"lr": 0.05, "momentum": 0.9, "nesterov": True, "foreach": True}
 
@@ -457,6 +459,158 @@ def test_a_session_that_saw_closure_steps_holds_none_of_them_and_is_freed_withou
     finally:
         if was:
             gc.enable()
+
+
+class _Unowned(torch.optim.Optimizer):
+    """An optimizer the session does not own (it holds another module's parameters) whose step steps an owned one, as a
+    wrapper optimizer does. `plant`, when set, is called with the frame of PyTorch's step wrapper around this step,
+    before the owned step is taken."""
+
+    def __init__(self, params, inner):
+        super().__init__(params, {"lr": 0.1})
+        self.inner, self.plant = inner, None
+
+    def step(self, closure=None):
+        if self.plant is not None:
+            plant, self.plant = self.plant, None
+            plant(sys._getframe(1))
+        return self.inner.step(closure)
+
+
+@pytest.mark.parametrize("closure_step", [True, False], ids=["closure", "plain"])
+def test_a_key_left_by_a_step_that_raised_never_makes_a_later_step_nested(closure_step):
+    """A step that raised leaves the session's key of the step it was in (`_outer_frame`, `_step_depth` 1). A later frame
+    can take that frame's `id` (on PyTorch 2.15, CPU, the next outer step wrapper did: review of c112e923), and
+    PyTorch's step wrapper has one code for every optimizer, so a key of `id` and code alone judged the next owned step
+    nested and never recorded it, and every later record was numbered one behind. Here the reuse is forced, not left to
+    the allocator: on the step after the one that raised, the key left is given the `id` of the live wrapper frame of
+    the unowned optimizer around the owned step. A key that also names its optimizer does not match that frame."""
+    torch.manual_seed(0)
+    model, other = nn.Linear(4, 2), nn.Linear(4, 2)
+    inner = torch.optim.SGD(model.parameters(), lr=0.1)
+    outer = _Unowned(other.parameters(), inner)
+    sink, x = tensorquill.MemorySink(), torch.randn(8, 4)
+
+    def closure():
+        inner.zero_grad()
+        loss = model(x).pow(2).mean()
+        loss.backward()
+        return loss
+
+    def failing():
+        closure()
+        raise RuntimeError("from the closure")
+
+    session = tensorquill.init(model, sink=sink, every=1, weights=False, layers=(), heartbeat_seconds=None)
+    planted = []
+
+    def plant(frame):
+        stale = session._outer_frame
+        assert session._step_depth == 1 and stale is not None and frame.f_code is stale[1]
+        session._outer_frame = (id(frame), *stale[1:])
+        planted.append(True)
+
+    for i in range(12):
+        if i == 3:
+            with pytest.raises(RuntimeError):
+                if closure_step:
+                    outer.step(failing)
+                else:
+                    closure()
+                    outer.step(lambda: (_ for _ in ()).throw(RuntimeError("from the step")))
+            outer.plant = plant
+            continue
+        if closure_step:
+            outer.step(closure)
+        else:
+            closure()
+            outer.step()
+    session.close()
+    assert planted == [True]
+    assert [r["step"] for r in sink.records] == list(range(11))
+
+
+class _Lookahead(torch.optim.Optimizer):
+    """An owned optimizer whose step steps another owned one over the same parameters: one step, nested."""
+
+    def __init__(self, inner):
+        super().__init__(inner.param_groups[0]["params"], {"lr": 0.1})
+        self.inner = inner
+
+    def step(self, closure=None):
+        return self.inner.step(closure)
+
+
+@pytest.mark.parametrize("closure_step", [True, False], ids=["closure", "plain"])
+def test_a_step_taken_inside_an_owned_optimizers_step_is_still_nested_also_after_one_raised(closure_step):
+    """An owned optimizer whose step takes another owned one's records one step for both, before and after a step that
+    raised; and the same optimizer stepping again after its own step raised, with its new wrapper frame given the
+    `id` the key left holds (forced, by a global step pre-hook that runs before the session's), is a step of its own:
+    the search for the step in progress starts at the caller of the step asking, so its own frame is never looked at."""
+    torch.manual_seed(0)
+    model = _model()
+    inner = torch.optim.SGD(model.parameters(), **SGD)
+    outer = _Lookahead(inner)
+    sink, x = tensorquill.MemorySink(), torch.randn(8, 4)
+    formed = []
+
+    def closure():
+        model.zero_grad()
+        loss = model(x).pow(2).mean()
+        loss.backward()
+        formed.append(_norms(model))
+        return loss
+
+    def failing():
+        model.zero_grad()
+        model(x).pow(2).mean().backward()
+        raise RuntimeError("from the closure")
+
+    holder: list = []
+    planting: list = []
+
+    def plant(optimizer, args, kwargs):
+        if planting and holder and optimizer is outer:
+            planting.clear()
+            stale = holder[0]._outer_frame
+            assert holder[0]._step_depth >= 1 and stale is not None
+            holder[0]._outer_frame = (id(sys._getframe(1)), *stale[1:])
+
+    handle = register_optimizer_step_pre_hook(plant)
+    try:
+        holder.append(tensorquill.init(model, sink=sink, every=1, weights=False, layers=(), heartbeat_seconds=None))
+        for i in range(6):
+            if i == 2:
+                with pytest.raises(RuntimeError):
+                    outer.step(failing)
+                planting.append(True)
+                continue
+            if closure_step:
+                outer.step(closure)
+            else:
+                closure()
+                outer.step()
+        holder[0].close()
+    finally:
+        handle.remove()
+    assert not planting
+    assert [r["step"] for r in sink.records] == list(range(5))
+    if closure_step:
+        _same([r["grad_norms"] for r in sink.records], formed)
+
+
+def test_an_optimizer_that_cannot_be_referred_to_weakly_never_matches_a_key():
+    """A key's optimizer is held weakly; one that cannot be (no `torch.optim.Optimizer` is such) gives a key that matches
+    no frame, so nothing raises and a step inside its step counts as its own."""
+    frame = sys._getframe()
+    key = capture._frame_key(frame, 1)
+    assert key[2] is None and not capture._on_stack(key, frame)
+    held = torch.optim.SGD(nn.Linear(2, 2).parameters(), lr=0.1)
+    assert not capture._on_stack(capture._frame_key(frame, held), frame)
+    gone = torch.optim.SGD(nn.Linear(2, 2).parameters(), lr=0.1)
+    key = capture._frame_key(frame, gone)
+    del gone
+    assert not capture._on_stack(key, frame)
 
 
 def test_two_sessions_on_two_models_each_record_what_their_closure_formed():
