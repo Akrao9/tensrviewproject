@@ -6,6 +6,8 @@ every name here, so `tensorquill.capture.<name>` still resolves.
 
 - `_open_records_file` and `_open_default_sink`, and what they say in a warning (`_shown`, `_brief_error`).
 - The undo steps `init` registers as it goes: `_undo` runs them, newest first; `_restore_file` makes one.
+- What `init` reads of a records file it appends to, to warn when a run's numbering starts again at 0
+  (`_last_training_step`, `_numbering_restarts`).
 
 `_open_records_file` looks `fallback_folder` up here, where its test replaces it.
 
@@ -16,6 +18,7 @@ import `capture.py`: `capture.py` imports it.
 from __future__ import annotations
 
 import errno
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -182,3 +185,87 @@ def _restore_file(path: Path) -> Callable[[], None]:
             path.write_bytes(before)
 
     return restore
+
+
+RESUME_TAIL_BYTES = 1 << 20
+
+
+def _last_training_step(path: Path, run_id: str, rank: int, most: int = RESUME_TAIL_BYTES) -> int | None:
+    """The step of the last training-step record of `run_id` and `rank` in the plain records file `path`, read
+    from its last `most` bytes alone (1 MiB: a 3,000-step file of full capture was 20 MB), or None. Never raises.
+
+    The window's first line is passed over when the window does not start the file, since it may be the end of a
+    line. The lines are then read from the last back to the first, and the first one that is a whole JSON object
+    with an integer `step` of 0 or more, a null or absent `seq` (a row with a `seq` is a scalar row, never a
+    training step) and this run ID and rank is the answer. A line that is not a whole object (a half-written line a
+    killed job left, which `JsonlSink` ends with a newline at opening, or any line JSON cannot read) is passed over,
+    and the line before it is read. So the answer is the step of the last whole record written, which is not the
+    highest step when an earlier start already numbered from 0 again. None when the file cannot be read, when the
+    window holds no such line (only scalar rows, other runs' records, or one record longer than the window), and for
+    an empty file: the caller then says nothing."""
+    try:
+        with open(path, "rb") as file:
+            size = file.seek(0, os.SEEK_END)
+            start = max(size - most, 0)
+            file.seek(start)
+            tail = file.read(size - start)
+        lines = tail.split(b"\n")
+        if start > 0:
+            lines = lines[1:]
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except Exception:  # noqa: BLE001  a line that is not whole is passed over
+                continue
+            if not isinstance(record, dict) or record.get("seq") is not None:
+                continue
+            step = record.get("step")
+            if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+                continue
+            if record.get("run_id", run_id) != run_id or record.get("rank", 0) != rank:
+                continue
+            return step
+    except Exception:  # noqa: BLE001  a check made for the reader never stops a run
+        return None
+    return None
+
+
+def _numbering_restarts(path: Path, run_id: str, rank: int, last: int) -> str:
+    """The one warning given when a session of `run_id` numbers its first step 0 and `path`, the rank's records
+    file it appends to, already holds training steps, the last written being `last`. It cannot tell a resume
+    from a new run under a reused run ID, so it says what to do in each case."""
+    return (
+        f"TensorQuill found steps already recorded for run {run_id!r} (rank {rank}) in {_shown(path)}, the last "
+        f"written being step {last}, and this session numbers its steps from 0 again. If this job resumes from a "
+        "checkpoint, pass the next optimizer step as start_step= (to tensorquill.init, or to TensorQuillCallback, "
+        "which otherwise passes the trainer's global step) so the numbering goes on; if it is a new run, give it a "
+        "new run_id=. Left as it is, the readers report the steps written again as repeated steps. Capture goes on."
+    )
+
+
+def _numbering_found(sink: Any, run: RunInfo, start_step: int) -> tuple[Path, str, int, int] | None:
+    """What `init` warns of when this session numbers from 0 a rank whose records file already holds training steps:
+    `(file, run ID, rank, last step written)` for `_numbering_restarts`, or None to say nothing. Read once, at
+    `init`, before the session is made, on the thread that calls `init`: nothing in a hook or on the step's path.
+
+    Only when every part of it can be known cheaply and for certain, else None:
+    - `start_step` is 0. A framework callback passes its trainer's global step, which a resumed trainer has
+      restored by then (the Hugging Face `Trainer` loads its state before `on_train_begin`), so a resume through
+      it is silent and a fresh `train()` over an earlier run's file under the same run ID is not.
+    - Rank 0 alone, as the start line (`_tell`) is said: every rank is given the same `start_step`, so one warning
+      a job says it, and the other ranks read nothing.
+    - The sink is a `JsonlSink` itself (`init`'s default, or one the caller passed), in the plain form, holding its
+      file, which it did not make. A gzip file, a second writer's file of its own, a file shared unlocked with
+      another writer, a subclass, another sink or a session whose records file could not be opened is not read.
+    - `_last_training_step` finds a training step of this run and rank in the file's last 1 MiB."""
+    try:
+        if int(start_step) != 0 or run.rank != 0 or type(sink) is not JsonlSink:
+            return None
+        if sink.compress is not None or sink.created or sink.other_writer is not None or sink.shared_with_another:
+            return None
+        last = _last_training_step(sink.path, run.run_id, run.rank)
+        return None if last is None else (sink.path, run.run_id, run.rank, last)
+    except Exception:  # noqa: BLE001  a check made for the reader never stops a run
+        return None

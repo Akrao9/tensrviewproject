@@ -167,6 +167,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 - [The probe runs after the step is committed, after every optimizer of the iteration has stepped, and its failure never costs the step](sdk-capture/probe-after-commit.md)
 - [The probe runs every 1,000 steps by default, the cadence of wandb.watch's histograms](sdk-capture/probe-every-default.md)
 - [The replica observation uses only the rank's own parameters, and the cross-rank activation compare runs only with full coverage on probe steps](sdk-capture/replica-observation-and-compare.md)
+- [The step a session starts at is never inferred; init warns once when it numbers from 0 over a run's records](sdk-capture/start-step-not-inferred.md)
 - [The stop notice is written once, after the writer has ended; a missing end marker reads as cut off, never better](sdk-capture/end-marker-and-stop-notice.md)
 - [The writer never waits for NVML or for the store's launch read; only the sink can hold it back](sdk-capture/writer-never-waits-for-nvml-or-store.md)
 - [The writer queue is bounded, and capture stops for the session when the sink falls a full queue behind; training never waits](sdk-capture/writer-queue-bounded-stop.md)

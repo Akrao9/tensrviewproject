@@ -138,6 +138,7 @@ from .capture_transfer import (
 )
 from .capture_files import (
     _undo, _open_default_sink, _open_records_file, _shown, _brief_error, _restore_file,
+    _last_training_step, _numbering_found, _numbering_restarts,
 )
 from .capture_options import (
     WEIGHT_EVERY, CAPTURE_MODES, _sharded, _explicit_step, _counted_step, _Plan, _plan_session,
@@ -914,6 +915,7 @@ class Session:
         self._each_lead_steps = 0
         self._tensor_serials: Any = ({}, itertools.count(1))
         self._next_step = start_step
+        self._restart_held: tuple[Path, str, int, int] | None = None
         self._steps_committed = 0
         self._grads_recorded = False
         self._read_now: set[int] = set()
@@ -3713,6 +3715,9 @@ class Session:
         wrong `skipped` and before a wrong `lr` is refused and before anything of the step is
         recorded; a closed session, or one whose capture has stopped, returns without raising.
 
+        The first call on a session that `init` found numbering from 0 over a rank's records of this run ID
+        (`init`'s `start_step`) gives that one warning when this step is numbered 0, and nothing otherwise.
+
         Call it once per optimizer update that was due, not at an accumulation microstep: a
         microstep is not a step. Pass `skipped=True` when the update was due and did not happen
         (Megatron-LM's `skipped=not update_successful`), `skipped=False` when it was applied.
@@ -3745,6 +3750,10 @@ class Session:
         if rates is _ON_A_DEVICE:
             rates = None
             self._say_lr_on_device(stacklevel=4)
+        if self._restart_held is not None:
+            held, self._restart_held = self._restart_held, None
+            if (self._next_step if step is None else step) == 0:
+                _warn(_numbering_restarts(*held), stacklevel=2)
         try:
             if not self._grads_recorded and self._should_record_grads():
                 self.record_grads()
@@ -6709,7 +6718,15 @@ def init(
         start_step: the first step number. Pass the step you resume from, so a resumed
             run does not repeat step numbers already written. An integer of 0 or more, by the
             rule `session.log`'s `step=` follows: a bool (`True` is an `int` in Python), a float
-            or a string raises `TypeError`, a negative integer `ValueError`.
+            or a string raises `TypeError`, a negative integer `ValueError`. Left at 0 when the
+            rank's records file already holds training steps of this run ID, it is warned of once,
+            on rank 0, with the last step written there: at `init`, or with `auto_step=False` at
+            the first `session.step()` and only when that step is numbered 0 (no `step=`, or
+            `step=0`). The step is never inferred from the file or a checkpoint
+            (docs/adr/sdk-capture/start-step-not-inferred.md). Only the last 1 MiB of a plain
+            `JsonlSink`'s file is read; with a gzip file, another sink, a second writer's file or a
+            file whose last 1 MiB holds no training step of this run nothing is said
+            (`capture_files._numbering_found`).
         clip_norm: record the total gradient norm that `torch.nn.utils.clip_grad_norm_`
             returns for this model's parameters, as `clip_grad_norm`, in any capture mode.
             A call counts when any parameter it is given is one of the model's trainable
@@ -6909,6 +6926,7 @@ def init(
                 sink = opened
         second_writer = getattr(sink, "other_writer", None) is not None
         records_file = records_file_of(sink, say=True)
+        restarts = _numbering_found(sink, run, start_step)
         _manifest.write_rank_settings(records_file, run.run_id, run.rank, undo,
                                       second_writer=second_writer)
         run_manifest = None
@@ -6984,4 +7002,9 @@ def init(
             starting = None
         if starting is not None:
             _tell(starting)
+    if restarts is not None:
+        if session.auto_step:
+            _warn(_numbering_restarts(*restarts), stacklevel=2)
+        else:
+            session._restart_held = restarts
     return session

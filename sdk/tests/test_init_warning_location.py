@@ -22,6 +22,7 @@ import warnings
 from pathlib import Path
 
 import pytest
+import torch
 from torch import nn
 
 import tensorquill
@@ -176,6 +177,17 @@ def test_a_session_over_the_servers_limit(here, monkeypatch):
     session, caught = _init_here(run_id="over", endpoint=NOWHERE)
     _close(session)
     _held_to_the_call(caught, "over the server's limit")
+
+
+def test_a_numbering_started_again_over_the_runs_records(here):
+    first, _ = _init_here(run_id="again")
+    optimizer = torch.optim.SGD(first._model.parameters(), lr=0.1)
+    first._model(torch.randn(3, 2)).sum().backward()
+    optimizer.step()
+    first.close()
+    session, caught = _init_here(run_id="again")
+    _close(session)
+    _held_to_the_call(caught, "numbers its steps from 0 again")
 
 
 def test_the_warning_filter_by_module_takes_them(here, monkeypatch):

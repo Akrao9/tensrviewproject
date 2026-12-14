@@ -245,3 +245,33 @@ def test_callback_with_capture_off_trains_evaluates_and_records_nothing(tmp_path
     assert (Accelerator.clip_grad_norm_, Accelerator.backward) == originals
     assert all(not m._forward_hooks and not m._forward_pre_hooks for m in model.modules())
     assert not (tmp_path / "tensorquill-out").exists()
+
+
+def test_a_resumed_train_over_the_runs_records_is_not_warned_of_and_a_fresh_one_is(tmp_path, monkeypatch):
+    """`Trainer` loads its state before `on_train_begin`, so the callback passes the restored global step as
+    `start_step` and `init`'s warning of a numbering started again from 0 stays silent on a resume. A `train()`
+    from scratch under the same run ID numbers from 0 again over the run's records, and is warned of once."""
+    import warnings
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("TENSORQUILL_DIR", "RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        monkeypatch.delenv(name, raising=False)
+
+    def train(max_steps, resume=None):
+        args = transformers.TrainingArguments(
+            output_dir=str(tmp_path / "out"), max_steps=max_steps, per_device_train_batch_size=8, report_to="none",
+            save_strategy="steps", save_steps=2, disable_tqdm=True, use_cpu=True, learning_rate=0.01,
+        )
+        callback = TensorQuillCallback(run_id="hf-resume", quiet=True)
+        trainer = transformers.Trainer(model=Model(), args=args, train_dataset=_data(), callbacks=[callback])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            trainer.train(resume_from_checkpoint=resume)
+        return [str(w.message) for w in caught if "numbers its steps from 0 again" in str(w.message)]
+
+    assert train(4) == []
+    assert train(6, resume=str(tmp_path / "out" / "checkpoint-4")) == []
+    path = tmp_path / "tensorquill-out" / "hf-resume.rank0.jsonl"
+    assert [r["step"] for r in tensorquill.load_records(path, all_attempts=True)] == [0, 1, 2, 3, 4, 5]
+    fresh = train(2)
+    assert len(fresh) == 1 and "the last written being step 5" in fresh[0]

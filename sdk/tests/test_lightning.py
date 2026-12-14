@@ -202,3 +202,33 @@ def test_losses_on_two_devices_before_one_optimizer_step_are_summed_without_rais
     callback.on_before_backward(trainer, None, torch.full((1,), 2.0, device="mps"))
     assert float(callback._loss) == 3.0
     callback.session.close()
+
+
+def test_a_resumed_fit_over_the_runs_records_is_not_warned_of(tmp_path, monkeypatch):
+    """Lightning restores the callbacks (`on_load_checkpoint`, which keeps the checkpoint's global step) before
+    `on_fit_start` under the default strategy, so the callback passes that step as `start_step` and `init`'s
+    warning of a numbering started again from 0 stays silent on a resume."""
+    import warnings
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("TENSORQUILL_DIR", "RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        monkeypatch.delenv(name, raising=False)
+
+    def fit(max_steps, ckpt_path=None):
+        trainer = L.Trainer(
+            default_root_dir=tmp_path, max_steps=max_steps, logger=False, enable_checkpointing=False,
+            enable_progress_bar=False, enable_model_summary=False, accelerator="cpu", devices=1,
+            callbacks=[TensorQuillCallback(run_id="pl-resume", quiet=True)],
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            trainer.fit(Module(), ckpt_path=ckpt_path)
+        return trainer, [str(w.message) for w in caught if "numbers its steps from 0 again" in str(w.message)]
+
+    trainer, said = fit(4)
+    assert said == []
+    trainer.save_checkpoint(tmp_path / "four.ckpt")
+    _, said = fit(6, tmp_path / "four.ckpt")
+    assert said == []
+    path = tmp_path / "tensorquill-out" / "pl-resume.rank0.jsonl"
+    assert [r["step"] for r in tensorquill.load_records(path, all_attempts=True)] == [0, 1, 2, 3, 4, 5]

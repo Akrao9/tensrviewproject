@@ -624,6 +624,9 @@ def test_a_run_started_again_appends_to_the_file_it_fell_back_to(place):
     assert error is None and Path(session._sink.path) == written
     after = written.read_bytes()
     assert after.startswith(before) and len(_steps(written)) == 6
+    restarted = [m for m in said if "numbers its steps from 0 again" in m]
+    assert len(restarted) == 1 and str(written) in restarted[0] and "the last written being step 2" in restarted[0]
+    said = [m for m in said if m not in restarted]
     assert len(said) == 1, said
 
 
@@ -659,6 +662,9 @@ def test_a_read_only_folder_whose_records_file_is_writable_is_not_left(place):
     # What the user sees, as before this lane: the run manifest and the end marker could not be written (one
     # warning each), the beat file neither (a line on the tensorquill logger). The first attempt's end
     # marker could not be removed either: it stays, for a file that has grown past it since.
+    restarted = [m for m in said if "numbers its steps from 0 again" in m]
+    assert len(restarted) == 1, said
+    said = [m for m in said if m not in restarted]
     assert len(said) == 2, said
     assert any("run manifest" in m for m in said) and any("end marker" in m and "not closed" in m for m in said)
     assert (work / "tensorquill-out" / f"{RUN}.rank0.end.json").exists()
