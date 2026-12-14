@@ -24,8 +24,8 @@ _spec.loader.exec_module(nm)
 ROOT = nm.find_nanochat()
 pytestmark = pytest.mark.skipif(ROOT is None, reason="no nanochat clone beside the project (set NANOCHAT_PATH)")
 
-REASON = ("MuonAdamW is not Adam or AdamW: the update size is worked out from the two moments Adam keeps "
-          "(exp_avg and exp_avg_sq), which this optimizer does not have")
+REASON = ("MuonAdamW is not Adam or AdamW: it keeps exp_avg and exp_avg_sq, but its update is not known to be worked "
+          "out from them by Adam's formula")
 
 
 @pytest.fixture(scope="module")

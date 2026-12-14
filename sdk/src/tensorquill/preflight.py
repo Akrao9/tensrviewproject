@@ -28,7 +28,7 @@ a model wrapped by DistributedDataParallel or FSDP is read as given, as `init` r
 wrapper's prefix (`module.`).
 
 Imports torch, the standard library, `capture_options.py`, `capture_routers.py`, `capture_frozen.py`, `manifest.py`
-and `router_registry.py`; `evidence_replica.py` inside the one check that reads it.
+and `router_registry.py`; `evidence_replica.py` and `capture_updates.py` inside the one check that reads each.
 """
 
 from __future__ import annotations
@@ -342,6 +342,45 @@ def _numerical_settings(_: _Model, __: Any) -> dict[str, Any]:
                     "then reported with bitwise_expected false", shown)
 
 
+UPDATE_READER_NOT_PROOF = ("a reader declared or given is not proof that it gives a value: what it gives is checked at "
+                           "each step, and a parameter it leaves out is said in update_not_read")
+
+
+def _update_reader_check(m: _Model, optimizers: Any, update_adapters: Any) -> dict[str, Any]:
+    """`update_reader`: for each optimizer given, which reader the session would read its update size with
+    (`capture_updates.resolve`, the session's own resolver, with `update_adapters` checked as `init` checks them), or
+    why it would read none. Calls no reader and no method of the optimizer, and takes no step. An observation: a run
+    of an optimizer with no reader is normal, and says so in `update_not_read`."""
+    from . import capture_updates as _updates
+
+    given = _optimizer_list(optimizers)
+    if isinstance(given, str):
+        return _finding("update_reader", OBSERVATION, NOT_CHECKED,
+                        f"{given}; which reader reads an optimizer's update size is decided when it steps")
+    try:
+        table = _updates.check_adapters(update_adapters, True)
+    except ValueError as error:
+        return _finding("update_reader", OBSERVATION, FOUND, f"init would refuse update_adapters: {error}")
+    said, unread = [], []
+    for index, optimizer in enumerate(given):
+        label = _label(index, optimizer)
+        found = _updates.resolve(optimizer, table)
+        if found.source == _updates.EXPLICIT:
+            said.append(f"{label}: the reader given in update_adapters")
+        elif found.source == _updates.PROVIDER:
+            said.append(f"{label}: its own {_updates.PROVIDER_METHOD}()")
+        elif found.source == _updates.BUILTIN:
+            said.append(f"{label}: Adam's own reading")
+        else:
+            unread.append(label)
+            before = "" if getattr(optimizer, "state", None) else (
+                " (said before its first step: one that keeps exp_avg and exp_avg_sq in its state is told so once it "
+                "has stepped)")
+            said.append(f"{label}: no reader, {found.why}{before}")
+    why = "; ".join(said) + "; " + UPDATE_READER_NOT_PROOF
+    return _finding("update_reader", OBSERVATION, FOUND if unread else OK, why, unread)
+
+
 _CHECKS: tuple[tuple[str, str, Callable[..., Any]], ...] = (
     ("init_before_compile", OBSERVATION, _compiled),
     ("optimizer_ownership", INVARIANT, _ownership_checks),
@@ -354,7 +393,7 @@ _CHECKS: tuple[tuple[str, str, Callable[..., Any]], ...] = (
 
 def scan(
     model: nn.Module, optimizers: Any = None, *, routers: Any = None, frozen_check: Any = None, tokenizer: Any = None,
-    reply_endings: Any = None,
+    reply_endings: Any = None, update_adapters: Any = None,
 ) -> list[dict[str, Any]]:
     """The pre-flight findings for `model` (and `optimizers`: one optimizer, or a list or tuple of them; and
     `routers`: `"auto"` or a mapping as `init` takes them), in a fixed order: `init_before_compile`,
@@ -364,7 +403,8 @@ def scan(
     `frozen_check_scope` and `frozen_held_by_optimizer`, then, with `tokenizer` (one with a chat template),
     `reply_terminator_template`: whether the template's assistant span ends on a terminator `reply_endings` (a
     `tensorquill.reply_endings.ReplyEndings`) declares (`reply_endings.check_template`; an observation, a template
-    risk). See the module's docstring. Never raises."""
+    risk), then, with `update_adapters` (as `init` takes them; an empty mapping asks about the optimizers' own and the
+    built-in readers alone), `update_reader` (`_update_reader_check`). See the module's docstring. Never raises."""
     findings: list[dict[str, Any]] = []
     try:
         if not isinstance(model, nn.Module):
@@ -394,4 +434,9 @@ def scan(
             findings.append(check_template(tokenizer, reply_endings))
         except Exception as error:  # noqa: BLE001
             findings.append(_finding(TEMPLATE_CHECK, OBSERVATION, NOT_CHECKED, _raised(error)))
+    if update_adapters is not None:
+        try:
+            findings.append(_update_reader_check(m, optimizers, update_adapters))
+        except Exception as error:  # noqa: BLE001
+            findings.append(_finding("update_reader", OBSERVATION, NOT_CHECKED, _raised(error)))
     return findings

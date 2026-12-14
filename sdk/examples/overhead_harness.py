@@ -17,7 +17,7 @@ itself, so an arm may not set them; it passes the model's router spec as `router
 sets `"routers"` itself (`null`: none). Every run has two capture-off arms, `off` (the baseline)
 and `off-again` (the same arm again), so the noise between identical arms is measured in the same
 run. Ready-made sets (`--arm-set`): `routers` (the default), `capture` (router-only and full
-capture), `grads` (router-only, and `grads=1`, `10`, `50` with it), `token_entropy` (router-only with the routers named
+capture), `update_readers` (below), `grads` (router-only, and `grads=1`, `10`, `50` with it), `token_entropy` (router-only with the routers named
 where their logits are read, `"routers": "logits"`, and `token_entropy=True` over it at 0.5%. On Granite the routers
 are `moe_dogfood.granite_routers`', the registry's own on every version it reads: on transformers 5.13 and later the
 router class with the registry's `indices=` and `logits=` (`_AutoIndices`, `_AutoLogits`), which find the ids and the
@@ -27,6 +27,20 @@ are. Not run with Granite on any version. An arm
 whose capture reads no token entropy is an error, not a figure), `none`. More arms come from
 `--arm NAME=JSON` (repeatable) or `--arms-file` (a JSON list of objects with a `name`), so a switch
 not yet built (a pinned flush, a new detector) needs no change here.
+
+**Update readers.** An arm may name its `optimizer`: `adamw` (the default, fused on CUDA), `sgd` (momentum,
+Nesterov and coupled decay: the SGD reader's path that reads before the step) or Lion from
+`custom_optimizer_check.py`, plain (`lion`) or with its own `tensorquill_updates()` (`lion-method`); and its `init`
+may name a reader as `"update_adapters": "sgd"` or `"lion"` (`capture_updates.SGDReader`, the example's external
+`SignReader`), built in the arm's process. The set `update_readers` (lane update-readers, item 13, Dec 14, 2026) has
+the default capture over capture off; AdamW's update sizes over the default capture; and for SGD, Lion with an external
+reader and Lion with its own method, capture off, the default capture over it, and the reader over the default capture,
+reported without a limit. Every arm's result also gives its peak memory (`peak_memory`: CUDA's most allocated during the
+timed steps, else the process's peak resident set), the device syncs over the last warm-up window on CUDA
+(`syncs_in_last_warmup_window`, from `torch.cuda.set_sync_debug_mode("warn")`; None elsewhere), and what its records
+hold (`capture`: records, skipped steps, records with `update_rms`, `update_not_read`), beside the graph breaks and
+recompiles after warm-up it gave before. Run so far on an Apple M-series CPU only (PyTorch 2.15, the toy model, 6
+rounds, Dec 14, 2026), a dry run that says nothing of a GPU; not run on a GPU.
 
 **LoRA.** `--lora R` puts a `peft` adapter of rank R on a Hugging Face model (peft's default target modules for
 the model's family), so only the adapter trains; every arm, capture off included, has the same adapter, and each arm's
@@ -92,6 +106,7 @@ import subprocess
 import sys
 import time
 import traceback
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -106,7 +121,9 @@ BASELINE, TWIN = "off", "off-again"
 TOY_SHAPE = (2, 32)  # batch size and sequence length of the toy model's batches
 COMPILE_MODES = ("none", "default", "reduce-overhead", "max-autotune-no-cudagraphs", "max-autotune")
 CUDA_GRAPH_MODES = ("reduce-overhead", "max-autotune")
-ARM_KEYS = {"name", "init", "env", "limit", "baseline", "log_loss"}
+ARM_KEYS = {"name", "init", "env", "limit", "baseline", "log_loss", "optimizer"}
+OPTIMIZERS = ("adamw", "sgd", "lion", "lion-method")
+UPDATE_ADAPTERS = ("sgd", "lion")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 BASELINE_ARMS = (
@@ -128,6 +145,23 @@ ARM_SETS: dict[str, list[dict]] = {
                            for n in (1, 10, 50)],
     "token_entropy": [_LOGITS, {"name": "token-entropy", "init": {"capture": "routers", "routers": LOGITS_ROUTERS, "token_entropy": True},
                      "baseline": "routers-logits", "limit": TOKEN_ENTROPY_LIMIT}],
+    "update_readers": [
+        {"name": "default", "init": {}},
+        {"name": "adamw-updates", "init": {"updates": True}, "baseline": "default", "limit": None},
+        {"name": "sgd-off", "init": None, "optimizer": "sgd", "limit": None},
+        {"name": "sgd-default", "init": {}, "optimizer": "sgd", "baseline": "sgd-off", "limit": None},
+        {"name": "sgd-reader", "init": {"updates": True, "update_adapters": "sgd"}, "optimizer": "sgd",
+         "baseline": "sgd-default", "limit": None},
+        {"name": "lion-off", "init": None, "optimizer": "lion", "limit": None},
+        {"name": "lion-default", "init": {}, "optimizer": "lion", "baseline": "lion-off", "limit": None},
+        {"name": "lion-adapter", "init": {"updates": True, "update_adapters": "lion"}, "optimizer": "lion",
+         "baseline": "lion-default", "limit": None},
+        {"name": "lion-method-off", "init": None, "optimizer": "lion-method", "limit": None},
+        {"name": "lion-method-default", "init": {}, "optimizer": "lion-method", "baseline": "lion-method-off",
+         "limit": None},
+        {"name": "lion-method", "init": {"updates": True}, "optimizer": "lion-method",
+         "baseline": "lion-method-default", "limit": None},
+    ],
 }
 
 
@@ -167,8 +201,15 @@ def normalize_arm(spec: Any, *, default_limit: float | None) -> dict:
     log_loss = spec.get("log_loss", True)
     if not isinstance(log_loss, bool):
         raise ArmError(f"arm {name!r}: log_loss must be true or false")
+    optimizer = spec.get("optimizer", OPTIMIZERS[0])
+    if optimizer not in OPTIMIZERS:
+        raise ArmError(f"arm {name!r}: optimizer must be one of {', '.join(OPTIMIZERS)}, not {optimizer!r}")
+    adapters = (init or {}).get("update_adapters")
+    if adapters is not None and adapters not in UPDATE_ADAPTERS:
+        raise ArmError(f"arm {name!r}: update_adapters names a reader, one of {', '.join(UPDATE_ADAPTERS)}")
     return {"name": name, "init": None if init is None else dict(init), "env": dict(env),
-            "limit": None if limit is None else float(limit), "baseline": baseline, "log_loss": log_loss}
+            "limit": None if limit is None else float(limit), "baseline": baseline, "log_loss": log_loss,
+            **({"optimizer": optimizer} if optimizer != OPTIMIZERS[0] else {})}
 
 
 def parse_arm_option(text: str) -> dict:
@@ -607,6 +648,64 @@ def build_model(spec: dict, device):
     return model, routers, torch.randint(0, vocab, shape, generator=generator).to(device)
 
 
+def _custom_optimizers():
+    spec = importlib.util.spec_from_file_location("custom_optimizer_check", HERE / "custom_optimizer_check.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def make_optimizer(name: str, params: list, device) -> Any:
+    """The arm's optimizer over `params`: AdamW (fused on CUDA, as before), SGD with Nesterov and coupled decay (the
+    SGD reader's path that reads before the step), or Lion from `custom_optimizer_check.py`, plain or with its own
+    `tensorquill_updates()` (`lion-method`)."""
+    import torch
+
+    if name == "adamw":
+        return torch.optim.AdamW(params, lr=1e-5, fused=device.type == "cuda")
+    if name == "sgd":
+        return torch.optim.SGD(params, lr=1e-5, momentum=0.9, nesterov=True, weight_decay=0.01)
+    custom = _custom_optimizers()
+    return (custom.LionWithReader if name == "lion-method" else custom.Lion)(params, lr=1e-5)
+
+
+def update_adapters_for(name: str, optimizer: Any) -> dict:
+    """`update_adapters` for an arm that names a reader: SGD's (`capture_updates.SGDReader`) or Lion's external one."""
+    import torch
+
+    from tensorquill.capture_updates import SGDReader
+
+    if name == "sgd":
+        return {torch.optim.SGD: SGDReader()}
+    custom = _custom_optimizers()
+    return {optimizer: custom.SignReader()}
+
+
+def peak_memory(torch, device) -> dict[str, Any]:
+    """The arm's peak memory: on CUDA the most allocated since the timed steps began, else the process's peak resident
+    set as the OS gives it (bytes on macOS, kibibytes on Linux), which counts the model and every library."""
+    if device.type == "cuda":
+        return {"what": "cuda max_memory_allocated during the timed steps", "bytes": torch.cuda.max_memory_allocated()}
+    try:
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    except (ImportError, OSError):
+        return {"what": "not read on this OS", "bytes": None}
+    scale = 1 if sys.platform == "darwin" else 1024
+    return {"what": "process peak resident set (ru_maxrss)", "bytes": peak * scale}
+
+
+def capture_counts(records: list[dict]) -> dict[str, Any]:
+    """What the arm's records hold about the update size: records written, records of skipped steps, records with
+    `update_rms`, and the reasons said under `update_not_read`."""
+    said: dict[str, str] = {}
+    for record in records:
+        said.update(record.get("update_not_read") or {})
+    return {"records": len(records), "skipped": sum(bool(r.get("step_skipped")) for r in records),
+            "with_update_rms": sum("update_rms" in r for r in records), "update_not_read": said}
+
+
 def registry_routers(model) -> dict:
     """The routers `routers="auto"` counts, as a router spec: the registry's LOGITS form with no `indices=` (on Granite
     before transformers 5.13, the `nn.Linear` at `block_sparse_moe.router.layer`), its INDICES form through the
@@ -720,12 +819,15 @@ def run_arm(spec: dict) -> dict[str, Any]:
             arm = {**arm, "init": {key: value for key, value in arm["init"].items() if key != "routers"}}
     trainable = [p for p in model.parameters() if p.requires_grad]
     result.update(parameters=sum(p.numel() for p in model.parameters()), trainable=sum(p.numel() for p in trainable))
-    optimizer = torch.optim.AdamW(trainable, lr=1e-5, fused=device.type == "cuda")
+    optimizer = make_optimizer(arm.get("optimizer", OPTIMIZERS[0]), trainable, device)
     session = None
     sink_path = out.parent / "capture" / f"{arm['name']}-r{spec['round']}.jsonl"  # TensorQuill's own files
     sink_path.parent.mkdir(exist_ok=True)
     if arm["init"] is not None:
-        session = tensorquill.init(model, **init_kwargs(arm["init"], routers, sink=tensorquill.JsonlSink(sink_path),
+        init = dict(arm["init"])
+        if init.get("update_adapters") is not None:
+            init["update_adapters"] = update_adapters_for(init["update_adapters"], optimizer)
+        session = tensorquill.init(model, **init_kwargs(init, routers, sink=tensorquill.JsonlSink(sink_path),
                                                         run_id=f"{arm['name']}-r{spec['round']}"))
     mode = spec["compile"]
     backend = spec["backend"] or ("inductor" if device.type == "cuda" else "aot_eager")
@@ -754,10 +856,21 @@ def run_arm(spec: dict) -> dict[str, Any]:
             else:
                 runner = torch.compile(model, backend=backend, mode=None if mode == "default" or backend != "inductor"
                                        else mode, fullgraph=False)
-            for batch in batches[:warmup]:
-                loss = step(runner, batch)
+            syncs = None
+            with warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                for index, batch in enumerate(batches[:warmup]):
+                    if device.type == "cuda" and index == warmup - window:
+                        torch.cuda.set_sync_debug_mode("warn")
+                        del seen[:]
+                    loss = step(runner, batch)
+                if device.type == "cuda":
+                    torch.cuda.set_sync_debug_mode(0)
+                    syncs = sum("synchroniz" in str(w.message) for w in seen)
             _sync(torch, device)
             gc.collect()
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats()
             warm = counter_snapshot()
             if reader:
                 gpu.append(reader.sample("arm before timing"))
@@ -785,13 +898,15 @@ def run_arm(spec: dict) -> dict[str, Any]:
                 window_ms.append((time.perf_counter() - start) * 1000)
             step_ms += [b.elapsed_time(e) for b, e in events]
             final = counter_snapshot()
+            memory = peak_memory(torch, device)
             if reader:
                 gpu.append(reader.sample("arm after timing"))
             last = float(loss.detach())
     finally:
         if session is not None:
             session.close()
-    records = len(tensorquill.load_records(sink_path)) if session is not None else None
+    loaded = tensorquill.load_records(sink_path) if session is not None else None
+    records = len(loaded) if loaded is not None else None
     unread = entropy_read(sink_path) if session is not None and arm["init"].get("token_entropy") else None
     slowest = max(range(len(step_ms)), key=step_ms.__getitem__) if step_ms else None
     result.update(
@@ -802,6 +917,8 @@ def run_arm(spec: dict) -> dict[str, Any]:
         final_loss=last, loss_finite=math.isfinite(last), records=records,
         graph_breaks=final["graph_breaks"], recompiles_after_warmup=final["unique_graphs"] - warm["unique_graphs"],
         cudagraph_skips=final["cudagraph_skips"] if cuda_graphs else None, gpu_samples=gpu, ended=time.time(),
+        optimizer=arm.get("optimizer", OPTIMIZERS[0]), peak_memory=memory,
+        syncs_in_last_warmup_window=syncs, capture=capture_counts(loaded) if loaded is not None else None,
     )
     if not math.isfinite(last):
         result.update(state="error", error=f"the final loss is not finite ({last})")

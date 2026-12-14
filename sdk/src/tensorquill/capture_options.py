@@ -40,6 +40,7 @@ from .identity import BOUNDS as _BOUNDS
 from .distributed import unwrap_local
 from .capture_stats import LayerFilter, _DTensor, _select_layers
 from .capture_routers import Router, _AutoIndices, _AutoLogits, _check_router, _entropy_refusal
+from .capture_updates import check_adapters
 
 
 WEIGHT_EVERY = 50
@@ -143,6 +144,7 @@ class _Plan:
     auto: Any = None
     entropy_routers: tuple[str, ...] = ()
     entropy_refused: Any = None
+    update_table: Any = None
 
 
 def _auto_routers(found: Any) -> dict[str, Router]:
@@ -187,6 +189,8 @@ def _plan_session(
     token_entropy: bool = False,
     replica_probe: Any = False,
     optimizers: Any = None,
+    updates: bool = False,
+    update_adapters: Any = None,
 ) -> _Plan:
     """Every check `init` and `Session` make of the model and the options, and what they work
     out from them, with nothing changed: no hook, thread, file or global. `init` runs it before
@@ -241,6 +245,7 @@ def _plan_session(
         if scaler is not None and scaler.is_enabled():
             raise ValueError("ends_step cannot be combined with scaler=: scaler.update() ends each step there")
     _check_given_optimizers(optimizers, model, auto_step)
+    update_table = check_adapters(update_adapters, bool(updates))
     params = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     replicas = _select_replica_params(params, replica_params)
     selected = _select_layers(model, layers, root=True)
@@ -282,7 +287,7 @@ def _plan_session(
         scaler=scaler if scaler is not None and scaler.is_enabled() else None,
         mirror_scalars=mirror_scalars, auto=auto,
         entropy_routers=tuple(name for name in planned_routers if token_entropy and name not in entropy_refused),
-        entropy_refused=entropy_refused,
+        entropy_refused=entropy_refused, update_table=update_table,
     )
 
 
