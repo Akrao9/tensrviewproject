@@ -911,6 +911,8 @@ class Session:
         self._ring_amp: list[dict[str, Any]] = []
         self._pending_amp: dict[str, Any] = {}
         self._scaler_verdict_late = False
+        self._skip_found: dict[int, tuple[list[torch.Tensor], torch.device, frozenset[int]]] = {}
+        self._late_rows: tuple[int, dict[int, set[int]]] | None = None
         self._pending_scalars: dict[str, Any] = {}
         self._late_said = False
         self._close_said: list[str] | None = None
@@ -1789,18 +1791,35 @@ class Session:
             ])
             self._pending_amp[_SKIPPED_OPTIMIZERS] = per_optimizer.sum().float()
             self._pending_amp[_SCALED_OPTIMIZERS] = len(verdicts)
-        if self._scaler_verdict_late:
+        late = self._scaler_verdict_late
+        if late:
             self._scaler_verdict_late = False
             self._pending_amp[_SCALER_LATE] = True
-        self._note_skipped_updates(scaler, scale.device)
+        self._note_skipped_updates(scaler, scale.device, late=late)
         return True
 
-    def _note_skipped_updates(self, scaler: Any, device: torch.device) -> None:
+    def _note_skipped_updates(self, scaler: Any, device: torch.device, *, late: bool = False) -> None:
         """For each optimizer the scaler judged this step whose update sizes were read on it (a fused optimizer, whose
         step is called with the scaler's verdict and returns at once on an overflow, so its read finds the state of
-        the step before): its verdict, a device scalar that stays on the device, and the rows it wrote. The record is
-        built on the host after the block's copy, and a parameter of an optimizer the scaler skipped then has no
-        `update_rms` (`_decode`): no update was applied to it on that step. No value is read here."""
+        the step before; or any optimizer read by hand with `record_updates`, which reads its state whether the scaler
+        called its step or not): its verdict, a device scalar that stays on the device, and the rows it wrote. The
+        record is built on the host after the block's copy, and a parameter of an optimizer the scaler skipped then has
+        no `update_rms` (`_decode`): no update was applied to it on that step. No value is read here.
+
+        With `auto_step=False` the sizes can be read after `scaler.update()`, which clears the scaler's state for the
+        next step: the device scalars it judged with are kept (`_skip_found`, references, no copy) with the rows
+        already noted, and the rows read after it are matched to them when `session.step()` ends the step
+        (`_note_read_after_update`). They are replaced at the next `scaler.update()` and dropped at the step's end.
+        When `session.step()` came first (`late`), the verdict is of the step already ended, and is put on that
+        step's update row while it is still in memory (`_drop_late_skipped`), never on the next step's sizes."""
+        if late:
+            self._drop_late_skipped(scaler)
+        elif self.updates and not self._commit_on_update:
+            self._skip_found = {
+                key: (found, device, frozenset(self._update_rows_by.get(key, ())))
+                for key, state in scaler._per_optimizer_states.items()
+                if (found := list(state["found_inf_per_device"].values()))
+            }
         if not self._update_rows_by:
             return
         rows, n = [], 0
@@ -1815,6 +1834,56 @@ class Session:
             n += 1
         if rows:
             self._pending_amp[_UPDATE_ROWS] = rows
+
+    def _note_read_after_update(self) -> None:
+        """At the end of a step ended by `session.step()`: the rows an optimizer the scaler judged at this step's
+        `scaler.update()` wrote after that call (`record_updates` called after it), noted with the verdict kept there
+        (`_skip_found`) as `_note_skipped_updates` notes the rows read before it, so `_decode` leaves the sizes of an
+        optimizer the scaler skipped out of the record. The verdict is worked out on the device from the scalars
+        kept, and only for an optimizer with such rows; no value is read. The kept scalars are dropped here."""
+        found_by, self._skip_found = self._skip_found, {}
+        rows = list(self._pending_amp.get(_UPDATE_ROWS, ()))
+        added: dict[str, Any] = {}
+        for key, (found, device, noted) in found_by.items():
+            written = self._update_rows_by.get(key)
+            if not written or written <= noted:
+                continue
+            verdict = torch.stack([f.to(device).reshape(()) for f in found]).sum() > 0
+            added[f"{_UPDATE_SKIPPED}{len(rows)}"] = verdict.float()
+            rows.append(tuple(sorted(written - noted)))
+        if added:
+            self._pending_amp = {**self._pending_amp, **added, _UPDATE_ROWS: rows}
+
+    @torch.no_grad()
+    def _drop_late_skipped(self, scaler: Any) -> None:
+        """At a `scaler.update()` that came after `session.step()` (its verdict late, `_SCALER_LATE`): the sizes the
+        step just ended holds for an optimizer the scaler skipped are taken off that step's update row, on the device,
+        by multiplying their flag column by 0 where the verdict is an overflow and by 1 where it is not (no sync), so
+        the record built from the row has no `update_rms` for them and no reason is said for them. Done only while
+        that step is the newest in memory (the ring's last row, or the step kept back when the ring filled, whose row
+        is read again when it is released, `_mark_held`), as an optimizer that steps after the step ended writes on
+        it (`_read_late_updates`); a step already handed to the writer (a `flush()` or `close()` between the two
+        calls) is never rewritten and keeps the sizes read. The step's `step_skipped` is not changed: the verdict
+        lands on the next record, as the late rule has it."""
+        stash, self._late_rows = self._late_rows, None
+        if stash is None or not self.updates or self._ring_update is None:
+            return
+        count, written = stash
+        if count != self._steps_committed or not self._steps or self._ring_update_seen[-1:] != [True]:
+            return
+        flags = self._ring_update[len(self._steps) - 1][:, 1]
+        changed = False
+        for key, state in scaler._per_optimizer_states.items():
+            rows = written.get(key)
+            found = list(state["found_inf_per_device"].values())
+            if not rows or not found:
+                continue
+            applied = (torch.stack([f.to(flags.device).reshape(()) for f in found]).sum() == 0).to(flags.dtype)
+            index = self._index(tuple(sorted(rows)))
+            _copy_rows(flags, index, flags.index_select(0, index) * applied, self._rows_by_put)
+            changed = True
+        if changed:
+            self._mark_held("update")
 
     @torch.no_grad()
     def record_grads(self) -> None:
@@ -2579,9 +2648,12 @@ class Session:
         after the step with `auto_step=False`. An optimizer that is not Adam or AdamW is not
         read, and the record says why once (`update_not_read`). It never raises.
 
-        Under a `GradScaler` given to `init`, call it before `scaler.update()`: the sizes of an
-        optimizer the scaler skipped are left out of the record only when they were read before
-        the scaler's verdict was taken there.
+        Under a `GradScaler` given to `init`, the sizes of an optimizer the scaler skipped on a step
+        are left out of that step's record, whether this is called before or after `scaler.update()`
+        (the verdicts it took are kept as device scalars until `session.step()`). When `session.step()`
+        comes before `scaler.update()`, they are taken off the step just ended while it is still in
+        memory; a `flush()` or `close()` between the two hands it to the writer first, and its
+        record keeps the sizes read.
         """
         if self._closed_call("record_updates()"):
             return
@@ -4383,6 +4455,10 @@ class Session:
             self._ring_no_optimizer.append(no_optimizer)
             self._ring_update_seen.append(self._update_recorded)
             self._update_recorded = False
+            if self._skip_found:
+                self._note_read_after_update()
+            self._late_rows = ((self._steps_committed + 1, self._update_rows_by)
+                               if self._scaler_verdict_late and self._update_rows_by else None)
             self._update_rows_by = {}
         if self._spread_recorded and self._spread is not None and self._ring_spread is not None:
             self._ring_spread[row].copy_(self._spread)
@@ -4500,6 +4576,7 @@ class Session:
                                                                                    probe_off_written)
             self._grads_recorded = self._clip_recorded = self._update_recorded = False
             self._update_rows_by = {}
+            self._skip_found, self._late_rows = {}, None
             self._update_pending.clear()
             self._owners_now.clear()
             self._grads_partial = self._read_all = self._by_hand = False
@@ -6286,8 +6363,8 @@ class Session:
                     record["frozen_weights"] = _frozen_record(amp)
             if flagged:
                 self._say_flagged(record, flagged, gone, names, steps[i])
-                if not record.get("update_rms", True):
-                    del record["update_rms"]
+            if not record.get("update_rms", True):
+                del record["update_rms"]
             if scalars is not None and scalars[i]:
                 record["scalars"] = scalars[i]
             if waits is not None and waits[i] is not None:
