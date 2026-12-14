@@ -229,14 +229,15 @@ def test_l21_the_recorded_captures_named_for_a_rank_are_counted_as_one_rank(tmp_
 # --- 3. From lane Z2: the rank one rank's evidence of a shared file judged ------------------------
 
 
-def shared(folder: Path, name: str = "both.jsonl", ranks: tuple[int, ...] = (0, 1, 2), spike_on: int | None = None) -> Path:
-    """One file of several ranks, their rows interleaved; `spike_on` gives that rank a grad spike."""
+def shared(folder: Path, name: str = "both.jsonl", ranks: tuple[int, ...] = (0, 1, 2), broken_on: int | None = None) -> Path:
+    """One file of several ranks, their rows interleaved; `broken_on` gives that rank a gradient norm that is not a number at
+    step 40, an invariant (a gradient spike, which the rank had here until Dec 13, 2026, is an observation since)."""
     rows = []
     for step in range(60):
         for rank in ranks:
             found = row(step, rank=rank)
-            if rank == spike_on and step == 40:
-                found["grad_norm"] = 1e6
+            if rank == broken_on and step == 40:
+                found["grad_norm"] = "nan"
             rows.append(found)
     return write(folder / name, rows)
 
@@ -244,7 +245,7 @@ def shared(folder: Path, name: str = "both.jsonl", ranks: tuple[int, ...] = (0, 
 def test_z2_the_row_names_the_rank_the_evidence_of_a_shared_file_judged(tmp_path):
     """Fail before: `evidence.rank` None and "without saying which" in the detail, though the
     evidence says `rank: 1` and `ranks_in_source: [0, 1, 2]`."""
-    path = shared(tmp_path, spike_on=1)
+    path = shared(tmp_path, broken_on=1)
     judged(path, rank=1)
     found = only_row(tmp_path)
     cell = found["evidence"]
@@ -252,18 +253,18 @@ def test_z2_the_row_names_the_rank_the_evidence_of_a_shared_file_judged(tmp_path
     assert "its evidence file is rank 1's of the ranks 0, 1, 2 the file held when it was written" in cell["detail"]
     assert "without saying which" not in cell["detail"]
     # The other ranks are still not judged, and the incidents are rank 1's.
-    assert found["run_state"] == "unhealthy" and found["incidents"] == {"anomaly": 1}
+    assert found["run_state"] == "unhealthy" and found["incidents"] == {"invariant": 1}
     assert "rank 1's" in cell["detail"] and "the other ranks are not judged" in cell["detail"]
     # Rank 0's evidence, with no incident: unknown, never healthy.
     judged(path, rank=0)
     found = only_row(tmp_path)
     assert (found["evidence"]["rank"], found["run_state"]) == (0, "unknown")
     # The same for a file named for a rank, whose ranks the listing reads whole.
-    named = shared(tmp_path / "named", f"{RUN}.rank0.jsonl", spike_on=2)
+    named = shared(tmp_path / "named", f"{RUN}.rank0.jsonl", broken_on=2)
     judged(named, rank=2)
     found = only_row(tmp_path / "named")
     assert (found["rank_count"], found["evidence"]["rank"], found["evidence"]["ranks_in_source"]) == (3, 2, [0, 1, 2])
-    assert found["incidents"] == {"anomaly": 1}
+    assert found["incidents"] == {"invariant": 1}
 
 
 def test_z2_evidence_that_names_its_rank_without_the_ranks_in_source_still_names_it(tmp_path):
