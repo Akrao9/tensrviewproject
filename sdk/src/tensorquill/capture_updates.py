@@ -172,7 +172,8 @@ def _step_changed_below(cls: type, base: type) -> type | None:
 
 def resolve(optimizer: Any, table: AdapterTable = EMPTY) -> Resolved:
     """The reader for `optimizer`, by the contract's precedence (the module docstring). Pure: it reads classes and the
-    table, calls no reader and takes no step. With an empty table and an optimizer without `tensorquill_updates`, the
+    table, calls no reader and takes no step; the optimizer's method is found in its class's namespace and bound, never
+    looked up on the instance, so a property of that name is not run (and is not a reader). With an empty table and an optimizer without `tensorquill_updates`, the
     answer is the one `capture._not_adam` gives, word for word."""
     from .capture import _not_adam
 
@@ -195,11 +196,12 @@ def resolve(optimizer: Any, table: AdapterTable = EMPTY) -> Resolved:
             return Resolved(None, None, REASONS["own_step"].format(cls=changed.__name__, base=base.__name__))
         return Resolved(EXPLICIT, reader, None)
     owner = next((klass for klass in cls.__mro__ if PROVIDER_METHOD in vars(klass)), None)
-    if owner is not None and callable(getattr(optimizer, PROVIDER_METHOD, None)):
+    method = vars(owner)[PROVIDER_METHOD] if owner is not None else None
+    if callable(method) and hasattr(method, "__get__"):
         changed = _step_changed_below(cls, owner)
         if changed is not None:
             return Resolved(None, None, REASONS["own_step"].format(cls=changed.__name__, base=owner.__name__))
-        return Resolved(PROVIDER, getattr(optimizer, PROVIDER_METHOD), None)
+        return Resolved(PROVIDER, method.__get__(optimizer, cls), None)
     why = _not_adam(optimizer)
     if why is None:
         return Resolved(BUILTIN, None, None)
