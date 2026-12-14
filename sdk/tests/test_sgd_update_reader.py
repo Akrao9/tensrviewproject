@@ -124,10 +124,6 @@ def test_under_a_closure_the_for_loop_nesterov_step_leaves_the_gradient_norms_as
         assert got == pytest.approx(want, rel=1e-5)
 
 
-@pytest.mark.xfail(strict=True, reason="open, found by the update-reader lane on Dec 14, 2026: under step(closure) "
-                                       "the gradient is read after the step, and PyTorch's foreach Nesterov step has "
-                                       "added momentum * buf into p.grad in place by then (1.9 times the gradient on "
-                                       "the first step)")
 def test_under_a_closure_the_foreach_nesterov_step_leaves_the_gradient_norms_as_formed():
     recorded, formed = _closure_grad_norms(True)
     for got, want in zip(recorded, formed):
