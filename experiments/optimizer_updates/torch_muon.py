@@ -107,7 +107,11 @@ def reference(optimizer: Any) -> dict[torch.Tensor, dict[str, torch.Tensor]]:
     """The step `optimizer` is about to take, in float64 from its state and gradients now (Newton-Schulz in float64,
     where PyTorch runs it in bfloat16): per parameter the direction RMS and the value after the step. `same_precision`
     is the RMS from PyTorch's own bfloat16 Newton-Schulz run again on the same input, which tells the error of
-    bfloat16 apart from an error of the measurement (a second orthogonalization, made only for this check)."""
+    bfloat16 apart from an error of the measurement (a second orthogonalization, made only for this check). That input
+    is built as the step builds it, by the same two float32 `lerp` calls on a copy of the momentum buffer, so it is
+    the step's input to the bit. Built in float64 and cast back, as it was until Dec 14, 2026, it equalled the step's
+    on an Apple M-series CPU and differed in the last float32 bit on a Linux x86-64 runner, where bfloat16
+    Newton-Schulz then gave 0.00454509 against the 0.00456383 measured for one parameter at one step (0.4%)."""
     muon = _module()
     out = {}
     for group in optimizer.param_groups:
@@ -130,7 +134,9 @@ def reference(optimizer: Any) -> dict[torch.Tensor, dict[str, torch.Tensor]]:
             rate = muon._adjust_lr(float(group["lr"]), group["adjust_lr_fn"], p.shape)
             direction = rate * x
             after = p.detach().double() * (1 - float(group["lr"]) * group["weight_decay"]) - direction
-            update = (g + (buf - g) * group["momentum"] if group["nesterov"] else buf).to(p.grad.dtype)
+            own = state["momentum_buffer"].clone() if "momentum_buffer" in state else torch.zeros_like(p.grad)
+            own.lerp_(p.grad, 1 - group["momentum"])
+            update = p.grad.lerp(own, group["momentum"]) if group["nesterov"] else own
             same = muon._zeropower_via_newtonschulz(update, group["ns_coefficients"], group["ns_steps"], group["eps"])
             out[p] = dict(rms=direction.square().mean().sqrt(), after=after,
                           same_precision=(same.float() * rate).square().mean().sqrt())
