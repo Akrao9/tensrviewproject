@@ -7,6 +7,7 @@ Needs the server binary: `cargo build --manifest-path server/Cargo.toml`, or poi
 
 from __future__ import annotations
 
+import math
 import os
 import signal
 import subprocess
@@ -442,7 +443,11 @@ def test_evaluation_is_paused_and_measured_but_a_quiet_training_phase_is_a_suspe
         status = _wait_for(run_dir, lambda s: s["pauses"].get("eval", {}).get("count") == 1)
         longest = status["pauses"]["eval"]["max_seconds"]
         assert longest > 0.2  # the pause was measured by the server from the phase changes
-        assert status["recommended_silent_seconds"] == max(1.0, float(-(-2 * longest // 1)))  # twice, rounded up, not below the floor
+        measured = status["restart"][0]["pauses"]["eval"]["max_seconds"]
+        assert longest == pytest.approx(measured, abs=0.0505)
+        assert status["recommended_silent_seconds"] in {  # twice, rounded up, not below the floor
+            max(1, math.ceil(2 * (measured + rounding))) for rounding in (-0.0005, 0.0005)
+        }
         # Back in training, the rank goes quiet: its heartbeats continue and say `train`.
         status = _wait_for(run_dir, lambda s: s["ranks"][0]["state"] == "silent")
         assert status["ranks"][0]["phase"] == "train" and status["ranks"][0]["severity"] == "warning"

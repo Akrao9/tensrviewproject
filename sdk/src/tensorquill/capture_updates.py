@@ -29,7 +29,8 @@ whatever the rest of the block holds), except on a record whose step the GradSca
 nothing was applied and nothing is said. Each optimizer class says each kind of reason once, at most
 `REASONS_PER_OPTIMIZER` kinds a session: a later kind is written on the record of the step it was found at, joined to
 the earlier ones with that step ("R1; and from step S: R2"), so which record says it does not depend on how far the
-writer lags; a reason found at a step that gets no record is written on the last record at close.
+writer lags; a reason found on an unrecorded step goes on the last pending record at close.
+If the writer has already received every record, close warns instead.
 
 What an orthogonalised step (Muon and its variants) gives depends on the implementation. nanochat's `MuonAdamW` holds
 each matrix group's update at `lr * max(1, rows/cols)**0.5 / sqrt(max(rows, cols))` (measured within 5.2e-7 by the
@@ -73,7 +74,7 @@ REASONS: dict[str, str] = {
     "omitted": "its update reader gave no value for {count} parameter(s) that have a gradient, the first {name}",
     "stale": "its update reader gave the tensor it gave on an earlier step, unwritten since, for {name}",
     "refused_value": "its update reader gave a value that is not a finite number of 0 or more for {name}",
-    "closure": "its update reader reads before the step, and step(closure) forms the gradient inside the step",
+    "closure": "its update reader needs exactly one closure evaluation before the update",
     "manual_pre_step": ("its update reader reads before the step, which only the optimizer hooks do (auto_step=True); "
                         "session.record_updates(optimizer) is called after it"),
     "shared": "{name} is stepped by two optimizers on one step, so neither one's update is the update applied",
@@ -318,8 +319,8 @@ class SGDReader(UpdateReader):
     foreach step adds `momentum * buf` into `p.grad` in place when there is no decay and no `maximize`, seen on
     PyTorch 2.15, Dec 14, 2026): their norm is worked out in `before()`, on the device, as one 0-d tensor per parameter,
     with `d = (1 + momentum * (1 - dampening)) * g + momentum**2 * buf` from the buffer before the step, and
-    `(1 + momentum) * g` on a parameter's first step. So this reader reads before the step, and a step with a closure
-    is not read (`capture_updates.REASONS["closure"]`).
+    `(1 + momentum) * g` on a parameter's first step. A step with a closure is read when the closure returns,
+    before SGD applies the gradient.
 
     Not read, said by name: a sparse gradient, and `fused=True` (the fused step unscales a GradScaler's gradient inside
     its kernel). Register it for SGD explicitly: `update_adapters={torch.optim.SGD: SGDReader()}`. Each combination

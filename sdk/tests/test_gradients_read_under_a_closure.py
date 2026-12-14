@@ -440,16 +440,14 @@ def test_a_session_that_saw_closure_steps_holds_none_of_them_and_is_freed_withou
     """With the collector off only reference counts free an object, so a cycle through the session (a bound method of
     it kept on it) or a step's optimizer or closure kept by it after the step, also after a step whose closure raised,
     shows here: the lead optimizer and the closures are gone once the loop lets go of them, with the session still open,
-    and the session is gone once closed and let go of, and with it the follower. The follower is held until the lead's
-    next step by the list of optimizers that stepped since the lead's last step (`_others_at_lead`), as before
-    closures were read inside the step."""
+    and the session is gone once closed and let go of, and the follower is also released before close."""
     was = gc.isenabled()
     gc.collect()
     gc.disable()
     try:
         held: list = []
         lead, follower, closure, failing = _closure_steps(held, raising)
-        assert [lead(), closure(), failing()] == [None, None, None]
+        assert [lead(), follower(), closure(), failing()] == [None, None, None, None]
         session = held.pop()
         session.close()
         gone = weakref.ref(session)

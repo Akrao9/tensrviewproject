@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from . import _flight_shutdown
 from .jsontext import loads as _json_loads
 from .identity import BOUNDS, MAX_EXPECTED_RANKS, MalformedRecordError, _shown
 from .manifest import METADATA_KEY as MANIFEST_KEY, _say, manifest_to_send
@@ -222,6 +223,7 @@ class FlightSender:
         self._reported = False
         self._pid = os.getpid()
         self._closing = threading.Event()
+        self._stop = threading.Event()
         self._deadline = math.inf
         self._hold = hold
         self._attempt: int | None = None
@@ -240,6 +242,7 @@ class FlightSender:
         self._thread = threading.Thread(
             target=self._run, name=f"tensorquill-flight-rank{rank}", daemon=True
         )
+        _flight_shutdown.track(self)
         self._thread.start()
 
     @property
@@ -332,6 +335,15 @@ class FlightSender:
         except OSError:
             return None
 
+    def _stop_sending(self) -> None:
+        """No further attempts or batches. An in-flight RPC can still require cleanup."""
+        self._stop.set()
+        self._deadline = 0.0
+        self._closing.set()
+
+    def _expired(self) -> bool:
+        return self._closing.is_set() and time.monotonic() >= self._deadline
+
     def close(self, timeout: float = CLOSE_TIMEOUT, *, end: Mapping[str, Any] | None = None) -> bool:
         """Send the complete lines that are left and wait up to `timeout` seconds for the
         server to store them. A sender that `sends_end` then sends the rank's end, `end` when given
@@ -344,7 +356,9 @@ class FlightSender:
         sent from its first byte to another store, run or rank, which is said); if not, says where the local
         file is. A refusal for good this sender met was said once when it came, so the close adds no line
         for it; one an earlier sender met is said here, once. Call after the local file's writer has been
-        closed.
+        closed. Up to 50 ms of the timeout (at most five percent) is reserved for the worker
+        to unwind. After the deadline no new batches or retries are started. The process exit hook
+        gives outstanding calls one final bounded wait shared by all senders.
 
         In a forked child (a `DataLoader` worker, a `multiprocessing` process) this does
         nothing and returns False: a fork copies this object but not its thread, and the
@@ -355,9 +369,11 @@ class FlightSender:
             return False
         if end is not None:
             self.rank_end = end
-        self._deadline = time.monotonic() + timeout
+        cleanup = min(0.05, max(0.0, timeout) * 0.05)
+        self._deadline = min(self._deadline, time.monotonic() + timeout - cleanup)
         self._closing.set()
         self._thread.join(timeout)
+        self._stop_sending()
         if self._stopped_for_good is not None or self._ended_unsaid:
             return False
         try:
@@ -434,8 +450,7 @@ class FlightSender:
         once when that listener is closed; it says nothing then either. For a caller that says itself why the send
         ended (`send.send_one` when its `stop` is set)."""
         self._ended_unsaid = True
-        self._deadline = time.monotonic()
-        self._closing.set()
+        self._stop_sending()
 
     def _run(self) -> None:
         deadline = time.monotonic() + FIRST_BEAT_HOLD_SECONDS + 1.0
@@ -447,7 +462,7 @@ class FlightSender:
             (self._hold if self._hold is not None and not self._hold.is_set() else self._named).wait(0.05)
         ceiling = self._backoff_base
         retried_on_close = False
-        while True:
+        while not self._expired():
             was_closing = self._closing.is_set()
             refused = self.refused_batches
             try:
@@ -522,7 +537,7 @@ class FlightSender:
                 remaining = self._deadline - time.monotonic()
                 if remaining <= 0:
                     return
-                time.sleep(min(delay, remaining))
+                self._stop.wait(min(delay, remaining))
                 if time.monotonic() >= self._deadline:
                     return
                 continue
@@ -1024,6 +1039,10 @@ class FlightSender:
         return found or _source_of(self._binding) or source_id_of(self.path)
 
     def _stream(self) -> None:
+        """Bound DNS and the initial gRPC handshake separately. DoPut can block before returning a
+        writer, then allocate Arrow's schema while unwinding. A closing retry also has an RPC deadline.
+        A live stream can run for the entire training job, so only its connection setup is bounded.
+        """
         import pyarrow as pa
         import pyarrow.flight as flight
 
@@ -1054,23 +1073,40 @@ class FlightSender:
         left_out = 0
         self._store_id = None
         sent = 0
+        if self._expired():
+            return
         schema = flight_schema()
+        if self._expired():
+            return
         wire = sent_schema()
         if self._from_serve:
             self._token = served_token(self._location)
         headers = [(b"authorization", f"Bearer {self._token}".encode())] if self._token else []
+        connect_ms = _flight_shutdown.CONNECT_SECONDS * 1000
         client_kwargs: dict[str, Any] = {
             "generic_options": [("grpc.keepalive_time_ms", 30_000), ("grpc.keepalive_timeout_ms", 10_000),
+                                ("grpc.dns_ares_query_timeout", connect_ms),
+                                ("grpc.min_reconnect_backoff_ms", connect_ms),
                                 *_proxy_channel_options(self._location)],
         }
         if self._tls_root_certs is not None:
             client_kwargs["tls_root_certs"] = self._tls_root_certs
         _say_trace_with_proxy_credentials(self._location)
+        if self._expired():
+            return
         client = flight.FlightClient(self._location, **client_kwargs)
         handed = False
         try:
+            if self._expired():
+                return
             descriptor = flight.FlightDescriptor.for_path("runs", self.run_id, f"rank={self.rank}")
-            writer, reader = client.do_put(descriptor, wire, flight.FlightCallOptions(headers=headers))
+            if self._expired():
+                return
+            timeout = max(0.0, self._deadline - time.monotonic()) if self._closing.is_set() else None
+            options = flight.FlightCallOptions(headers=headers, timeout=timeout)
+            if self._expired():
+                return
+            writer, reader = client.do_put(descriptor, wire, options)
             life["opened"] = time.monotonic()
             failure: list[BaseException] = []
             ended = threading.Event()
@@ -1081,12 +1117,12 @@ class FlightSender:
 
             def read_acks() -> None:
                 try:
-                    while True:
+                    while not self._expired():
                         buffer = reader.read()
                         if buffer is None:
                             return
                         with self._answers_lock:
-                            if number != self._stream_no:
+                            if number != self._stream_no or self._expired():
                                 return
                             if not take(buffer):
                                 return
@@ -1125,7 +1161,11 @@ class FlightSender:
                 return True
 
             acks = threading.Thread(target=read_acks, name="tensorquill-flight-acks", daemon=True)
-            acks.start()
+            if self._expired():
+                handed = True
+                self._end_call(writer, client, life, False)
+                return
+            _flight_shutdown.start_helper(acks)
             waiting_since: float | None = None
             first_batch = True
 
@@ -1166,12 +1206,24 @@ class FlightSender:
                 first_batch = first_batch and asking
                 return json.dumps(metadata).encode()
 
+            def write(metadata: bytes, batch: Any = None) -> None:
+                """Check the deadline again after Arrow allocations, which can outlast close()."""
+                if self._expired():
+                    raise TimeoutError("Flight sender closed before preparing a batch")
+                if batch is None:
+                    batch = pa.RecordBatch.from_pylist([], schema=wire)
+                    if self._expired():
+                        raise TimeoutError("Flight sender closed while preparing a batch")
+                buffer = pa.py_buffer(metadata)
+                if self._expired():
+                    raise TimeoutError("Flight sender closed before writing a batch")
+                writer.write_with_metadata(batch, buffer)
+
             try:
                 if probing:
                     self._source_id = self._source_at_start(saved)
                     try:
-                        empty = pa.RecordBatch.from_pylist([], schema=wire)
-                        writer.write_with_metadata(empty, pa.py_buffer(metadata_for(0, [], asking=True)))
+                        write(metadata_for(0, [], asking=True))
                         while not answered.is_set() and not ended.is_set():
                             if self._closing.is_set() and time.monotonic() >= self._deadline:
                                 break
@@ -1202,9 +1254,11 @@ class FlightSender:
                 opened_at = asked_since = time.monotonic()
                 keepalives = unanswered = 0
                 asked_at: int | None = None
-                while not ended.is_set():
+                while not ended.is_set() and not self._expired():
                     closing = self._closing.is_set()
                     units, end, raw = read_units(self.path, sent, self._batch_steps, self._batch_bytes)
+                    if self._expired():
+                        break
                     lines = [line for unit in units for line in unit.lines]
                     now = time.monotonic()
                     if units and waiting_since is None:
@@ -1212,7 +1266,11 @@ class FlightSender:
                     full = (len(lines) >= self._batch_steps
                             or sum(len(line) + 1 for line in lines) >= self._batch_bytes)
                     if units and (full or closing or now - waiting_since >= self._batch_seconds):
+                        if self._expired():
+                            break
                         proof = prove_batch(units, self.run_id, schema)
+                        if self._expired():
+                            break
                         self.skipped_lines += proof.skipped + proof.unstorable
                         left_out += proof.unstorable
                         if proof.moved:
@@ -1226,7 +1284,7 @@ class FlightSender:
                         if self._source_id is None:
                             self._source_id = first_unit_id(units, raw, start) or source_id_of(self.path)
                         metadata = metadata_for(end, proof.steps, start=start, skipped=proof.skipped_units)
-                        writer.write_with_metadata(proof.batch, pa.py_buffer(metadata))
+                        write(metadata, proof.batch)
                         sent = life["sent"] = end
                         life["batches"] += 1
                         life["arrow_bytes"] += proof.batch.nbytes
@@ -1246,23 +1304,21 @@ class FlightSender:
                                     "and opened again")
                         keepalives += 1
                         asked_at = life["acks"]
-                        empty = pa.RecordBatch.from_pylist([], schema=wire)
-                        writer.write_with_metadata(empty, pa.py_buffer(metadata_for(0, [], asking=True,
-                                                                                    keepalive=keepalives)))
+                        write(metadata_for(0, [], asking=True, keepalive=keepalives))
                         self.keepalives_sent += 1
                         life["keepalives"] = keepalives
                         asked_since = time.monotonic()
                         continue
                     ended.wait(self._poll_seconds) if closing else self._closing.wait(self._poll_seconds)
-                if not ended.is_set() and self._sends_end and not (self._end_unknown and self._rank_end is None):
-                    life["end_sent"] = True
-                    empty = pa.RecordBatch.from_pylist([], schema=wire)
+                if (not self._expired() and not ended.is_set() and self._sends_end
+                        and not (self._end_unknown and self._rank_end is None)):
                     ending = self._rank_end if self._rank_end is not None else CLOSED_END
-                    writer.write_with_metadata(empty, pa.py_buffer(metadata_for(sent, [], ending=ending)))
-                if not ended.is_set():
+                    write(metadata_for(sent, [], ending=ending))
+                    life["end_sent"] = True
+                if not self._expired() and not ended.is_set():
                     life["done_writing"] = True
                     writer.done_writing()
-                    while not ended.wait(self._poll_seconds):
+                    while not ended.wait(min(self._poll_seconds, max(0.0, self._deadline - time.monotonic()))):
                         if time.monotonic() >= self._deadline:
                             break
                         if (not life.get("end_sent") and self._acked >= sent and self._rows_acked == self._accounted
@@ -1304,7 +1360,7 @@ class FlightSender:
 
         def end() -> None:
             try:
-                if not wrote_done:
+                if not wrote_done and not self._expired():
                     try:
                         writer.done_writing()
                     except BaseException:  # noqa: BLE001  the close below says what the call ended with
@@ -1316,7 +1372,7 @@ class FlightSender:
                 _close_quietly(client)
                 finished.set()
 
-        threading.Thread(target=end, name="tensorquill-flight-closer", daemon=True).start()
+        _flight_shutdown.start_helper(threading.Thread(target=end, name="tensorquill-flight-closer", daemon=True))
         bound = CALL_END_SECONDS
         if self._closing.is_set():
             bound = min(bound, max(0.05, self._deadline - time.monotonic()))

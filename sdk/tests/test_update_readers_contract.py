@@ -794,7 +794,14 @@ def test_a_closure_called_twice_is_read_once_after_the_step():
     assert len(calls) == 3 and all(list(r["update_rms"]) == NAMES for r in sink.records)
 
 
-def test_a_reader_that_reads_before_the_step_is_refused_under_a_closure():
+@pytest.mark.parametrize("calls", [0, 1, 2])
+def test_a_reader_that_reads_before_the_step_needs_one_closure_return(calls):
+    class WithClosure(Plain):
+        def step(self, closure=None):
+            for _ in range(calls):
+                closure()
+            return super().step()
+
     class Before(cu.UpdateReader):
         reads_before_step = True
 
@@ -805,7 +812,7 @@ def test_a_reader_that_reads_before_the_step_is_refused_under_a_closure():
             return before
 
     model = _model()
-    opt = Plain(model.parameters())
+    opt = WithClosure(model.parameters())
     sink = tensorquill.MemorySink()
 
     def closure():
@@ -817,8 +824,13 @@ def test_a_reader_that_reads_before_the_step_is_refused_under_a_closure():
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: Before()}):
         for _ in range(2):
             opt.step(closure)
-    assert all("update_rms" not in r for r in sink.records)
-    assert _said(sink.records) == {"Plain": cu.REASONS["closure"]}
+    assert len(sink.records) == 2
+    if calls == 1:
+        assert all(list(r["update_rms"]) == NAMES for r in sink.records)
+        assert not _said(sink.records)
+    else:
+        assert all("update_rms" not in r for r in sink.records)
+        assert _said(sink.records) == {"WithClosure": cu.REASONS["closure"]}
 
 
 def test_accumulated_gradients_are_read_once_per_optimizer_step():

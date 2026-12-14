@@ -6,7 +6,7 @@ float64 to 1e-6 (the formula; the record keeps float32), and in float32 to 2e-4 
 momentum (its first step initialises the buffer with no dampening), dampening, `maximize`, Nesterov, coupled weight
 decay, and the pairs that read before the step (decay with Nesterov, decay with momentum); then every dense combination
 SGD accepts (sixteen: none, momentum, momentum with dampening or Nesterov, each with and without decay and `maximize`). A sparse gradient and
-`fused=True` are not read and are said by name; a step with a closure is not read (the reader reads before the step).
+`fused=True` are not read and are said by name; a single closure supplies the gradients just before the update.
 A healthy run has no `update_spike`; the rate times 30 after warm-up is one, at its step.
 """
 
@@ -179,10 +179,14 @@ def test_fused_sgd_is_said_and_not_read():
     assert records[0]["update_not_read"] == {"SGD": cu.SGD_REASONS["fused"]}
 
 
-def test_a_step_with_a_closure_is_not_read_and_said():
+@pytest.mark.parametrize("settings", [{}, {"momentum": 0.9}, {"momentum": 0.9, "nesterov": True},
+                                      {"weight_decay": 0.1}])
+def test_a_step_with_a_closure_reads_the_applied_update(settings):
     model = _model()
-    opt = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1, foreach=True, **settings)
     sink = tensorquill.MemorySink()
+
+    applied = []
 
     def closure():
         opt.zero_grad()
@@ -193,9 +197,13 @@ def test_a_step_with_a_closure_is_not_read_and_said():
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(),
                           update_adapters={opt: cu.SGDReader()}):
         for _ in range(2):
+            before = {name: p.detach().clone() for name, p in model.named_parameters()}
             opt.step(closure)
-    assert all("update_rms" not in r for r in sink.records)
-    assert sink.records[0]["update_not_read"] == {"SGD": cu.REASONS["closure"]}
+            applied.append(_applied(before, model))
+    assert len(sink.records) == 2
+    for record, expected in zip(sink.records, applied):
+        assert "update_not_read" not in record
+        assert record["update_rms"] == pytest.approx(expected, rel=2e-4)
 
 
 def test_a_complex_parameter_counts_its_real_view():

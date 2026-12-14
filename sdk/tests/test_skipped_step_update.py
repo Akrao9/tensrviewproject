@@ -79,8 +79,8 @@ def test_judging_reads_the_same_with_the_sizes_gone():
 def _by_hand(order, skip_first_at=(), skip_both_at=(), fused=(True, True), steps=4, every=2, reader=None,
              flush_between=False):
     """The loop of `_two_halves` with `auto_step=False`, its calls in `order`: "read-update-step" (the sizes read
-    before `scaler.update()`), "update-read-step" (read after it) or "read-step-update" (`session.step()` before it, so
-    the scaler's verdict is late). `reader` reads the first optimizer through `update_adapters`."""
+    before `scaler.update()`), "update-read-step" (read after it) or "read-step-update" (the completed verdict is read
+    at `session.step()` before `scaler.update()`). `reader` reads the first optimizer through `update_adapters`."""
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 3), nn.Tanh(), nn.Linear(3, 1))
     first = torch.optim.AdamW(model[0].parameters(), lr=1e-2, fused=fused[0])
@@ -163,12 +163,10 @@ def test_by_hand_a_non_fused_optimizer_the_scaler_did_not_call_has_no_size_on_th
 
 @pytest.mark.parametrize("every", [1, 2, 3])
 def test_by_hand_a_late_verdict_takes_the_sizes_off_the_step_it_judged_not_the_next(every):
-    """`session.step()` before `scaler.update()`: the verdict arrives after the step ended. Its `step_skipped` lands on
-    the next record, as before; the skipped optimizer's sizes are taken off the step it judged while that step is in
-    memory, whether it sits mid-ring (every=3), last in the ring or kept back (every=1, 2), and the next step keeps
-    every size it read."""
+    """Both the skip and the omitted updates belong to the same record for every ring size."""
     records = _by_hand("read-step-update", skip_first_at={1}, every=every)
-    assert [r.get("step_skipped") for r in records] == [None, False, True, False]
+    assert [r.get("step_skipped") for r in records] == [False, True, False, False]
+    assert records[1]["step_skipped_part"] == {"skipped": 1, "of": 2}
     assert _names(records) == [ALL, sorted(SECOND), ALL, ALL]
     assert all("update_not_read" not in r for r in records)
 
@@ -178,11 +176,11 @@ def test_by_hand_a_late_verdict_on_a_step_both_optimizers_skipped():
     assert ["update_rms" in r for r in records] == [True, False, True, True]
 
 
-def test_by_hand_a_late_verdict_leaves_a_step_already_handed_to_the_writer_as_it_was():
-    """A step handed to the writer by a `flush()` between `session.step()` and `scaler.update()` is never rewritten:
-    its record keeps the sizes read (the limit the README states)."""
+def test_by_hand_a_flush_before_scaler_update_already_has_the_verdict():
     records = _by_hand("read-step-update", skip_first_at={1}, flush_between=True)
-    assert _names(records) == [ALL, ALL, ALL, ALL]
+    assert _names(records) == [ALL, sorted(SECOND), ALL, ALL]
+    assert [r["step_skipped"] for r in records] == [False, True, False, False]
+    assert records[1]["step_skipped_part"] == {"skipped": 1, "of": 2}
 
 
 @pytest.mark.parametrize("order", ["read-update-step", "update-read-step", "read-step-update"])

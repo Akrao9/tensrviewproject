@@ -471,11 +471,8 @@ def test_step_skipped_by_through_a_real_server(tmp_path, monkeypatch):
         assert server.terminate() == 0
 
 
-def test_a_caller_skip_before_the_scalers_update_has_no_scaler_outcome():
-    """`scaler.step` ran but `scaler.update()` comes only after `session.step`: the scaler's verdict is
-    read at `update()` (`_record_scaler`), so at the call there is none for this update. The outcome
-    is unknown, and the record does not say the scaler applied it. (That verdict then lands on the
-    next record, as it does today without the argument.)"""
+def test_a_caller_skip_before_the_scalers_update_has_the_completed_step_outcome():
+    """GradScaler.step has already stored the verdict, even before GradScaler.update."""
     model = _model()
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     amp = torch.amp.GradScaler("cpu", init_scale=1024.0)
@@ -490,7 +487,7 @@ def test_a_caller_skip_before_the_scalers_update_has_no_scaler_outcome():
     session.close()
     first, second = sink.records
     assert first["step_skipped"] is True and first["step_skipped_by"] == "caller"
-    assert "scaler_applied" not in first and "grad_scale" not in first
+    assert first["scaler_applied"] is True and first["grad_scale"] == 1024.0
     assert second["step_skipped"] is False and "scaler_applied" not in second
 
 
@@ -519,17 +516,15 @@ def _order_run(plan: list[tuple[bool, bool, bool]]) -> list[dict]:
     return sink.records
 
 
-def test_a_late_verdict_of_an_earlier_update_never_says_the_scaler_applied_a_caller_skip():
-    """With `scaler.update()` after `session.step`, each verdict reaches the record after its own
-    update's (as today). It is of an update already ended, so it never gives `scaler_applied`: not
-    on the next update's caller skip in the same order, and not on a next update that went to the
-    optimizer directly. A next update whose own verdict came before its `session.step` has it."""
+def test_a_scaler_verdict_is_consumed_once_on_the_matching_step():
+    """A direct update following a scaled one must never inherit the previous verdict."""
     late_then_late = _order_run([(True, False, True), (True, True, True)])
     late_then_direct = _order_run([(True, False, True), (False, True, False)])
     late_then_in_time = _order_run([(True, False, True), (True, True, False)])
     for records in (late_then_late, late_then_direct, late_then_in_time):
         assert [r.get("step_skipped_by", "-") for r in records] == ["-", "caller"]
-    assert "scaler_applied" not in late_then_late[1]
+    assert late_then_late[1]["scaler_applied"] is True
+    assert "grad_scale" not in late_then_direct[1]
     assert "scaler_applied" not in late_then_direct[1]
     assert late_then_in_time[1]["scaler_applied"] is True
     in_time = _order_run([(True, True, False), (True, True, False)])
