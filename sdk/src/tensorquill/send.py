@@ -379,7 +379,9 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     "not_confirmed", "words": ..., "unreached": None | "unreachable" | "silent" | "token", "end": ..., "notes": [...]}`.
     `unreached` is set when the server took nothing of the file and the sender's last error is a failure to reach it
     or to be let in (`_not_let_through`), or the server answered nothing at all within `timeout` ("silent"): every
-    file after it would meet the same. `newest` is the newest attempt among the rank's files being sent: the file's
+    file after it would meet the same. A peer that takes the connection and never speaks HTTP/2 is silent too: since
+    the sender bounds the connection handshake (Dec 14, 2026) each attempt ends with gRPC's "timed out before
+    receiving SETTINGS frame" in place of no error at all, and it is read by those words. `newest` is the newest attempt among the rank's files being sent: the file's
     end is told only when its marker is of that attempt. `stop`, once set, ends this send where it is (another file's
     verdict, above, or Ctrl-C); what the server confirmed until then is kept. `flights` gets this send's `_Flight`
     while it runs, for Ctrl-C to keep."""
@@ -481,6 +483,8 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         return result("sent", f"sent whole ({counted})")
     error = sender.last_error
     kind = _not_let_through(error)
+    if kind == "unreachable" and acked == 0 and "before receiving SETTINGS frame" in str(error):
+        kind = "silent"
     reasons: list[str] = []
     if isinstance(error, (OverTheLimit, RunIdRefused, ProxyUnusable)):
         reasons.append(_words(error))
