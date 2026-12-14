@@ -9,10 +9,12 @@ returns, before the optimizer changes anything (`_wrap_closure`). Run on CPU onl
 
 from __future__ import annotations
 
+import gc
 import os
 import subprocess
 import sys
 import textwrap
+import weakref
 
 import pytest
 import torch
@@ -400,6 +402,61 @@ def test_a_read_in_the_closure_that_raises_stops_capture_once_and_training_goes_
     losses_off, params_off = run(False)
     assert losses == losses_off
     assert all(torch.equal(a, b) for a, b in zip(params, params_off))
+
+
+def _closure_steps(session_holder: list, raising: bool):
+    model = _model()
+    lead = torch.optim.SGD(model[0].parameters(), **SGD)
+    follower = torch.optim.SGD(model[2].parameters(), **SGD)
+    x = torch.randn(8, 4)
+    session_holder.append(tensorquill.init(model, sink=tensorquill.MemorySink(), weights=False, layers=(),
+                                           heartbeat_seconds=None))
+
+    def closure():
+        model.zero_grad()
+        loss = model(x).pow(2).mean()
+        loss.backward()
+        return loss
+
+    def failing():
+        closure()
+        raise RuntimeError("from the closure")
+
+    for _ in range(2):
+        lead.step(closure)
+        follower.step(closure)
+    if raising:
+        try:
+            lead.step(failing)
+        except RuntimeError:
+            pass
+    return weakref.ref(lead), weakref.ref(follower), weakref.ref(closure), weakref.ref(failing)
+
+
+@pytest.mark.parametrize("raising", [False, True], ids=["ended", "a-closure-raised"])
+def test_a_session_that_saw_closure_steps_holds_none_of_them_and_is_freed_without_a_collection(raising):
+    """With the collector off only reference counts free an object, so a cycle through the session (a bound method of
+    it kept on it) or a step's optimizer or closure kept by it after the step, also after a step whose closure raised,
+    shows here: the lead optimizer and the closures are gone once the loop lets go of them, with the session still open,
+    and the session is gone once closed and let go of, and with it the follower. The follower is held until the lead's
+    next step by the list of optimizers that stepped since the lead's last step (`_others_at_lead`), as before
+    closures were read inside the step."""
+    was = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        held: list = []
+        lead, follower, closure, failing = _closure_steps(held, raising)
+        assert [lead(), closure(), failing()] == [None, None, None]
+        session = held.pop()
+        session.close()
+        gone = weakref.ref(session)
+        del session
+        assert gone() is None
+        assert follower() is None
+    finally:
+        if was:
+            gc.enable()
 
 
 def test_two_sessions_on_two_models_each_record_what_their_closure_formed():
