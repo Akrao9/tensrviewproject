@@ -47,16 +47,16 @@ nanochat at 92d63d4, float32 compute, a two-layer model of width 128 with 21 par
   rate spike of 30 times showed as 30 times on all 21 parameters, while a seeded gradient spike (loss times 1000)
   left every Muon parameter's RMS unchanged (ratio 1 within 1e-6) and moved the AdamW ones by 0.88 to 2.1 times.
   `update_spike`'s verdict on these series is still owed: it needs the reader interface.
-- For a bfloat16 parameter in an AdamW group the measured RMS was within 1e-6 of the reference, while the stored
+- For a bfloat16 parameter in an AdamW group the measured RMS was within 1.3e-6 of the reference, while the stored
   change (what a reader after the step sees) was off by up to 1.3% at a rate of 0.01 and 0.16% at 0.2.
 - TensorQuill on and off (`updates=True`, every step) gave the same final parameters and gradients, steps 0 to 5,
   and `update_not_read` = `{"MuonAdamW": "MuonAdamW is not Adam or AdamW: ..."}`. The recorded `lr` is each
   group's `lr`; the Muon groups of tall matrices apply `lr * sqrt(rows / cols)` (twice it for `c_fc`, 512 by 128).
 - Compiled as `base_train.py` compiles (aot_eager and inductor on the CPU): no graph break in either arm, the same
   10 frames compiled, nanochat's two kernels compiled 4 times each (once per shape) with and without capture.
-- Step time on the CPU, medians of 70 interleaved steps: capture 1.05 and 1.09, measured optimizer 1.10 and 1.04,
-  post-step copy reader 1.10 and 0.98 times the stock step, in two runs; at this size the arms are within run-to-run
-  noise. No figure on a GPU, and nothing here says anything about more than one rank.
+- Step time on the CPU (6 threads), medians of 70 interleaved steps of the eager model, in two runs: capture 1.00 and
+  1.03, measured optimizer 1.06 and 1.05, post-step copy reader 1.10 and 1.06 times the stock step (15.5 to 17.0
+  ms). No figure on a GPU, and nothing here says anything about more than one rank.
 """
 from __future__ import annotations
 
@@ -674,8 +674,19 @@ def main(argv: list[str] | None = None) -> int:
         result = compilation(nano, args.capture == "on", steps=args.steps or 6, backend=args.backend, device=args.device)
     else:
         result = timing(nano, rounds=args.rounds, steps=args.steps or 10, device=args.device)
-    print(json.dumps(result, default=str))
+    print(json.dumps(_plain(result), default=str, allow_nan=False))
     return 0
+
+
+def _plain(value: Any) -> Any:
+    """`value` with every float that is not finite written as its name (`"nan"`, `"inf"`), so the output is JSON."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
 
 
 def run_arm(capture: bool, backend: str, steps: int = 6, nanochat: str | None = None, env: dict | None = None,

@@ -21,7 +21,8 @@ detached 0-dimensional tensor per parameter on its device, with no host read.
 
 Results, run on the CPU only (Dec 14, 2026, PyTorch 2.15.0, three bias-free layers: 32 by 16, 32 by 32, 4 by 32,
 weight decay 0.1): the kept direction's RMS equalled the RMS of the parameter's change with the decay taken out
-within 3.3e-7, and the float64 reference within 5.3% (PyTorch orthogonalizes in bfloat16); keeping it left training
+within 3.3e-7, and the float64 reference within 5.3%; PyTorch's own bfloat16 orthogonalization run again on the
+same input gave the measured value exactly, so the 5.3% is bfloat16's, not the measurement's; keeping it left training
 bit-identical; a seeded learning-rate spike of 30 times showed as 30 times, and a seeded gradient spike (loss times
 1000) did not raise any parameter's RMS (0.56 to 1.0 times), since the orthogonalization divides by the norm; with
 TensorQuill on and off the parameters and gradients were the same and `update_not_read` was
@@ -95,7 +96,9 @@ def update_rms(optimizer: Any) -> dict[torch.Tensor, torch.Tensor]:
 
 def reference(optimizer: Any) -> dict[torch.Tensor, dict[str, torch.Tensor]]:
     """The step `optimizer` is about to take, in float64 from its state and gradients now (Newton-Schulz in float64,
-    where PyTorch runs it in bfloat16): per parameter the direction RMS and the value after the step."""
+    where PyTorch runs it in bfloat16): per parameter the direction RMS and the value after the step. `same_precision`
+    is the RMS from PyTorch's own bfloat16 Newton-Schulz run again on the same input, which tells the error of
+    bfloat16 apart from an error of the measurement (a second orthogonalization, made only for this check)."""
     muon = _module()
     out = {}
     for group in optimizer.param_groups:
@@ -118,7 +121,10 @@ def reference(optimizer: Any) -> dict[torch.Tensor, dict[str, torch.Tensor]]:
             rate = muon._adjust_lr(float(group["lr"]), group["adjust_lr_fn"], p.shape)
             direction = rate * x
             after = p.detach().double() * (1 - float(group["lr"]) * group["weight_decay"]) - direction
-            out[p] = dict(rms=direction.square().mean().sqrt(), after=after)
+            update = (g + (buf - g) * group["momentum"] if group["nesterov"] else buf).to(p.grad.dtype)
+            same = muon._zeropower_via_newtonschulz(update, group["ns_coefficients"], group["ns_steps"], group["eps"])
+            out[p] = dict(rms=direction.square().mean().sqrt(), after=after,
+                          same_precision=(same.float() * rate).square().mean().sqrt())
     return out
 
 
@@ -186,6 +192,7 @@ def compare_reference(steps: int = 5, weight_decay: float = 0.1, device: str = "
         for p, name in names.items():
             change = before[p] * (1 - group["lr"] * group["weight_decay"]) - p.detach().double()
             rows.append(dict(step=step, name=name, measured=float(measured[p]), reference=float(expected[p]["rms"]),
+                             same_precision=float(expected[p]["same_precision"]),
                              change=float(change.square().mean().sqrt()), device=str(measured[p].device),
                              dim=measured[p].dim()))
         optimizer.zero_grad(set_to_none=True)
@@ -248,6 +255,7 @@ def main() -> int:
     print(json.dumps(dict(
         torch=torch.__version__,
         reference_worst=max(abs(r["measured"] / r["reference"] - 1) for r in rows),
+        same_precision_worst=max(abs(r["measured"] / r["same_precision"] - 1) for r in rows),
         change_worst=max(abs(r["measured"] / r["change"] - 1) for r in rows),
         measured_and_plain_differ=measured_and_plain_agree(),
         lr_spike_ratio=spike["lr"]["ratio"], grad_spike_ratio=spike["grad"]["ratio"],

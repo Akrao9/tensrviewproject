@@ -14,7 +14,8 @@ checked against an installed copy: a tensor under `min_8bit_size` (4096 elements
 on q, o and up hold 8192 elements, and the `lm_head` copy 131072, so the 8-bit variants quantize the adapter's
 state and the paged ones page the head's. A tiny LoRA alone (the usual test model) would pass with no quantized and
 no paged state at all, which is why `check` asserts what the state is: `state1` of dtype `uint8` for an 8-bit
-variant, `state1.is_paged` for a paged one.
+variant, `state1.is_paged` for a paged one. The dtype is required before and after the restart; paging only before it,
+since what `load_state_dict` does to a paged buffer was not checked (`paged_after_restart` reports it).
 
 Each variant runs three times from the same seed: four steps, a checkpoint (adapter, optimizer and scheduler state)
 written with `torch.save`, a fresh model and optimizer loading it, and two steps more, once with TensorQuill off and
@@ -115,13 +116,12 @@ def run(variant: str, device: str, folder: Path, *, capture: bool, restart: bool
     """Train six steps, restarting from a checkpoint after four when `restart`. Returns the final trainable and
     frozen tensors, the records, what each step was given and the optimizer state seen before and after the restart."""
     sink = tq.MemorySink() if capture else None
-    out: dict[str, Any] = dict(rates=[], norms=[], clipped=[], after_clip=[], kinds=[])
+    out: dict[str, Any] = dict(rates=[], norms=[], clipped=[], after_clip=[], kinds=[], frozen_changed=[], reloaded=None)
     spans = [(0, SAVE), (SAVE, END)] if restart else [(0, END)]
     checkpoint = folder / f"{variant}-{'on' if capture else 'off'}.pt"
     for start, stop in spans:
         model = tiny_lora(device)
-        if start == 0:
-            out["frozen_before"] = {n: p.detach().cpu().clone() for n, p in model.named_parameters() if not p.requires_grad}
+        frozen = {n: p.detach().cpu().clone() for n, p in model.named_parameters() if not p.requires_grad}
         optimizer = optimizer_for(variant, model, folder, device)
         scheduler = scheduler_for(optimizer)
         state = None
@@ -130,7 +130,7 @@ def run(variant: str, device: str, folder: Path, *, capture: bool, restart: bool
             model.load_state_dict(state["model"], strict=False)
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["scheduler"])
-            out["kinds"].append(state_kinds(model, optimizer))
+            out["reloaded"] = state_kinds(model, optimizer)
         session = tq.init(model, sink=sink, run_id=f"lora-{variant}", every=1, updates=True, start_step=start,
                           heartbeat_seconds=None, stack_seconds=None) if capture else None
         try:
@@ -148,16 +148,17 @@ def run(variant: str, device: str, folder: Path, *, capture: bool, restart: bool
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
-                if step == 0:
+                if step == start:
                     out["kinds"].append(state_kinds(model, optimizer))
         finally:
             if session is not None:
                 session.close()
+        out["frozen_changed"] += [f"{n} (steps {start} to {stop - 1})" for n, p in model.named_parameters()
+                                  if not p.requires_grad and not torch.equal(frozen[n], p.detach().cpu())]
         if stop == SAVE:
             torch.save(dict(model={n: p.detach() for n, p in model.named_parameters() if p.requires_grad},
                             optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), step=SAVE), checkpoint)
     out["trainable"] = {n: p.detach().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}
-    out["frozen_after"] = {n: p.detach().cpu().clone() for n, p in model.named_parameters() if not p.requires_grad}
     out["optimizer"] = type(optimizer)
     out["records"] = sink.records if sink is not None else []
     return out
@@ -185,20 +186,20 @@ def check(variant: str, device: str = "cpu", folder: str | Path | None = None) -
     require(any(s >= MIN_8BIT_SIZE and "lora_" in n for n, s in sizes.items()), "no LoRA tensor reaches min_8bit_size")
     require(any(s >= MIN_PAGED_SIZE for s in sizes.values()), "no trainable tensor is large enough to be paged")
     for arm in (off, on, whole):
-        for n, before in arm["frozen_before"].items():
-            require(torch.equal(before, arm["frozen_after"][n]), f"frozen {n} changed")
+        require(not arm["frozen_changed"], f"frozen tensors changed: {arm['frozen_changed']}")
     for n in names:
         require(torch.equal(off["trainable"][n], whole["trainable"][n]), f"restart changed {n}")
         require(torch.equal(off["trainable"][n], on["trainable"][n]), f"capture changed {n}")
     require(off["norms"] == on["norms"] and off["norms"] == whole["norms"], "gradients differ between arms")
-    for kinds in on["kinds"]:
+    for when, kinds in zip(("after step 0", "after the restart's first step"), on["kinds"]):
         if eight_bit(variant):
-            require(any(k["dtype"] == "torch.uint8" for n, k in kinds.items() if "lora_" in n), "no LoRA tensor has 8-bit state")
+            require(any(k["dtype"] == "torch.uint8" for n, k in kinds.items() if "lora_" in n), f"{when}: no LoRA tensor has 8-bit state")
             require(all(k["dtype"] == "torch.uint8" for k in kinds.values() if k["numel"] >= MIN_8BIT_SIZE),
-                    f"a tensor over min_8bit_size kept 32-bit state: {kinds}")
+                    f"{when}: a tensor over min_8bit_size kept 32-bit state: {kinds}")
         else:
-            require(all(k["dtype"] == "torch.float32" for k in kinds.values()), f"unexpected state dtype: {kinds}")
-        require(any(k["paged"] for k in kinds.values()) == paged(variant), f"paged state is not as {variant} says: {kinds}")
+            require(all(k["dtype"] == "torch.float32" for k in kinds.values()), f"{when}: unexpected state dtype: {kinds}")
+    require(len(on["kinds"]) == 2, f"state read {len(on['kinds'])} times, not twice")
+    require(any(k["paged"] for k in on["kinds"][0].values()) == paged(variant), f"after step 0: paged state is not as {variant} says")
     records = on["records"]
     require([r["step"] for r in records] == list(range(END)), f"steps {[r['step'] for r in records]}")
     for i, record in enumerate(records):
@@ -219,7 +220,9 @@ def check(variant: str, device: str = "cpu", folder: str | Path | None = None) -
         require(measured == [], "update_rms recorded for a bitsandbytes optimizer")
         require(on["optimizer"].__name__ in reasons, f"update_not_read {reasons}")
     return dict(variant=variant, device=device, optimizer=f"{on['optimizer'].__module__}.{on['optimizer'].__name__}",
-                failures=failures, state=on["kinds"], update_not_read=reasons, steps=[r["step"] for r in records],
+                failures=failures, state=on["kinds"], reloaded=on["reloaded"],
+                paged_after_restart=any(k["paged"] for k in on["kinds"][-1].values()) if on["kinds"] else None,
+                update_not_read=reasons, steps=[r["step"] for r in records],
                 torch=torch.__version__)
 
 

@@ -35,6 +35,7 @@ def test_the_kept_direction_is_the_change_applied_and_matches_the_float64_refere
     for row in rows:
         assert row["dim"] == 0 and row["device"].split(":")[0] == device
         assert row["measured"] == pytest.approx(row["change"], rel=1e-5), row
+        assert row["measured"] == pytest.approx(row["same_precision"], rel=1e-6), row
         assert row["measured"] == pytest.approx(row["reference"], rel=0.1), row
 
 
