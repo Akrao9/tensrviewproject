@@ -109,9 +109,11 @@ def reference(optimizer: Any) -> dict[torch.Tensor, dict[str, torch.Tensor]]:
     is the RMS from PyTorch's own bfloat16 Newton-Schulz run again on the same input, which tells the error of
     bfloat16 apart from an error of the measurement (a second orthogonalization, made only for this check). That input
     is built as the step builds it, by the same two float32 `lerp` calls on a copy of the momentum buffer, so it is
-    the step's input to the bit. Built in float64 and cast back, as it was until Dec 14, 2026, it equalled the step's
-    on an Apple M-series CPU and differed in the last float32 bit on a Linux x86-64 runner, where bfloat16
-    Newton-Schulz then gave 0.00454509 against the 0.00456383 measured for one parameter at one step (0.4%)."""
+    the step's input to the bit. Built in float64 and cast back, as it was until Dec 14, 2026, it differed from the
+    step's in about 70% of the float32 elements (5,917 of 8,320 over five steps in an x86-64 Linux container, 6,027 on
+    an Apple M-series CPU, PyTorch 2.15.0), and in one element of the 8,320 after the cast to bfloat16 on each. On
+    the Apple CPU that element left all 15 results equal; in the container it moved one result by 0.1%, and on a
+    Linux x86-64 CI runner the check read 0.00454509 against the 0.00456383 measured (0.4%) for one parameter."""
     muon = _module()
     out = {}
     for group in optimizer.param_groups:
