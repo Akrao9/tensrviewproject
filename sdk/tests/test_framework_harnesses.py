@@ -60,6 +60,32 @@ def test_framework_resume_and_capture_parity(tmp_path, case, packages):
     assert [r["step"] for r in records] == list(range(6))
     assert [r["step"] for r in records if "load" in r.get("checkpoint", {})] == [4]
     assert json.loads((rank / "evidence.json").read_text())["incidents"] == []
+    if case == "lightning":
+        offset = [json.loads(line) for line in (rank / "records-offset.jsonl").read_text().splitlines()]
+        assert [r["step"] for r in offset] == result["offset_steps"] == list(range(100, 106))
+        assert [r["step"] for r in offset if "load" in r.get("checkpoint", {})] == [104]
+
+
+@needs_distributed
+def test_deepspeed_zero2_records_the_engines_learning_rates(tmp_path):
+    """Item 10's code clause: the ZeRO-2 case on two CPU ranks, its warmup rates recorded as the ZeRO optimizer applied
+    them across the resume. Runs only where DeepSpeed imports."""
+    pytest.importorskip("deepspeed")
+    import framework_check as fc
+
+    out = tmp_path / "zero2"
+    env = dict(_env(), DS_ACCELERATOR="cpu")
+    done = run_with_a_port(
+        lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node", "2", "--master-addr",
+                      "127.0.0.1", "--master-port", str(port), str(EXAMPLES / "framework_check.py"), "--case",
+                      "deepspeed", "--device", "cpu", "--out", str(out)],
+        cwd=tmp_path, env=env, timeout=300, folders=[tmp_path])
+    assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-4000:]
+    for rank in (0, 1):
+        records = [json.loads(line) for line in (out / f"rank-{rank}" / "records.jsonl").read_text().splitlines()]
+        assert [r["step"] for r in records] == list(range(6))
+        assert [r["lr"] for r in records] == [[pytest.approx(fc.zero_rate(s), rel=1e-6)] for s in range(6)]
+        assert len({r["lr"][0] for r in records}) == 5
 
 
 # ---- Megatron's routing map ---------------------------------------------------------------------

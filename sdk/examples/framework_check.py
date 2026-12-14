@@ -22,7 +22,7 @@ from tensorquill.evidence import resolve_attempts
 
 
 SAVE, END, ACCUM = 4, 6, 2
-ROWS, ORDER_SEED = 64, 5
+ROWS, ORDER_SEED, OFFSET = 64, 5, 100
 FAULTS = ("none", "repeat", "skip", "new", "second", "text")
 
 
@@ -352,7 +352,10 @@ def accelerate_loop(args, folder, sink):
     return final
 
 
-def lightning(args, folder, sink):
+def lightning(args, folder, sink, base=None):
+    """Lightning with a late restore on one device (the order FSDP gives) or DDP and FSDP on several. With `base`, each
+    attempt's callback is given an explicit `start_step` (`base` and `base + SAVE`), which must win over the step the
+    trainer restores."""
     import lightning.pytorch as L
     from tensorquill.lightning import TensorQuillCallback
 
@@ -380,7 +383,8 @@ def lightning(args, folder, sink):
     for start, stop in [(0, SAVE), (SAVE, END)]:
         torch.manual_seed(11)
         model = Module()
-        callbacks = [] if sink is None else [TensorQuillCallback(**capture_options(sink, args.case))]
+        explicit = {} if base is None else dict(start_step=base + start)
+        callbacks = [] if sink is None else [TensorQuillCallback(**capture_options(sink, args.case), **explicit)]
         saver = L.callbacks.ModelCheckpoint(dirpath=folder, filename="four", every_n_train_steps=SAVE,
                                              save_top_k=-1, save_on_train_epoch_end=False)
         strategy = LateRestore(args.device) if args.world == 1 else "ddp"
@@ -394,17 +398,52 @@ def lightning(args, folder, sink):
     return state(model)
 
 
+def lightning_offset(args, reference):
+    """A third Lightning arm whose callbacks are given an explicit `start_step` of `OFFSET` and `OFFSET + SAVE`: its
+    records must read steps `OFFSET` to `OFFSET + 5` with the load on `OFFSET + SAVE`, and its final parameters must equal
+    the control's. Returns the steps it recorded."""
+    sink = tq.MemorySink()
+    final = lightning(args, args.out / "offset", sink, base=OFFSET)
+    rows = sink.records
+    (args.out / f"rank-{args.rank}" / "records-offset.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    steps = [r["step"] for r in rows]
+    require(steps == [OFFSET + s for s in range(END)], f"an explicit start_step gave steps {steps}")
+    loads = [r["step"] for r in rows if "load" in r.get("checkpoint", {})]
+    require(loads == [OFFSET + SAVE], f"an explicit start_step put the load at {loads}")
+    require(final.keys() == reference.keys(), "inconsistent final parameter names")
+    for name, value in final.items():
+        torch.testing.assert_close(value, reference[name], rtol=0, atol=0, msg=f"capture changed {name}")
+    return steps
+
+
+WARMUP = dict(warmup_min_lr=1e-4, warmup_max_lr=1e-3, warmup_num_steps=10, warmup_type="linear")
+
+
+def zero_rate(applied):
+    """The learning rate DeepSpeed's linear `WarmupLR` (`WARMUP`) sets before an update when `applied` updates were
+    applied before it: the scheduler starts at iteration -1, which gives the minimum, and `_take_model_step` steps it
+    once for each applied update and not on an overflow, so a skipped step leaves the rate where it was."""
+    iteration = applied - 1
+    low, high = WARMUP["warmup_min_lr"], WARMUP["warmup_max_lr"]
+    if iteration < 0:
+        return low
+    return low + (high - low) * min(1.0, iteration / max(2, WARMUP["warmup_num_steps"]))
+
+
 def deepspeed_loop(args, folder, sink):
     """DeepSpeed ZeRO-2 with steps recorded by hand. ZeRO-2 runs the optimizer on flattened partitions, so the check
-    observes the engine's own updates."""
+    observes the engine's own updates. A linear warmup moves the learning rate on each applied update, so the rates the
+    records hold are checked step by step against the ZeRO optimizer's own groups, against `zero_rate` across the
+    resume, and against the control arm's."""
     import deepspeed
 
     config = dict(train_micro_batch_size_per_gpu=2, gradient_accumulation_steps=ACCUM,
                   zero_optimization=dict(stage=2), gradient_clipping=1.0,
+                  scheduler=dict(type="WarmupLR", params=WARMUP),
                   fp16=dict(enabled=args.precision == "fp16", initial_scale_power=8),
                   bf16=dict(enabled=args.precision == "bf16"))
     dtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
-    outcomes = []
+    outcomes, expected = [], []
     for start, stop in [(0, SAVE), (SAVE, END)]:
         torch.manual_seed(11)
         model = nn.Sequential(nn.Linear(8, 16), nn.ReLU(), nn.Linear(16, 1))
@@ -425,10 +464,12 @@ def deepspeed_loop(args, folder, sink):
                     boundary = engine.is_gradient_accumulation_boundary()
                     require(boundary == (micro == ACCUM - 1), "bad accumulation boundary")
                     rates = engine.get_lr()
+                    zero = [group["lr"] for group in engine.optimizer.param_groups]
                     engine.step()
                     if boundary:
                         applied = engine.was_step_applied()
                         require(engine.global_steps == step + 1 and applied != overflow, "incorrect update outcome")
+                        expected.append((rates, zero, zero_rate(outcomes.count(False))))
                         outcomes.append(not applied)
                         if sink is not None:
                             session.record_step(step=engine.global_steps - 1, loss=loss, lr=rates,
@@ -437,7 +478,12 @@ def deepspeed_loop(args, folder, sink):
                 engine.save_checkpoint(str(folder), tag="four")
         final = state(engine.module)
         engine.destroy()
+    args.rates["off" if sink is None else "on"] = [rates for rates, _, _ in expected]
     if sink is not None:
+        require(args.rates["on"] == args.rates["off"], f"learning rates differ from the control: {args.rates}")
+        for row, (rates, zero, rate) in zip(sink.records, expected, strict=True):
+            require(row["lr"] == rates == zero and all(math.isclose(r, rate, rel_tol=1e-6) for r in rates),
+                    f"step {row['step']}: recorded lr {row['lr']}, engine {rates}, ZeRO groups {zero}, warmup {rate}")
         require([r["step_skipped"] for r in sink.records] == outcomes, "wrong skipped steps")
         require(all(r.get("clip_grad_norm") is not None for r in sink.records if not r["step_skipped"]),
                 "no global norm on applied step")
@@ -460,7 +506,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     args.graphs = []
-    args.seen = {}
+    args.seen, args.rates = {}, {}
     args.rank = int(os.environ.get("RANK", 0))
     args.world = int(os.environ.get("WORLD_SIZE", 1))
     if args.device == "cuda":
@@ -506,6 +552,7 @@ def main():
     expected = expected_resume(args.overlap, args.fault) if hf else None
     others = [i for i in evidence["incidents"] if not (i["kind"] == "resume_data_mismatch" and isinstance(expected, dict))]
     require(not others, f"unexpected incidents: {others}")
+    offset = lightning_offset(args, reference) if args.case == "lightning" else None
     if hf:
         failures = continuity_failures(args, rows, evidence, args.seen["off"], args.seen["on"])
         (out / "seen.json").write_text(json.dumps(args.seen["on"]))
@@ -519,7 +566,7 @@ def main():
             f"unexpected coverage gaps: {unchecked}")
     result = dict(case=args.case, torch=torch.__version__, packages=versions, device=args.device, precision=args.precision,
                   rank=args.rank, world_size=args.world, steps=len(history), fsdp=args.fsdp, compiled=args.compile,
-                  overlap=args.overlap, fault=args.fault, resume_data=expected,
+                  overlap=args.overlap, fault=args.fault, resume_data=expected, offset_steps=offset,
                   graphs=args.graphs, health=evidence["run_state"]["state"], not_checked=unchecked, passed=True)
     (out / "result.json").write_text(json.dumps(result, indent=2))
     print("PASS", {key: value for key, value in result.items() if key != "graphs"})
