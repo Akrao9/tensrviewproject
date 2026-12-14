@@ -32,13 +32,12 @@ EXPECTED = {
     ],
     "anomaly": [
         "moe_imbalance", "starved_experts", "update_spike", "activation_spike", "activation_drift", "dead_activations",
-        "attention_collapse", "attention_uniform", "attention_logit_growth", "memory_growth", "input_starvation",
-        "routing_entropy_collapse",
+        "attention_collapse", "attention_uniform", "attention_logit_growth", "routing_entropy_collapse",
     ],
     "observation": [
         "grad_spike", "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "resume_config_mismatch", "memory_pressure",
-        "allocator_retries",
-        "gpu_throttled", "memory_imbalance", "job_stalled", "rank_silent",
+        "allocator_retries", "memory_growth",
+        "gpu_throttled", "input_starvation", "memory_imbalance", "job_stalled", "rank_silent",
     ],
 }
 # The kinds reported outside a rank's `incidents.json`: the server's status, and Python alone.
@@ -85,6 +84,15 @@ def test_a_gradient_spike_is_an_observation_in_every_table():
     assert ev.INCIDENT_CLASSES["grad_spike"] == "observation"
     assert dict(rust_table())["grad_spike"] == "observation"
     assert re.search(r'^\s*grad_spike: "observation",$', KINDS_JS.read_text(encoding="utf-8"), re.M)
+
+
+@pytest.mark.parametrize("kind", ["memory_growth", "input_starvation"])
+def test_a_memory_rise_and_a_starved_input_are_observations_in_every_table(kind):
+    """Dec 13, 2026 (docs/adr/sdk-evidence/memory-growth-and-input-starvation-observations.md): each pinned in each of
+    the three tables by itself, so that any one of them changed back fails here."""
+    assert ev.INCIDENT_CLASSES[kind] == "observation"
+    assert dict(rust_table())[kind] == "observation"
+    assert re.search(rf'^\s*{kind}: "observation",$', KINDS_JS.read_text(encoding="utf-8"), re.M)
 
 
 def test_a_kind_this_version_does_not_know_has_no_class():
@@ -171,6 +179,52 @@ def test_a_gradient_spike_beside_an_invariant_is_unhealthy_for_the_invariant():
     assert found["state"] == "unhealthy"
     assert [(r["state"], r["code"], r["kinds"]) for r in found["reasons"]] == [
         ("unhealthy", "incidents", ["non_finite"]), ("healthy", "observations", ["grad_spike"])]
+
+
+def _observed(kind: str, nan_at: int | None = None) -> list[dict]:
+    """Records whose rules raise `kind` alone: a loader that takes 40% of each of 25 steps (`input_starvation` at
+    step 19), or allocated memory rising 20 MiB at each of 6 readings (`memory_growth` at step 5); with `nan_at`, a
+    NaN total gradient norm at that step as well (`non_finite`)."""
+    sys.path.insert(0, str(Path(__file__).parent))
+    from _records import record
+
+    if kind == "input_starvation":
+        out = [record(step, data_wait=0.4, step_time=1.0) for step in range(25)]
+    else:
+        out = [record(step, system={"cuda": {"allocated": (1000 + 20 * step) * 2**20}}) for step in range(6)]
+    if nan_at is not None:
+        out[nan_at]["grad_norm"] = float("nan")
+    return out
+
+
+OBSERVED_AT = {"input_starvation": 19, "memory_growth": 5}
+
+
+@pytest.mark.parametrize("kind", ["memory_growth", "input_starvation"])
+def test_a_memory_rise_or_a_starved_input_alone_leaves_a_run_healthy_and_is_listed(kind):
+    """Dec 13, 2026 (docs/adr/sdk-evidence/memory-growth-and-input-starvation-observations.md): the incident is
+    raised at the same step with every number it had, classed `observation`; the run is healthy with it named, and no
+    compute is at risk since it."""
+    evidence = tensorquill.build_evidence(_observed(kind))
+    [incident] = evidence["incidents"]
+    assert (incident["kind"], incident["class"], incident["step"]) == (kind, "observation", OBSERVED_AT[kind])
+    assert evidence["run_state"] == {"state": "healthy", "reasons": [
+        {"state": "healthy", "code": "observations", "kinds": [kind],
+         "detail": f"1 observation listed, not counted as failures: {kind}"}]}
+    assert evidence["compute_at_risk"] is None
+    assert (f"By class: observation {kind} (observations claim no failure and do not make the run unhealthy)"
+            in tensorquill.incident_summary(evidence).splitlines())
+
+
+@pytest.mark.parametrize("kind", ["memory_growth", "input_starvation"])
+def test_a_memory_rise_or_a_starved_input_beside_an_invariant_is_unhealthy_for_the_invariant(kind):
+    evidence = tensorquill.build_evidence(_observed(kind, nan_at=3))
+    assert sorted((i["kind"], i["class"], i["step"]) for i in evidence["incidents"]) == sorted(
+        [(kind, "observation", OBSERVED_AT[kind]), ("non_finite", "invariant", 3)])
+    assert [(r["state"], r["code"], r["kinds"]) for r in evidence["run_state"]["reasons"]] == [
+        ("unhealthy", "incidents", ["non_finite"]), ("healthy", "observations", [kind])]
+    assert evidence["run_state"]["state"] == "unhealthy"
+    assert (evidence["compute_at_risk"]["incident"], evidence["compute_at_risk"]["since_step"]) == ("non_finite", 3)
 
 
 @pytest.mark.parametrize("kind", ["activation_spike", "moe_imbalance", "update_spike"])

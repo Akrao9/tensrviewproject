@@ -1822,6 +1822,45 @@ fn a_gradient_spike_alone_is_an_observation_and_never_makes_a_run_unhealthy() {
     assert_eq!(stamped[0]["class"], "observation");
 }
 
+/// A rise in allocated memory and a starved input are observations since Dec 13, 2026
+/// (docs/adr/sdk-evidence/memory-growth-and-input-starvation-observations.md): either on its own is listed under
+/// `observations` and the run stays healthy; beside an invariant (`non_finite`) the run is unhealthy for the
+/// invariant alone, with the observation still listed.
+#[test]
+fn a_memory_rise_or_a_starved_input_alone_is_an_observation_and_never_makes_a_run_unhealthy() {
+    for kind in ["memory_growth", "input_starvation"] {
+        assert_eq!(incident_class(kind), Some("observation"), "{kind}");
+        let report = |kinds: &[&str]| RankReport {
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            ..Default::default()
+        };
+        let found = run_state(
+            &two_ranks("active"),
+            &[(0, report(&[kind])), (1, RankReport::default())].into_iter().collect(),
+        );
+        assert_eq!(found["state"], "healthy", "{kind}");
+        assert_eq!(found["reasons"].as_array().map(Vec::len), Some(1), "{kind}");
+        assert_eq!(found["reasons"][0]["code"], "observations", "{kind}");
+        assert_eq!(found["reasons"][0]["kinds"], json!([kind]), "{kind}");
+        assert_eq!(
+            found["reasons"][0]["detail"],
+            format!("1 observation listed, not counted as failures: {kind}")
+        );
+        let found = run_state(
+            &two_ranks("active"),
+            &[(0, report(&[kind, "non_finite"])), (1, RankReport::default())]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(found["state"], "unhealthy", "{kind}");
+        assert_eq!(found["reasons"][0]["kinds"], json!(["non_finite"]), "{kind}");
+        assert_eq!(found["reasons"][1]["kinds"], json!([kind]), "{kind}");
+        let mut stamped = vec![json!({"kind": kind, "step": 5, "class": "anomaly"})];
+        with_classes(&mut stamped);
+        assert_eq!(stamped[0]["class"], "observation", "{kind}");
+    }
+}
+
 #[test]
 fn the_resume_configuration_kind_is_an_observation() {
     assert_eq!(incident_class("resume_config_mismatch"), Some("observation"));

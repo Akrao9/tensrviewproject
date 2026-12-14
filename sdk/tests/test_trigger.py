@@ -317,6 +317,33 @@ def test_an_anomaly_fires_only_with_the_option_and_an_observation_only_by_name(t
     assert calls()[-1]["payload"]["class"] == "observation"
 
 
+def test_a_memory_rise_and_a_starved_input_fire_only_by_name(tmp_path, hook):
+    """Observations since Dec 13, 2026 (docs/adr/sdk-evidence/memory-growth-and-input-starvation-observations.md): the
+    option that adds the anomalies no longer takes them in, and each fires when named."""
+    command, calls = hook
+    source = tmp_path / "w.jsonl"
+    records = _records(range(25), data_wait=0.4, step_time=1.0)
+    for r in records[:6]:
+        r["system"] = {"cuda": {"allocated": (1000 + 20 * r["step"]) * 2**20}}
+    _write(source, records)
+    built = tensorquill.build_evidence(source)
+    assert sorted((i["kind"], i["class"], i["step"]) for i in built["incidents"]) == [
+        ("input_starvation", "observation", 19), ("memory_growth", "observation", 5),
+    ]
+
+    def fire(**options):
+        trigger = Trigger(command(), **options)
+        watch(source, interval=0.0, polls=3, trigger=trigger)
+        trigger.close(wait=20)
+        _settle(trigger, lambda: all(d["command"]["status"] == "done" for d in trigger.deliveries))
+        return [c["payload"]["kind"] for c in calls()]
+
+    assert fire(anomalies=True) == []
+    assert fire(anomalies=True, kinds=["memory_growth"]) == ["memory_growth"]
+    assert fire(kinds=["input_starvation"]) == ["memory_growth", "input_starvation"]
+    assert calls()[-1]["payload"]["class"] == "observation"
+
+
 def test_a_change_of_run_state_never_fires_and_an_unknown_kind_only_by_name(tmp_path, hook, capsys):
     command, calls = hook
     path = tmp_path / "e.evidence.json"

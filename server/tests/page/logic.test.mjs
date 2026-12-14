@@ -1040,6 +1040,24 @@ export const tests = {
     equal(L.runStanding({ incidents: [{ kind: "activation_spike", step: 10, rank: 0 }], ranks, status, first: 0, last: 20 }).mark, "anomaly");
   },
 
+  "a memory rise or a starved input alone is an observation, and beside an invariant the run is unhealthy"() {
+    const parts = { fired: [], clear: ["a"], notChecked: [] };
+    const ranks = [{ rank: 0, attempt: 1, state: "finished", last_step: 30, report: { attempt: 1, last_step: 30 } }];
+    for (const kind of ["memory_growth", "input_starvation"]) {
+      equal(L.classOf({ kind }), "observation", kind);
+      equal(L.verdictSentence({ incidents: [{ kind, step: 19 }], parts }), "Observations only: 1 observation, the first at step 19.");
+      equal(L.verdictSentence({ incidents: [{ kind, step: 19 }, { kind: "non_finite", step: 25 }], parts }),
+        "Unhealthy: 1 invariant broken and 1 observation, the first at step 19.");
+      const status = { run_state: { state: "healthy", reasons: [{ state: "healthy", code: "observations", kinds: [kind],
+        detail: "1 observation listed, not counted as failures: " + kind }] } };
+      const standing = L.runStanding({ incidents: [{ kind, step: 19, rank: 0 }], ranks, status, first: 0, last: 30 });
+      equal([standing.mark, standing.runState], ["observation", "healthy"], kind);
+      const unhealthy = { run_state: { state: "unhealthy", reasons: [{ state: "unhealthy", code: "incidents", kinds: ["non_finite"] }] } };
+      equal(L.runStanding({ incidents: [{ kind, step: 19, rank: 0 }, { kind: "non_finite", step: 25, rank: 0 }], ranks,
+        status: unhealthy, first: 0, last: 30 }).mark, "invariant", kind);
+    }
+  },
+
   "the judged step is held back only by a rank whose report is behind its own steps"() {
     const rank = (last, judged) => ({ last_step: last, report: judged === null ? null : { last_step: judged } });
     equal(L.judgedThrough([rank(649, 649), rank(649, 400)], 649), 400);

@@ -130,16 +130,16 @@ def _growth(built: dict) -> dict:
 
 def test_a_rise_past_int64_is_growth_and_its_rate_is_the_exact_quotient():
     built = build_evidence(_memory([INT64_MIN, -(2**62), 0, 2**61, 2**62, INT64_MAX], 2**34))
-    assert built["run_state"]["state"] == "unhealthy" and [i["kind"] for i in built["incidents"]] == ["memory_growth"]
+    assert built["run_state"]["state"] == "healthy" and [i["kind"] for i in built["incidents"]] == ["memory_growth"]
     assert _growth(built) == {
-        "kind": "memory_growth", "class": "anomaly", "step": 5, "first_step": 0, "allocated_first": INT64_MIN,
+        "kind": "memory_growth", "class": "observation", "step": 5, "first_step": 0, "allocated_first": INT64_MIN,
         "allocated": INT64_MAX, "readings": 6, "bytes_per_step": (2**64 - 1) / 5, "total": 2**34, "steps_to_total": 0.0}
 
 
 def test_a_total_below_allocated_by_more_than_int64_leaves_no_steps():
     built = build_evidence(_memory([(1 + k) * 100 * 2**20 for k in range(6)], INT64_MIN))
     assert _growth(built) == {
-        "kind": "memory_growth", "class": "anomaly", "step": 5, "first_step": 0, "allocated_first": 100 * 2**20,
+        "kind": "memory_growth", "class": "observation", "step": 5, "first_step": 0, "allocated_first": 100 * 2**20,
         "allocated": 600 * 2**20, "readings": 6, "bytes_per_step": 100.0 * 2**20, "total": INT64_MIN,
         "steps_to_total": 0.0}
 
@@ -147,7 +147,7 @@ def test_a_total_below_allocated_by_more_than_int64_leaves_no_steps():
 def test_growth_within_int64_as_before():
     built = build_evidence(_memory([(1 + k) * 2**30 for k in range(6)], 2**34))
     assert _growth(built) == {
-        "kind": "memory_growth", "class": "anomaly", "step": 5, "first_step": 0, "allocated_first": 2**30,
+        "kind": "memory_growth", "class": "observation", "step": 5, "first_step": 0, "allocated_first": 2**30,
         "allocated": 6 * 2**30, "readings": 6, "bytes_per_step": float(2**30), "total": 2**34, "steps_to_total": 10.0}
 
 
@@ -159,7 +159,7 @@ def test_l7_memory_growth_at_one_repeated_step_has_no_rate():
     built = build_evidence(rows)
     assert [i["kind"] for i in built["incidents"]] == ["repeated_steps", "memory_growth"]
     assert _growth(built) == {
-        "kind": "memory_growth", "class": "anomaly", "step": 7, "first_step": 7, "allocated_first": gib,
+        "kind": "memory_growth", "class": "observation", "step": 7, "first_step": 7, "allocated_first": gib,
         "allocated": gib + 500 * (1 << 20), "readings": 6, "bytes_per_step": None, "total": 16 * gib,
         "steps_to_total": None}
 
