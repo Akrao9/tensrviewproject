@@ -192,3 +192,76 @@ def test_by_hand_a_reader_read_optimizer_the_scaler_skipped_has_no_size(order):
     records = _by_hand(order, skip_first_at={1}, reader=_first_moment_reader)
     assert _names(records) == [ALL, sorted(SECOND), ALL, ALL]
     assert all("update_not_read" not in r for r in records)
+
+
+def _one_optimizer(order, skip_at=1, steps=4, every=2):
+    """One fused AdamW over the whole model, stepped by hand in `order` as in `_by_hand`."""
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 3), nn.Tanh(), nn.Linear(3, 1))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2, fused=True)
+    scaler = torch.amp.GradScaler("cpu", init_scale=1024.0)
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, every=every, updates=True, weights=False, layers=(), scaler=scaler,
+                          auto_step=False) as session:
+        for at in range(steps):
+            optimizer.zero_grad()
+            scaler.scale(model(torch.randn(8, 4)).pow(2).mean()).backward()
+            if at == skip_at:
+                model[0].weight.grad[0, 0] = float("inf")
+            scaler.step(optimizer)
+            if order == "read-update-step":
+                session.record_updates(optimizer)
+                scaler.update()
+                session.step()
+            elif order == "update-read-step":
+                scaler.update()
+                session.record_updates(optimizer)
+                session.step()
+            else:
+                session.record_updates(optimizer)
+                session.step()
+                scaler.update()
+    return sink.records
+
+
+@pytest.mark.parametrize("every", [1, 2])
+@pytest.mark.parametrize("order", ["read-update-step", "update-read-step", "read-step-update"])
+def test_by_hand_one_fused_optimizer_has_no_size_on_the_step_the_scaler_skipped(order, every):
+    records = _one_optimizer(order, every=every)
+    assert ["update_rms" in r for r in records] == [True, False, True, True]
+    assert sorted(records[2]["update_rms"]) == ALL
+    assert all("update_not_read" not in r for r in records)
+
+
+class _KeptBufferReader:
+    """An outside reader that gives the same 0-d tensor for a parameter at every call and writes it only when the
+    optimizer's step count moved, so on a step the fused optimizer returned from at once (its count put back) it gives
+    the tensor of the step before, unwritten, which the capture stages as stale. Read on the CPU, in a test only."""
+
+    def __init__(self):
+        self.kept = {}
+
+    def __call__(self, optimizer):
+        out = {}
+        for group in optimizer.param_groups:
+            for p in group["params"]:
+                state = optimizer.state[p]
+                count = float(state["step"])
+                buffer, seen = self.kept.get(p, (None, None))
+                if buffer is None:
+                    buffer = torch.zeros(())
+                if seen != count:
+                    buffer.copy_(torch.linalg.vector_norm(state["exp_avg"]).detach() * 1e-2)
+                self.kept[p] = (buffer, count)
+                out[p] = buffer
+        return out
+
+
+@pytest.mark.parametrize("order", ["read-update-step", "update-read-step", "read-step-update"])
+def test_by_hand_a_stale_reader_value_on_a_skipped_step_is_not_said(order):
+    """A reader whose buffer the skipped step left unwritten: the parameter is left out with no reason under
+    `update_not_read`, since nothing was applied there, on each order of the calls."""
+    reader = _KeptBufferReader()
+    records = _by_hand(order, skip_first_at={1}, reader=reader)
+    assert _names(records) == [ALL, sorted(SECOND), ALL, ALL]
+    assert all("update_not_read" not in r for r in records)
