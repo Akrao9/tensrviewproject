@@ -434,7 +434,12 @@ def deepspeed_loop(args, folder, sink):
     """DeepSpeed ZeRO-2 with steps recorded by hand. ZeRO-2 runs the optimizer on flattened partitions, so the check
     observes the engine's own updates. A linear warmup moves the learning rate on each applied update, so the rates the
     records hold are checked step by step against the ZeRO optimizer's own groups, against `zero_rate` across the
-    resume, and against the control arm's."""
+    resume, and against the control arm's. `engine.get_lr()` reads the same groups, so the warmup and the control are
+    the comparisons that can disagree.
+
+    Under FP16 the overflow at step 2 leaves the scheduler where it was, so the rates before the resume are not a
+    straight line and `resume_lr` cannot place the resumed rate: that run lists `resume_lr` under `not_checked` at
+    step 4 and is allowed to (`test_zero2_fp16_skip_before_the_resume_leaves_resume_lr_unchecked`)."""
     import deepspeed
 
     config = dict(train_micro_batch_size_per_gpu=2, gradient_accumulation_steps=ACCUM,
@@ -562,8 +567,10 @@ def main():
                 "lightning": ["lightning"], "deepspeed": ["deepspeed"]}
     versions = {p: importlib.metadata.version(p) for p in packages[args.case]}
     unchecked = [item["check"] for item in evidence.get("not_checked", [])]
-    require(set(unchecked) <= ({"resume_data"} if expected == "unavailable" else set()),
-            f"unexpected coverage gaps: {unchecked}")
+    allowed = {"resume_data"} if expected == "unavailable" else set()
+    if args.case == "deepspeed" and args.precision == "fp16":
+        allowed.add("resume_lr")
+    require(set(unchecked) <= allowed, f"unexpected coverage gaps: {unchecked}")
     result = dict(case=args.case, torch=torch.__version__, packages=versions, device=args.device, precision=args.precision,
                   rank=args.rank, world_size=args.world, steps=len(history), fsdp=args.fsdp, compiled=args.compile,
                   overlap=args.overlap, fault=args.fault, resume_data=expected, offset_steps=offset,
