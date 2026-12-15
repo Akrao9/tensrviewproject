@@ -113,6 +113,10 @@ from . import manifest as _manifest
 from . import resume_config as _resume_config
 from . import router_registry as _router_registry
 from . import capture_updates as _updates
+from .capture_updates import (
+    UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER, _BY_READER, _NO_OPTIMIZER_WHY, _PROFILE_WRAPPER_CODE, _UPDATE_ROWS,
+    _UPDATE_SKIPPED, _bare_step, _keeps_moments, _not_adam, _own_step, _profile_wrapper_code,
+)
 from .identity import BOUNDS as _BOUNDS
 from .tracker import LaunchRead, RunInfo, _placement, _world_size, resolve_run, tracker_labels
 from .tracker import pass_exchange as _tracker_pass_exchange
@@ -121,7 +125,7 @@ from .disabled import DisabledSession
 from .capture_stats import (
     STATS, _SEEN, _LOW_PRECISION, LayerFilter, _first_tensor, _PLAIN_TYPES, _compiled_subclass, _output_unread,
     _Traced, _stats_hook, _short, _DTensor, _real, _version_setter_takes_sequences, _VERSION_SETTER_TAKES_SEQUENCES,
-    _restore_versions, _NotRecomputed, _add_compiled, _entropy_update_compiled, _row_max_compiled, _set_row_compiled, _mark_static,
+    _restore_versions, _NotRecomputed, _add_compiled, _copy_rows, _entropy_update_compiled, _row_max_compiled, _set_row_compiled, _mark_static,
     _leaf_layers, _block_layers, _root_leaf, _select_layers, _recomputing, _Evaluating, _evaluating, _Held,
     _skip_forward, _add_square, _SQUARE_SPLIT, _SQUARE_SHIFT, _SQUARE_SHRINK, _SQUARE_TINY, _SQUARE_GROW_SHIFT,
     _SQUARE_GROW, _norm_of_squares, _foreach_norm,
@@ -164,15 +168,10 @@ STOP_SAID = ("no later step is written, nor a scalar still pending, and the reco
              "the file reads as stopped, not as closed. The cause is session.writer_error.")
 FOREIGN_STEPS_WARNING = 10
 INDEX_CACHE_SIZE = 32
-UPDATES_HOOKS_OFF = "auto_step=False"
-UPDATES_NO_OPTIMIZER = "no optimizer"
 _CALLER_SKIPPED = "caller_skipped"
 _CLIP_CALLS = "clip_calls"
 _SKIPPED_OPTIMIZERS = "scaler_skipped_optimizers"
 _SCALED_OPTIMIZERS = "scaler_optimizers"
-_BY_READER = "\x00update reader"
-_UPDATE_ROWS = "update_rows_by_optimizer"
-_UPDATE_SKIPPED = "update_skipped_optimizer_"
 
 
 _log = logging.getLogger("tensorquill")
@@ -837,23 +836,16 @@ class Session:
         self._ring_update = torch.zeros(every, *self._update.shape, **f32)
         self._update_recorded = False
         self._ring_update_seen: list[bool] = []
-        self._update_why: dict[str, str] = {}
-        self._update_why_written: set[str] = set()
-        self._update_readable: weakref.WeakKeyDictionary[Any, str | None] = weakref.WeakKeyDictionary()
-        self._update_rows_by: dict[int, set[int]] = {}
-        self._update_readers: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
-        self._readers_off: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
-        self._update_reasons: dict[str, list[tuple[str, str, int | None, int | None]]] = {}
-        self._reasons_placed: dict[str, tuple[set[int], list[tuple[str, str, int | None, int | None]]]] = {}
-        self._update_pending: dict[int, tuple[Any, Any]] = {}
-        self._update_last: dict[int, tuple[Any, int | None]] = {}
-        self._update_owner: dict[int, str] = {}
-        self._owners_now: dict[int, tuple[int | None, bool, int]] = {}
-        self._reading_step = 0
-        table = self._update_table
-        self._readers_possible = bool(table.types) or len(table.instances) > 0
-        self._pre_readers = any(getattr(reader, "reads_before_step", False)
-                                for reader in [*table.instances.values(), *(reader for _, reader in table.types)])
+        self._updates_tracker = _updates.UpdateTracker(
+            self._update_table,
+            self._params,
+            self._param_index,
+            self.param_names,
+            index_fn=self._index,
+            rows_by_put=self._rows_by_put,
+            warn_fn=_warn,
+            from_signal_fn=_from_signal_handler,
+        )
         self._ring_spread: torch.Tensor | None = None
         self._ring_spread_seen: list[int] = []
         self._obs_group: list[int] | None = None
@@ -957,7 +949,6 @@ class Session:
         self._consumed_now: set[int] = set()
         self._given_back: set[int] = set()
         self._skip_found: dict[int, tuple[list[torch.Tensor], torch.device, frozenset[int]]] = {}
-        self._last_update_rows: dict[int, set[int]] = {}
         self._pending_scalars: dict[str, Any] = {}
         self._late_said = False
         self._close_said: list[str] | None = None
@@ -1031,7 +1022,6 @@ class Session:
         self.pinned_flush = False
         self._copier: Any = None
         self._pool: _PinnedPool | None = None
-        self._update_why_late: dict[str, str] = {}
         self._said_later: collections.deque[str] = collections.deque()
         self._pinned_off_said = False
         if pinned_flush:
@@ -1398,7 +1388,7 @@ class Session:
                     self._others_at_lead = ()
                 self._since_lead.clear()
                 if self._ends_step is None and not self._commit_on_update:
-                    self._owners_now.clear()
+                    self._updates_tracker.clear_owners()
             else:
                 try:
                     self._since_lead.add(optimizer)
@@ -1421,11 +1411,11 @@ class Session:
                     self._each_snapshot[id(optimizer)] = optimizer_entries(optimizer)
             closure = kwargs.get("closure", args[1] if len(args) > 1 else None)
             self._grads_after_step = callable(closure)
-            if self._pre_readers and self.updates:
+            if self._updates_tracker.pre_readers and self.updates:
                 if self._grads_after_step:
-                    self._update_pending.pop(id(optimizer), None)
+                    self._updates_tracker.invalidate_before(optimizer)
                 else:
-                    self._reader_before(optimizer)
+                    self._updates_tracker.before_step(optimizer, self._next_step)
             if self._leading and not self._grads_after_step and not self._grads_recorded and self._grads_wanted():
                 self._read_lead_grads(optimizer)
             elif not self._leading and not self._grads_after_step:
@@ -1482,12 +1472,12 @@ class Session:
         try:
             if self._closed or self._stopped or self._in_closure is not state:
                 return
-            if self._pre_readers and self.updates:
+            if self._updates_tracker.pre_readers and self.updates:
                 if state.get("evaluated"):
-                    self._update_pending.pop(id(optimizer), None)
+                    self._updates_tracker.invalidate_before(optimizer)
                 else:
                     state["evaluated"] = True
-                    self._reader_before(optimizer)
+                    self._updates_tracker.before_step(optimizer, self._next_step)
             if state["leading"]:
                 if self._by_hand or not self._grads_wanted():
                     return
@@ -1584,8 +1574,8 @@ class Session:
                 stepped_with = callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
                 if follows and not self._update_recorded:
                     self._read_late_updates(optimizer, closure=stepped_with)
-                else:
-                    self._read_updates(optimizer, closure=stepped_with)
+                elif self._updates_tracker.read_step(optimizer, self._update, self._next_step, closure=stepped_with):
+                    self._update_recorded = True
             if follows:
                 self._follow()
                 self._observe_again(optimizer)
@@ -1783,26 +1773,27 @@ class Session:
             pass
         return shared
 
+    @property
+    def _update_why_written(self) -> set[str]:
+        return self._updates_tracker._why_written
+
+    @_update_why_written.setter
+    def _update_why_written(self, value: set[str]) -> None:
+        self._updates_tracker._why_written = value
+
     @torch.no_grad()
     def _read_late_updates(self, optimizer: Any, *, closure: bool = False) -> None:
-        """`_read_updates` for an optimizer that stepped after the lead ended the step: merged
-        into the newest row of the ring parameter by parameter, so the lead's entries stay."""
-        pending = self._update_rows_by
-        self._update_rows_by = self._last_update_rows
-        try:
-            self._read_updates(optimizer, closure=closure, late=True)
-        finally:
-            self._update_rows_by = pending
-        if not self._update_recorded:
-            return
-        target = self._ring_update[len(self._steps) - 1]
-        if not self._ring_update_seen[-1]:
-            target.zero_()
-        target.copy_(torch.where(self._update[:, 1:] > 0, self._update, target))
-        self._update.zero_()
-        self._update_recorded = False
-        self._ring_update_seen[-1] = True
-        self._mark_held("update")
+        """Read updates for an optimizer that stepped after the lead ended the step, merged into the newest ring row."""
+        if self._updates_tracker.read_late(
+            optimizer,
+            self._update,
+            self._ring_update[len(self._steps) - 1],
+            self._next_step,
+            seen_before=bool(self._ring_update_seen[-1]),
+            closure=closure,
+        ):
+            self._ring_update_seen[-1] = True
+            self._mark_held("update")
 
     @torch.no_grad()
     def _follow(self) -> None:
@@ -1984,17 +1975,18 @@ class Session:
         already noted, and the rows read after it are matched to them when `session.step()` ends the step
         (`_note_read_after_update`). They are replaced at the next `scaler.update()` and dropped at the step's end.
         """
+        rows_by = self._updates_tracker.rows_by
         if self.updates and not self._commit_on_update:
             self._skip_found = {
-                key: (found, device, frozenset(self._update_rows_by.get(key, ())))
+                key: (found, device, frozenset(rows_by.get(key, ())))
                 for key, state in states.items()
                 if (found := list(state["found_inf_per_device"].values()))
             }
-        if not self._update_rows_by:
+        if not rows_by:
             return
         rows, n = [], 0
         for key, state in states.items():
-            written = self._update_rows_by.get(key)
+            written = rows_by.get(key)
             found = list(state["found_inf_per_device"].values())
             if not written or not found:
                 continue
@@ -2012,10 +2004,11 @@ class Session:
         optimizer the scaler skipped out of the record. The verdict is worked out on the device from the scalars
         kept, and only for an optimizer with such rows; no value is read. The kept scalars are dropped here."""
         found_by, self._skip_found = self._skip_found, {}
+        rows_by = self._updates_tracker.rows_by
         rows = list(self._pending_amp.get(_UPDATE_ROWS, ()))
         added: dict[str, Any] = {}
         for key, (found, device, noted) in found_by.items():
-            written = self._update_rows_by.get(key)
+            written = rows_by.get(key)
             if not written or written <= noted:
                 continue
             verdict = torch.stack([f.to(device).reshape(()) for f in found]).sum() > 0
@@ -2816,405 +2809,8 @@ class Session:
             return
         if not self.updates:
             raise RuntimeError("pass updates=True to tensorquill.init to record update sizes")
-        self._read_updates(optimizer, manual=True)
-
-    @torch.no_grad()
-    def _read_updates(self, optimizer: Any, *, closure: bool = False, manual: bool = False, late: bool = False) -> None:
-        try:
-            known = optimizer in self._update_readable
-        except TypeError:
-            known = False
-        had_readers = self._readers_possible
-        why = self._update_readable[optimizer] if known else self._resolve_reader(optimizer)
-        name = type(optimizer).__name__
-        if not known:
-            try:
-                self._update_readable[optimizer] = why
-            except TypeError:
-                pass
-        if why is _BY_READER:
-            self._reading_step = self._next_step - 1 if late else self._next_step
-            if not had_readers:
-                for owner, rows in self._update_rows_by.items():
-                    for index in rows:
-                        self._owners_now[index] = (owner, False, self._reading_step)
-            self._read_by_reader(optimizer, closure=closure, manual=manual)
-            return
-        if why is not None:
-            if name in self._update_reasons:
-                self._reading_step = self._next_step - 1 if late else self._next_step
-                self._say_update(name, why, why)
-            else:
-                self._update_why.setdefault(name, why)
-            return
-        try:
-            found: list[tuple[int, torch.Tensor]] = []
-            corrections: dict[tuple[float, float, float], tuple[float, float]] = {}
-            for group in optimizer.param_groups:
-                lr, (beta1, beta2), eps = group["lr"], group["betas"], group["eps"]
-                second = "max_exp_avg_sq" if group.get("amsgrad") else "exp_avg_sq"
-                for param in group["params"]:
-                    index = self._param_index.get(id(param))
-                    state = optimizer.state.get(param) if index is not None else None
-                    if not state or param.grad is None:
-                        continue
-                    first, moment = state["exp_avg"], state[second]
-                    if type(first) is not torch.Tensor:
-                        first = unwrap_local(first)
-                    if type(moment) is not torch.Tensor:
-                        moment = unwrap_local(moment)
-                    if first.numel() == 0:
-                        continue
-                    if first.is_complex():
-                        first = torch.view_as_real(first.resolve_conj())
-                        moment = torch.view_as_real(moment.resolve_conj())
-                    if first.dtype in _LOW_PRECISION:
-                        first, moment = first.float(), moment.float()
-                    steps = state["step"]
-                    if isinstance(steps, torch.Tensor) and type(steps) is not torch.Tensor:
-                        steps = unwrap_local(steps)
-                    update = torch.sqrt(moment)
-                    on_device = any(isinstance(v, torch.Tensor) and v.device.type != "cpu" for v in (steps, beta1, beta2))
-                    if not on_device:
-                        count = max(float(steps), 1.0)
-                        key = (count, float(beta1), float(beta2))
-                        if key not in corrections:
-                            corrections[key] = (math.sqrt(1 - key[2] ** count), 1 / (1 - key[1] ** count))
-                        root, first_correction = corrections[key]
-                        update.add_(eps * root)
-                        torch.div(first, update, out=update)
-                        rms = torch.linalg.vector_norm(update) * (lr * (root * first_correction / math.sqrt(update.numel())))
-                    else:
-                        if not isinstance(steps, torch.Tensor):
-                            steps = torch.tensor(float(steps))
-                        steps = steps.clamp(min=1)
-                        if steps.device.type != "mps":
-                            steps = steps.double()
-                        update.div_(((1 - beta2**steps) ** 0.5).to(update.dtype)).add_(eps)
-                        torch.div(first, update, out=update)
-                        norm = torch.linalg.vector_norm(update)
-                        step_size = torch.as_tensor(lr / (1 - beta1**steps)).to(norm.dtype)
-                        rms = norm * step_size / math.sqrt(update.numel())
-                    found.append((index, rms.reshape(())))
-            if not found:
-                return
-            by_device: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
-            for index, rms in found:
-                by_device.setdefault(rms.device, []).append((index, rms))
-            for items in by_device.values():
-                stacked = torch.stack([rms for _, rms in items]).to(self._update).abs_()
-                _copy_rows(self._update, self._index(tuple(index for index, _ in items)),
-                           torch.stack((stacked, torch.ones_like(stacked)), dim=1), self._rows_by_put)
+        if self._updates_tracker.read_step(optimizer, self._update, self._next_step, manual=True):
             self._update_recorded = True
-            self._update_rows_by.setdefault(id(optimizer), set()).update(index for index, _ in found)
-            if self._readers_possible:
-                self._reading_step = self._next_step - 1 if late else self._next_step
-                self._claim_rows(optimizer, [index for index, _ in found], False)
-        except Exception as error:  # noqa: BLE001
-            self._update_why.setdefault(name, f"reading its state failed ({_short(error)})")
-            try:
-                self._update_readable[optimizer] = self._update_why[name]
-            except TypeError:
-                pass
-
-    def _resolve_reader(self, optimizer: Any) -> str | None:
-        """What `_read_updates` reads `optimizer` with, by `capture_updates.resolve`: None for Adam's own reading,
-        `_BY_READER` for a reader (kept in `_update_readers`), else the reason it is not read. With no
-        `update_adapters` and no `tensorquill_updates` on the optimizer's class, the answer is `_not_adam`'s."""
-        found = _updates.resolve(optimizer, self._update_table)
-        if found.source in (_updates.EXPLICIT, _updates.PROVIDER):
-            if found.source == _updates.PROVIDER:
-                found = _updates.Resolved(_updates.PROVIDER, None, None)
-            try:
-                self._update_readers[optimizer] = found
-            except TypeError:
-                return f"{type(optimizer).__name__} cannot be held by a weak reference, so its update reader is not used"
-            self._readers_possible = True
-            return _BY_READER
-        return found.why
-
-    def _say_update(self, name: str, reason: str, kind: str | None = None) -> None:
-        """Say `reason` under `update_not_read[name]`, on the training thread: the reason is kept with the step it
-        was found on (`_join_update_reason`) and written by the writer on that step's record (`_place_reasons`),
-        the first as it is and a later one of another `kind` joined to it."""
-        self._join_update_reason(name, reason if kind is None else kind, reason, self._reading_step)
-
-    def _join_update_reason(self, name: str, kind: str, reason: str, step: int | None) -> None:
-        """Keep a reason of `kind` found at `step` for optimizer class `name`, unless one of that kind is kept
-        already or `capture_updates.REASONS_PER_OPTIMIZER` kinds are. A reason said by the built-in reading
-        (`_update_why`) before the class's first one counts as the first. Training thread only.
-
-        A class's reasons are one list that only grows, by a single `list.append`; the writer reads it as a copy
-        (`tuple`, taken whole under the interpreter lock) and decides, record by record in step order, what each
-        record says (`_place_reasons`): an entry is (kind, text, the step it was found at, the step of the first
-        record that may say it). Nothing takes a lock or waits: a `close()` or `flush()` that a signal
-        handler makes inside this call finds nothing taken, and an exception raised into this thread here leaves
-        nothing taken."""
-        said = self._update_reasons.get(name)
-        if said is None:
-            earlier = self._update_why.get(name)
-            said = self._update_reasons.setdefault(name, [] if earlier is None else [(earlier, earlier, None, None)])
-        kinds = {entry[0] for entry in tuple(said)}
-        if kind in kinds or len(kinds) >= _updates.REASONS_PER_OPTIMIZER:
-            return
-        said.append((kind, reason, step, step))
-
-    def _place_late_reasons(self) -> None:
-        """At `close()`, before the last records are handed over: a reason found at a step that will get no record
-        (a step cut short by a raise in the optimizer's step, or a `record_updates()` after `session.step()` on the
-        last step) is appended again to be written on the last record (`_next_step - 1`), still naming the step it
-        was found at. Training thread; appends only."""
-        last = self._next_step - 1
-        for name, said in list(self._update_reasons.items()):
-            for entry in tuple(said):
-                if entry[3] is not None and entry[3] > last:
-                    if self._steps:
-                        said.append((entry[0], entry[1], entry[2], last))
-                    else:
-                        _warn(f"TensorQuill has no pending record for update_not_read at step {entry[2]} "
-                              f"({name}): {entry[1]}", stacklevel=3)
-
-    def _place_reasons(self, record: dict[str, Any], step: int, found: Mapping[str, list[tuple[str, str]]]) -> None:
-        """On the writer, while building the record of `step`: take, for each optimizer class with reasons, the ones
-        the training thread found at this step or before (`_join_update_reason`), then `found`, the ones this
-        record's flagged rows give (`_say_flagged`), keep the first of each kind and at most
-        `capture_updates.REASONS_PER_OPTIMIZER` kinds, and write the joined text on this record when it grew.
-
-        What a record says depends only on the steps the reasons were found at, not on how far the writer lags the
-        training thread: every reason found at a step is kept before that step's record is handed over (a record is
-        held until the next step's hooks have run), and the writer takes them in step order. So the text written
-        later always extends the text written earlier. A built-in reason the list was started with (`_update_why`,
-        with no step) is written as the first part of the next text and never alone: it was written as a note
-        already, or comes with the reason that started the list. Only the writer reads and writes `_reasons_placed`. A
-        reason found at a step that gets no record is written on the last record at `close()`
-        (`_place_late_reasons`); when no record remains after a flush, close warns instead. A
-        class's list holds at most `capture_updates.REASONS_PER_OPTIMIZER` kinds, so a record's scan is short."""
-        lists, placed = self._update_reasons, self._reasons_placed
-        for name in found:
-            if name not in lists:
-                earlier = self._update_why.get(name)
-                lists.setdefault(name, [] if earlier is None else [(earlier, earlier, None, None)])
-        for name in list(lists):
-            entries = tuple(lists[name])
-            taken, kept = placed.get(name, (set(), []))
-            grew = False
-            for index, entry in enumerate(entries):
-                if index not in taken and (entry[3] is None or entry[3] <= step):
-                    taken.add(index)
-                    grew = _updates.keep_reason(kept, entry) and entry[3] is not None or grew
-            for kind, text in found.get(name, ()):
-                grew = _updates.keep_reason(kept, (kind, text, step, step)) or grew
-            placed[name] = (taken, kept)
-            if grew:
-                record["update_not_read"] = {**record.get("update_not_read", {}), name: _updates.joined_reasons(kept)}
-
-    def _unwritten_update_why(self, notes: Mapping[str, str]) -> dict[str, str]:
-        """The update notes of `notes` not written yet, marked written, as at 62715a56; a class a reader said
-        something of is left to the writer (`_place_reasons`). Only the thread that builds the block reads and
-        writes `_update_why_written` (the training thread, or the writer on the pinned path), and `_say_update`
-        does not touch it, so no reason is lost between two threads marking it."""
-        written, reasons = self._update_why_written, self._update_reasons
-        found = {name: why for name, why in notes.items() if name not in written and name not in reasons}
-        written.update(found)
-        return found
-
-    def _reader_before(self, optimizer: Any) -> None:
-        """Before `optimizer`'s step: call its reader's `before()` when the reader reads before the step, and keep what
-        it gives for that step's `after` (`_update_pending`, dropped at the optimizer's next step, at a step taken
-        back and at close). Under `step(closure)` this runs as the first closure returns. A repeated closure
-        invalidates the pending read. A raise is said once and turns the reader off. Never raises into the step.
-        What `before()` gives is refused as `pending` unless each value is a detached 0-d tensor, None or a
-        reason (`capture_updates.pending_refused`), so no full-size tensor is held until the post-hook.
-
-        It runs before the session reads the step's gradients (`_read_lead_grads`, `_read_own_grads`), and the
-        order changes nothing either one sees: the gradient read writes fixed-size statistics into the session's
-        own buffers, and `before()` reads the gradients and parameters and gives back its own scalars. A reader is
-        to read only; one that wrote into a gradient would change what the optimizer applies whichever ran first."""
-        name = type(optimizer).__name__
-        self._reading_step = self._next_step
-        try:
-            self._update_pending.pop(id(optimizer), None)
-            try:
-                known = optimizer in self._update_readable
-            except TypeError:
-                return
-            why = self._update_readable[optimizer] if known else self._resolve_reader(optimizer)
-            if not known and why is _BY_READER:
-                self._update_readable[optimizer] = why
-            if why is not _BY_READER or optimizer in self._readers_off:
-                return
-            found = self._update_readers.get(optimizer)
-            reader = found.reader if found is not None and found.source == _updates.EXPLICIT else None
-            if not getattr(reader, "reads_before_step", False):
-                return
-            before = reader.before(optimizer)
-            if _updates.pending_refused(before):
-                self._say_update(name, _updates.REASONS["pending"], "pending")
-                return
-            self._update_pending[id(optimizer)] = (weakref.ref(optimizer), before)
-        except Exception as error:  # noqa: BLE001
-            if _from_signal_handler(error):
-                raise
-            try:
-                self._readers_off[optimizer] = True
-            except TypeError:
-                pass
-            self._say_update(name, _updates.REASONS["raised"].format(error=_short(error)), "raised")
-
-    def _read_by_reader(self, optimizer: Any, *, closure: bool = False, manual: bool = False) -> None:
-        """Read `optimizer`'s update sizes from its reader (`capture_updates`) after its step. A reader that raises,
-        or gives what cannot be read, is said once and not called again in this session; what it gives is checked
-        (`_stage_from_reader`). A reader that reads before the step is refused on the manual path
-        (`record_updates`). A closure must have returned exactly once for a pre-step reading to be valid."""
-        name = type(optimizer).__name__
-        try:
-            if optimizer in self._readers_off:
-                return
-            found = self._update_readers[optimizer]
-        except (TypeError, KeyError):
-            return
-        reader = found.reader
-        try:
-            if found.source == _updates.PROVIDER:
-                values = getattr(optimizer, _updates.PROVIDER_METHOD)()
-            elif getattr(reader, "reads_before_step", False):
-                if manual:
-                    self._say_update(name, _updates.REASONS["manual_pre_step"], "manual_pre_step")
-                    return
-                pending = self._update_pending.pop(id(optimizer), None)
-                if pending is None or pending[0]() is not optimizer:
-                    if closure:
-                        self._say_update(name, _updates.REASONS["closure"], "closure")
-                    return
-                values = reader.after(optimizer, pending[1])
-            elif callable(getattr(reader, "after", None)):
-                values = reader.after(optimizer, None)
-            else:
-                values = reader(optimizer)
-        except Exception as error:  # noqa: BLE001
-            if _from_signal_handler(error):
-                raise
-            self._readers_off[optimizer] = True
-            self._say_update(name, _updates.REASONS["raised"].format(error=_short(error)), "raised")
-            return
-        if not isinstance(values, (Mapping, Iterable)) or isinstance(values, (str, bytes)):
-            self._readers_off[optimizer] = True
-            kind = "None" if values is None else f"a {type(values).__name__}"
-            self._say_update(name, _updates.REASONS["not_mapping"].format(kind=kind), "not_mapping")
-            return
-        try:
-            items = list(values.items()) if isinstance(values, Mapping) else [tuple(pair) for pair in values]
-            self._stage_from_reader(optimizer, name, items)
-        except Exception as error:  # noqa: BLE001
-            if _from_signal_handler(error):
-                raise
-            self._readers_off[optimizer] = True
-            self._say_update(name, _updates.REASONS["unreadable"].format(error=_short(error)), "unreadable")
-
-    def _stage_from_reader(self, optimizer: Any, name: str, items: list[Any]) -> None:
-        """A reader's values, each checked on the host from its attributes alone (`capture_updates.value_refusal`)
-        and matched by identity to this session's parameters among the optimizer's own, staged into `_update` as
-        Adam's are: one stack per device, moved to the session's device. The flag is `MEASURED`, or
-        `REFUSED_ON_DEVICE` where the value is not finite or is below 0 (decided on the device, no value read);
-        a tensor given on an earlier step and unwritten since is staged as `STALE` with no value, and said or not
-        when the record is built (`_say_flagged`). A parameter given twice keeps its first value; a parameter of
-        this session that has a gradient and was given nothing is said (`omitted`)."""
-        group_ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
-        given: set[int] = set()
-        stale: list[int] = []
-        by_device: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
-        for pair in items:
-            key, value = pair
-            if not isinstance(key, torch.Tensor) or id(key) not in group_ids:
-                self._say_update(name, _updates.REASONS["foreign"], "foreign")
-                continue
-            index = self._param_index.get(id(key))
-            if index is None or self._params[index] is not key or index in given:
-                continue
-            given.add(index)
-            if value is None:
-                continue
-            if isinstance(value, str):
-                self._say_update(name, value if len(value) <= 200 else value[:199] + "…")
-                continue
-            refused = _updates.value_refusal(value, key)
-            if refused is not None:
-                words = _updates.REASONS[refused[0]].format(name=self.param_names[index], **refused[1])
-                self._say_update(name, words, refused[0])
-                continue
-            if _updates.is_stale(value, self._update_last.get(index)):
-                stale.append(index)
-                continue
-            owner, version = _updates.version_of(value)
-            self._update_last[index] = (weakref.ref(owner), version)
-            by_device.setdefault(value.device, []).append((index, value))
-        missing = [index for group in optimizer.param_groups for p in group["params"]
-                   if p.grad is not None and (index := self._param_index.get(id(p))) is not None
-                   and self._params[index] is p and index not in given]
-        if missing:
-            self._say_update(name, _updates.REASONS["omitted"].format(count=len(missing), name=self.param_names[missing[0]]),
-                             "omitted")
-        for staged in by_device.values():
-            values = torch.stack([value for _, value in staged]).to(self._update)
-            ok = torch.isfinite(values) & (values >= 0)
-            flags = torch.where(ok, torch.ones_like(values), torch.full_like(values, _updates.REFUSED_ON_DEVICE))
-            rows = torch.stack((torch.where(ok, values, torch.zeros_like(values)), flags), dim=1)
-            _copy_rows(self._update, self._index(tuple(index for index, _ in staged)), rows, self._rows_by_put)
-        if stale:
-            rows = self._update.new_zeros(len(stale), 2)
-            rows[:, 1] = _updates.STALE
-            _copy_rows(self._update, self._index(tuple(stale)), rows, self._rows_by_put)
-        read = [index for staged in by_device.values() for index, _ in staged] + stale
-        if not read:
-            return
-        for index in read:
-            self._update_owner[index] = name
-        self._update_recorded = True
-        self._update_rows_by.setdefault(id(optimizer), set()).update(read)
-        self._claim_rows(optimizer, read, True)
-
-    def _claim_rows(self, optimizer: Any, indices: list[int], by_reader: bool) -> None:
-        """Mark the rows `optimizer` wrote on this step's record as its own (`_owners_now`). A row another optimizer
-        wrote on the same record, where either one is read by a reader, is staged as `SHARED` with no value: neither
-        one's number is the update applied. Two Adam optimizers on one parameter are left as they were.
-
-        Each claim carries the step of the record its rows are written on (`_reading_step`), and only a claim of
-        the same record counts, so no claim reaches the next step on any path: hand-driven steps (`auto_step=False`,
-        which run no pre-step hook), a step taken back (which also clears the claims), an optimizer step that raised
-        (which reads nothing) and `close()` (which clears them). Adam's reading claims its rows only in a session
-        where a reader can exist (`update_adapters` given, or an optimizer with its own `tensorquill_updates()`
-        found). The first provider backfills claims from this record's existing row sets, so a session with
-        only Adam pays no extra per-parameter cost."""
-        mine, owners, clash, step = id(optimizer), self._owners_now, [], self._reading_step
-        for index in indices:
-            held = owners.get(index)
-            if held is not None and held[2] == step and held[0] != mine and (by_reader or held[1]):
-                clash.append(index)
-                owners[index] = (None, True, step)
-            else:
-                owners[index] = (mine, by_reader, step)
-        if clash:
-            for index in clash:
-                self._update_owner[index] = type(optimizer).__name__
-            rows = self._update.new_zeros(len(clash), 2)
-            rows[:, 1] = _updates.SHARED
-            _copy_rows(self._update, self._index(tuple(clash)), rows, self._rows_by_put)
-
-    def _say_flagged(self, record: dict[str, Any], flagged: list[tuple[int, float]], gone: set[str],
-                     names: Sequence[str], step: int) -> None:
-        """On the writer, while building `record`: the reason of each flagged row (`STALE`, `SHARED`,
-        `REFUSED_ON_DEVICE`) under its optimizer's class, except for a parameter whose optimizer the GradScaler
-        skipped on this step (`gone`): nothing was applied there, so a buffer left unwritten is no fault. The
-        reasons are written with the ones the training thread found by this step (`_place_reasons`)."""
-        kinds = {_updates.STALE: "stale", _updates.SHARED: "shared"}
-        found: dict[str, list[tuple[str, str]]] = {}
-        for index, flag in flagged:
-            if names[index] in gone:
-                continue
-            kind = kinds.get(flag, "refused_value")
-            owner = self._update_owner.get(index, "")
-            found.setdefault(owner, []).append((kind, _updates.REASONS[kind].format(name=names[index])))
-        self._place_reasons(record, step, found)
 
     @torch.no_grad()
     def record_grad_norm(self, norm: torch.Tensor | float) -> None:
@@ -4682,7 +4278,7 @@ class Session:
                 self._ring_update[row].copy_(self._update)
                 self._update.zero_()
             elif not self.auto_step:
-                self._update_why.setdefault(
+                self._updates_tracker.note_no_optimizer(
                     UPDATES_HOOKS_OFF,
                     "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
                 )
@@ -4693,11 +4289,11 @@ class Session:
             self._update_recorded = False
             if self._skip_found:
                 self._note_read_after_update()
-            if self.auto_step and not self._commit_on_update and self._ends_step is None:
-                self._last_update_rows = self._update_rows_by
-            else:
-                self._owners_now.clear()
-            self._update_rows_by = {}
+            self._updates_tracker.on_commit(
+                auto_step=self.auto_step,
+                commit_on_update=self._commit_on_update,
+                ends_step=self._ends_step,
+            )
         if self._spread_recorded and self._spread is not None and self._ring_spread is not None:
             self._ring_spread[row].copy_(self._spread)
             self._spread.zero_()
@@ -4817,14 +4413,12 @@ class Session:
                                                                                    probe_off_written)
             self._grads_recorded = self._clip_recorded = self._update_recorded = False
             self._in_closure = None
-            self._update_rows_by = {}
-            self._skip_found, self._last_update_rows = {}, {}
+            self._skip_found = {}
+            self._updates_tracker.on_take_back()
             given = self._consumed_now & self._consumed_verdicts
             self._consumed_verdicts -= given
             self._given_back |= given
             self._consumed_now = set()
-            self._update_pending.clear()
-            self._owners_now.clear()
             self._grads_partial = self._read_all = self._by_hand = False
             self._read_now.clear()
             self._clip_unread = None
@@ -5188,6 +4782,7 @@ class Session:
             self._prev_weight = torch.cat([self._prev_weight, self._prev_weight.new_full((k,), math.nan)])
         if self._weights_before is not None:
             self._weights_before = torch.cat([self._weights_before, self._weights_before.new_full((k,), math.nan)])
+        self._updates_tracker.set_params(self._params, self._param_index, self.param_names)
         self._owned = weakref.WeakKeyDictionary()
 
     def _say_new_trainable(self) -> None:
@@ -5277,8 +4872,8 @@ class Session:
         self._ring_amp = []
         no_optimizer, self._ring_no_optimizer = self._ring_no_optimizer, []
         if any(flag and not (amp and amp.get("step_skipped")) for flag, amp in zip(no_optimizer, amps)):
-            self._update_why.setdefault(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY)
-        update_why = self._unwritten_update_why(self._update_why)
+            self._updates_tracker.note_no_optimizer(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY)
+        update_why = self._updates_tracker.unwritten_why()
         grad_why = self._new_grad_why()
         grad_seen = self._ring_grad_seen
         weight_seen = self._ring_weight_seen
@@ -5476,7 +5071,7 @@ class Session:
             "waits": waits, "updates": updates, "update_seen": update_seen, "obs": obs, "obs_sig": obs_sig,
             "obs_seen": obs_seen, "scopes": scopes, "param_names": self.param_names, "no_optimizer": no_optimizer,
             "records": records,
-            "update_why": dict(self._update_why),
+            "update_why": dict(self._updates_tracker.why),
             "grad_why": self._new_grad_why(),
             "system": self._system.flush() if self._system is not None else None,
             "hook_refusals": {name: found[0] for name, found in self._take_router_traced().items() if found},
@@ -5529,7 +5124,7 @@ class Session:
             "obs_sig": (moves.add(self._ring_obs_sig[held["row"] : held["row"] + 1])
                         if "obs" in dirty and self._ring_obs_sig is not None else None),
             "obs_seen": list(self._ring_obs_seen),
-            "update_why": dict(self._update_why),
+            "update_why": dict(self._updates_tracker.why),
             "grad_why": self._new_grad_why(),
         }
         data["records"] = self._gather_scalar_records(moves)
@@ -5544,13 +5139,6 @@ class Session:
         if records is not None:
             transfer = self._launched = self._launch(moves)
             self._enqueue_pending(_Pending("records", {"records": records}, transfer))
-
-    def _new_update_why(self, snapshot: Mapping[str, str]) -> dict[str, str]:
-        """The update notes not yet written: the training thread's as gathered, then the writer's own."""
-        combined = dict(snapshot)
-        for name, why in self._update_why_late.items():
-            combined.setdefault(name, why)
-        return self._unwritten_update_why(combined)
 
     def _settle_refusals(self, counts: torch.Tensor | None, n: int, steps: Sequence[int],
                          hook_refusals: Mapping[str, tuple[str, str | None]]) -> dict[str, str]:
@@ -5613,8 +5201,8 @@ class Session:
         if spreads is not None:
             self._say_replica_unread(spreads, d["spread_seen"], say=say)
         if any(flag and not (amp and amp.get("step_skipped")) for flag, amp in zip(d["no_optimizer"], amps)):
-            self._update_why_late.setdefault(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY)
-        update_why = self._new_update_why(d["update_why"])
+            self._updates_tracker.note_no_optimizer(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY, late=True)
+        update_why = self._updates_tracker.new_why(d["update_why"])
         announce = {name: why for name, why in refused.items() if name not in self._router_refusals_written}
         self._router_refusals_written.update(announce)
         sources = self._moe_forms(counts, n, refused) if counts is not None else {}
@@ -5659,7 +5247,7 @@ class Session:
             held["floats"][d["act_size"] :].view(rows.shape[0], -1)[:, :2] = rows
         if d.get("obs") is not None and d.get("obs_sig") is not None:
             held["obs"], held["obs_sig"], held["obs_seen"] = values[d["obs"]], values[d["obs_sig"]], d["obs_seen"]
-        held["update_why"] = {**held["update_why"], **self._new_update_why(d["update_why"])}
+        held["update_why"] = {**held["update_why"], **self._updates_tracker.new_why(d["update_why"])}
         held["grad_why"] = {**held["grad_why"], **d["grad_why"]}
         return [self._with_records(tuple(held[key] for key in _BLOCK_FIELDS), d["records"], values)]
 
@@ -5773,7 +5361,7 @@ class Session:
             block["obs"] = _cpu_copy(self._ring_obs[row : row + 1])
             block["obs_sig"] = _cpu_copy(self._ring_obs_sig[row : row + 1])
             block["obs_seen"] = list(self._ring_obs_seen)
-        update_why = self._unwritten_update_why(self._update_why)
+        update_why = self._updates_tracker.unwritten_why()
         block["update_why"] = {**block["update_why"], **update_why}
         block["grad_why"] = {**block["grad_why"], **self._new_grad_why()}
         self._clear_ring_lists()
@@ -6127,9 +5715,7 @@ class Session:
                 lambda: _unwatch_clipping(self),
                 self._unwatch_scaler,
                 self._unwatch_mirror,
-                self._update_pending.clear,
-                self._update_last.clear,
-                self._owners_now.clear,
+                self._updates_tracker.on_close_cleanup,
             ):
                 try:
                     undo()
@@ -6152,7 +5738,7 @@ class Session:
                 self._attach_pending()
                 self._attach_pending_load()
                 try:
-                    self._place_late_reasons()
+                    self._updates_tracker.place_late_reasons(self._next_step - 1, bool(self._steps))
                 except Exception:  # noqa: BLE001
                     pass
                 self._flush(hold_newest=False)
@@ -6487,12 +6073,6 @@ class Session:
         spread_rows = (
             spreads.reshape(n, len(self.replica_names), FINGERPRINT_WIDTH + 1).tolist() if spreads is not None else None
         )
-        update_rms = update_flags = None
-        if updates is not None and n_params > 0:
-            update_block = updates.reshape(n, n_params, 2)
-            update_rms, update_flags = update_block[:, :, 0].tolist(), update_block[:, :, 1].tolist()
-            flag_column = update_block[:, :, 1]
-            update_odd = bool(((flag_column != 0) & (flag_column != _updates.MEASURED)).any())
         obs_rows = obs.reshape(n, len(self.replica_names), FINGERPRINT_WIDTH + 1).tolist() if obs is not None else None
         sig_rows = obs_sig.reshape(n, len(self.replica_names)).tolist() if obs_sig is not None else None
         needs_launch = (obs_rows is not None and any(obs_seen or ())) or any(
@@ -6570,15 +6150,6 @@ class Session:
                 record["clip_grad_norm"] = _norm_of_squares(float(clips[i][0]), float(clips[i][1]))
                 if amps is not None and amps[i] and _CLIP_CALLS in amps[i]:
                     record["clip_calls"] = amps[i][_CLIP_CALLS]
-            flagged: list[tuple[int, float]] = []
-            gone: set[str] = set()
-            if update_rms is not None and update_seen and update_seen[i]:
-                if not update_odd:
-                    record["update_rms"] = dict(zip(compress(names, update_flags[i]), compress(update_rms[i], update_flags[i])))
-                else:
-                    record["update_rms"] = {name: size for name, size, flag in zip(names, update_rms[i], update_flags[i])
-                                            if flag == _updates.MEASURED}
-                    flagged = [(index, flag) for index, flag in enumerate(update_flags[i]) if flag in _updates.SAID_FLAGS]
             if lrs[i] is not None:
                 record["lr"] = lrs[i]
             if amps is not None and amps[i]:
@@ -6591,15 +6162,6 @@ class Session:
                     record["grad_scale"] = amp["grad_scale"]
                 if by_scaler or by_caller:
                     record["step_skipped_by"] = "both" if by_scaler and by_caller else "scaler" if by_scaler else "caller"
-                if by_scaler and _UPDATE_ROWS in amp:
-                    gone = {names[index] for n, rows in enumerate(amp[_UPDATE_ROWS])
-                            if amp.get(f"{_UPDATE_SKIPPED}{n}") for index in rows}
-                if by_scaler and _UPDATE_ROWS in amp and "update_rms" in record:
-                    kept = {name: size for name, size in record["update_rms"].items() if name not in gone}
-                    if kept:
-                        record["update_rms"] = kept
-                    else:
-                        del record["update_rms"]
                 if by_scaler and _SCALED_OPTIMIZERS in amp:
                     of, part = amp[_SCALED_OPTIMIZERS], round(float(amp[_SKIPPED_OPTIMIZERS]))
                     if 0 < part < of:
@@ -6608,10 +6170,6 @@ class Session:
                     record["scaler_applied"] = True
                 if _FROZEN_META in amp:
                     record["frozen_weights"] = _frozen_record(amp)
-            if flagged or self._update_reasons:
-                self._say_flagged(record, flagged, gone, names, steps[i])
-            if not record.get("update_rms", True):
-                del record["update_rms"]
             if scalars is not None and scalars[i]:
                 record["scalars"] = scalars[i]
             if waits is not None and waits[i] is not None:
@@ -6673,8 +6231,15 @@ class Session:
         if records and self._layers_named and not self._layers_named_written:
             self._layers_named_written = True
             records[0]["layers_named"] = list(self._layers_named)
-        if update_why and records:
-            records[0]["update_not_read"] = {**update_why, **records[0].get("update_not_read", {})}
+        self._updates_tracker.finish_block(
+            records,
+            updates=updates,
+            update_seen=update_seen,
+            amps=amps,
+            names=names,
+            steps=steps,
+            update_why=update_why,
+        )
         if grad_why and records:
             records[0]["grads_not_read"] = dict(grad_why)
         for i, moved in self._moved_without_grad(names, steps, grad, grad_seen, weight_seen, seen_cols, check_rows).items():
@@ -6691,12 +6256,6 @@ _BLOCK_FIELDS = (
     "spread_seen", "scalars", "probes", "stamps", "amps", "data_rows", "checkpoints", "waits", "system",
     "refused", "announce", "updates", "update_seen", "update_why", "grad_why", "obs", "obs_sig", "obs_seen",
     "scopes", "param_names", "moe_source", "layers_not_read", "entropy",
-)
-
-
-_NO_OPTIMIZER_WHY = (
-    "no optimizer that has stepped holds this model's parameters (DeepSpeed ZeRO, Megatron-LM and "
-    "FSDP1 step flattened or copied parameters), so there is no Adam state to read for them"
 )
 
 
@@ -6818,18 +6377,6 @@ def _grad_unread(grad: torch.Tensor) -> str | None:
     return None
 
 
-def _copy_rows(target: torch.Tensor, index: torch.Tensor, source: torch.Tensor, put: bool) -> None:
-    """`target[index] = source` along the first dimension, for positions that are each named once. With `put` (a
-    session whose device is Apple MPS, `Session._rows_by_put`, decided once at `init`) by `index_put_`, else by
-    `index_copy_`. PyTorch 2.6.0 has no MPS kernel for `index_copy_` (`native_functions.yaml` at v2.6.0 line 3102
-    dispatches `index_copy.out` to CPU and CUDA only; v2.15.0 adds `index_copy_out_mps`), while `_index_put_impl_`
-    has one at both tags. The CPU and CUDA paths keep `index_copy_`, the operation `examples/gpu_check.py` ran."""
-    if put:
-        target.index_put_((index,), source)
-    else:
-        target.index_copy_(0, index, source)
-
-
 def _model_device(model: nn.Module, plan: _Plan) -> torch.device | None:
     """The device a session of `model` keeps its buffers on (`Session.device`), from the plan's trainable parameters
     or else every parameter, for the manifest's `hardware`. None when it cannot be read. Never raises."""
@@ -6850,40 +6397,6 @@ def _buffers_device(params: Sequence[torch.Tensor]) -> torch.device:
     CPU while the blocks run on the GPU, so the buffers are on the CPU and every block's output is
     left out (`_output_unread`)."""
     return next((p.device for p in params if p.device.type != "meta"), torch.device("cpu"))
-
-
-def _profile_wrapper_code() -> Any:
-    """The code of the wrapper `Optimizer.profile_hook_step` makes, or None where PyTorch has none."""
-    try:
-        return torch.optim.Optimizer.profile_hook_step(lambda *args, **kwargs: None).__code__
-    except Exception:  # noqa: BLE001  another PyTorch: no step is taken for its wrapper
-        return None
-
-
-_PROFILE_WRAPPER_CODE = _profile_wrapper_code()
-
-
-def _bare_step(step: Any) -> Any:
-    """`step` without PyTorch's profiling wrappers around it: `Optimizer._patch_step_function` wraps a
-    class's step with `profile_hook_step` (`functools.wraps`, so `__wrapped__`) and marks the wrapper
-    `hooked = True`, the same in PyTorch 2.6 and 2.15 (read in `torch/optim/optimizer.py` of both). A
-    wrapper is known by its code, which `functools.wraps` does not copy: a step of the caller's made with
-    `functools.wraps(AdamW.step)` carries `hooked` and `__wrapped__` too, and is a step of its own."""
-    while (_PROFILE_WRAPPER_CODE is not None and getattr(step, "__code__", None) is _PROFILE_WRAPPER_CODE
-           and getattr(step, "hooked", False) is True and hasattr(step, "__wrapped__")):
-        step = step.__wrapped__
-    return step
-
-
-def _own_step(cls: type) -> bool:
-    """Whether `cls` defines a step of its own. PyTorch puts its profiling wrapper in a subclass's
-    `__dict__` around the step it inherits when the class it inherits from was not built first (its
-    first instance patches the instance's own class), so such a wrapper is not a step of its own."""
-    step = vars(cls).get("step")
-    if step is None:
-        return False
-    inherited = next((vars(base)["step"] for base in cls.__mro__[1:] if "step" in vars(base)), None)
-    return inherited is None or _bare_step(step) is not _bare_step(inherited)
 
 
 _PRE_HOOK_IDS: set[int] = set()
@@ -6908,52 +6421,6 @@ def _torch_step(cls: type) -> bool:
         if _own_step(klass):
             return klass.__module__.startswith("torch.optim.")
     return False
-
-
-def _not_adam(optimizer: Any) -> str | None:
-    """Why `optimizer`'s update size cannot be read from its state, or None for Adam and AdamW.
-
-    Only `torch.optim.Adam` and `torch.optim.AdamW` are read, and a subclass of either that
-    leaves the step alone: the update is worked out from the two moments by Adam's formula,
-    so an optimizer that keeps other state, or steps another way, would be misread. A class named Adam or AdamW
-    that is not PyTorch's is named with its module, and one whose state holds both moments is not told that it lacks
-    them (Dec 14, 2026: bitsandbytes' AdamW read "AdamW is not Adam or AdamW", and SparseAdam, NAdam, RAdam and
-    nanochat's MuonAdamW were told they keep no exp_avg and exp_avg_sq).
-    """
-    name = type(optimizer).__name__
-    own = (torch.optim.Adam, torch.optim.AdamW)
-    for cls in type(optimizer).__mro__:
-        if cls in own:
-            return None
-        if "_init_group" in vars(cls) or _own_step(cls):
-            break
-    if isinstance(optimizer, own):
-        return f"{name} changes Adam's step, so its update is not known to be Adam's"
-    if name in ("Adam", "AdamW"):
-        shown = f"{type(optimizer).__module__}.{type(optimizer).__qualname__} is not torch.optim.Adam or torch.optim.AdamW"
-    else:
-        shown = f"{name} is not Adam or AdamW"
-    if _keeps_moments(optimizer):
-        return (f"{shown}: it keeps exp_avg and exp_avg_sq, but its update is not known to be worked out from them by "
-                "Adam's formula")
-    return (
-        f"{shown}: the update size is worked out from the two moments Adam keeps "
-        "(exp_avg and exp_avg_sq), which this optimizer does not have"
-    )
-
-
-def _keeps_moments(optimizer: Any) -> bool:
-    """Whether `optimizer` keeps `exp_avg` and `exp_avg_sq`: PyTorch's SparseAdam, NAdam and RAdam always, by class;
-    any other when some entry of its state holds both (an optimizer that runs AdamW on some of its groups), read from
-    the state's keys on the host, no value read. Before such an optimizer's first step its state is empty and this
-    is False."""
-    if isinstance(optimizer, (torch.optim.SparseAdam, torch.optim.NAdam, torch.optim.RAdam)):
-        return True
-    try:
-        return any(isinstance(entry, Mapping) and "exp_avg" in entry and "exp_avg_sq" in entry
-                   for entry in optimizer.state.values())
-    except Exception:  # noqa: BLE001
-        return False
 
 
 _ON_A_DEVICE: Any = object()

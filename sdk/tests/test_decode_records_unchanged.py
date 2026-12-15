@@ -206,7 +206,7 @@ def _expected(session, block, state):
             if measured:
                 record["update_rms"] = measured
             for index, kind in said:
-                owner = session._update_owner.get(index, "")
+                owner = session._updates_tracker._owner.get(index, "")
                 kept = state["update_said"].setdefault(owner, [])
                 if len(kept) < 3 and kind not in [k for k, _, _ in kept]:
                     kept.append((kind, cu.REASONS[kind].format(name=names[index]), steps[i]))

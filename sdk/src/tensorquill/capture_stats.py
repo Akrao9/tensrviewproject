@@ -593,3 +593,15 @@ def _foreach_norm(
         except (RuntimeError, TypeError):
             pass
     return [torch.linalg.vector_norm(t, 2, dtype=dtype) for t in tensors]
+
+
+def _copy_rows(target: torch.Tensor, index: torch.Tensor, source: torch.Tensor, put: bool) -> None:
+    """`target[index] = source` along the first dimension, for positions that are each named once. With `put` (a
+    session whose device is Apple MPS, `Session._rows_by_put`, decided once at `init`) by `index_put_`, else by
+    `index_copy_`. PyTorch 2.6.0 has no MPS kernel for `index_copy_` (`native_functions.yaml` at v2.6.0 line 3102
+    dispatches `index_copy.out` to CPU and CUDA only; v2.15.0 adds `index_copy_out_mps`), while `_index_put_impl_`
+    has one at both tags. The CPU and CUDA paths keep `index_copy_`, the operation `examples/gpu_check.py` ran."""
+    if put:
+        target.index_put_((index,), source)
+    else:
+        target.index_copy_(0, index, source)

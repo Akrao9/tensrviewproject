@@ -94,7 +94,7 @@ def test_a_close_made_while_a_reason_is_joined_returns():
     be, with two reasons already said on the step: it hung on the lock the interrupted join held. The loop runs on a
     thread of its own so that a hang fails the test after 60 s instead of holding the suite."""
     done, errors, held = threading.Event(), [], {}
-    code = capture.Session._join_update_reason.__code__
+    code = cu.UpdateTracker._join_update_reason.__code__
 
     def train():
         try:
@@ -310,7 +310,7 @@ def test_a_before_that_gives_a_full_size_tensor_is_refused_as_pending():
             opt.zero_grad()
             _loss(model).backward()
             opt.step()
-            assert session._update_pending == {}
+            assert session._updates_tracker._pending == {}
     assert not any("update_rms" in r for r in sink.records)
     assert _said(sink.records) == {"Plain": cu.REASONS["pending"]}
 
@@ -360,13 +360,13 @@ def test_an_adam_only_session_makes_no_claim(monkeypatch):
     """Claims exist to tell a parameter two optimizers wrote when one is read by a reader: an Adam-only session with
     updates=True makes none (no per-parameter host work per step), and one with a reader does."""
     made = []
-    original = capture.Session._claim_rows
+    original = cu.UpdateTracker._claim_rows
 
-    def counting(self, optimizer, indices, by_reader):
+    def counting(self, optimizer, indices, by_reader, buf):
         made.append(by_reader)
-        return original(self, optimizer, indices, by_reader)
+        return original(self, optimizer, indices, by_reader, buf)
 
-    monkeypatch.setattr(capture.Session, "_claim_rows", counting)
+    monkeypatch.setattr(cu.UpdateTracker, "_claim_rows", counting)
     for make in (lambda m: torch.optim.Adam(m.parameters(), lr=1e-3),
                  lambda m: torch.optim.AdamW(m.parameters(), lr=1e-3, foreach=True)):
         model = _model()
