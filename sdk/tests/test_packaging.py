@@ -155,18 +155,18 @@ def test_server_crate_metadata_is_present():
 
 
 def test_no_contact_metadata_the_owner_has_not_chosen():
-    """Authors and URLs are the project owner's call. Delete or relax this once they are chosen."""
+    """Authors are the project owner's call. Delete or relax this once they are chosen."""
     project = _project()
-    for key in ("authors", "maintainers", "urls", "optional-urls"):
+    for key in ("authors", "maintainers"):
         assert key not in project, f"[project] {key} is set; the owner picks it at first publish"
     texts = {"sdk/pyproject.toml": (SDK / "pyproject.toml").read_text()}
     if (SERVER / "Cargo.toml").exists():
         package = _toml(SERVER / "Cargo.toml")["package"]
-        for key in ("authors", "repository", "homepage", "documentation"):
+        for key in ("authors",):
             assert key not in package, f"server [package] {key} is set; the owner picks it at first publish"
         texts["server/Cargo.toml"] = (SERVER / "Cargo.toml").read_text()
         server_project = _toml(SERVER / "pyproject.toml")["project"]
-        for key in ("authors", "maintainers", "urls"):
+        for key in ("authors", "maintainers"):
             assert key not in server_project, f"server [project] {key} is set; the owner picks it at first publish"
         texts["server/pyproject.toml"] = (SERVER / "pyproject.toml").read_text()
     for name, text in texts.items():

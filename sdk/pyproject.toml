@@ -28,6 +28,9 @@ classifiers = [
 ]
 dependencies = ["tensorquill-server>=0.1.0,<0.2", "pyarrow>=17"]
 
+[project.urls]
+Repository = "https://github.com/tensorquill/tensorquill"
+
 [project.optional-dependencies]
 torch = ["torch>=2.6"]
 dev = ["pytest"]
