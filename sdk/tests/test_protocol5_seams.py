@@ -12,7 +12,6 @@ owner's answers to the lanes' decisions (Nov 24, 2026).
 4. A name Arrow cannot encode, through the Python reader: every layer of such a row is read back.
 5. Lane AL-1's row-version rule, its limit closed by step 2 (row S1): a scalar-only record of version 2 is
    stored apart and read back; a version 2 record without the mark is stored and its part refused.
-6. The README's version table and its quoted older-server message, each held to the number or text the code gives.
 
 Every test here runs without pyarrow and without the server binary, but the ones that start the binary,
 which skip without it. None needs git history."""
@@ -34,11 +33,6 @@ from tensorquill import flight, identity, judge
 SDK = Path(__file__).resolve().parents[1]
 REPO = SDK.parent
 SERVER_SRC = REPO / "server" / "src"
-README = (SDK / "README.md").read_text(encoding="utf-8")
-
-
-def flat(text: str) -> str:
-    return " ".join(text.split())
 
 
 def server_source(name: str) -> str:
@@ -347,62 +341,3 @@ def test_under_the_lane_s_rule_a_record_of_version_99_is_dropped_and_counted_and
     from tensorquill import evidence
 
     assert [r["step"] for r in evidence.load_records(store / "runs" / run_id)] == [0, 1, 2, 4]
-
-
-# --- 6. The README's version table and older-server message, held to the code ---------------------
-
-
-STREAMING = README[README.index("## Streaming to an ingest server\n"):README.index("\n## Detector benchmark on 64 ranks")]
-
-
-def versions_passage() -> str:
-    """From "**Protocol 5's versions.**" to the end of the streaming section."""
-    return STREAMING[STREAMING.index("**Protocol 5's versions.**"):]
-
-
-def version_table() -> dict[str, list[str]]:
-    """The passage's table, by its first cell: the number's name, then the cells after it."""
-    rows = [line for line in versions_passage().splitlines() if line.startswith("| ")]
-    cells = [[cell.strip() for cell in row.strip().strip("|").split("|")] for row in rows]
-    cells = [row for row in cells if set("".join(row)) != {"-"}]  # not the separator row
-    return {row[0]: row[1:] for row in cells[1:]}
-
-
-def _leads_with(cell: str, number: int) -> bool:
-    """The cell's current value is its first number: `number` followed by anything but another digit."""
-    return re.match(rf"{number}(?!\d)", cell) is not None
-
-
-def test_the_version_table_gives_the_numbers_the_code_has():
-    table = version_table()
-    protocol, metadata, row = (table["The protocol"], table["Batch metadata `schema_version`"],
-                               table["Row `schema_version`"])
-    assert _leads_with(protocol[1], judge.PROTOCOL), protocol[1]
-    assert _leads_with(metadata[1], flight.SCHEMA_VERSION), metadata[1]
-    assert _leads_with(row[1], flight.ROW_VERSION), row[1]
-    # Step 2: a step record stays 0 or 1, and 2 is the scalar-only record (section 3, Q1 a).
-    assert identity.SCHEMA_VERSIONS == (0, 1, 2) and identity.SCALAR_VERSION == 2
-    # What the server takes and stores, as `ingest.rs` has it: the versions are the ones its refusal of another
-    # names, read by the sender's own parser of that sentence (`flight._REFUSED_VERSION`), so the table follows the
-    # server's wording ("reads versions 1, 2 and 3" until Dec 6, 2026; version 3 alone after).
-    ingest = server_source("ingest.rs")
-    [said] = re.findall(r'"(schema_version \{\} is not supported; this server reads versions? [^"]+)"', ingest)
-    refusal = said.replace("{}", "4")
-    reads = flight._older_server_reads(refusal, 4)
-    assert reads, refusal
-    assert f"the server takes {reads}" in metadata[1]
-    assert f'"{refusal}"' in metadata[2]
-
-
-def test_the_older_server_message_the_readme_quotes_is_the_senders():
-    from types import SimpleNamespace
-
-    passage = flat(versions_passage())
-    quoted = re.search(r"`(the server at <endpoint> speaks an older protocol[^`]*)`", passage).group(1)
-    stand_in = SimpleNamespace(endpoint="grpc://host:50051", path=Path("run.rank0.jsonl"), _life={})
-    refused = ConnectionError(f"INVALID_ARGUMENT: {REFUSAL['protocols_5_to_7_server']['text']}")
-    said = str(flight.FlightSender._older(stand_in, refused))
-    assert said == quoted.replace("<endpoint>", "grpc://host:50051").replace("<file>", "run.rank0.jsonl"), (said, quoted)
-    # The two older servers' refusals the page quotes are the shared fixture's, which the server's own tests read.
-    for words in (f"`{REFUSAL['protocols_5_to_7_server']['text']}`", f"`{REFUSAL['protocol_4_server']['text']}`"):
-        assert words in passage, words

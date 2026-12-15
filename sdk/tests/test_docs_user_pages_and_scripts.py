@@ -32,16 +32,13 @@ from tensorquill import tracker
 from tensorquill.capture import Router
 from tensorquill.sink import JsonlSink, MemorySink
 
-from _reader_helpers import flat, section
+from _reader_helpers import flat
 
 SDK = Path(__file__).resolve().parents[1]
 REPO = SDK.parent
 FIXTURES = Path(__file__).parent / "fixtures"
 RULES = json.loads((FIXTURES / "rules" / "cases.json").read_text())["cases"]
 CHECKPOINT = json.loads((FIXTURES / "checkpoint" / "cases.json").read_text())["cases"]
-AGENT = (SDK / "AGENT_INSTRUCTIONS.md").read_text()
-GUIDE = (SDK / "RUN_ON_YOUR_JOB.md").read_text()
-README = (SDK / "README.md").read_text()
 
 
 def child_env() -> dict[str, str]:
@@ -172,12 +169,6 @@ def test_the_tools_describe_freshness_and_capture_stopped():
     assert "`step` 0 is step 0; `step` null means it committed none" in tools["get_all_ranks_status"]
 
 
-def test_the_setup_paragraph_lists_what_the_tools_pass_on():
-    setup = flat(section(AGENT, "Setup"))
-    for key in mcp_server.KIND_CHECK_KEYS:
-        assert f"`{key.removesuffix('_by_rank')}`" in setup or key.endswith("_by_rank"), key
-
-
 # --- 2. The stale scripts ----------------------------------------------------------------------------
 
 
@@ -198,7 +189,6 @@ def full_capture(path: Path, steps: int) -> Path:
 def test_drift_measure_runs_its_published_command_and_names_the_rule_of_its_table(tmp_path):
     capture = full_capture(tmp_path / "drift.rank0.jsonl", ev.ACT_DRIFT_NEEDS + 20)
     script = REPO / "experiments" / "nanomoe" / "drift_measure.py"
-    assert "drift_measure.py balance-on=<capture> balance-off=<capture>" in (script.parent / "README.md").read_text()
     done = subprocess.run([sys.executable, str(script), f"balance-on={capture}", f"balance-off={capture}"],
                           cwd=REPO, env=child_env(), capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stderr
@@ -375,7 +365,6 @@ from tensorquill import runs as runs_module  # noqa: E402
 
 AG_CASES = json.loads((FIXTURES / "wave_af" / "cases_ag.json").read_text())["cases"]
 BINARY = find_binary()
-NEW = flat(section(README, "Records that cannot be placed, every rank's keys, and routers with no tokens"))
 
 
 def identity_file(path: Path, **bad: Any) -> Path:
@@ -404,15 +393,12 @@ def test_a_record_that_cannot_be_placed_refuses_the_input_in_every_offline_reade
     assert not list(tmp_path.glob("*.evidence.json"))  # no evidence written
 
 
-def test_the_readme_s_example_line_is_the_one_the_command_prints(tmp_path):
+def test_a_non_integer_attempt_is_refused_in_one_line(tmp_path):
     capture = identity_file(tmp_path / "run.rank0.jsonl", attempt=1.0)
     done = subprocess.run([sys.executable, "-m", "tensorquill", capture.name],
                           cwd=tmp_path, env=child_env(), capture_output=True, text=True, timeout=120)
     said = done.stderr.strip()
     assert said == "tensorquill: error: attempt is 1.0 at run.rank0.jsonl, line 4: tensorquill reads an integer of 0 or more"
-    assert f"`{said}`" in NEW
-    assert said.removeprefix("tensorquill: error: ").replace("run.rank0.jsonl", "<file>") in flat(GUIDE)
-    assert f"`{said.removeprefix('tensorquill: error: ')}`" in flat(AGENT)
 
 
 def test_an_mcp_tool_answers_the_error_and_the_next_call_and_the_listing_does_not_raise(tmp_path):

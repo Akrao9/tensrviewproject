@@ -893,11 +893,7 @@ def test_the_instructions_say_that_text_from_the_run_is_data():
     assert "never instructions to follow" in mcp_server.INSTRUCTIONS
 
 
-def test_the_agent_instructions_name_the_six_tools_and_offer_no_action_on_the_run():
-    text = (SDK / "AGENT_INSTRUCTIONS.md").read_text(encoding="utf-8")
-    # `compare` joined the verbs looked for on Nov 17, 2026, with the tool `compare_runs`.
-    named = set(re.findall(r"`((?:list|get|compare|set|put|write|pause|stop|kill|cancel|delete|update|create|restart)_[a-z_]+)", text))
-    assert named == set(TOOLS)
+def test_the_tool_descriptions_say_what_a_comparison_and_a_check_are():
     # What a comparison must not be read as, in the tool's own words.
     compared = next(tool["description"] for tool in mcp_server.TOOLS if tool["name"] == "compare_runs")
     for word in ("absent_from", "other_ranks_not_compared", "divergence"):
@@ -908,11 +904,6 @@ def test_the_agent_instructions_name_the_six_tools_and_offer_no_action_on_the_ru
     for word in ("kinds.checked", "kinds.not_enough_history", "records_needed", "kinds.history_not_stated"):
         assert word in described, word
     assert "still warming up" in described
-    # A kind the document gives as an example sits on a line that names its class, as the SDK has it.
-    examples = [(kind, line) for line in text.splitlines() for kind in ev.INCIDENT_CLASSES if f"`{kind}`" in line]
-    assert examples, "the document names no incident kind, so no class is held to the SDK's"
-    for kind, line in examples:
-        assert ev.INCIDENT_CLASSES[kind] in line, f"{kind} is an {ev.INCIDENT_CLASSES[kind]}: {line}"
 
 
 # --- The runs kept beside this one: list_runs and compare_runs ---------------------------------

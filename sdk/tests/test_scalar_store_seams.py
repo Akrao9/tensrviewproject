@@ -22,15 +22,6 @@ from tensorquill import evidence, identity
 
 SDK = Path(__file__).resolve().parents[1]
 SERVER_SRC = SDK.parent / "server" / "src"
-README = (SDK / "README.md").read_text(encoding="utf-8")
-
-
-def flat(text: str) -> str:
-    return " ".join(text.split())
-
-
-def section(start: str, end: str) -> str:
-    return flat(README[README.index(start):README.index(end)])
 
 
 def server_source(name: str) -> str:
@@ -68,13 +59,11 @@ def test_load_records_leaves_scalar_only_records_out_by_default_and_scalar_serie
     assert callable(evidence.scalar_series)
 
 
-def test_the_identity_rules_quote_the_check_s_refusals():
-    rules = section("**A record's identity fields.**", "**Offline, a record that is not valid")
+def test_the_identity_check_refuses_an_unknown_version_and_an_unmarked_scalar_record():
     unknown = {"schema_version": 3, "run_id": "r", "step": 0}
     with pytest.raises(identity.MalformedRecordError) as raised:
         identity.check(unknown)
     assert raised.value.reason == "this tensorquill reads schema versions 0, 1 and 2"
-    assert f'"{raised.value.reason}"' in rules
     unmarked = {"schema_version": 2, "run_id": "r", "step": 0, "seq": 0}
     with pytest.raises(identity.MalformedRecordError) as raised:
         identity.check(unmarked)

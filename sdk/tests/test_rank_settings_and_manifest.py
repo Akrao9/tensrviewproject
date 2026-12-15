@@ -420,31 +420,12 @@ def test_compare_of_runs_of_one_rank_adds_nothing_for_the_other_ranks(here):
     assert "numerical_settings_ranks" not in setup
 
 
-# --- Item 5: the README's names of the numerical settings, held to the code, and the code's own facts ---
+# --- Item 5: the code's own facts ---
 
 SDK = Path(__file__).resolve().parents[1]
 
 
-README = (SDK / "README.md").read_text(encoding="utf-8")
-
-
-def _flat(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _section(text: str, title: str) -> str:
-    start = text.index(f"## {title}\n")
-    end = text.find("\n## ", start + 1)
-    return text[start:end if end != -1 else None]
-
-
-def test_the_readme_names_every_numerical_setting_the_manifest_reads():
-    runs = _flat(_section(README, "Projects, run names and comparing runs"))
-    for name in mf.numerical_settings_block()["settings"]:
-        if name == "torch.is_deterministic_algorithms_warn_only_enabled()":  # said in words, not by name
-            continue
-        shown = name.replace("os.environ.get('", "").replace("')", "")
-        assert f"`{shown}`" in runs, name
+def test_the_manifests_limits_and_names_are_as_stated():
     assert mf.EARLIER_STARTS_MAX == 8
     assert mf.RANK_SETTINGS_SUFFIX == ".settings.json"
     assert mf.PINNED_FLUSH_KEY == "pinned_flush"

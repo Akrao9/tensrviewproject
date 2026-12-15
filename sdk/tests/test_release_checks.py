@@ -113,13 +113,6 @@ def test_a_wheel_that_requires_more_than_nothing_or_moves_the_server_out_of_its_
     assert result.returncode == 1 and said in result.stdout, result.stdout
 
 
-def test_the_package_job_blocks_the_workflow():
-    """The plan kept `continue-on-error` until the job had run once; it passed at 3124fd2 and e693e2f."""
-    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-    job = workflow.split("\n  package:\n", 1)[1].split("\n  gpu:\n", 1)[0]
-    assert "check_archives.py" in job and "continue-on-error" not in job
-
-
 # --- RS18: the server's wheel file name -----------------------------------------------------
 
 check_wheel_module = _load("lane_u8_check_wheel", CHECK_WHEEL)

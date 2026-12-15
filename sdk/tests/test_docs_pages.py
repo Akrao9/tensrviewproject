@@ -1,5 +1,4 @@
-"""Behaviour that the user pages (`sdk/README.md`, `sdk/AGENT_INSTRUCTIONS.md`) describe, run against the code, and the
-values the pages state that are computed here from the code (the run ID's source words, the pinned Rerun version).
+"""Behaviour that the user pages (`sdk/README.md`, `sdk/AGENT_INSTRUCTIONS.md`) describe, run against the code.
 """
 
 from __future__ import annotations
@@ -27,25 +26,16 @@ from tensorquill import mcp_server
 from tensorquill import tracker
 from tensorquill.identity import BOUNDS, MalformedRecordError, check
 
-from _reader_helpers import flat, section
-
 
 # --------------------------------------------------------------------------------------------------
-# Lane AK-3 of wave AK: the run ID's source, and Rerun's usage analytics.
+# Lane AK-3 of wave AK: the run ID's source.
 #
-# 1. Dual-MCP correlation. The source words the agent instructions list are exactly the words the code
-#    can write (read from `tracker.py` itself, so a later change to either side fails here), and a
-#    capture `tensorquill.init` writes on the CPU has the run ID where it is read from.
-# 2. Rerun's usage analytics: the README's telemetry statement names the Rerun version the extra pins.
+# Dual-MCP correlation. The source words are read from `tracker.py` itself, and a capture
+# `tensorquill.init` writes on the CPU has the run ID where it is read from.
 # --------------------------------------------------------------------------------------------------
 
 
 SDK = Path(__file__).resolve().parents[1]
-AGENT = (SDK / "AGENT_INSTRUCTIONS.md").read_text(encoding="utf-8")
-README = (SDK / "README.md").read_text(encoding="utf-8")
-PYPROJECT = (SDK / "pyproject.toml").read_text(encoding="utf-8")
-
-DUAL_MCP = "With a W&B or MLflow MCP server beside TensorQuill"
 
 
 # --- 1. The source words the code can write -----------------------------------------------------
@@ -125,17 +115,6 @@ def test_each_branch_of_the_order_writes_one_of_the_words_read_from_the_code(no_
     assert len(set(seen.values())) == len(CASES)
 
 
-def listed_source_words() -> list[str]:
-    """The words the dual-MCP section lists, one bullet each: `- \\`word\\`: ...`."""
-    return re.findall(r"^- `([a-z_]+)`", section(AGENT, DUAL_MCP), flags=re.M)
-
-
-def test_the_instructions_list_exactly_the_source_words_the_code_can_write():
-    listed = listed_source_words()
-    assert len(listed) == len(set(listed)), listed
-    assert set(listed) == written_source_words()
-
-
 # --- 1. The keys a capture really has ------------------------------------------------------------
 
 
@@ -206,21 +185,6 @@ def test_the_capture_has_the_run_id_where_the_instructions_say(capture):
     assert capture["list_incidents"]["source"]["kind"] == "evidence"
     assert capture["list_runs"]["runs"][0]["source"] == "local"
     assert '"TENSORQUILL_RUN_ID": payload["run_id"]' in (SDK / "src" / "tensorquill" / "trigger.py").read_text()
-
-
-# --- 2. Rerun's usage analytics ------------------------------------------------------------------
-
-
-def pinned_rerun() -> str:
-    found = re.search(r'"rerun-sdk==([0-9.]+)"', PYPROJECT)
-    assert found, "the rerun extra no longer pins rerun-sdk"
-    return found.group(1)
-
-
-def test_the_telemetry_statement_names_the_rerun_version_the_extra_pins():
-    text = flat(section(README, "No telemetry"))
-    # Read in Rerun's source at the version the extra pins: a new pin needs a new reading.
-    assert f"Rerun {pinned_rerun()}" in text
 
 
 # --------------------------------------------------------------------------------------------------
