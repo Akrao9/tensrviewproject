@@ -772,6 +772,31 @@ def test_a_server_that_never_answers_costs_one_timeout_not_one_a_file(tmp_path):
     assert len(later) == 2 and all("not tried" in line for line in later), (took, done.stdout)
 
 
+def test_a_server_that_never_answers_within_a_short_timeout_still_reports_answered_nothing(tmp_path):
+    """When --timeout is shorter than CONNECT_SECONDS, gRPC raises Deadline Exceeded instead of
+    'before receiving SETTINGS frame'; the sender still reports answered_nothing and send reports silent."""
+    from pathlib import Path
+
+    from tensorquill import send as send_mod
+
+    out = tmp_path / "out"
+    for rank in range(2):
+        by_hand(out / f"mute.rank{rank}.jsonl", "mute", rank, range(5))
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    try:
+        done = send(tmp_path, str(out), "--endpoint", f"grpc://127.0.0.1:{listener.getsockname()[1]}",
+                    "--timeout", "0.8")
+    finally:
+        listener.close()
+    assert done.returncode == 1, done.stdout + done.stderr
+    lines = [line for line in done.stdout.splitlines() if ": run mute, rank" in line]
+    assert any("answered nothing" in line for line in lines), done.stdout
+    assert any("not tried" in line and "answered nothing" in line for line in lines), done.stdout
+    assert "before receiving SETTINGS frame" not in Path(send_mod.__file__).read_text(encoding="utf-8")
+
+
 def test_ctrl_c_ends_a_send_without_a_traceback(tmp_path):
     folder = tmp_path / "big"
     folder.mkdir()

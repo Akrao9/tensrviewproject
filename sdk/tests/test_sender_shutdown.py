@@ -343,48 +343,47 @@ def test_connect_progression_and_exit_budget_constants(tmp_path, monkeypatch):
 
 def test_drain_budget_uses_remaining_time_of_senders_and_heartbeats():
     """The shared exit budget stays at 5 s when no active connection needs more, extends to cover the longest
-    remaining sender handshake or heartbeat RPC plus slack, and caps at 17 s."""
+    remaining wait reported by workers plus slack, and caps at 17 s."""
     from tensorquill import _flight_shutdown as shutdown
 
     class FakeWorker:
-        def __init__(self, deadline):
-            self._deadline = deadline
+        def __init__(self, wait):
+            self._wait = wait
 
-        def _exit_deadline(self):
-            return self._deadline
+        def exit_wait(self, now):
+            return self._wait
 
     now = 100.0
-    assert shutdown._drain_budget([], [], now) == 5.0
-    assert shutdown._drain_budget([FakeWorker(None)], [FakeWorker(None)], now) == 5.0
-    assert shutdown._drain_budget([FakeWorker(now + 2.0)], [], now) == 5.0
-    assert shutdown._drain_budget([FakeWorker(now + 7.5)], [], now) == pytest.approx(8.5)
-    assert shutdown._drain_budget([FakeWorker(now + 16.0)], [], now) == pytest.approx(17.0)
-    assert shutdown._drain_budget([FakeWorker(now + 30.0)], [], now) == pytest.approx(17.0)
-    assert shutdown._drain_budget([FakeWorker(now + 3.0)], [FakeWorker(now + 9.0)], now) == pytest.approx(10.0)
-    assert shutdown._drain_budget(
-        [FakeWorker(now + 6.0), FakeWorker(now + 12.0)],
-        [FakeWorker(now + 9.5)],
-        now,
-    ) == pytest.approx(13.0)
+    assert shutdown._drain_budget([], now) == 5.0
+    assert shutdown._drain_budget([FakeWorker(None), FakeWorker(None)], now) == 5.0
+    assert shutdown._drain_budget([FakeWorker(2.0)], now) == 5.0
+    assert shutdown._drain_budget([FakeWorker(7.5)], now) == pytest.approx(8.5)
+    assert shutdown._drain_budget([FakeWorker(16.0)], now) == pytest.approx(17.0)
+    assert shutdown._drain_budget([FakeWorker(30.0)], now) == pytest.approx(17.0)
+    assert shutdown._drain_budget([FakeWorker(3.0), FakeWorker(9.0)], now) == pytest.approx(10.0)
+    assert shutdown._drain_budget([FakeWorker(6.0), FakeWorker(12.0), FakeWorker(9.5)], now) == pytest.approx(13.0)
 
 
 def test_heartbeat_exit_deadline_accounts_for_capture_stopped_last_beat(monkeypatch):
-    """A heartbeat with an unsent capture-stopped state includes LAST_BEAT_SECONDS in its exit deadline."""
+    """A heartbeat with an unsent capture-stopped state includes LAST_BEAT_SECONDS in its reported exit wait."""
     from tensorquill import flight_heartbeat as fh
 
     monkeypatch.setattr(fh.Heartbeat, "_run", lambda self: None)
     beat = fh.Heartbeat("grpc://127.0.0.1:1", "r", 0, token="t")
     beat._thread.join(5)
-    assert beat._exit_deadline() is None
+    assert beat.exit_wait(100.0) is None
     beat._call_deadline = 200.0
-    assert beat._exit_deadline() == 200.0
+    assert beat.exit_wait(100.0) == 100.0
     beat.capture_stopped = "sink_error"
-    assert beat._exit_deadline() == pytest.approx(200.0 + fh.LAST_BEAT_SECONDS)
+    assert beat.exit_wait(100.0) == pytest.approx(100.0 + fh.LAST_BEAT_SECONDS)
     beat._sending_last = True
-    assert beat._exit_deadline() == 200.0
+    assert beat.exit_wait(100.0) == 100.0
     beat._sending_last = False
     beat._stop_told = True
-    assert beat._exit_deadline() == 200.0
+    assert beat.exit_wait(100.0) == 100.0
+    beat._call_deadline = None
+    beat._stop_told = False
+    assert beat.exit_wait(100.0) == pytest.approx(fh.LAST_BEAT_SECONDS)
 
 
 def test_exit_drains_stalled_senders_and_heartbeat_beyond_five_seconds(tmp_path):

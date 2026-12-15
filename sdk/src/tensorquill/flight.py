@@ -54,7 +54,7 @@ from .flight_endpoint import _location, _host_and_port, _is_loopback, _ipv4
 from .flight_errors import (
     refusal_outcome, BatchRefused, OlderServer, KeepAliveUnanswered, OverTheLimit, MalformedBatch, MALFORMED_BATCH,
     _REFUSED_VERSION, _older_server_reads, RUN_ID_REFUSED, RunIdRefused, ProxyUnusable, LocalFileUnreadable,
-    ConnectionClosedAtOnce, _CLOSED_AT_ONCE_WORDS, _closed_at_once, _GRPC_CODES, _FLIGHT_ERRORS, _grpc_status_name,
+    ConnectionClosedAtOnce, _CLOSED_AT_ONCE_WORDS, _closed_at_once, _answered_nothing_error, _GRPC_CODES, _FLIGHT_ERRORS, _grpc_status_name,
     _without_traceback, _scrubbed, _close_quietly,
 )
 from .flight_proof import PROOF_COLUMNS, VERDICTS, NOT_PROVEN, sent_schema, BatchProof, prove_batch

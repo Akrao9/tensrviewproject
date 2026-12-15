@@ -483,8 +483,6 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         return result("sent", f"sent whole ({counted})")
     error = sender.last_error
     kind = _not_let_through(error)
-    if kind == "unreachable" and acked == 0 and "before receiving SETTINGS frame" in str(error):
-        kind = "silent"
     reasons: list[str] = []
     if isinstance(error, (OverTheLimit, RunIdRefused, ProxyUnusable)):
         reasons.append(_words(error))
@@ -507,7 +505,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     left = sender.unacked_bytes()
     unreadable = _cannot_read(path, acked) if left is not None else None
     owed = left is not None and unreadable is None and bool(read_lines(path, acked, 1, LINE_BYTES_CAP)[0])
-    if kind is None and error is None and acked == 0 and owed:
+    if sender.answered_nothing and acked == 0 and owed and kind in (None, "unreachable"):
         kind = "silent"
     if left is None or unreadable is not None:
         reasons.append(f"the file cannot be read ({unreadable or (_words(error) if error else 'it is gone')})")

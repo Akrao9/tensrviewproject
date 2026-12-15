@@ -34,7 +34,7 @@ from .flight_endpoint import _location
 from .flight_errors import (
     BatchRefused, ConnectionClosedAtOnce, KeepAliveUnanswered, LocalFileUnreadable, MALFORMED_BATCH, MalformedBatch,
     OlderServer, OverTheLimit, ProxyUnusable, RUN_ID_REFUSED, RunIdRefused, _GRPC_CODES, _close_quietly,
-    _closed_at_once, _grpc_status_name, _older_server_reads, _scrubbed, _without_traceback, refusal_outcome,
+    _closed_at_once, _answered_nothing_error, _grpc_status_name, _older_server_reads, _scrubbed, _without_traceback, refusal_outcome,
 )
 from .flight_proof import VERDICTS, prove_batch, sent_schema
 from .flight_proxy import (
@@ -220,6 +220,8 @@ class FlightSender:
         self._starts: dict[int, int] = {}
         self._pending_lock = threading.Lock()
         self._progress = False
+        self._ever_answered = False
+        self._attempt_outcome: str | None = None
         self._reported = False
         self._pid = os.getpid()
         self._closing = threading.Event()
@@ -347,11 +349,68 @@ class FlightSender:
     def _expired(self) -> bool:
         return self._closing.is_set() and time.monotonic() >= self._deadline
 
-    def _exit_deadline(self) -> float | None:
-        """Monotonic deadline of an in-flight DNS lookup and connection handshake, or None."""
-        return self._connect_deadline
+    def exit_thread(self) -> threading.Thread | None:
+        """This sender's live worker thread in the owning process, or None."""
+        thread = getattr(self, "_thread", None)
+        if thread is None or self._pid != os.getpid() or not thread.is_alive():
+            return None
+        return thread
 
-    def _note_connect(self, error: BaseException) -> None:
+    def stop_for_exit(self) -> None:
+        """Stop further attempts and batches when process exit begins."""
+        self._stop_sending()
+
+    def exit_wait(self, now: float) -> float | None:
+        """Remaining seconds for an in-flight DNS lookup and connection handshake at `now`, or None."""
+        deadline = self._connect_deadline
+        if deadline is None:
+            return None
+        return max(0.0, deadline - now)
+
+    @property
+    def answered_nothing(self) -> bool:
+        """Whether this sender's stream attempts never received an answer from the server and timed out or
+        failed after connecting without an HTTP/2 SETTINGS frame (distinct from connection refused or DNS
+        failure, which report unreachable)."""
+        if self._ever_answered or self._acked > 0:
+            return False
+        if self._attempt_outcome == "answered_nothing":
+            return True
+        return (self._attempt_outcome is None and self._deadline < math.inf
+                and self.last_error is None)
+
+    def _classify_attempt(self, error: BaseException, specialized: BaseException | None = None) -> str:
+        """Classify a failed stream attempt as `"acked"`, `"refused"`, `"answered_nothing"`, or `"unreachable"`."""
+        import pyarrow.flight as flight
+
+        item = specialized if specialized is not None else error
+        if self._progress or (self._life or {}).get("acks"):
+            self._ever_answered = True
+            self._attempt_outcome = "acked"
+            return "acked"
+        if isinstance(item, (ProxyUnusable, LocalFileUnreadable, ConnectionClosedAtOnce, KeepAliveUnanswered)):
+            self._attempt_outcome = "refused"
+            return "refused"
+        if (
+            isinstance(item, (BatchRefused, OlderServer, MalformedBatch, OverTheLimit, RunIdRefused))
+            or isinstance(error, (flight.FlightUnauthenticatedError, flight.FlightUnauthorizedError,
+                                  flight.FlightServerError))
+            or not isinstance(error, (flight.FlightUnavailableError, flight.FlightTimedOutError,
+                                      ConnectionRefusedError, OSError))
+        ):
+            self._ever_answered = True
+            self._attempt_outcome = "refused"
+            return "refused"
+        if _answered_nothing_error(error) or isinstance(error, flight.FlightTimedOutError):
+            self._attempt_outcome = "answered_nothing"
+            return "answered_nothing"
+        if isinstance(error, ConnectionError) and self._closing.is_set() and time.monotonic() >= self._deadline:
+            self._attempt_outcome = "answered_nothing"
+            return "answered_nothing"
+        self._attempt_outcome = "unreachable"
+        return "unreachable"
+
+    def _note_connect(self, error: BaseException, outcome: str | None = None) -> None:
         """After a stream ended with `error`: the time the next one gives name lookup and the connection handshake. It
         starts at `_flight_shutdown.CONNECT_SECONDS` (2 s), doubles after a stream that the server never answered (no
         acknowledgement, no keep-alive answer), that ended as unreachable or timed out, and that lasted at least its
@@ -365,9 +424,12 @@ class FlightSender:
         import pyarrow.flight as flight
 
         began, self._connecting = self._connecting, None
-        if self._progress or (self._life or {}).get("acks"):
+        if outcome is None:
+            outcome = self._classify_attempt(error)
+        if outcome == "acked":
             self._connect_seconds = float(_flight_shutdown.CONNECT_SECONDS)
         elif (began is not None and not self._closing.is_set() and time.monotonic() - began[0] >= began[1]
+              and outcome in ("answered_nothing", "unreachable")
               and isinstance(error, (flight.FlightUnavailableError, flight.FlightTimedOutError))):
             self._connect_seconds = min(float(_flight_shutdown.CONNECT_MAX_SECONDS), began[1] * 2.0)
 
@@ -496,9 +558,9 @@ class FlightSender:
                 self._stream()
                 return
             except BaseException as error:  # noqa: BLE001  the stream must never raise into training
-                self._note_connect(error)
                 found: BaseException = _scrubbed(_without_traceback(error), self._token)
                 if isinstance(found, ProxyUnusable):
+                    self._note_connect(error, self._classify_attempt(error, found))
                     self.last_error = self._stopped_for_good = found
                     _say_proxy_unusable(getattr(found, "variable", "the proxy variable"))
                     return
@@ -515,9 +577,11 @@ class FlightSender:
                 refused_run = self._run_id_refused(error) if older is None and malformed is None else None
                 closed = (self._closed(error) if older is None and malformed is None and refused_run is None
                           and self.refused_batches == refused else None)
+                specialized = older or malformed or refused_run or closed or found
+                self._note_connect(error, self._classify_attempt(error, specialized))
                 if (older or malformed or refused_run) is not None or not (
                         self._closing.is_set() and time.monotonic() >= self._deadline):
-                    self.last_error = older or malformed or refused_run or closed or found
+                    self.last_error = specialized
                 self._note_stream_end(error)
                 if refused_run is not None:
                     self._stopped_for_good = refused_run
@@ -1169,6 +1233,8 @@ class FlightSender:
             def take(buffer: Any) -> bool:
                 """One answer of this stream, taken under `_answers_lock`; False when the reader is to stop."""
                 life["acks"] += 1
+                self._ever_answered = True
+                self._attempt_outcome = "acked"
                 life["answered_at"] = time.monotonic()
                 document = _json_loads(buffer.to_pybytes())
                 if isinstance(document, dict) and KEEPALIVE_KEY in document and "end_byte_offset" not in document:

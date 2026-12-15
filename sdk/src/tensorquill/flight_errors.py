@@ -158,6 +158,14 @@ def _closed_at_once(endpoint: str, *texts: str) -> ConnectionClosedAtOnce | None
         return None
 
 
+def _answered_nothing_error(error: BaseException) -> bool:
+    """Whether `error` is gRPC reporting a connection accepted without any HTTP/2 SETTINGS answer."""
+    try:
+        return "before receiving SETTINGS frame" in f"{error}"
+    except Exception:  # noqa: BLE001  reading an error must never raise
+        return False
+
+
 _GRPC_CODES = {
     "OK": 0, "CANCELLED": 1, "UNKNOWN": 2, "INVALID_ARGUMENT": 3, "DEADLINE_EXCEEDED": 4, "NOT_FOUND": 5,
     "ALREADY_EXISTS": 6, "PERMISSION_DENIED": 7, "RESOURCE_EXHAUSTED": 8, "FAILED_PRECONDITION": 9, "ABORTED": 10,

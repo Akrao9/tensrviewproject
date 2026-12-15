@@ -151,7 +151,7 @@ class Heartbeat:
         self.last_error: BaseException | None = None
         self._said_closed = False
         self._thread = threading.Thread(target=self._run, name=f"tensorquill-heartbeat-rank{rank}", daemon=True)
-        _flight_shutdown.track_beat(self)
+        _flight_shutdown.track(self)
         self._thread.start()
 
     @property
@@ -201,20 +201,31 @@ class Heartbeat:
         self.capture_stopped = str(reason)[:40] or "unknown"
         self._changed.set()
 
+    def exit_thread(self) -> threading.Thread | None:
+        """This heartbeat's live worker thread in the owning process, or None."""
+        if self._pid != os.getpid() or not self._thread.is_alive():
+            return None
+        return self._thread
+
+    def stop_for_exit(self) -> None:
+        """Signal the heartbeat thread to stop without waiting."""
+        self._stopped.set()
+        self._changed.set()
+
     def close(self) -> None:
         if os.getpid() != self._pid:
             return
-        self._stopped.set()
-        self._changed.set()
+        self.stop_for_exit()
         self._thread.join(2.0)
 
-    def _exit_deadline(self) -> float | None:
-        """Monotonic deadline of an active heartbeat RPC (plus any pending last capture-stopped beat), or None."""
+    def exit_wait(self, now: float) -> float | None:
+        """Remaining seconds of an active heartbeat RPC at `now` (plus any pending last capture-stopped beat), or None."""
         deadline = self._call_deadline
         pending_last = self.capture_stopped is not None and not self._stop_told and not self._sending_last
         if deadline is None:
-            return time.monotonic() + LAST_BEAT_SECONDS if pending_last else None
-        return deadline + LAST_BEAT_SECONDS if pending_last else deadline
+            return LAST_BEAT_SECONDS if pending_last else None
+        remaining = max(0.0, deadline - now)
+        return remaining + LAST_BEAT_SECONDS if pending_last else remaining
 
     def _run(self) -> None:
         import pyarrow.flight as flight
@@ -237,8 +248,8 @@ class Heartbeat:
                 break
             self._changed.wait(self.interval)
         if self.capture_stopped is not None and not self._stop_told:
-            self._sending_last = True
             self._call_deadline = time.monotonic() + LAST_BEAT_SECONDS
+            self._sending_last = True
             try:
                 client = self._beat(flight, client, headers, timeout=LAST_BEAT_SECONDS)
             finally:
