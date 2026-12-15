@@ -137,7 +137,7 @@ from .capture_routers import (
     _entropy_refusal, _router_stats, _entropy_entry,
 )
 from .capture_transfer import (
-    _Block, _BLOCK_FIELDS, _cpu_copy, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES,
+    _Block, _cpu_copy, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES,
     _record_stream, _CudaCopies, _pinned_backend, _PinnedPool, _Moves, _Transfer, _Pending, _scalars_gather,
     _scalars_settle, _checkpoints_gather, _checkpoints_settle, _scalars_to_cpu, _data_gather, _data_settle,
 )
@@ -4695,7 +4695,7 @@ class Session:
                         except Exception:  # noqa: BLE001
                             pass
                     try:
-                        self._sink.write(self._decode(*block.to_args()))
+                        self._sink.write(self._decode(block))
                     except BaseException as error:  # noqa: BLE001
                         self._error = _without_traceback(error)
                 if self._stopped and self._queue.empty():
@@ -4792,42 +4792,7 @@ class Session:
                 out[i][name] = _entropy_entry(spec, total, tokens, z_loss_sum, max_abs_logit)
         return out
 
-    def _decode(
-        self,
-        steps: list[int],
-        lrs: list[list[float] | None],
-        floats: torch.Tensor | None,
-        counts: torch.Tensor | None,
-        spreads: torch.Tensor | None,
-        clips: torch.Tensor | None,
-        clip_seen: list[bool],
-        grad_seen: list[bool],
-        weight_seen: list[Any],
-        spread_seen: list[bool],
-        scalars: list[dict[str, Any]] | None = None,
-        probes: list[dict[str, Any] | None] | None = None,
-        stamps: list[float] | None = None,
-        amps: list[dict[str, Any]] | None = None,
-        data_rows: list[dict[str, Any] | None] | None = None,
-        checkpoints: list[dict[str, Any] | None] | None = None,
-        waits: list[tuple[float, float | None] | None] | None = None,
-        system: dict[str, Any] | None = None,
-        refused: Mapping[str, str] | None = None,
-        announce: Mapping[str, str] | None = None,
-        updates: torch.Tensor | None = None,
-        update_seen: list[bool] | None = None,
-        update_why: Mapping[str, str] | None = None,
-        grad_why: Mapping[str, str] | None = None,
-        obs: torch.Tensor | None = None,
-        obs_sig: torch.Tensor | None = None,
-        obs_seen: list[Any] | None = None,
-        scopes: list[list[int] | None] | None = None,
-        param_names: Sequence[str] | None = None,
-        moe_source: Mapping[str, Mapping[str, str]] | None = None,
-        layers_not_read: Mapping[str, str] | None = None,
-        entropy: torch.Tensor | None = None,
-        scalar_records: list[dict[str, Any]] | None = None,
-    ) -> list[dict[str, Any]]:
+    def _decode(self, block: _Block) -> list[dict[str, Any]]:
         """The block's records: its steps' records, then the scalar-only records `_put` gave it, already
         on the CPU (`log(..., step=N)`), as they are. A block with no steps carries only those.
 
@@ -4838,6 +4803,39 @@ class Session:
         2026, CPython 3.12.3, PyTorch 2.15.0), a block of 49 steps of 290 parameters with gradients read
         every step: 0.047 ms a record with 32 layers watched, against 0.099 before, and 0.033 against
         0.082 with none."""
+        steps = block.steps
+        lrs = block.lrs
+        floats = block.floats
+        counts = block.counts
+        spreads = block.spreads
+        clips = block.clips
+        clip_seen = block.clip_seen
+        grad_seen = block.grad_seen
+        weight_seen = block.weight_seen
+        spread_seen = block.spread_seen
+        scalars = block.scalars
+        probes = block.probes
+        stamps = block.stamps
+        amps = block.amps
+        data_rows = block.data_rows
+        checkpoints = block.checkpoints
+        waits = block.waits
+        system = block.system
+        refused = block.refused
+        announce = block.announce
+        updates = block.updates
+        update_seen = block.update_seen
+        update_why = block.update_why
+        grad_why = block.grad_why
+        obs = block.obs
+        obs_sig = block.obs_sig
+        obs_seen = block.obs_seen
+        scopes = block.scopes
+        param_names = block.param_names
+        moe_source = block.moe_source
+        layers_not_read = block.layers_not_read
+        entropy = block.entropy
+        scalar_records = block.scalar_records
         if not steps:
             return list(scalar_records or ())
         names = self.param_names if param_names is None else param_names

@@ -20,6 +20,7 @@ and infinity among them, is not measured and not said, row by row whatever else 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import math
 import warnings
@@ -30,7 +31,7 @@ from torch import nn
 
 import tensorquill
 from tensorquill import capture_updates as cu
-from tensorquill.capture import _BLOCK_FIELDS
+from tensorquill.capture import _Block
 from tensorquill.capture_stats import _SEEN, STATS
 
 QUIET = dict(heartbeat_seconds=None, stack_seconds=None, quiet=True)
@@ -90,12 +91,13 @@ def _run(steps: int = 45, held_moved: bool = True, by_hand: bool = False, **opti
         session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=10, **QUIET, **options)
         real = session._decode
 
-        def catching(*args):
-            block = {"args": dict(zip(_BLOCK_FIELDS, copy.deepcopy(args))),
-                     "written": set(session._grad_why_written)}
-            block["records"] = copy.deepcopy(real(*args))
-            caught.append(block)
-            return block["records"]
+        def catching(block):
+            saved = _Block(**{field.name: copy.deepcopy(getattr(block, field.name))
+                              for field in dataclasses.fields(block)})
+            written = set(session._grad_why_written)
+            records = copy.deepcopy(real(block))
+            caught.append({"block": saved, "written": written, "records": records})
+            return records
 
         session._decode = catching
         x = torch.randn(4, WIDTH)
@@ -115,7 +117,7 @@ def _run(steps: int = 45, held_moved: bool = True, by_hand: bool = False, **opti
             if by_hand:
                 session.step()
         session.close()
-    return session, [block for block in caught if block["args"]["steps"]]
+    return session, [block for block in caught if block["block"].steps]
 
 
 def _moved(session, names, steps, grad, grad_seen, weight_seen, state, written):
@@ -166,17 +168,17 @@ def _fresh_state():
 
 def _expected(session, block, state):
     """The touched keys of each of the block's records, read from its arguments one row at a time."""
-    args = block["args"]
-    steps, floats = args["steps"], args["floats"]
-    names = session.param_names if args.get("param_names") is None else args["param_names"]
+    decoded = block["block"]
+    steps, floats = decoded.steps, decoded.floats
+    names = session.param_names if decoded.param_names is None else decoded.param_names
     n, n_layers, n_params = len(steps), len(session.layer_names), len(names)
     split = n * n_layers * (_SEEN + 1) if n_layers > 0 and floats is not None else 0
     act = floats[:split].reshape(n, n_layers, _SEEN + 1).tolist() if n_layers > 0 and floats is not None else None
-    grad_seen, weight_seen = args["grad_seen"], args["weight_seen"]
+    grad_seen, weight_seen = decoded.grad_seen, decoded.weight_seen
     grad = None
     if any(grad_seen) and n_params > 0 and floats is not None and floats.numel() > split:
         grad = floats[split:].reshape(n, n_params, -1).tolist()
-    updates, update_seen = args.get("updates"), args.get("update_seen")
+    updates, update_seen = decoded.updates, decoded.update_seen
     update = updates.reshape(n, n_params, 2).tolist() if updates is not None and n_params > 0 else None
     kinds = {2.0: "refused_value", 3.0: "stale", 4.0: "shared"}
     records = []
@@ -213,10 +215,10 @@ def _expected(session, block, state):
                     text = kept[0][1] + "".join(f"; and from step {s}: {t}" for _, t, s in kept[1:])
                     record["update_not_read"] = {**record.get("update_not_read", {}), owner: text}
         records.append(record)
-    if args.get("update_why"):
-        records[0]["update_not_read"] = {**args["update_why"], **records[0].get("update_not_read", {})}
-    if args.get("grad_why"):
-        records[0]["grads_not_read"] = dict(args["grad_why"])
+    if decoded.update_why:
+        records[0]["update_not_read"] = {**decoded.update_why, **records[0].get("update_not_read", {})}
+    if decoded.grad_why:
+        records[0]["grads_not_read"] = dict(decoded.grad_why)
     for i, moved in _moved(session, names, steps, grad, grad_seen, weight_seen, state, block["written"]).items():
         records[i]["grads_not_read"] = {**records[i].get("grads_not_read", {}), **moved}
     return records
@@ -233,7 +235,7 @@ def _held(session, blocks):
     for block in blocks:
         expected = _expected(session, block, state)
         records = block["records"][: len(expected)]
-        assert [r["step"] for r in records] == block["args"]["steps"]
+        assert [r["step"] for r in records] == block["block"].steps
         for want, got in zip(expected, records):
             assert list(got)[:9] == ["schema_version", "run_id", "rank", "attempt", "step", "ts", *TOUCHED[:3]]
             order = [key for key in got if key in TOUCHED[3:]]
@@ -249,7 +251,7 @@ def _held(session, blocks):
             unread = got.get("grads_not_read", {})
             assert list(unread) == list(want.get("grads_not_read", {}))
             for name, why in want.get("grads_not_read", {}).items():
-                if name in (block["args"].get("grad_why") or {}):
+                if name in (block["block"].grad_why or {}):
                     assert unread[name] == why
                 else:
                     assert unread[name].startswith(why), (name, unread[name], why)
@@ -316,18 +318,18 @@ def _hand_block(names, n_layers, steps, layer_seen, grad_cols, weight_seen, grad
     for i, (norms, seen, weight, unchanged) in enumerate(grad_cols):
         for k, column in enumerate((norms, seen, weight, unchanged)):
             grad[i, :, k] = torch.tensor(column, dtype=torch.float64)
-    args = {
-        "steps": steps, "lrs": [None] * n, "floats": torch.cat([act.reshape(-1), grad.reshape(-1)]),
-        "counts": None, "spreads": None, "clips": None, "clip_seen": [False] * n, "grad_seen": grad_seen,
-        "weight_seen": weight_seen, "spread_seen": [False] * n,
-    }
+    updates = update_seen = None
     if update_cols is not None:
         updates = torch.zeros(n, n_params, 2, dtype=torch.float64)
         for i, (rms, seen) in enumerate(update_cols):
             updates[i, :, 0] = torch.tensor(rms, dtype=torch.float64)
             updates[i, :, 1] = torch.tensor(seen, dtype=torch.float64)
-        args["updates"], args["update_seen"] = updates.reshape(-1), [True] * n
-    return args
+        updates, update_seen = updates.reshape(-1), [True] * n
+    return _Block(
+        steps=steps, lrs=[None] * n, floats=torch.cat([act.reshape(-1), grad.reshape(-1)]),
+        counts=None, spreads=None, clips=None, clip_seen=[False] * n, grad_seen=grad_seen,
+        weight_seen=weight_seen, spread_seen=[False] * n, updates=updates, update_seen=update_seen,
+    )
 
 
 def _check(names: list[str]) -> dict:
@@ -346,7 +348,7 @@ def test_a_block_built_by_hand_equals_the_row_by_row_reading():
         partial_seen = [1.0, NAN, 0.0, -0.0, float("inf"), 1.0, 1.0] + [0.0] * (n_params - 7)
         codes = [1.0, 2.0, 3.0, 4.0, NAN, -0.0, float("inf"), 0.5, 1.0, 2.0] + [0.0] * (n_params - 10)
         changed = [0.0] * n_params
-        block = _hand_block(
+        first_block = _hand_block(
             names, n_layers, [1, 2, 3, 4],
             layer_seen=[[1.0] * n_layers, [NAN, -0.0] + [0.0] * (n_layers - 2), [0.0] * n_layers, [-1.0] * n_layers],
             grad_cols=[
@@ -380,9 +382,9 @@ def test_a_block_built_by_hand_equals_the_row_by_row_reading():
             grad_seen=[True, True],
         )
         blocks = []
-        for args in (block, later, settled):
+        for decoded in (first_block, later, settled):
             written = set(session._grad_why_written)
-            blocks.append({"args": args, "written": written, "records": session._decode(**args)})
+            blocks.append({"block": decoded, "written": written, "records": session._decode(decoded)})
         reached = _held(session, blocks)
         assert reached["unseen"] and reached["weight_norms"] and reached["weights_unchanged"]
         records = [r for b in blocks for r in b["records"]]

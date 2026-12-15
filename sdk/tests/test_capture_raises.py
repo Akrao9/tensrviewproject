@@ -33,7 +33,7 @@ from torch import nn
 
 import tensorquill
 from tensorquill import distributed as D
-from tensorquill.capture import _buffers_device
+from tensorquill.capture import _Block, _buffers_device
 from tensorquill.evidence import input_counts, kind_checks
 
 META_WHY = "it is on meta, which holds no values"
@@ -389,7 +389,9 @@ def _decode_one_check(rows):
     session = tensorquill.init(model, sink=tensorquill.MemorySink(), auto_step=False, layers=())
     try:
         floats = torch.tensor(rows, dtype=torch.float32).reshape(-1)
-        return session._decode([7], [None], floats, None, None, None, [False], [True], [True], [0])[0]
+        block = _Block(steps=[7], lrs=[None], floats=floats, clip_seen=[False], grad_seen=[True],
+                       weight_seen=[True], spread_seen=[0])
+        return session._decode(block)[0]
     finally:
         session.close()
 

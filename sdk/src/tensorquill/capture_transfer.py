@@ -19,7 +19,7 @@ package: `capture.py` imports it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 import threading
 from typing import Any, Callable, Mapping, Sequence
 
@@ -67,13 +67,6 @@ class _Block:
     @classmethod
     def empty(cls, scalar_records: list[dict[str, Any]] | None = None) -> "_Block":
         return cls(steps=[], scalar_records=scalar_records)
-
-    def to_args(self) -> tuple[Any, ...]:
-        head = tuple(getattr(self, name) for name in _BLOCK_FIELDS)
-        return head if self.scalar_records is None else head + (self.scalar_records,)
-
-
-_BLOCK_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(_Block) if f.name != "scalar_records")
 
 
 def _cpu_copy(tensor: torch.Tensor) -> torch.Tensor:
