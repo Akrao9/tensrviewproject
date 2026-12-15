@@ -3536,23 +3536,9 @@ class Session:
         self._next_step, self._steps_committed = current, committed
 
     def _clear_ring_lists(self) -> None:
-        self._steps = []
-        self._ring_lr = []
-        self._ring_ts = []
-        self._ring_scalars = []
-        self._ring_amp = []
-        self._ring_probe = []
-        self._ring_grad_seen = []
-        self._ring_weight_seen = []
-        self._ring_clip_seen = []
-        self._ring_update_seen = []
-        self._ring_no_optimizer = []
-        self._ring_spread_seen = []
-        self._ring_scope = []
-        self._ring_obs_seen = []
-        self._ring_data = []
-        self._ring_checkpoint = []
-        self._ring_wait = []
+        names = _RING_LISTS
+        for name in names:
+            setattr(self, name, [])
 
     def _flush(self, *, hold_newest: bool) -> None:
         """Move the ring to the CPU and queue it (`_flush_ring`). An exception part way would leave
