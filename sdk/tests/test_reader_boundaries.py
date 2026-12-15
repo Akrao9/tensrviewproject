@@ -236,3 +236,68 @@ def test_a_reading_made_before_a_step_that_raised_is_not_given_to_the_next_step(
     assert len(sink.records) == 1
     assert "update_rms" not in sink.records[0]
     assert sink.records[0]["update_not_read"] == {"Flaky": cu.REASONS["closure"]}
+
+
+def _scaled_run(cut, retry, direct_after):
+    """Four iterations by hand with a GradScaler, the second skipped. `cut` is "before" (the commit raises) or
+    "after" (the flush that follows the commit raises, so the record is kept); `retry` calls `session.step()` again;
+    `direct_after` steps the optimizer without the scaler from the third iteration on."""
+    model = nn.Linear(2, 1, bias=False)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    scaler = torch.amp.GradScaler("cpu", init_scale=4.0)
+    sink = tq.MemorySink()
+    session = tq.init(model, sink=sink, auto_step=False, scaler=scaler, layers=(), weights=False, every=1)
+    armed = [False]
+    commit, flush = session._commit, session._flush
+
+    def cut_commit(*args, **kwargs):
+        if armed[0] and cut == "before":
+            armed[0] = False
+            raise KeyboardInterrupt
+        return commit(*args, **kwargs)
+
+    def cut_flush(*args, **kwargs):
+        if armed[0] and cut == "after" and session._commit_cut is None:
+            armed[0] = False
+            raise KeyboardInterrupt
+        return flush(*args, **kwargs)
+
+    session._commit, session._flush = cut_commit, cut_flush
+    for n in range(4):
+        opt.zero_grad()
+        scaled = n < 2 or not direct_after
+        loss = model(torch.ones(1, 2)).sum()
+        (scaler.scale(loss) if scaled else loss).backward()
+        if n == 1:
+            model.weight.grad.fill_(float("inf"))
+        if scaled:
+            scaler.step(opt)
+        else:
+            opt.step()
+        armed[0] = n == 1
+        try:
+            session.step()
+        except KeyboardInterrupt:
+            if retry:
+                session.step()
+        if scaled:
+            scaler.update()
+    session.close()
+    return [(r["step"], r.get("step_skipped"), r.get("grad_scale")) for r in sink.records]
+
+
+def test_a_cut_after_the_commit_gives_no_verdict_back():
+    """The record of the skipped step was kept, so its verdict must not be read a second time: not by a
+    `session.step()` called again, and not at `scaler.update()` for the next record."""
+    assert _scaled_run("after", retry=False, direct_after=True) == [
+        (0, False, 4.0), (1, True, 4.0), (2, None, None), (3, None, None)]
+    assert _scaled_run("after", retry=True, direct_after=False) == [
+        (0, False, 4.0), (1, True, 4.0), (2, None, None), (3, False, 2.0), (4, False, 2.0)]
+
+
+def test_a_verdict_given_back_and_not_read_again_is_let_go_at_the_scalers_update():
+    """A step cut before its commit and not called again: its verdict must not land on the next record, which is
+    of an update that did not go through the scaler."""
+    assert _scaled_run("before", retry=False, direct_after=True) == [(0, False, 4.0), (1, None, None), (2, None, None)]
+    assert _scaled_run("before", retry=True, direct_after=True) == [
+        (0, False, 4.0), (1, True, 4.0), (2, None, None), (3, None, None)]

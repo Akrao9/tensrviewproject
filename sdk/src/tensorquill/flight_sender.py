@@ -351,19 +351,24 @@ class FlightSender:
         """Monotonic deadline of an in-flight DNS lookup and connection handshake, or None."""
         return self._connect_deadline
 
-    def _note_connect(self) -> None:
-        """After a stream ended: the time the next one gives name lookup and the connection handshake. It starts at
-        `_flight_shutdown.CONNECT_SECONDS` (2 s), doubles after a stream that brought no answer and lasted at least its
-        bound (a lookup or handshake that ran out of time, not one refused at once), up to `CONNECT_MAX_SECONDS`
-        (8 s: progression 2, 4, 8 s so the exit wait can still cover DNS plus handshake within 17 s), and goes back to
-        the start once the server answers. A sender that is closing always gives the starting bound. With the bound
-        held at 2 seconds for every attempt, a real server behind a proxy that held each connection's first bytes for
-        2.5 seconds was never reached: 17 connections in 20 seconds, nothing stored (measured Dec 14, 2026, macOS,
-        pyarrow 26.0.1); with this rule the second attempt connects, and a 5 second delay connects on the third."""
+    def _note_connect(self, error: BaseException) -> None:
+        """After a stream ended with `error`: the time the next one gives name lookup and the connection handshake. It
+        starts at `_flight_shutdown.CONNECT_SECONDS` (2 s), doubles after a stream that the server never answered (no
+        acknowledgement, no keep-alive answer), that ended as unreachable or timed out, and that lasted at least its
+        bound (a lookup or handshake that ran out of time, not one refused at once and not an error the server sent),
+        up to `CONNECT_MAX_SECONDS` (8 s: progression 2, 4, 8 s so the exit wait can still cover DNS plus handshake
+        within 17 s), and goes back to the start once the server answers. A sender that is closing always gives the
+        starting bound. With the bound held at 2 seconds for every attempt, a real server behind a proxy that held
+        each connection's first bytes for 2.5 seconds was never reached: 17 connections in 20 seconds, nothing stored
+        (measured Dec 14, 2026, macOS, pyarrow 26.0.1); with this rule the second attempt connects, and a 5 second
+        delay connects on the third."""
+        import pyarrow.flight as flight
+
         began, self._connecting = self._connecting, None
-        if self._progress:
+        if self._progress or (self._life or {}).get("acks"):
             self._connect_seconds = float(_flight_shutdown.CONNECT_SECONDS)
-        elif began is not None and not self._closing.is_set() and time.monotonic() - began[0] >= began[1]:
+        elif (began is not None and not self._closing.is_set() and time.monotonic() - began[0] >= began[1]
+              and isinstance(error, (flight.FlightUnavailableError, flight.FlightTimedOutError))):
             self._connect_seconds = min(float(_flight_shutdown.CONNECT_MAX_SECONDS), began[1] * 2.0)
 
     def close(self, timeout: float = CLOSE_TIMEOUT, *, end: Mapping[str, Any] | None = None) -> bool:
@@ -491,6 +496,7 @@ class FlightSender:
                 self._stream()
                 return
             except BaseException as error:  # noqa: BLE001  the stream must never raise into training
+                self._note_connect(error)
                 found: BaseException = _scrubbed(_without_traceback(error), self._token)
                 if isinstance(found, ProxyUnusable):
                     self.last_error = self._stopped_for_good = found
@@ -520,7 +526,6 @@ class FlightSender:
                         "keeps every line. Training continues; said once."
                     ))
                     return
-            self._note_connect()
             if self._progress:
                 self._progress = False
                 ceiling = self._backoff_base

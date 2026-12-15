@@ -955,6 +955,7 @@ class Session:
         self._pending_amp: dict[str, Any] = {}
         self._consumed_verdicts: set[int] = set()
         self._consumed_now: set[int] = set()
+        self._given_back: set[int] = set()
         self._skip_found: dict[int, tuple[list[torch.Tensor], torch.device, frozenset[int]]] = {}
         self._last_update_rows: dict[int, set[int]] = {}
         self._pending_scalars: dict[str, Any] = {}
@@ -1917,6 +1918,7 @@ class Session:
 
     def _scaler_after_update(self, ends: bool) -> None:
         self._consumed_verdicts.clear()
+        self._given_back.clear()
         try:
             if ends and self._commit_on_update and not self._closed and self._stopped:
                 self._count_stopped(None)
@@ -1934,15 +1936,18 @@ class Session:
     def _record_scaler(self, scaler: Any, *, manual: bool = False) -> bool:
         """Read device verdicts once per optimizer, at the first boundary following scaler.step().
         A manual step may precede scaler.update(). Ignore an unscale without a completed step
-        and remember the consumed optimizer IDs until the scaler resets its state.
+        and remember the consumed optimizer IDs until the scaler resets its state. A verdict given back by a step
+        taken back (`_given_back`) is read only by a manual step called again, never at `scaler.update()`, which
+        would put it on the next step's record.
         """
         scale = getattr(scaler, "_scale", None)
         if scale is None:
             return False
         states = scaler._per_optimizer_states
-        if manual or self._consumed_verdicts:
+        if manual or self._consumed_verdicts or self._given_back:
             states = {key: state for key, state in states.items()
                       if key not in self._consumed_verdicts
+                      and (manual or key not in self._given_back)
                       and (not manual or getattr(state.get("stage"), "name", None) == "STEPPED")}
         found = [f for state in states.values() for f in state["found_inf_per_device"].values()]
         if not found:
@@ -1963,6 +1968,7 @@ class Session:
         if manual:
             self._consumed_now = set(states)
             self._consumed_verdicts.update(states)
+            self._given_back -= self._consumed_now
         return True
 
     def _note_skipped_updates(self, states: Mapping[int, Any], device: torch.device) -> None:
@@ -4358,7 +4364,6 @@ class Session:
                 self._consumed_now = set()
                 self._record_scaler(self._scaler, manual=True)
             self._commit(step, caller_skipped=skipped)
-            self._consumed_now = set()
         except BaseException as error:
             self._take_back_step()
             if not isinstance(error, Exception) or _from_signal_handler(error):
@@ -4756,7 +4761,7 @@ class Session:
         finally:
             if locked:
                 self._give()
-        self._commit_cut = None
+        self._commit_cut, self._consumed_now = None, set()
         if self._commit_abandoned is not None:
             self._mend_abandoned()
             return
@@ -4786,8 +4791,10 @@ class Session:
         start, so its record has no `step_time`. Not covered: a cut in the training code itself (the forward, the backward) or in PyTorch's own code between
         the optimizer's update and its hooks, whose partial values are carried into the step that ends next, as
         before; and a cut in `step()` before its arguments are checked and converted. A scaler verdict that the cut
-        `session.step()` had read is given back (`_consumed_now`), so the call that ends the step next reads it again
-        and the record says the scaler's skip. Also limits: with two sessions on one
+        `session.step()` had read before the commit is given back (`_consumed_now`, `_given_back`) for a
+        `session.step()` called again before `scaler.update()`, whose record then says the scaler's skip; with no such
+        call, `scaler.update()` lets it go, so the next record holds only its own values. A cut after the commit
+        gives nothing back: the verdict is on the record that was kept. Also limits: with two sessions on one
         optimizer only the session whose hook the exception came through takes its
         step back; and a rank that takes a step back and goes on is numbered one step behind the other ranks from
         then on (the drift check pairs ranks by step number). A handler's `close()` that lands just outside the
@@ -4812,7 +4819,9 @@ class Session:
             self._in_closure = None
             self._update_rows_by = {}
             self._skip_found, self._last_update_rows = {}, {}
-            self._consumed_verdicts -= self._consumed_now
+            given = self._consumed_now & self._consumed_verdicts
+            self._consumed_verdicts -= given
+            self._given_back |= given
             self._consumed_now = set()
             self._update_pending.clear()
             self._owners_now.clear()

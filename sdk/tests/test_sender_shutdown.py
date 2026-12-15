@@ -211,7 +211,8 @@ sys.exit(19)
 def test_the_connect_bound_doubles_after_a_connect_that_ran_out_of_time_and_not_after_one_refused(tmp_path, monkeypatch):
     """A link whose handshake is slower than the starting bound must still be reached: the bound doubles, up to the
     cap, after a stream that got no answer and lasted its bound; a connection refused at once leaves it; a closing
-    sender gives the starting bound again."""
+    sender gives the starting bound again. The close waits for a quick attempt first: closed while a slow call was
+    under way, the deadline passed inside that call and no closing client was made (1 run of 120 under load)."""
     import pyarrow.flight as flight
 
     monkeypatch.setattr(fs._flight_shutdown, "CONNECT_SECONDS", 0.05)
@@ -247,9 +248,11 @@ def test_the_connect_bound_doubles_after_a_connect_that_ran_out_of_time_and_not_
         assert slow_seen.wait(10)
         grown = [b for b in bounds[start:] if b != (50, 50)]
         assert grown[:3] == [(100, 100), (200, 200), (200, 200)]
+        quick_seen.clear()
         slow[0] = False
+        assert quick_seen.wait(10)
     finally:
-        sender.close(0.2)
+        sender.close(2.0)
         sender._thread.join(5)
     assert not sender._thread.is_alive()
     assert bounds[-1] == (50, 50)
@@ -259,19 +262,31 @@ def test_the_connect_bound_returns_to_its_start_once_the_server_answers(tmp_path
     monkeypatch.setattr(fs.FlightSender, "_stream", lambda self: None)
     sender = fs.FlightSender(tmp_path / "r.jsonl", "grpc://127.0.0.1:1", "r")
     sender._thread.join(10)
+    import pyarrow.flight as flight
+
     start = float(fs._flight_shutdown.CONNECT_SECONDS)
+    unreached = flight.FlightUnavailableError("failed to connect to all addresses")
     sender._connecting = (time.monotonic() - 10 * start, start)
-    sender._note_connect()
+    sender._note_connect(unreached)
     assert sender._connect_seconds == 2 * start and sender._connecting is None
     sender._connecting = (time.monotonic(), 2 * start)
-    sender._note_connect()
+    sender._note_connect(unreached)
+    assert sender._connect_seconds == 2 * start
+    sender._connecting = (time.monotonic() - 100 * start, 2 * start)
+    sender._note_connect(flight.FlightServerError("an error the server sent"))
     assert sender._connect_seconds == 2 * start
     sender._connecting = (time.monotonic() - 100 * start, 16 * start)
-    sender._note_connect()
+    sender._note_connect(flight.FlightTimedOutError("deadline"))
     assert sender._connect_seconds == float(fs._flight_shutdown.CONNECT_MAX_SECONDS)
-    sender._progress = True
+    sender._life = {"acks": 1}
     sender._connecting = (time.monotonic() - 100 * start, 16 * start)
-    sender._note_connect()
+    sender._note_connect(unreached)
+    assert sender._connect_seconds == start
+    sender._life = None
+    sender._connect_seconds = 8 * start
+    sender._progress = True
+    sender._connecting = (time.monotonic() - 100 * start, 8 * start)
+    sender._note_connect(unreached)
     assert sender._connect_seconds == start
 
 
@@ -303,6 +318,8 @@ sys.exit(17)
 def test_connect_progression_and_exit_budget_constants(tmp_path, monkeypatch):
     """Adaptive connect timeout starts at 2 s, progresses 2 -> 4 -> 8 s, and caps at 8 s; exit drain defaults to
     5 s normally and 17 s at most."""
+    import pyarrow.flight as flight
+
     from tensorquill import _flight_shutdown as shutdown
     from tensorquill import flight_heartbeat as fh
 
@@ -319,7 +336,7 @@ def test_connect_progression_and_exit_budget_constants(tmp_path, monkeypatch):
     for _ in range(3):
         bound = sender._connect_seconds
         sender._connecting = (time.monotonic() - bound - 0.1, bound)
-        sender._note_connect()
+        sender._note_connect(flight.FlightUnavailableError("failed to connect to all addresses"))
         seen.append(sender._connect_seconds)
     assert seen == [2.0, 4.0, 8.0, 8.0]
 
