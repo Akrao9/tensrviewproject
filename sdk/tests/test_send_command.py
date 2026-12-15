@@ -648,6 +648,26 @@ def test_a_server_that_never_answers_ends_the_files_in_flight_at_the_first_verdi
     assert took < 5 + 20, took  # one timeout, not two rounds of two; the rest is starting Python
 
 
+def test_a_server_that_never_answers_is_said_so_for_a_file_of_one_unfinished_line(tmp_path):
+    """The only bytes not sent are a line with no newline, and the server took the connection and never spoke:
+    the file's line says the server answered nothing, not that its last line is unfinished."""
+    out = tmp_path / "out"
+    out.mkdir()
+    record = {"schema_version": 1, "run_id": "mute", "rank": 0, "step": 0, "ts": 1.0}
+    (out / "mute.rank0.jsonl").write_text(json.dumps(record))
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    try:
+        done = send(tmp_path, str(out), "--endpoint", f"grpc://127.0.0.1:{listener.getsockname()[1]}",
+                    "--timeout", "5")
+    finally:
+        listener.close()
+    assert done.returncode == 1, done.stdout + done.stderr
+    [line] = lines_of(done.stdout, "mute.rank0.jsonl")
+    assert "answered nothing within 5 s" in line and "no newline" not in line, line
+
+
 def big(folder: Path, run_id: str, steps: int = 150_000) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     with open(folder / f"{run_id}.rank0.jsonl", "w", encoding="utf-8") as file:

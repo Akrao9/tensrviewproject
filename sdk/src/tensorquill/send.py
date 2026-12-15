@@ -505,7 +505,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     left = sender.unacked_bytes()
     unreadable = _cannot_read(path, acked) if left is not None else None
     owed = left is not None and unreadable is None and bool(read_lines(path, acked, 1, LINE_BYTES_CAP)[0])
-    if sender.answered_nothing and acked == 0 and owed and kind in (None, "unreachable"):
+    if sender.answered_nothing and acked == 0 and (kind == "unreachable" or (kind is None and owed)):
         kind = "silent"
     if left is None or unreadable is not None:
         reasons.append(f"the file cannot be read ({unreadable or (_words(error) if error else 'it is gone')})")
