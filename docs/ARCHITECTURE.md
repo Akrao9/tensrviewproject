@@ -51,7 +51,7 @@ A change to a detector rule therefore touches the Python rule (as running state 
 
 ## Elsewhere
 
-- `sdk/examples/`: acceptance and GPU check scripts that exit non-zero on failure. CI runs several on CPU with `--toy`; `GPU_RUN_SHEET.md` is the sheet for running them on real GPUs.
+- `sdk/examples/`: acceptance and GPU check scripts that exit non-zero on failure. CI runs several on CPU with `--toy`.
 - `experiments/`: measurement harnesses with tests of their own that CI runs (`gate1`, `moe-bakeoff`, `traincheck-bugs`, `overhead`, `optimizer_updates`; nanochat's cases in the last skip there for want of a clone). `experiments/gate1/PREREGISTRATION.md` sets out held-out cases that are not to be used for choosing detector thresholds. `experiments/overhead/run.py` is the overhead benchmark (its real run needs a GPU).
 - `preflight.py` holds `scan()`; the run manifest holds `role` and `hardware`; each rank's evidence holds `compute_at_risk`, which the judge's report does not carry.
 - `server/fuzz/`: one `cargo-fuzz` target (`decode_put`) in a package with its own workspace, which `cargo test` and CI do not build. It needs a nightly toolchain, and the server's `Cargo.lock` copied in first, so that the Arrow fuzzed is the one the server runs; `server/fuzz/README.md` has the steps and what the first runs showed.

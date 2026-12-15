@@ -37,7 +37,7 @@ CUDA_VISIBLE_DEVICES=0 python examples/framework_check.py --case trl --device cu
 CUDA_VISIBLE_DEVICES=0 python -m pytest -q -rs -k cuda tests/test_update_spike_flat_history.py tests/test_stalled_weights_zero_lr.py tests/test_loss_scale_low_start.py
 ```
 
-The ZeRO-2 FP16 case deliberately overflows at step 2 and checks that the engine and the recorded skip agree. The Trainer run uses Inductor on CUDA. Keep the [existing GPU checks](../../GPU_RUN_SHEET.md) for full-model behavior, seeded incidents, compilation and overhead.
+The ZeRO-2 FP16 case deliberately overflows at step 2 and checks that the engine and the recorded skip agree. The Trainer run uses Inductor on CUDA. Keep the existing GPU checks for full-model behavior, seeded incidents, compilation and overhead.
 
 ## Implementation references
 

@@ -498,7 +498,7 @@ def summarize(args, results: dict[str, list[dict]]) -> dict[str, Any]:
 # which three rounds cannot make tell 1% under the noise recorded between fresh processes (paired SD 0.4% to
 # 1.6% on the A100). The median is still measured and reported here; its line reads "not judged here".
 #
-# Amendment, Nov 26, 2026 (the author, SV3), to criterion (2)'s CUDA-graph line, as GPU_RUN_SHEET.md states it:
+# Amendment, Nov 26, 2026 (the author, SV3), to criterion (2)'s CUDA-graph line, as the GPU run sheet states it:
 # on the A100 (compute capability 8.0) Granite cannot be recorded under CUDA graphs with no tool attached,
 # because `torch._grouped_mm` takes PyTorch's fallback path there, which copies the group offsets to the host
 # (read in the PyTorch source at v2.14.0 and at its head). Granite's recording failed on the RTX PRO 6000 too;

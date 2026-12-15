@@ -24,7 +24,7 @@ tensorlens-out/
 /*.evidence.json
 
 # The planning records (plans, bug list, failure list, research review, archived reviews): a git repository
-# of their own in this folder since Nov 23, 2026. The GPU run sheet stays tracked here. The contract pages
+# of their own in this folder since Nov 23, 2026. The contract pages
 # (*_CONTRACT.md) are kept with the planning records since Nov 27, 2026 and are not tracked; since Dec 4, 2026
 # no test reads one.
 /planning/
@@ -38,6 +38,7 @@ tensorlens-out/
 /TECHNICAL_REVIEW.md
 /engineering-review/
 /GPU_SESSION_SHEET.md
+/GPU_RUN_SHEET.md
 
 # Local agent configuration
 /.codex/

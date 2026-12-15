@@ -285,7 +285,7 @@ jobs:
           pip install --no-deps -e .
       - name: The tests that read the pages
         run: |
-          pages=$(grep -lE 'README\.md|RUN_ON_YOUR_JOB|AGENT_INSTRUCTIONS|GPU_RUN_SHEET|CHANGELOG|BREAKING' tests/test_*.py)
+          pages=$(grep -lE 'README\.md|RUN_ON_YOUR_JOB|AGENT_INSTRUCTIONS|CHANGELOG|BREAKING' tests/test_*.py)
           echo "$pages"
           pytest -ra tests/test_docs_*.py tests/test_packaging.py $pages
 

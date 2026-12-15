@@ -27,7 +27,7 @@ The two numbers go up together; `serve` refuses a binary that reports another nu
 - Dec 4, 2026: 8 gpu, 7 cpu, 20 untested, of 35 kinds. An edit to a quoted README or run-sheet line failed `test_kind_support.py`.
 - Dec 8, 2026: 36 kinds, 21 of them untested, when `loss_mask_empty` joined.
 - Dec 10, 2026: whether a cited line is still in its file as written is no longer checked (the docstring of `test_every_row_but_an_untested_one_cites_files_that_exist_and_says_what_it_rests_on` says so); the cited files must still exist.
-- Dec 13, 2026: 39 kinds, 27 gpu, 7 cpu and 5 untested, after the validation runs of Dec 12 and 13 recorded in `GPU_RUN_SHEET.md`.
+- Dec 13, 2026: 39 kinds, 27 gpu, 7 cpu and 5 untested, after the validation runs of Dec 12 and 13 recorded in the GPU run sheet (out of the repository since Dec 14, 2026; `sdk/README.md` holds the lines `kind_support` quotes from it).
 
 ## Flight, ingest and the ledger
 
@@ -49,7 +49,7 @@ The two numbers go up together; `serve` refuses a binary that reports another nu
 
 The large files were divided by moving code only; each old module still gives every name it gave, so imports did not change. `CLAUDE.md` ("Module layout since Dec 7, 2026") says where each concern lives now. On that date `evidence.py` was divided into 20 `evidence_*.py` modules, `flight.py` into nine `flight_*.py` modules, and the page's logic into 16 modules under `server/ui/js/logic/`.
 
-Run after the division: `examples/gpu_check.py --auto-routers` and both pinned-flush lines passed on a GPU at `8786e96c` (Dec 7, 2026; RTX PRO 6000 Blackwell, PyTorch 2.11.0; `GPU_RUN_SHEET.md` section 1).
+Run after the division: `examples/gpu_check.py --auto-routers` and both pinned-flush lines passed on a GPU at `8786e96c` (Dec 7, 2026; RTX PRO 6000 Blackwell, PyTorch 2.11.0; the GPU run sheet, section 1).
 
 ## CI
 
