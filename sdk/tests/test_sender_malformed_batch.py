@@ -193,13 +193,13 @@ def test_last_error_is_set_once_already_read_never_the_raw_error_first(tmp_path:
     """The sender works out what a failure is (here a malformed batch) before it sets `last_error`, so a reader never
     sees the raw ArrowInvalid in between. Until Dec 4, 2026 it set the raw error first and replaced it, and a test that
     read `last_error` in that moment failed about 1 time in 10; with a 0.3 s pause in the reading, every time."""
-    real = FlightSender._malformed
+    real = FlightSender._failed_stream
 
-    def slow(self, error):
+    def slow(self, error, *, include_closed=True):
         time.sleep(0.3)
-        return real(self, error)
+        return real(self, error, include_closed=include_closed)
 
-    monkeypatch.setattr(FlightSender, "_malformed", slow)
+    monkeypatch.setattr(FlightSender, "_failed_stream", slow)
     path = tmp_path / "run-a.rank0.jsonl"
     sender = FlightSender(path, server.endpoint, "run-a", 0, batch_seconds=0.05, poll_seconds=0.02, backoff_cap=0.2)
     server.senders.append(sender)

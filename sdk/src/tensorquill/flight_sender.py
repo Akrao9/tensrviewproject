@@ -572,21 +572,17 @@ class FlightSender:
                         f"{column}, {self.refused_batches} batch(es) so far; the stream goes on from byte "
                         f"{named['end_byte_offset']} ({self._scrub(str(error))[:200]})"
                     )
-                older = self._older(error)
-                malformed = self._malformed(error) if older is None else None
-                refused_run = self._run_id_refused(error) if older is None and malformed is None else None
-                closed = (self._closed(error) if older is None and malformed is None and refused_run is None
-                          and self.refused_batches == refused else None)
-                specialized = older or malformed or refused_run or closed or found
+                failed = self._failed_stream(error, include_closed=self.refused_batches == refused)
+                specialized = failed or found
                 self._note_connect(error, self._classify_attempt(error, specialized))
-                if (older or malformed or refused_run) is not None or not (
+                if isinstance(failed, (OlderServer, MalformedBatch, RunIdRefused)) or not (
                         self._closing.is_set() and time.monotonic() >= self._deadline):
                     self.last_error = specialized
                 self._note_stream_end(error)
-                if refused_run is not None:
-                    self._stopped_for_good = refused_run
+                if isinstance(failed, RunIdRefused):
+                    self._stopped_for_good = failed
                     _say_line(lambda: (
-                        f"tensorquill: {refused_run}. This sender stops and sends nothing more; {self.path} "
+                        f"tensorquill: {failed}. This sender stops and sends nothing more; {self.path} "
                         "keeps every line. Training continues; said once."
                     ))
                     return
@@ -777,71 +773,59 @@ class FlightSender:
         except Exception:  # noqa: BLE001  explaining a failure must never be one
             pass
 
-    def _older(self, error: BaseException) -> OlderServer | None:
-        """An `OlderServer` when the stream that ended with `error` was refused for its batch metadata
-        version, else None. The refusal can be the error itself (the server's status, raised by a write
-        or the close), or what the ack reader or `writer.close()` met, behind another error (a stream
-        that asked for the store with an empty batch and got no answer). Never raises."""
+    def _failed_stream(
+        self, error: BaseException, *, include_closed: bool = True,
+    ) -> OlderServer | MalformedBatch | RunIdRefused | ConnectionClosedAtOnce | None:
+        """The error a stream that ended with `error` already is, read once from `error` and from what the ack
+        reader and the writer's close met. The first of an older server, a batch the server could not decode, a
+        run id it refused, and a connection it closed as soon as it was accepted is the one returned. The closed
+        connection is read only when `include_closed` is set; a stream that has just had a batch refused leaves it
+        unset. None when none of them shows. Never raises."""
+        life = self._life or {}
         try:
-            life = self._life or {}
-            texts = [f"{error}", f"{life.get('ack_error') or ''}", f"{life.get('close_error') or ''}"]
+            error_text = f"{error}"
+            ack_text = f"{life.get('ack_error') or ''}"
+            close_text = f"{life.get('close_error') or ''}"
+        except Exception:  # noqa: BLE001  explaining a failure must never be one
+            return None
+        texts = (error_text, ack_text, close_text)
+        try:
             reads = next((found for found in map(_older_server_reads, texts) if found is not None), None)
-            if reads is None:
-                return None
-            return OlderServer(
-                f"the server at {self.endpoint} speaks an older protocol: upgrade tensorquill-server "
-                f"(pip install -U tensorquill-server). It reads batch schema_version{'s' if ' ' in reads else ''} "
-                f"{reads} and this tensorquill "
-                f"sends version {SCHEMA_VERSION}, the upload proof's, and sends no older version to a server that cannot "
-                f"check the proof, so it acknowledges nothing; {self.path} keeps every line, and "
-                "they are sent once the server is upgraded")
+            if reads is not None:
+                return OlderServer(
+                    f"the server at {self.endpoint} speaks an older protocol: upgrade tensorquill-server "
+                    f"(pip install -U tensorquill-server). It reads batch schema_version{'s' if ' ' in reads else ''} "
+                    f"{reads} and this tensorquill "
+                    f"sends version {SCHEMA_VERSION}, the upload proof's, and sends no older version to a server that cannot "
+                    f"check the proof, so it acknowledges nothing; {self.path} keeps every line, and "
+                    "they are sent once the server is upgraded")
         except Exception:  # noqa: BLE001  explaining a failure must never be one
-            return None
-
-    def _malformed(self, error: BaseException) -> MalformedBatch | None:
-        """A `MalformedBatch` when the stream that ended with `error` was ended by the server because it
-        could not decode a record batch (its `MALFORMED_BATCH`, in the error itself or behind another,
-        as `_older` reads them), else None. It names the byte the bytes are sent again from: the offset
-        the server last confirmed. Never raises."""
+            pass
         try:
-            life = self._life or {}
-            texts = [f"{error}", f"{life.get('ack_error') or ''}", f"{life.get('close_error') or ''}"]
-            if not any(MALFORMED_BATCH in text for text in texts):
-                return None
-            start = read_binding(self.offset_path)["offset"]
-            found = MalformedBatch(f"the server at {self.endpoint} could not decode the record batch this sender sent "
-                                   f"from byte {start} of {self.path}: {MALFORMED_BATCH}")
-            found.start = start
-            return found
+            if any(MALFORMED_BATCH in text for text in texts):
+                start = read_binding(self.offset_path)["offset"]
+                found = MalformedBatch(
+                    f"the server at {self.endpoint} could not decode the record batch this sender sent "
+                    f"from byte {start} of {self.path}: {MALFORMED_BATCH}")
+                found.start = start
+                return found
         except Exception:  # noqa: BLE001  explaining a failure must never be one
-            return None
-
-    def _closed(self, error: BaseException) -> ConnectionClosedAtOnce | None:
-        """A `ConnectionClosedAtOnce` when the stream that ended with `error` could not connect because the server
-        closed each connection as soon as it was accepted (in the error itself or behind another, as `_older` reads
-        them), else None. Never raises."""
+            pass
         try:
-            life = self._life or {}
-            return _closed_at_once(self.endpoint, self._scrub(f"{error}"), f"{life.get('ack_error') or ''}",
-                                   f"{life.get('close_error') or ''}")
+            pairs = ((error_text, error), (ack_text, None), (close_text, None))
+            found_text = next((text for text, raised in pairs if RUN_ID_REFUSED in text
+                               and _grpc_status_name(text, raised if raised is not None else ValueError()) == "INVALID_ARGUMENT"),
+                              None)
+            if found_text is not None:
+                reason = found_text[found_text.index(RUN_ID_REFUSED):].splitlines()[0].split(". gRPC client debug context")[0]
+                return RunIdRefused(f"the server at {self.endpoint} refused run ID {self.run_id!r} for good "
+                                    f"({self._scrub(reason)[:200]})")
         except Exception:  # noqa: BLE001  explaining a failure must never be one
+            pass
+        if not include_closed:
             return None
-
-    def _run_id_refused(self, error: BaseException) -> RunIdRefused | None:
-        """A `RunIdRefused` when the stream that ended with `error` was refused for its run ID (`RUN_ID_REFUSED`, in
-        the error itself or behind another, as `_older` reads them), else None. Never raises."""
         try:
-            life = self._life or {}
-            texts = [(f"{error}", error), (f"{life.get('ack_error') or ''}", None),
-                     (f"{life.get('close_error') or ''}", None)]
-            found = next((text for text, raised in texts if RUN_ID_REFUSED in text
-                          and _grpc_status_name(text, raised if raised is not None else ValueError()) == "INVALID_ARGUMENT"),
-                         None)
-            if found is None:
-                return None
-            reason = found[found.index(RUN_ID_REFUSED):].splitlines()[0].split(". gRPC client debug context")[0]
-            return RunIdRefused(f"the server at {self.endpoint} refused run ID {self.run_id!r} for good "
-                                f"({self._scrub(reason)[:200]})")
+            return _closed_at_once(self.endpoint, self._scrub(error_text), ack_text, close_text)
         except Exception:  # noqa: BLE001  explaining a failure must never be one
             return None
 

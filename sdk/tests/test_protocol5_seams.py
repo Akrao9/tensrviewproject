@@ -103,13 +103,13 @@ def test_the_sender_of_this_package_says_an_older_server_reads_its_versions():
     assert flight.SCHEMA_VERSION == 3
     assert REFUSAL["protocol_4_server"]["sent"] == REFUSAL["protocols_5_to_7_server"]["sent"] == flight.SCHEMA_VERSION
     stand_in = SimpleNamespace(endpoint="grpc://host:50051", path=Path("run.rank0.jsonl"), _life={})
-    singular = str(flight.FlightSender._older(stand_in, ConnectionError(REFUSAL["protocol_4_server"]["text"])))
+    singular = str(flight.FlightSender._failed_stream(stand_in, ConnectionError(REFUSAL["protocol_4_server"]["text"])))
     assert "It reads batch schema_version 1 and this tensorquill sends version 3" in singular
-    plural = str(flight.FlightSender._older(stand_in, ConnectionError(REFUSAL["protocols_5_to_7_server"]["text"])))
+    plural = str(flight.FlightSender._failed_stream(stand_in, ConnectionError(REFUSAL["protocols_5_to_7_server"]["text"])))
     assert "It reads batch schema_versions 1 and 2 and this tensorquill sends version 3" in plural
     assert "sends no older version" in plural
     # This server's refusal of a later sender's 4 is not an older server to this sender.
-    assert flight.FlightSender._older(stand_in, ConnectionError(REFUSAL["this_server"]["text"])) is None
+    assert flight.FlightSender._failed_stream(stand_in, ConnectionError(REFUSAL["this_server"]["text"])) is None
 
 
 # --- 4. A name Arrow cannot encode, through the Python reader --------------------------------------
