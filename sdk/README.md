@@ -429,7 +429,7 @@ Router-only capture is the default for MoE models, and full capture is an opt-in
 
 - **PyTorch only.** JAX, TensorFlow and other frameworks are not supported.
 - **Reinforcement learning is untested.** No RL loop has been run with TensorQuill.
-- **Scale.** The multi-GPU checks ran on two GPUs on one node, and the replica check on four. More than four GPUs and several nodes have not run, nor has Apple MPS beyond the logged scalars.
+- **Scale.** The multi-GPU checks ran on two and on four GPUs on one node. More than four GPUs and several nodes have not run, nor has Apple MPS beyond the logged scalars.
 - **Streaming, not verified:** GCS stores, more than two ranks from real training processes at once, a remote server and a GPU job.
 - **Detectors on the server's Parquet.** The reader takes a local path, so parts in S3 or GCS cannot be read yet.
 - **The agent loop has not met an agent.** The MCP server has been driven by a scripted client only, and the trigger by a local script and a local HTTP server.
