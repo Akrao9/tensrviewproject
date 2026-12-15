@@ -94,7 +94,7 @@ FLIGHT_EXTRA = "pip install 'tensorquill[flight]'"
 
 BINARY_ENV = "TENSORQUILL_SERVER_BIN"
 BINARY_NAME = "tensorquill-server"
-INSTALL_HINT = "pip install 'tensorquill[server]'"
+INSTALL_HINT = "pip install tensorquill-server"
 PROTOCOL = 8
 _PROTOCOL_TIMEOUT = 10.0
 _protocols: dict[tuple[str, int, int], int | str] = {}

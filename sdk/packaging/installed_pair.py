@@ -11,7 +11,7 @@ Optional: --python <interpreter that makes the virtual environment> (default: th
 
 Standard library only, Python 3.11 or later. In a fresh virtual environment in a folder outside any checkout, with
 no TENSORQUILL_* variable, PYTHONPATH or PYTHONHOME passed on, it installs the server wheel and the SDK wheel with
-the torch, server, flight and mcp extras and no --no-deps, so that pip itself must find the SDK's server extra's
+the torch, flight and mcp extras and no --no-deps, so that pip itself must find the SDK's own
 tensorquill-server range met by the server wheel given (from a folder, by the one pip chose there, with no index for it). Then, from a folder of its own:
 
 1. the package imported is the installed one, and the binary it would start (judge.find_binary) is the one the
@@ -50,7 +50,7 @@ HERE = Path(__file__).resolve()
 # The checkout this file is in, when it is in one (sdk/packaging/); copied alone into a container it is in none.
 CHECKOUT = HERE.parents[2] if len(HERE.parents) > 2 and (HERE.parents[1] / "pyproject.toml").is_file() else None
 RUN = "installed-pair"
-EXTRAS = "torch,server,flight,mcp"
+EXTRAS = "torch,flight,mcp"
 STEPS = 30
 
 CAPTURE = """

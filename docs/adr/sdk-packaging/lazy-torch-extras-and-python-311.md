@@ -1,6 +1,6 @@
 # The package requires nothing, imports torch only for the names that capture, and runs on Python 3.11 or later
 
-Status: accepted. Recorded Dec 10, 2026 (the packaging fix made before 0.1.0), with the decision the comment above `dependencies` in sdk/pyproject.toml held, which was then deleted.
+Status: accepted, but for the server extra, which [the server required by every install](server-required-by-every-install.md) replaced on Dec 14, 2026. Recorded Dec 10, 2026 (the packaging fix made before 0.1.0), with the decision the comment above `dependencies` in sdk/pyproject.toml held, which was then deleted.
 
 ## Context
 

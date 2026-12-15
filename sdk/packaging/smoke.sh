@@ -23,8 +23,8 @@ echo "scratch directory: $WORK"
 "$PYTHON" -m venv "$WORK/venv"
 VPY="$WORK/venv/bin/python"
 if [ -n "${SERVER_WHEEL:-}" ]; then
-  # A built tensorquill-server wheel: pip resolves the server extra's range against it, as a user's install does.
-  "$VPY" -m pip install -q --disable-pip-version-check "$SERVER_WHEEL" "$WHEEL[server]"
+  # A built tensorquill-server wheel: pip resolves the package's own range against it, as a user's install does.
+  "$VPY" -m pip install -q --disable-pip-version-check "$SERVER_WHEEL" "$WHEEL"
 else
   # tensorquill-server is not on PyPI before the first release, so pip cannot resolve the wheel's own
   # requirement list. Until it is: every other requirement the wheel declares (torch, if it is not there

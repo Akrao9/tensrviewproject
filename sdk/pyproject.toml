@@ -26,11 +26,10 @@ classifiers = [
     "Topic :: Software Development :: Debuggers",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = []
+dependencies = ["tensorquill-server>=0.1.0,<0.2"]
 
 [project.optional-dependencies]
 torch = ["torch>=2.6"]
-server = ["tensorquill-server>=0.1.0,<0.2"]
 dev = ["pytest"]
 rerun = ["numpy", "rerun-sdk==0.43.2"]
 lightning = ["lightning>=2.4"]
