@@ -7,8 +7,8 @@
 # Run from the repository's root:   sh experiments/nanomoe/run.sh [steps]
 #
 # It needs experiments/nanomoe/work: a copy of nanoMoE at 661fbcf (`git archive HEAD | tar -x`),
-# with data/shakespeare_char prepared by its own prepare.py and tensorquill.patch applied to
-# train.py. The clone itself is left as it is. Captures go to experiments/nanomoe/out.
+# with data/shakespeare_char prepared by its own prepare.py and TensorQuill's three additions made to
+# train.py by hand (README.md lists them; the patch that made them left the repository on Dec 14, 2026). The clone itself is left as it is. Captures go to experiments/nanomoe/out.
 set -eu
 ROOT=$(pwd)
 STEPS=${1:-2000}
@@ -21,7 +21,7 @@ mkdir -p "$OUT"
   echo "sdk commit: $(git rev-parse HEAD)"
   echo "sdk/src differs from e531c36: $(git diff --quiet e531c36 -- sdk/src && echo no || echo yes)"
   echo "sdk/src uncommitted changes: $(git diff --quiet -- sdk/src && echo no || echo yes)"
-  echo "nanoMoE commit: 661fbcf, with experiments/nanomoe/tensorquill.patch"
+  echo "nanoMoE commit: 661fbcf, with the three additions to train.py that experiments/nanomoe/README.md lists"
   echo "steps: $STEPS"
   echo "started: $(date)"
 } > "$OUT/provenance.txt"

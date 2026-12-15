@@ -11,7 +11,7 @@ Run on Nov 20 to 21, 2026, on a Mac's CPU (macOS, Python 3.12, PyTorch 2.15), wi
 
 Both on a model small enough for a laptop CPU: 6 layers, 6 heads, width 192, batch 16, block 128 (8.87 million parameters, 2,048 tokens a step). `run.sh` has every flag.
 
-The clone is left as it is. `run.sh` works in `work/`, a copy made with `git archive`, with `tensorquill.patch` applied to `train.py` (three additions: `tensorquill.init` before the model is compiled, `session.log` of the loss before the optimizer step, `session.close` at the end). The data is one download, of the file nanoMoE's own `data/shakespeare_char/prepare.py` names (`input.txt`, 1.1 MB, fetched with `curl`); `prepare.py` then wrote the training and validation files from it. `work/` and `out/` are not in the repository.
+The clone is left as it is. `run.sh` works in `work/`, a copy made with `git archive`, with three additions made to `train.py`: `tensorquill.init` before the model is compiled, `session.log` of the loss before the optimizer step, `session.close` at the end. The runs below made them with `tensorquill.patch`, which was in this folder until Dec 14, 2026; its context lines were nanoMoE's own code, whose license is not recorded here, so it was removed and the additions are now made by hand. The data is one download, of the file nanoMoE's own `data/shakespeare_char/prepare.py` names (`input.txt`, 1.1 MB, fetched with `curl`); `prepare.py` then wrote the training and validation files from it. `work/` and `out/` are not in the repository.
 
 ## What the routers' counts are
 
