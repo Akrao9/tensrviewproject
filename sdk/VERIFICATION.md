@@ -34,6 +34,8 @@ Each row is in one of four states. "Run on a GPU" means a dated run recorded in 
 
 The single-GPU runs were in Colab with PyTorch 2.14.1 and CUDA 13.0: those of Dec 2 and 3, 2026 on an A100-SXM4-80GB with transformers 5.23.0 (the overhead measurement on an A100-SXM4-40GB), as the GPU run sheet records them. On Dec 7, 2026 the single-GPU set ran again at `8786e96c`, the first run since the capture code was divided into several modules: on an RTX PRO 6000 Blackwell with PyTorch 2.11.0, CUDA 12.8, Python 3.13 and transformers 5.27.0, 30 of 39 lines exited 0 and 9 exited 3, among the passes the compile gate under `reduce-overhead` (no graph break, recompile or CUDA-graph skip) and both pinned-flush lines; the token-entropy lines measured nothing there (their second environment could not import transformers 5.12), and the router overhead pilot read +1.94% with an interval of +0.87% to +2.93%, which cannot tell against the 1% limit. One run on two GPUs exists (Nov 24, 2026: two L40S on one node, PyTorch 2.11.0 with CUDA 12.8, NCCL 2.28.9): the replica check on two ranks through files and a live server, Lightning under DDP and FSDP1, the Hugging Face `Trainer` under DDP, and the Flight Recorder hang check each passed their own checks, with no probe configured under FSDP and no overhead measured. Nothing has run on more than one GPU since then, and nothing has been verified on more than two GPUs, on several nodes, with FSDP2 on a GPU, on any other architecture family, or on Apple MPS beyond the logged scalars.
 
+That last sentence was written before the runs of Dec 13, 2026 that the table records on two and on four L40S.
+
 **Lines of the GPU run sheet that `tensorquill.kind_support` quotes**
 
 The GPU run sheet is the maintainers' record of each GPU session: the commands, what each was expected to give and what it gave. It is not in the repository since Dec 14, 2026. The lines below are copied from it as they stood that day, and `tensorquill.kind_support` quotes a phrase of each as the source of a kind's `proven` value. Sections, cells and the bug list they name are the sheet's.
@@ -71,11 +73,11 @@ From "Dense model with a seeded activation outlier":
 
 **RTX PRO 6000 result, block 8** (Colab, PyTorch `2.14.1+cu130`, commit `2b56eac`, `--layer 8`, the case Gate 2 names; the same channels 87 and 398): **`PASS`**. The spike is first in `model.layers.8` (`abs_max` 96× its recent median) with 23 more modules, the largest in `model.layers.31` (708×). The fault reached 24 blocks, more than the 20 an incident lists, and block 8 still leads with block 31 second; a list kept by ratio would have dropped block 8. Drift from step 254 (`std` 47×). Full capture added +1.18 ms (+3.72%, 31.79 to 32.97 ms per step); a probe step cost +69.8 ms over a flush step, 0.070 ms per step (0.22%) at the default 1,000 and 0.70 ms (2.19%) at every 100. The probe's largest value in block 8 went from 20,864 to 2,088,960 (100.1×), and the attention of block 9 went from entropy share 0.23 to 1.00 (largest logit 15.51 to 6.53). The same 28 of 290 norm weights were reported as not updating, as on the A100.
 
-From "Dense model with a seeded activation outlier":
+From the paragraphs on `examples/replica_check.py`:
 
 One run is one arm. `--arm control` (the default) is the run described above: a learning rate of 0, every rank's weights reset to one base each step, the five plants, and its count under `healthy_signatures`. `--arm learning` trains with SGD at `--lr` (0.05 unless given), with no reset, no plant and a batch of its own on each rank. It fails unless every rank's weights changed from their start, and writes its count under `learning_signatures`, so that count says whether training keeps the replicas bit-equal. On 2, 3 and 8 CPU ranks over Gloo both arms passed through files and through a live server, with signatures differing on 0 steps. On two L40S over NCCL the control arm passed (Nov 24, 2026, `ec089de`); the eight-GPU run should run both, for example `--arm learning --steps 100`.
 
-From "Ranks on several hosts":
+From "Ranks on several hosts", the line that headed its list of results:
 
 What it showed, three runs of the whole script (`--runs 3`, every row passed in each), Apple M1 Pro, Colima VM of 6 CPUs and 8 GB, Dec 1, 2026 (local time; the rows took about 9 minutes a run):
 
