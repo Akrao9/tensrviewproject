@@ -27,6 +27,9 @@ TORCH_NAMES = {"Router", "Session", "init", "batch_hash", "checkpoint_manifest",
 FORMERLY_BOUND = ["beatfile", "capture", "capture_files", "capture_options", "capture_routers", "capture_stats",
                   "capture_transfer", "data", "datawait", "distributed", "environment", "probe", "router_registry",
                   "system"]
+READERS = ("evidence", "judge", "mcp_server", "runs", "compare")
+OPTIONAL = ("torch", "pyarrow", "numpy", "rerun", "lightning", "pytorch_lightning", "transformers", "accelerate",
+            "pynvml", "mcp", "pytest")
 
 
 def _run(tmp_path: Path, code: str, stdin: str | None = None) -> subprocess.CompletedProcess:
@@ -225,3 +228,20 @@ def test_the_imports_a_type_checker_reads_name_exactly_the_lazy_names():
     assert len(blocks) == 1
     seen = {alias.name: "." + node.module for node in blocks[0].body for alias in node.names}
     assert seen == tensorquill._LAZY
+
+
+def test_the_readers_load_no_package_of_an_extra(tmp_path):
+    """Importing the readers loads neither torch nor pyarrow nor another package of an extra: each is loaded inside
+    the function that needs it."""
+    done = _run(tmp_path, f"""
+import json, sys
+before = set(sys.modules)
+for name in {READERS!r}:
+    __import__("tensorquill." + name)
+loaded = sorted({{m.split(".")[0] for m in set(sys.modules) - before}})
+print(json.dumps(loaded))
+""")
+    assert done.returncode == 0, done.stdout + done.stderr
+    loaded = json.loads(done.stdout.strip().splitlines()[-1])
+    assert "tensorquill" in loaded, loaded
+    assert not set(loaded) & set(OPTIONAL), loaded

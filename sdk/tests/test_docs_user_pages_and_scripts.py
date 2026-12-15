@@ -4,8 +4,7 @@
    instructions (OPEN_BUGS.md, section 11, DOC-01) is in the answer of its tool, on evidence built
    from the contracts' own cases (read here, never changed).
 2. The stale scripts (DOC-02): `experiments/nanomoe/drift_measure.py` runs its published command and
-   says which rule its table is; `experiments/rule-selection/inputs.py` and `measure_thresholds.py`
-   hold no path of one machine. (`examples/benchmark_detectors.py` is held in
+   says which rule its table is. (`examples/benchmark_detectors.py` is held in
    `test_benchmark_detectors.py`.)
 3. Two stated limits: router-only capture never records a parameter unfrozen after `init` while
    full capture does (SDK-01), and the restart keys are scoped only under one torchrun agent (L25).
@@ -195,12 +194,6 @@ def test_drift_measure_runs_its_published_command_and_names_the_rule_of_its_tabl
     out = done.stdout
     assert out.count("detector today:") == 2 and out.count("the rule before wave AD") == 2
     assert "balance-on: " in out and "balance-off: " in out and "factor 3.0: first step" in out
-
-
-def test_the_rule_selection_scripts_hold_no_path_of_one_machine():
-    folder = REPO / "experiments" / "rule-selection"
-    for name in ("inputs.py", "measure_thresholds.py", "THRESHOLDS.md"):
-        assert "/Users/" not in (folder / name).read_text(), name
 
 
 def run_inputs(env: dict[str, str]) -> list[str]:

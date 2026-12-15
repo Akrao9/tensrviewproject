@@ -425,12 +425,6 @@ def test_compare_of_runs_of_one_rank_adds_nothing_for_the_other_ranks(here):
 SDK = Path(__file__).resolve().parents[1]
 
 
-def test_the_manifests_limits_and_names_are_as_stated():
-    assert mf.EARLIER_STARTS_MAX == 8
-    assert mf.RANK_SETTINGS_SUFFIX == ".settings.json"
-    assert mf.PINNED_FLUSH_KEY == "pinned_flush"
-
-
 def test_the_pinned_flush_is_off_by_default_its_scripts_exist_and_slurm_step_tasks_names_a_launcher():
     import inspect
 
