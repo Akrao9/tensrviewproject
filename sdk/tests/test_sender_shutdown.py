@@ -1,5 +1,7 @@
 """Flight must stop producing batches when close runs out of time, even during process exit."""
+import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -97,11 +99,11 @@ def test_deadline_during_buffer_creation_prevents_write(tmp_path, monkeypatch):
     assert not writes
 
 
-def _child(script, path):
+def _child(script, path, timeout=30):
     env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
     env["PYTHONPATH"] = str(Path(fs.__file__).resolve().parents[1])
     return subprocess.run([sys.executable, "-c", script, str(path)], env=env, capture_output=True,
-                          text=True, timeout=20)
+                          text=True, timeout=timeout)
 
 
 def test_exit_drains_in_flight_work_after_close_timeout(tmp_path):
@@ -296,3 +298,330 @@ sys.exit(17)
 """, marker)
     assert done.returncode == 17, done.stderr
     assert marker.read_text() == "finished"
+
+
+def test_connect_progression_and_exit_budget_constants(tmp_path, monkeypatch):
+    """Adaptive connect timeout starts at 2 s, progresses 2 -> 4 -> 8 s, and caps at 8 s; exit drain defaults to
+    5 s normally and 17 s at most."""
+    from tensorquill import _flight_shutdown as shutdown
+    from tensorquill import flight_heartbeat as fh
+
+    assert shutdown.CONNECT_SECONDS == 2
+    assert shutdown.CONNECT_MAX_SECONDS == 8
+    assert shutdown.EXIT_DRAIN_SECONDS == 5.0
+    assert shutdown.EXIT_DRAIN_MAX_SECONDS == 17.0
+    assert fh.BEAT_TIMEOUT_SECONDS == 10.0
+
+    monkeypatch.setattr(fs.FlightSender, "_stream", lambda self: None)
+    sender = fs.FlightSender(tmp_path / "r.jsonl", "grpc://127.0.0.1:1", "r")
+    sender._thread.join(10)
+    seen = [sender._connect_seconds]
+    for _ in range(3):
+        bound = sender._connect_seconds
+        sender._connecting = (time.monotonic() - bound - 0.1, bound)
+        sender._note_connect()
+        seen.append(sender._connect_seconds)
+    assert seen == [2.0, 4.0, 8.0, 8.0]
+
+
+def test_drain_budget_uses_remaining_time_of_senders_and_heartbeats():
+    """The shared exit budget stays at 5 s when no active connection needs more, extends to cover the longest
+    remaining sender handshake or heartbeat RPC plus slack, and caps at 17 s."""
+    from tensorquill import _flight_shutdown as shutdown
+
+    class FakeWorker:
+        def __init__(self, deadline):
+            self._deadline = deadline
+
+        def _exit_deadline(self):
+            return self._deadline
+
+    now = 100.0
+    assert shutdown._drain_budget([], [], now) == 5.0
+    assert shutdown._drain_budget([FakeWorker(None)], [FakeWorker(None)], now) == 5.0
+    assert shutdown._drain_budget([FakeWorker(now + 2.0)], [], now) == 5.0
+    assert shutdown._drain_budget([FakeWorker(now + 7.5)], [], now) == pytest.approx(8.5)
+    assert shutdown._drain_budget([FakeWorker(now + 16.0)], [], now) == pytest.approx(17.0)
+    assert shutdown._drain_budget([FakeWorker(now + 30.0)], [], now) == pytest.approx(17.0)
+    assert shutdown._drain_budget([FakeWorker(now + 3.0)], [FakeWorker(now + 9.0)], now) == pytest.approx(10.0)
+    assert shutdown._drain_budget(
+        [FakeWorker(now + 6.0), FakeWorker(now + 12.0)],
+        [FakeWorker(now + 9.5)],
+        now,
+    ) == pytest.approx(13.0)
+
+
+def test_heartbeat_exit_deadline_accounts_for_capture_stopped_last_beat(monkeypatch):
+    """A heartbeat with an unsent capture-stopped state includes LAST_BEAT_SECONDS in its exit deadline."""
+    from tensorquill import flight_heartbeat as fh
+
+    monkeypatch.setattr(fh.Heartbeat, "_run", lambda self: None)
+    beat = fh.Heartbeat("grpc://127.0.0.1:1", "r", 0, token="t")
+    beat._thread.join(5)
+    assert beat._exit_deadline() is None
+    beat._call_deadline = 200.0
+    assert beat._exit_deadline() == 200.0
+    beat.capture_stopped = "sink_error"
+    assert beat._exit_deadline() == pytest.approx(200.0 + fh.LAST_BEAT_SECONDS)
+    beat._sending_last = True
+    assert beat._exit_deadline() == 200.0
+    beat._sending_last = False
+    beat._stop_told = True
+    assert beat._exit_deadline() == 200.0
+
+
+def test_exit_drains_stalled_senders_and_heartbeat_beyond_five_seconds(tmp_path):
+    """Against a peer that accepts and never speaks HTTP/2, exit waits for the remaining time of both grown
+    senders and an in-flight 10-second heartbeat so zero Arrow worker threads survive."""
+    marker = tmp_path / "drained"
+    done = _child("""
+import atexit, json, socket, sys, threading, time
+from pathlib import Path
+from tensorquill.flight_heartbeat import Heartbeat
+from tensorquill.flight_sender import FlightSender
+
+marker = Path(sys.argv[1])
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(64)
+port = listener.getsockname()[1]
+peers = []
+stop_accept = threading.Event()
+
+def accept_all():
+    listener.settimeout(0.2)
+    while not stop_accept.is_set():
+        try:
+            conn, _ = listener.accept()
+            peers.append(conn)
+        except OSError:
+            pass
+
+accepter = threading.Thread(target=accept_all, daemon=True)
+accepter.start()
+
+senders = []
+beat = None
+
+def after_drain():
+    alive = [t.name for t in threading.enumerate()
+             if t.name.startswith(("tensorquill-flight-", "tensorquill-heartbeat-")) and t.is_alive()]
+    marker.write_text(json.dumps({
+        "alive": alive,
+        "senders_alive": sum(1 for s in senders if s._thread.is_alive()),
+        "beat_alive": bool(beat is not None and beat._thread.is_alive()),
+    }))
+    stop_accept.set()
+    for p in peers:
+        try:
+            p.close()
+        except OSError:
+            pass
+    listener.close()
+
+atexit.register(after_drain)
+for i in range(5):
+    p = marker.with_name(f"r{i}.jsonl")
+    p.write_text(f'{{"run_id":"r","rank":{i},"step":0,"loss":1.0}}\\n')
+    senders.append(FlightSender(p, f"grpc://127.0.0.1:{port}", "r", rank=i, batch_steps=1,
+                                backoff_base=0.05, backoff_cap=0.1))
+beat = Heartbeat(f"grpc://127.0.0.1:{port}", "r", 0, token="t")
+time.sleep(2.6)
+for s in senders:
+    s.close(0.01)
+sys.exit(19)
+""", marker, timeout=30)
+    assert done.returncode == 19, done.stderr
+    result = json.loads(marker.read_text())
+    assert result == {"alive": [], "senders_alive": 0, "beat_alive": 0}, result
+
+
+def test_exit_drains_sender_at_max_connect_bound(tmp_path):
+    """A sender whose connect bound has reached the 8-second cap finishes its active handshake inside the
+    extended exit wait with zero surviving threads."""
+    marker = tmp_path / "max_bound"
+    done = _child("""
+import atexit, json, socket, sys, threading, time
+from pathlib import Path
+from tensorquill import _flight_shutdown as shutdown
+from tensorquill.flight_sender import FlightSender
+
+marker = Path(sys.argv[1])
+path = marker.with_suffix(".jsonl")
+path.write_text('{"run_id":"r","rank":0,"step":0,"loss":1.0}\\n')
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(8)
+port = listener.getsockname()[1]
+peers = []
+accepted = threading.Event()
+stop_accept = threading.Event()
+
+def accept_all():
+    listener.settimeout(0.2)
+    while not stop_accept.is_set():
+        try:
+            conn, _ = listener.accept()
+            peers.append(conn)
+            accepted.set()
+        except OSError:
+            pass
+
+threading.Thread(target=accept_all, daemon=True).start()
+sender = None
+
+def after_drain():
+    alive = [t.name for t in threading.enumerate()
+             if t.name.startswith("tensorquill-flight-") and t.is_alive()]
+    marker.write_text(json.dumps({"alive": alive, "sender_alive": bool(sender and sender._thread.is_alive())}))
+    stop_accept.set()
+    for p in peers:
+        try:
+            p.close()
+        except OSError:
+            pass
+    listener.close()
+
+atexit.register(after_drain)
+hold = threading.Event()
+sender = FlightSender(path, f"grpc://127.0.0.1:{port}", "r", batch_steps=1, hold=hold)
+sender._connect_seconds = float(shutdown.CONNECT_MAX_SECONDS)
+hold.set()
+assert accepted.wait(5)
+assert not sender.close(0.01)
+sys.exit(21)
+""", marker, timeout=30)
+    assert done.returncode == 21, done.stderr
+    result = json.loads(marker.read_text())
+    assert result == {"alive": [], "sender_alive": False}, result
+
+
+@pytest.mark.parametrize("delay_seconds", [2.5, 5.0])
+def test_slow_handshake_proxy_connects_and_stores_all_rows(tmp_path, delay_seconds):
+    """Adaptive 2 -> 4 -> 8 s connect bounds let a live sender reach a server whose handshake is delayed by
+    2.5 s (second attempt) or 5.0 s (third attempt) and close cleanly."""
+    from flight_fake_server import ProofServer
+
+    class Server(ProofServer):
+        def do_action(self, context, action):
+            return iter(())
+
+    server = Server()
+    server_port = server.port
+    proxy = socket.socket()
+    proxy.bind(("127.0.0.1", 0))
+    proxy.listen(32)
+    proxy_port = proxy.getsockname()[1]
+    stop_proxy = threading.Event()
+    sockets = []
+
+    def pipe(src, dst):
+        try:
+            while not stop_proxy.is_set():
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def handle(client_sock):
+        if stop_proxy.wait(delay_seconds):
+            client_sock.close()
+            return
+        try:
+            upstream = socket.create_connection(("127.0.0.1", server_port), timeout=5)
+        except OSError:
+            client_sock.close()
+            return
+        sockets.extend((client_sock, upstream))
+        threading.Thread(target=pipe, args=(client_sock, upstream), daemon=True).start()
+        threading.Thread(target=pipe, args=(upstream, client_sock), daemon=True).start()
+
+    def serve_proxy():
+        proxy.settimeout(0.2)
+        while not stop_proxy.is_set():
+            try:
+                client_sock, _ = proxy.accept()
+            except OSError:
+                continue
+            sockets.append(client_sock)
+            threading.Thread(target=handle, args=(client_sock,), daemon=True).start()
+
+    threading.Thread(target=serve_proxy, daemon=True).start()
+    path = tmp_path / f"slow-{delay_seconds}.jsonl"
+    path.write_text('{"run_id":"r","rank":0,"step":0,"loss":1.0}\n'
+                    '{"run_id":"r","rank":0,"step":1,"loss":0.9}\n')
+    try:
+        sender = fs.FlightSender(path, f"grpc://127.0.0.1:{proxy_port}", "r",
+                                 batch_steps=1, batch_seconds=0.1, backoff_base=0.05, backoff_cap=0.1)
+        from tensorquill.flight_heartbeat import Heartbeat
+        heartbeat = Heartbeat(f"grpc://127.0.0.1:{proxy_port}", "r", 0, token="t")
+        heartbeat.counter = lambda: 1
+        deadline = time.monotonic() + 25.0
+        while (sender.acked_offset < path.stat().st_size or heartbeat.sent < 1) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert sender.close(5.0)
+        heartbeat.close()
+        assert not sender._thread.is_alive()
+        assert not heartbeat._thread.is_alive()
+        assert sender.acked_offset == path.stat().st_size
+        assert heartbeat.sent >= 1
+    finally:
+        stop_proxy.set()
+        proxy.close()
+        for s in sockets:
+            try:
+                s.close()
+            except OSError:
+                pass
+        server.shutdown()
+
+
+def test_healthy_connection_shutdown_latency_stays_fast(tmp_path):
+    """A healthy connection finishes inside close() and exits without waiting for the exit drain budget."""
+    from flight_fake_server import ProofServer
+
+    class Server(ProofServer):
+        def do_action(self, context, action):
+            return iter(())
+
+    server = Server()
+    marker = tmp_path / "healthy"
+    path = tmp_path / "r.jsonl"
+    path.write_text('{"run_id":"r","rank":0,"step":0,"loss":1.0}\n')
+    try:
+        t0 = time.monotonic()
+        done = _child(f"""
+import json, sys, time
+from pathlib import Path
+from tensorquill.flight_heartbeat import Heartbeat
+from tensorquill.flight_sender import FlightSender
+
+path = Path(sys.argv[1])
+sender = FlightSender(path, "grpc://127.0.0.1:{server.port}", "r", batch_steps=1, batch_seconds=0.05)
+beat = Heartbeat("grpc://127.0.0.1:{server.port}", "r", 0, token="t")
+beat.counter = lambda: 1
+deadline = time.monotonic() + 5.0
+while (sender.acked_offset < path.stat().st_size or beat.sent < 1) and time.monotonic() < deadline:
+    time.sleep(0.02)
+t_close = time.monotonic()
+ok = sender.close(5.0)
+beat.close()
+Path({str(marker)!r}).write_text(json.dumps({{"ok": ok, "sent": beat.sent, "close_s": time.monotonic() - t_close}}))
+""", path, timeout=15)
+        elapsed = time.monotonic() - t0
+        assert done.returncode == 0, done.stderr
+    finally:
+        server.shutdown()
+    info = json.loads(marker.read_text())
+    assert info["ok"] is True
+    assert info["sent"] >= 1
+    assert info["close_s"] < 1.5
+    assert elapsed < 4.0

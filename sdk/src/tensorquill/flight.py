@@ -70,8 +70,8 @@ from .flight_auth import (
     private_folder, _say_token_file, served_token, _SAID_CLEARTEXT, _say_cleartext_token, _read_tls_root_certs,
 )
 from .flight_heartbeat import (
-    HEARTBEAT_SECONDS, LAST_BEAT_SECONDS, FIRST_BEAT_HOLD_SECONDS, STACK_SECONDS, STACK_FRAMES, STACK_OTHER_FRAMES,
-    STACK_THREADS, _PACKAGE, thread_stacks, Heartbeat,
+    HEARTBEAT_SECONDS, BEAT_TIMEOUT_SECONDS, LAST_BEAT_SECONDS, FIRST_BEAT_HOLD_SECONDS, STACK_SECONDS, STACK_FRAMES,
+    STACK_OTHER_FRAMES, STACK_THREADS, _PACKAGE, thread_stacks, Heartbeat,
 )
 from .flight_sender import (
     KEEPALIVE_SECONDS, KEEPALIVE_FLOOR, CALL_END_SECONDS, KEEPALIVE_ENV, KEEPALIVE_KEY, KEEPALIVE_MISSED, BATCH_STEPS,

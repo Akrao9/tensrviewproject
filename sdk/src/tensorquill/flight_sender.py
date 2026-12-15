@@ -226,6 +226,7 @@ class FlightSender:
         self._stop = threading.Event()
         self._connect_seconds = float(_flight_shutdown.CONNECT_SECONDS)
         self._connecting: tuple[float, float] | None = None
+        self._connect_deadline: float | None = None
         self._deadline = math.inf
         self._hold = hold
         self._attempt: int | None = None
@@ -346,14 +347,19 @@ class FlightSender:
     def _expired(self) -> bool:
         return self._closing.is_set() and time.monotonic() >= self._deadline
 
+    def _exit_deadline(self) -> float | None:
+        """Monotonic deadline of an in-flight DNS lookup and connection handshake, or None."""
+        return self._connect_deadline
+
     def _note_connect(self) -> None:
         """After a stream ended: the time the next one gives name lookup and the connection handshake. It starts at
-        `_flight_shutdown.CONNECT_SECONDS`, doubles after a stream that brought no answer and lasted at least its
+        `_flight_shutdown.CONNECT_SECONDS` (2 s), doubles after a stream that brought no answer and lasted at least its
         bound (a lookup or handshake that ran out of time, not one refused at once), up to `CONNECT_MAX_SECONDS`
-        (gRPC's own default), and goes back to the start once the server answers. A sender that is closing always
-        gives the starting bound. With the bound held at 2 seconds for every attempt, a real server behind a proxy
-        that held each connection's first bytes for 2.5 seconds was never reached: 17 connections in 20 seconds,
-        nothing stored (measured Dec 14, 2026, macOS, pyarrow 26.0.1); with this rule the second attempt connects."""
+        (8 s: progression 2, 4, 8 s so the exit wait can still cover DNS plus handshake within 17 s), and goes back to
+        the start once the server answers. A sender that is closing always gives the starting bound. With the bound
+        held at 2 seconds for every attempt, a real server behind a proxy that held each connection's first bytes for
+        2.5 seconds was never reached: 17 connections in 20 seconds, nothing stored (measured Dec 14, 2026, macOS,
+        pyarrow 26.0.1); with this rule the second attempt connects, and a 5 second delay connects on the third."""
         began, self._connecting = self._connecting, None
         if self._progress:
             self._connect_seconds = float(_flight_shutdown.CONNECT_SECONDS)
@@ -1110,12 +1116,15 @@ class FlightSender:
         if self._tls_root_certs is not None:
             client_kwargs["tls_root_certs"] = self._tls_root_certs
         _say_trace_with_proxy_credentials(self._location)
-        if self._expired():
-            return
-        self._connecting = (time.monotonic(), bound)
-        client = flight.FlightClient(self._location, **client_kwargs)
+        started = time.monotonic()
+        self._connecting = (started, bound)
+        self._connect_deadline = started + 2.0 * bound
+        client: Any = None
         handed = False
         try:
+            if self._expired():
+                return
+            client = flight.FlightClient(self._location, **client_kwargs)
             if self._expired():
                 return
             descriptor = flight.FlightDescriptor.for_path("runs", self.run_id, f"rank={self.rank}")
@@ -1126,6 +1135,7 @@ class FlightSender:
             if self._expired():
                 return
             writer, reader = client.do_put(descriptor, wire, options)
+            self._connect_deadline = None
             life["opened"] = time.monotonic()
             failure: list[BaseException] = []
             ended = threading.Event()
@@ -1358,7 +1368,8 @@ class FlightSender:
             if self._acked < sent or not self._closing.is_set():
                 raise ConnectionError("the server ended the stream before confirming every batch")
         finally:
-            if not handed:
+            self._connect_deadline = None
+            if not handed and client is not None:
                 _close_quietly(client)
 
     def _end_call(self, writer: Any, client: Any, life: dict[str, Any], wrote_done: bool) -> tuple[bool, Any]:

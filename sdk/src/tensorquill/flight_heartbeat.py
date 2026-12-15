@@ -27,6 +27,7 @@ from .flight_auth import TOKEN_ENV, _read_tls_root_certs, _say_cleartext_token, 
 
 
 HEARTBEAT_SECONDS = 15.0
+BEAT_TIMEOUT_SECONDS = 10.0
 LAST_BEAT_SECONDS = 1.5
 FIRST_BEAT_HOLD_SECONDS = 2.0
 STACK_SECONDS = 60.0
@@ -143,6 +144,8 @@ class Heartbeat:
         self._pid = os.getpid()
         self._changed = threading.Event()
         self._stopped = threading.Event()
+        self._call_deadline: float | None = None
+        self._sending_last = False
         self.first_sent = threading.Event()
         self.sent = 0
         self.last_error: BaseException | None = None
@@ -205,6 +208,14 @@ class Heartbeat:
         self._changed.set()
         self._thread.join(2.0)
 
+    def _exit_deadline(self) -> float | None:
+        """Monotonic deadline of an active heartbeat RPC (plus any pending last capture-stopped beat), or None."""
+        deadline = self._call_deadline
+        pending_last = self.capture_stopped is not None and not self._stop_told and not self._sending_last
+        if deadline is None:
+            return time.monotonic() + LAST_BEAT_SECONDS if pending_last else None
+        return deadline + LAST_BEAT_SECONDS if pending_last else deadline
+
     def _run(self) -> None:
         import pyarrow.flight as flight
 
@@ -214,11 +225,25 @@ class Heartbeat:
             self._changed.wait(FIRST_BEAT_HOLD_SECONDS)
         while not self._stopped.is_set():
             self._changed.clear()
-            client = self._beat(flight, client, headers, timeout=10.0)
+            self._call_deadline = time.monotonic() + BEAT_TIMEOUT_SECONDS
+            try:
+                if self._stopped.is_set():
+                    break
+                client = self._beat(flight, client, headers, timeout=BEAT_TIMEOUT_SECONDS)
+            finally:
+                self._call_deadline = None
             self.first_sent.set()
+            if self._stopped.is_set():
+                break
             self._changed.wait(self.interval)
         if self.capture_stopped is not None and not self._stop_told:
-            client = self._beat(flight, client, headers, timeout=LAST_BEAT_SECONDS)
+            self._sending_last = True
+            self._call_deadline = time.monotonic() + LAST_BEAT_SECONDS
+            try:
+                client = self._beat(flight, client, headers, timeout=LAST_BEAT_SECONDS)
+            finally:
+                self._call_deadline = None
+                self._sending_last = False
         _close_quietly(client)
 
     def _beat(self, flight: Any, client: Any, headers: list[Any], timeout: float) -> Any:
