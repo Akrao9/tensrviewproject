@@ -26,7 +26,7 @@ from torch.optim.optimizer import (
 )
 
 import tensorquill
-from tensorquill import capture, datawait
+from tensorquill import capture, capture_step, datawait
 from tensorquill.distributed import FINGERPRINT_WIDTH
 from tensorquill.flight import record_to_row, row_to_record
 
@@ -842,7 +842,7 @@ def test_an_error_inside_an_optimizer_hook_stops_capture_and_the_step_runs(hook,
     if hook == "before":
         monkeypatch.setattr(capture.Session, "_read_lead_grads", boom)
     else:
-        monkeypatch.setattr(capture, "_learning_rates", boom)
+        monkeypatch.setattr(capture_step, "_learning_rates", boom)
 
     def train(observe):
         torch.manual_seed(0)
@@ -904,10 +904,10 @@ class Alarm(Exception):
 # exception on (`_from_signal_handler`), and how the training loop reaches it. The held step is released at the
 # third step's end (every=2: the second step's end fills the ring and keeps that step back).
 SIGNAL_PLACES = {
-    "the pre-step hook": ("_read_lead_grads", "step", 0),
-    "the post-step hook's commit": ("_commit", "step", 0),
-    "record_grads": ("_read_grads", "record_grads", 0),
-    "the release of the held step": ("_release_held", "step", 2),
+    "the pre-step hook": (capture.Session, "_read_lead_grads", "step", 0),
+    "the post-step hook's commit": (capture_step._StepAccount, "commit", "step", 0),
+    "record_grads": (capture.Session, "_read_grads", "record_grads", 0),
+    "the release of the held step": (capture.Session, "_release_held", "step", 2),
 }
 
 
@@ -916,11 +916,11 @@ SIGNAL_PLACES = {
 def test_an_exception_from_a_signal_handler_comes_out_of_the_call_and_capture_goes_on(place, monkeypatch):
     """The fix wave's guards stop capture on an exception from their callees, except one a Python signal handler
     raised (`_from_signal_handler`), which is the job's and is raised on: at four places, the optimizer's pre-step
-    hook, the post-step hook (its `_commit`), `record_grads()` and the release of the held step in `_commit`. A real
+    hook, the post-step hook (its `commit`), `record_grads()` and the release of the held step in `commit`. A real
     signal, raised by `signal.raise_signal` from the callee, comes out of `opt.step()` or `record_grads()` once,
     and capture goes on: not stopped, nothing said, and the steps after it recorded."""
-    name, call, at = SIGNAL_PLACES[place]
-    original = getattr(capture.Session, name)
+    owner, name, call, at = SIGNAL_PLACES[place]
+    original = getattr(owner, name)
     fired = []
 
     def interrupted(self, *args, **kwargs):
@@ -932,7 +932,7 @@ def test_an_exception_from_a_signal_handler_comes_out_of_the_call_and_capture_go
     def handler(signum, frame):
         raise Alarm("the job's alarm")
 
-    monkeypatch.setattr(capture.Session, name, interrupted)
+    monkeypatch.setattr(owner, name, interrupted)
     model = nn.Linear(4, 4)
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     sink = tensorquill.MemorySink()

@@ -12,7 +12,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 import tensorquill
-from tensorquill import capture, datawait
+from tensorquill import capture, capture_step, datawait
 from tensorquill.sink import MemorySink
 
 
@@ -66,6 +66,7 @@ def clock(monkeypatch):
     stand_in = _Clock()
     monkeypatch.setattr(datawait, "time", stand_in)
     monkeypatch.setattr(capture, "time", stand_in)
+    monkeypatch.setattr(capture_step, "time", stand_in)
     return stand_in
 
 

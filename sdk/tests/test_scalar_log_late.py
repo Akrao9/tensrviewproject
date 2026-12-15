@@ -408,14 +408,19 @@ def test_a_followers_loss_a_save_and_an_evaluation_share_the_held_step(tmp_path)
 
 
 def test_a_late_cpu_tensor_is_recorded_and_adds_no_transfer_outside_the_held_steps_write(monkeypatch):
-    real = capture._scalars_to_cpu
+    real_copy, real_rows = capture._cpu_copy, capture._scalars_to_cpu
     calls = []
 
-    def counted(rows):
-        calls.append(len(rows))
-        return real(rows)
+    def counted(part):
+        calls.append(1)
+        return real_copy(part)
 
-    monkeypatch.setattr(capture, "_scalars_to_cpu", counted)
+    def counted_rows(rows):
+        calls.append(1)
+        return real_rows(rows)
+
+    monkeypatch.setattr(capture, "_cpu_copy", counted)
+    monkeypatch.setattr(capture, "_scalars_to_cpu", counted_rows)
 
     def run(late: bool, every: int, n: int) -> tuple[list[int], dict]:
         calls.clear()
