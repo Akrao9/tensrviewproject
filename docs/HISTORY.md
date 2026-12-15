@@ -66,4 +66,4 @@ The SDK's Python floor is 3.11 (the short matrix's floor cell is 3.11 with PyTor
 ## Tests and conventions
 
 - Tests are grouped by the behaviour they hold, in files named for it, since Nov 29, 2026.
-- Code comments are banned since Dec 10, 2026 (`tools/comments.py`, `tools/comment_baseline.json`).
+- Code comments were banned from Dec 10 to Dec 14, 2026, by a count for each file that could only go down (`tools/comments.py` and `tools/comment_baseline.json`, both removed with the test that held them). Comments are allowed since, and nothing counts them.

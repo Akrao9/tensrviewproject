@@ -1,7 +1,7 @@
 # Decision records
 
 Why the code is the way it is, where the code cannot say so itself. One page a decision, grouped by the part of
-the code it governs. Comments are banned in this repository (tools/comments.py): a new decision gets a page here,
+the code it governs. A new decision gets a page here,
 behaviour goes in a docstring or a test, and a known weakness in an issue.
 
 ## ci

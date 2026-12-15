@@ -66,4 +66,3 @@ A change to a detector rule therefore touches the Python rule (as running state 
 - A rank whose capture stopped is told by `evidence.capture_stopped_in` and worded by `capture_stopped_words`.
 - The capture names of `tensorquill`, `scan` included, are bound on first use through `__getattr__` in `__init__.py`, or at the import in a process that has already imported torch, so that torch's compiler is never first imported inside `init`.
 - `mirror.py` is `mirror_scalars=True`, which copies numbers logged to W&B or MLflow into the record.
-- `sdk/tests/test_comment_ratchet.py` holds that a file's comment allowance only goes down.
