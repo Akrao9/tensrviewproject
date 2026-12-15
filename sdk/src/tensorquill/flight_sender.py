@@ -870,17 +870,8 @@ class FlightSender:
         if identity is None or not refusal_outcome(self._acked, refused, batches, self._acked)[1]:
             return
         refused_now = self._refused_acked + 1
-        with self._pending_lock:
-            for done in [done for done in self._pending if done <= end]:
-                self._batch_rows.pop(done, None)
-        self._save(end, identity, refused_now)
-        self._acked = end
+        self._commit_pending(end, identity, refused=refused_now)
         self._refused_acked = refused_now
-        self._left_out_acked = identity.get("left_out", 0)
-        with self._pending_lock:
-            for done in [done for done in self._pending if done <= end]:
-                del self._pending[done]
-                self._starts.pop(done, None)
         self.refused_batches += 1
         self.last_refused = {"start_byte_offset": start, "end_byte_offset": end,
                              "column": column if isinstance(column, str) else None}
@@ -999,25 +990,40 @@ class FlightSender:
                 identity = self._pending.get(offset)
             if identity is None:
                 return False
-            with self._pending_lock:
-                done = [end for end in self._pending if end <= offset]
-                rows = sum(self._batch_rows.pop(end, 0) for end in done)
-            self._rows_acked += rows
-            if counts:
-                self._count(counts)
-            for reached in sorted(o for o in self._held if o <= offset):
-                self._count(self._held.pop(reached))
-            self._save(offset, identity)
-            self._acked = offset
-            self._left_out_acked = identity.get("left_out", 0)
-            with self._pending_lock:
-                for end in done:
-                    del self._pending[end]
-                    self._starts.pop(end, None)
+
+            def take_rows(rows: int) -> None:
+                self._rows_acked += rows
+                if counts:
+                    self._count(counts)
+                for reached in sorted(o for o in self._held if o <= offset):
+                    self._count(self._held.pop(reached))
+
+            self._commit_pending(offset, identity, before_save=take_rows)
             self._progress = True
             self.last_error = None
             return True
         return False
+
+    def _commit_pending(
+        self, offset: int, identity: Mapping[str, Any], *, refused: int | None = None,
+        before_save: Callable[[int], None] | None = None,
+    ) -> None:
+        """Drop the pending batches ending at or before `offset`, save that offset, and move the acknowledged
+        offset to it. `before_save` runs after those batches' rows are dropped and before the offset file is
+        written, with the row count they held, so an acknowledgement can count its rows and verdicts first.
+        Does not set `_progress`."""
+        with self._pending_lock:
+            done = [end for end in self._pending if end <= offset]
+            rows = sum(self._batch_rows.pop(end, 0) for end in done)
+        if before_save is not None:
+            before_save(rows)
+        self._save(offset, identity, refused)
+        self._acked = offset
+        self._left_out_acked = identity.get("left_out", 0)
+        with self._pending_lock:
+            for end in done:
+                del self._pending[end]
+                self._starts.pop(end, None)
 
     def _save(self, offset: int, identity: Mapping[str, Any], refused: int | None = None) -> None:
         """Write the offset file at `offset` with the file's `identity` there and what it keeps beside: the store, the
