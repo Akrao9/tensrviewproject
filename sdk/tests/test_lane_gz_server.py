@@ -291,7 +291,8 @@ def test_a_disk_reserve_stop_reaches_the_server_by_the_stream(tmp_path, toy_moe,
         session.flush()
         monkeypatch.setattr(capture, "_free_bytes", lambda folder: 1)
         with pytest.warns(RuntimeWarning, match="min_free_bytes"):
-            _train(toy_moe, session, 12)
+            assert _wait(lambda: _train(toy_moe, session, 12) or session.writer_error is not None, 30), "no stop"
+            _train(toy_moe, session, 1)
         status = store / "runs" / "gzres" / "watchdog.json"
         assert _wait(lambda: status.exists() and "disk_reserve" in status.read_text(), 30), "no stop by heartbeat"
         session.close()
