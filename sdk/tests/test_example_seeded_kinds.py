@@ -5,6 +5,10 @@ The dense toy runs need `transformers` (the toy Llama) and skip without it; the 
 nothing but the SDK.
 On the CPU the thirteen kinds that do not read the CUDA allocator pass, and the three memory kinds are NOT PROVEN (their
 checks read `unavailable` there), so the script exits 3. Added Dec 12, 2026 with the script.
+Where a CUDA device is present the toy runs on it and the memory kinds are judged, so the tests of the CPU form skip
+there (`cpu_form`). On an RTX PRO 6000 (Dec 14, 2026, PyTorch 2.15.0) the toy's `memory_pressure` and
+`allocator_retries` passed and its `memory_growth` read FAIL: the toy's logits add about 33 KB a step, 2.6 MB over
+the run, and the rule needs 64 MiB (`MEMORY_GROWTH_BYTES`), so the toy cannot plant that kind on a GPU.
 
 The validation cases (`--case validation`, Dec 12, 2026): each case's expected outcome was fixed from its rule's source
 before it ran; on the CPU every one meets it but the KNOWN_FINDINGS, which hold what those runs found, and a positive case
@@ -47,7 +51,13 @@ def every_case(tmp_path_factory):
     return {"out": out, "code": code, "text": text}
 
 
+def cpu_form() -> None:
+    if sk.torch.cuda.is_available():
+        pytest.skip("a CUDA device is present, where the toy's memory kinds are judged")
+
+
 def test_the_cpu_forms_exit_3_with_every_kind_but_the_memory_ones_passed(every_case):
+    cpu_form()
     assert every_case["code"] == 3, every_case["text"][-4000:]
     assert "FAIL" not in every_case["text"], every_case["text"][-4000:]
 
@@ -61,6 +71,7 @@ def test_each_kind_is_found_where_it_was_planted_and_not_in_its_control(every_ca
 
 @pytest.mark.parametrize("case", sk.CUDA_KINDS)
 def test_the_memory_kinds_read_not_proven_on_the_cpu(every_case, case):
+    cpu_form()
     verdict = json.loads((every_case["out"] / f"{case}.verdict.json").read_text())
     assert verdict["state"] == sk.NOT_PROVEN, verdict
     assert "unavailable" in verdict["summary"]
@@ -71,6 +82,11 @@ def test_one_case_alone_exits_by_its_own_verdict(tmp_path):
     code, text = run_main(tmp_path / "out", "--case", "non_finite")
     assert code == 0, text[-3000:]
     assert "PASS: non_finite: non_finite at step 60, the seeded step" in text
+
+
+def test_a_memory_case_alone_exits_3_on_the_cpu(tmp_path):
+    pytest.importorskip("transformers")
+    cpu_form()
     code, text = run_main(tmp_path / "mem", "--case", "allocator_retries")
     assert code == 3, text[-3000:]
 
