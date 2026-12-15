@@ -23,14 +23,9 @@ tensorlens-out/
 /*.jsonl
 /*.evidence.json
 
-# The planning records (plans, bug list, failure list, research review, archived reviews): a git repository
-# of their own in this folder since Nov 23, 2026. The contract pages
-# (*_CONTRACT.md) are kept with the planning records since Nov 27, 2026 and are not tracked; since Dec 4, 2026
-# no test reads one.
+# Maintainers' working records, kept beside the repository and not in it
 /planning/
 /*_CONTRACT.md
-
-# Working documents kept beside the repository, not in it: the task list and code reviews
 /PENDING_CODING_TASKS.md
 /CODEBASE_AUDIT.md
 /CORRECTNESS_AUDIT.md

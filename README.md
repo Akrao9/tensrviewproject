@@ -1,7 +1,7 @@
 # TensorQuill
 
 > [!WARNING]
-> **In development.** TensorQuill has no release yet: 0.1.0 is being prepared and it is not on PyPI. Interfaces, file formats and the protocol between the SDK and the server can still change without notice; [BREAKING.md](BREAKING.md) lists what has changed so far.
+> **In development.** TensorQuill has no release yet: 0.1.0 is being prepared and it is not on PyPI. Interfaces, file formats and the protocol between the SDK and the server can still change without notice.
 
 TensorQuill is a debugger for PyTorch training runs. It records statistics inside a training job on every step (MoE router load, block activations, gradient and weight norms, logged values), cheaply enough to leave on and in a way that survives `torch.compile`, and its detectors say what went wrong, where and from which step: 39 kinds of incident, from expert collapse and gradient spikes to stalled weights and silent ranks. Each kind also says whether it was checked, so "no incidents" is never read as "nothing wrong".
 
@@ -67,7 +67,7 @@ With a coding agent, through the read-only MCP server over standard input and ou
 - [sdk/RUN_ON_YOUR_JOB.md](sdk/RUN_ON_YOUR_JOB.md): adding TensorQuill to your own job, framework by framework, and reading what it found.
 - [sdk/README.md](sdk/README.md): the reference: what is captured, what has been verified and on what hardware, the detectors and their measurements.
 - [server/README.md](server/README.md): the server, its store, rank states, the folder route and the read API.
-- [CHANGELOG.unreleased.md](CHANGELOG.unreleased.md) and [BREAKING.md](BREAKING.md): what changed for 0.1.0.
+- [CHANGELOG.md](CHANGELOG.md): what 0.1.0 holds.
 
 ## License
 
