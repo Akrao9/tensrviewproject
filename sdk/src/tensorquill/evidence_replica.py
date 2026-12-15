@@ -17,19 +17,14 @@ import math
 from typing import Any, Iterable, Mapping
 
 from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
-from .evidence_system import _median, _number as _finite
-from .evidence_common import (
-    DRIFT_TOLERANCE, NO_PEER_WORDS, UNREAD_SPREAD_STEPS_KEPT, _held_spread_table, _rank_ranges, _spread_table,
-    _spread_values,
-)
-from .evidence_records import check_one_run, in_attempt_order
-from .evidence_checks import (
-    COLUMNS_NOT_READ_CHECK, NOT_RAISED_LISTED, _cross_unread, _cross_unread_check, _noted, _withheld_summary,
-)
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_records as _ev_records
+from . import evidence_checks as _ev_checks
 
 
 def detect_replica_drift(
-    records: list[dict[str, Any]], *, tolerance: float = DRIFT_TOLERANCE
+    records: list[dict[str, Any]], *, tolerance: float = _ev_common.DRIFT_TOLERANCE
 ) -> dict[str, Any] | None:
     """Return the first step where cross-GPU parameter spread exceeds `tolerance` or is
     not finite (a NaN or Inf weight on some replica).
@@ -76,12 +71,12 @@ class _ReplicaDrift:
         for record in records:
             if self.found is not None and not _extra_json_not_read(record):
                 continue
-            spreads = _spread_table(record)
+            spreads = _ev_common._spread_table(record)
             if not spreads:
                 continue
             diverged = {}
             for name, vals in spreads.items():
-                values = _spread_values(vals)
+                values = _ev_common._spread_values(vals)
                 if not values:
                     continue
                 detail = dict(zip(("norm_spread", "sum_spread", "projection_spread"), values))
@@ -90,7 +85,7 @@ class _ReplicaDrift:
                 elif max(values) > tolerance:
                     diverged[name] = detail
             if diverged and _extra_json_not_read(record):
-                if len(self.not_raised) < NOT_RAISED_LISTED:
+                if len(self.not_raised) < _ev_checks.NOT_RAISED_LISTED:
                     self.not_raised.append(record["step"])
                 self.not_raised_count += 1
                 self.not_raised_last = record["step"]
@@ -119,7 +114,7 @@ def _note_unread_over(store: dict[int, dict[str, Any]], rank: int, steps: Mappin
             held["rows"][step] += rows[step]
             continue
         held["steps"][step], held["rows"][step] = set(names), rows[step]
-        if len(held["steps"]) > UNREAD_SPREAD_STEPS_KEPT:
+        if len(held["steps"]) > _ev_common.UNREAD_SPREAD_STEPS_KEPT:
             highest = max(held["steps"])
             del held["steps"][highest], held["rows"][highest]
 
@@ -129,7 +124,7 @@ def _over_names(table: Mapping[str, Any], tolerance: float) -> list[str]:
     finite counts), sorted, whatever the record's columns not read."""
     names = []
     for name, entry in table.items():
-        values = _spread_values(entry)
+        values = _ev_common._spread_values(entry)
         if values and (not all(math.isfinite(v) for v in values) or max(values) > tolerance):
             names.append(str(name))
     return sorted(names)
@@ -459,7 +454,7 @@ def _attributed_by_fingerprints(rows: Mapping[int, Mapping[str, Any]], width: in
     if finite and columns:
         scale = max(math.fsum(values[rank][0] for rank in finite) / len(finite), 1e-12)
         for column in range(columns):
-            middle = _median([values[rank][column] for rank in finite])
+            middle = _ev_system._median([values[rank][column] for rank in finite])
             apart |= {rank for rank in finite if abs(values[rank][column] - middle) / scale > tolerance}
     if not apart:
         return {"verdict": "inconclusive", "why": "no_outlier"}
@@ -516,9 +511,9 @@ def _replica_judged(
     """`compare_replicas` and, by `(step, launch, group)` of each incident from observations,
     the spreads of its parameters."""
     listed = [dict(r) for r in records]
-    check_one_run(listed)
+    _ev_records.check_one_run(listed)
     if attempt_order:
-        listed = in_attempt_order(listed, attempt_order)
+        listed = _ev_records.in_attempt_order(listed, attempt_order)
     return _ReplicaObservations(tolerance).feed(listed).result()
 
 
@@ -542,16 +537,16 @@ class _ReplicaObservations:
         tolerance, legacy, covers, cells, keeps, aside = (
             self.tolerance, self.legacy, self.covers, self.cells, self.keeps, self.aside)
         for record in records:
-            observation, table = _observation(record), _held_spread_table(record)
+            observation, table = _observation(record), _ev_common._held_spread_table(record)
             if observation is None and table is None:
                 continue
             self.made = None
             step, rank = int(record["step"]), int(record.get("rank", 0))
-            observation, table = _observation(record), _held_spread_table(record)
+            observation, table = _observation(record), _ev_common._held_spread_table(record)
             if table is not None:
                 over = _over_tolerance(record, tolerance)
                 held = covers.setdefault((_spread_scope(record), step), {"covered": set(), "over": set()})
-                held["covered"].update(str(name) for name, values in table.items() if _spread_values(values))
+                held["covered"].update(str(name) for name, values in table.items() if _ev_common._spread_values(values))
                 held["over"].update(over)
                 lost = _over_names(table, tolerance) if _extra_json_not_read(record) else []
                 if lost:
@@ -674,7 +669,7 @@ class _ReplicaObservations:
 def compare_replicas(
     records: Iterable[Mapping[str, Any]],
     *,
-    tolerance: float = DRIFT_TOLERANCE,
+    tolerance: float = _ev_common.DRIFT_TOLERANCE,
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
 ) -> dict[str, Any]:
     """Compare the ranks' replica observations of one run (REPLICA_OBSERVATION_CONTRACT.md,
@@ -752,7 +747,7 @@ def _replica_from_status(status: Mapping[str, Any] | None) -> tuple[dict[str, An
                       "detail": f"the ranks' replica comparison was not made ({found['not_made']}): the ranks' replica"
                                 " observations are not compared here"}
     if (not isinstance(found, Mapping) or not isinstance(found.get("steps"), list)
-            or not isinstance(found.get("replica_drift"), list) or _finite(found.get("tolerance")) is None):
+            or not isinstance(found.get("replica_drift"), list) or _ev_system._number(found.get("tolerance")) is None):
         return None, {"code": "status_replica_unreadable",
                       "detail": "the server's status has a `replica` value without the `steps` and `replica_drift`"
                                 " lists and a finite `tolerance`: the ranks' replica observations are not compared here"}
@@ -809,7 +804,7 @@ def replica_kind_check(
     differ = [{"step": e.get("step"), "launch": e.get("launch"), "group": e.get("group"),
                "parameters": list(e.get("signature_parameters") or ())} for e in steps if e.get("signatures") == "differ"]
     alone = all(gap.get("fingerprints_why") == "one_rank" for gap in gaps)
-    not_read = check.get("value") == "unavailable" and check.get("check") == COLUMNS_NOT_READ_CHECK
+    not_read = check.get("value") == "unavailable" and check.get("check") == _ev_checks.COLUMNS_NOT_READ_CHECK
     if not_read:
         value = "unavailable"
     elif compared or check.get("value") == "checked":
@@ -828,9 +823,9 @@ def replica_kind_check(
         left, absent = [r for r in missing if r in held], [r for r in missing if r not in held]
         coverage["detail"] = (
             "one rank's records: the ranks' replica observations are compared across ranks, in the all-ranks view"
-            + (f"; rank{'s' if len(left) != 1 else ''} {_rank_ranges(left, 8)} {'are' if len(left) != 1 else 'is'} in"
+            + (f"; rank{'s' if len(left) != 1 else ''} {_ev_common._rank_ranges(left, 8)} {'are' if len(left) != 1 else 'is'} in"
                " the source and not judged in this rank's evidence" if left else "")
-            + (f"; no observation of rank{'s' if len(absent) != 1 else ''} {_rank_ranges(absent, 8)} is in the"
+            + (f"; no observation of rank{'s' if len(absent) != 1 else ''} {_ev_common._rank_ranges(absent, 8)} is in the"
                " records read" if absent else ""))
     out: dict[str, Any] = {
         "value": value,
@@ -839,7 +834,7 @@ def replica_kind_check(
         **{k: check[k] for k in ("records_needed",) if k in check},
         "enough_history": value == "checked",
         **{k: check[k] for k in ("needs",) if k in check},
-        **_noted("replica_drift", value),
+        **_ev_checks._noted("replica_drift", value),
     }
     if not_read:
         out["check"], out["reason"] = check.get("check"), check.get("reason")
@@ -847,7 +842,7 @@ def replica_kind_check(
         out["check"] = "replica_coverage"
         out["reason"] = _replica_reason(coverage)
     elif value == "not_configured" and alone:
-        out["note"] = NO_PEER_WORDS
+        out["note"] = _ev_common.NO_PEER_WORDS
     out["coverage"] = coverage
     if differ:
         out["signatures_differ"] = differ[-REPLICA_NOT_COMPARED_LISTED:]
@@ -859,7 +854,7 @@ def _replica_reason(coverage: Mapping[str, Any]) -> str:
     if not coverage.get("steps"):
         return "no step of the ranks' replica observations is listed yet"
     said = f"none of the {coverage['steps']} replica step entries compared fingerprints"
-    return said + (f": rank{'s' if len(missing) != 1 else ''} {_rank_ranges(missing, 8)} sent no observation"
+    return said + (f": rank{'s' if len(missing) != 1 else ''} {_ev_common._rank_ranges(missing, 8)} sent no observation"
                    " for the steps listed" if missing else "")
 
 
@@ -931,7 +926,7 @@ def replica_line(evidence: Mapping[str, Any]) -> str | None:
         last = gaps[-1]
         line += (f"; not compared at {len(gaps) + int(coverage.get('not_compared_omitted') or 0)}, the latest step"
                  f" {last.get('step')} ({last.get('coverage')}"
-                 + (f", missing rank{'s' if len(last['missing']) != 1 else ''} {_rank_ranges(last['missing'], 8)}"
+                 + (f", missing rank{'s' if len(last['missing']) != 1 else ''} {_ev_common._rank_ranges(last['missing'], 8)}"
                     if last.get("missing") else f", {last.get('why') or last.get('fingerprints_why')}") + ")")
     differ = check.get("signatures_differ") or ()
     if differ:
@@ -950,7 +945,7 @@ def replica_line(evidence: Mapping[str, Any]) -> str | None:
 def replica_across_ranks(
     records: Iterable[Mapping[str, Any]],
     *,
-    tolerance: float = DRIFT_TOLERANCE,
+    tolerance: float = _ev_common.DRIFT_TOLERANCE,
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
 ) -> dict[str, Any] | None:
     """The cross-rank result of a run's local rank files, as the server carries it (`v`,
@@ -991,11 +986,11 @@ def _fold_replica(
     checks = evidence.get("kind_checks")
     if isinstance(checks, dict) and isinstance(checks.get("replica_drift"), Mapping):
         checks["replica_drift"] = replica_kind_check(checks["replica_drift"], replica, all_ranks=True)
-        unread = _cross_unread({"replica": replica}, "extra_json")
+        unread = _ev_checks._cross_unread({"replica": replica}, "extra_json")
         value = checks["replica_drift"].get("value")
         if unread and (value in ("checked", "unavailable") or (value == "not_configured" and replica.get("steps"))):
-            checks["replica_drift"] = _cross_unread_check("replica_drift", "extra_json", checks["replica_drift"], unread)
-            withheld = _withheld_summary(replica)
+            checks["replica_drift"] = _ev_checks._cross_unread_check("replica_drift", "extra_json", checks["replica_drift"], unread)
+            withheld = _ev_checks._withheld_summary(replica)
             if withheld is not None:
                 checks["replica_drift"]["not_raised"] = withheld
         gap = replica_not_checked(checks["replica_drift"])

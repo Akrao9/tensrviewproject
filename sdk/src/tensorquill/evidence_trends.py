@@ -17,10 +17,10 @@ import statistics
 from collections import deque
 from typing import Any, Iterable, Mapping
 
-from .evidence_system import _median, _number as _finite
-from .evidence_common import ACT_WINDOW, SCORE_MIN_HISTORY, _gradient_key, _weight_check
-from .evidence_gradients import _weight_kind
-from .evidence_activations import _attention_values
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_gradients as _ev_gradients
+from . import evidence_activations as _ev_activations
 
 
 def weight_norm_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -39,7 +39,7 @@ def weight_norm_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     attempt. The records are read as resolved (one row a step), as `weight_jumps` reads them.
     """
     rows = sorted(records, key=lambda r: r["step"])
-    return _Measurements(_gradient_key(rows)).feed(rows).weight_trends()
+    return _Measurements(_ev_common._gradient_key(rows)).feed(rows).weight_trends()
 
 
 TREND_MIN_POINTS = 6
@@ -59,10 +59,10 @@ def robust_trend(steps: list[int], values: list[float]) -> dict[str, Any] | None
         return None
     k = max(1, n // 3)
     try:
-        left_step, right_step = _median([float(v) for v in steps[:k]]), _median([float(v) for v in steps[-k:]])
+        left_step, right_step = _ev_system._median([float(v) for v in steps[:k]]), _ev_system._median([float(v) for v in steps[-k:]])
     except OverflowError:
         return None
-    left, right = _median(values[:k]), _median(values[-k:])
+    left, right = _ev_system._median(values[:k]), _ev_system._median(values[-k:])
     if right_step - left_step <= 0:
         return None
     slope = (right - left) / (right_step - left_step)
@@ -76,7 +76,7 @@ def gradient_trend(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     run clips, `grad_norm` otherwise, as `grad_spike` reads it; a skipped step and a value that
     is not finite are left out. `series` names the norm read. None under TREND_MIN_POINTS."""
     rows = sorted(records, key=lambda r: r["step"])
-    return _Measurements(_gradient_key(rows)).feed(rows).gradient_trend()
+    return _Measurements(_ev_common._gradient_key(rows)).feed(rows).gradient_trend()
 
 
 def attention_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -84,7 +84,7 @@ def attention_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     with a trend, and `listed`, the MEASUREMENTS_LISTED with the largest `growth`, each with its
     `module`. None when no module has TREND_MIN_POINTS probes."""
     rows = sorted(records, key=lambda r: r["step"])
-    return _Measurements(_gradient_key(rows)).feed(rows).attention_trends()
+    return _Measurements(_ev_common._gradient_key(rows)).feed(rows).attention_trends()
 
 
 def update_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -100,7 +100,7 @@ def update_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     parameter's update can be told applied there, and an ambiguous parameter is not judged on that
     step, as `update_spike` reads it (WAVE_AE_CONTRACT.md, section 4)."""
     rows = sorted(records, key=lambda r: r["step"])
-    return _Measurements(_gradient_key(rows)).feed(rows).update_trends()
+    return _Measurements(_ev_common._gradient_key(rows)).feed(rows).update_trends()
 
 
 def weight_jumps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -118,7 +118,7 @@ def weight_jumps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     Nov 22). `checks` still counts every check. `weight_norm_trends` starts again at a reload too
     (Dec 2, 2026)."""
     rows = sorted(records, key=lambda r: r["step"])
-    return _Measurements(_gradient_key(rows)).feed(rows).weight_jumps()
+    return _Measurements(_ev_common._gradient_key(rows)).feed(rows).weight_jumps()
 
 
 class _TrendSeries:
@@ -231,19 +231,19 @@ class _Measurements:
         for record in records:
             step = int(record["step"])
             skipped = record.get("step_skipped")
-            if not skipped and (value := _finite(record.get(key))) is not None:
+            if not skipped and (value := _ev_system._number(record.get(key))) is not None:
                 self.gradient.add(step, value)
             probe = record.get("probe")
             attention = probe.get("attention") if isinstance(probe, Mapping) else None
             if isinstance(attention, Mapping):
                 for module, stats in attention.items():
-                    _, logit, _ = _attention_values(stats)
+                    _, logit, _ = _ev_activations._attention_values(stats)
                     if logit is not None:
                         self.attention.setdefault(str(module), _TrendSeries()).add(step, logit)
             sizes = record.get("update_rms")
             if isinstance(sizes, Mapping) and not skipped:
                 self._update_sizes(step, sizes)
-            if _weight_check(record):
+            if _ev_common._weight_check(record):
                 self._weight_check(step, record)
             if isinstance(probe, dict) and "error" not in probe and isinstance(probe.get("head"), dict):
                 self._head(step, probe["head"])
@@ -252,15 +252,15 @@ class _Measurements:
     def _update_sizes(self, step: int, sizes: Mapping[str, Any]) -> None:
         past, lowest = self.past, self.lowest
         for name, value in sizes.items():
-            now = _finite(value)
+            now = _ev_system._number(value)
             if now is None:
                 continue
             name = str(name)
             earlier = past.get(name)
             if earlier is None:
-                earlier = past[name] = deque(maxlen=max(ACT_WINDOW, SCORE_MIN_HISTORY))
-            if len(earlier) >= SCORE_MIN_HISTORY:
-                base = _median(list(earlier)[-ACT_WINDOW:])
+                earlier = past[name] = deque(maxlen=max(_ev_common.ACT_WINDOW, _ev_common.SCORE_MIN_HISTORY))
+            if len(earlier) >= _ev_common.SCORE_MIN_HISTORY:
+                base = _ev_system._median(list(earlier)[-_ev_common.ACT_WINDOW:])
                 if base > 0 and (name not in lowest or now / base < lowest[name]["ratio"]):
                     lowest[name] = {"name": name, "ratio": now / base, "step": step, "baseline": base, "update_rms": now}
             earlier.append(now)
@@ -280,7 +280,7 @@ class _Measurements:
             return
         best = self.best
         for name, value in norms.items():
-            a, b = _finite(before[2].get(name)), _finite(value)
+            a, b = _ev_system._number(before[2].get(name)), _ev_system._number(value)
             if a is None or b is None or a <= 0 or b <= 0:
                 continue
             ratio = max(b / a, a / b)
@@ -302,7 +302,7 @@ class _Measurements:
             self.head_read += 1
             self.head_module, self.head_latest_step = head.get("module"), step
             for name in HEAD_NUMBERS:
-                value = _finite(head.get(name))
+                value = _ev_system._number(head.get(name))
                 if value is None:
                     continue
                 kept = self.head_numbers.get(name)
@@ -360,10 +360,10 @@ class _Measurements:
         (first_step, first), (last_step, _, last) = self.first_check, self.last_check
         kinds: dict[str, list[tuple[str, float]]] = {}
         for name, norm in last.items():
-            base, now = _finite(first.get(name)), _finite(norm)
+            base, now = _ev_system._number(first.get(name)), _ev_system._number(norm)
             if base is None or now is None or base <= 0:
                 continue
-            kinds.setdefault(_weight_kind(name), []).append((name, now / base))
+            kinds.setdefault(_ev_gradients._weight_kind(name), []).append((name, now / base))
         if not kinds:
             return None
         summary: dict[str, Any] = {}
@@ -426,4 +426,4 @@ def head_logit_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     integer above 0 that is an `i64`, as `data_checks._int` reads one (the author, Nov 27, 2026).
     """
     rows = sorted(records, key=lambda r: r["step"])
-    return _Measurements(_gradient_key(rows)).feed(rows).head_trends()
+    return _Measurements(_ev_common._gradient_key(rows)).feed(rows).head_trends()

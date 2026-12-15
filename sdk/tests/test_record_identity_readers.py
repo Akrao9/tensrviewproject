@@ -119,8 +119,7 @@ def test_a_store_part_is_named_with_its_row(tmp_path, monkeypatch):
     folder.mkdir(parents=True)
     part = folder / "part-000001.parquet"
     part.write_bytes(b"")
-    for module in (ev, evidence_records, evidence_status, evidence_all_ranks):
-        monkeypatch.setattr(module, "_read_part", lambda path: [good(0), {**good(1), "schema_version": 7}])
+    monkeypatch.setattr(evidence_records, "_read_part", lambda path: [good(0), {**good(1), "schema_version": 7}])
     with pytest.raises(MalformedRecordError) as raised:
         ev.load_records(tmp_path / "runs" / "r", rank=0)
     assert raised.value.field == "schema_version" and raised.value.where == f"{part}, row 1"

@@ -13,8 +13,8 @@ import copy
 import math
 from typing import Any, Iterable, Mapping
 
-from .evidence_system import _number as _finite
-from .evidence_common import SCALE_FLOOR, SCALE_SKIP_RUN, _is_non_finite, _lr_list, _object, layer_entries
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
 
 
 SKIPPED_BY = ("caller", "scaler", "both")
@@ -102,7 +102,7 @@ class _LossScale:
         self.high: float | None = None
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LossScale":
-        run, floor = SCALE_SKIP_RUN, SCALE_FLOOR
+        run, floor = _ev_common.SCALE_SKIP_RUN, _ev_common.SCALE_FLOOR
         for record in records:
             if "step_skipped" not in record:
                 continue
@@ -118,7 +118,7 @@ class _LossScale:
                 self.total += 1
                 self.skipped += by is not None
                 self.streak = self.streak + 1 if by is not None else 0
-            scale = _finite(record.get("grad_scale"))
+            scale = _ev_system._number(record.get("grad_scale"))
             streak = self.streak
             bad_scale = scale is not None and (
                 scale <= 0 or (scale < floor and self.high is not None and scale < self.high)
@@ -225,7 +225,7 @@ RESUME_LR_TOLERANCE = 1e-6
 
 def _lr_values(record: Mapping[str, Any]) -> list[float] | None:
     """A record's learning rates, `_lr_list`'s: an `lr` that is not a list (`0.001`) is none (BUG-12)."""
-    return _lr_list(record)
+    return _ev_common._lr_list(record)
 
 
 _NO_ATTEMPT = object()
@@ -373,10 +373,10 @@ def _compare_resume(
 def _non_finite_gradients(record: Mapping[str, Any]) -> list[str]:
     """What is not finite among a record's gradient norms, as a `non_finite` incident names it:
     each parameter, else `<total>`, and `<total before clipping>`."""
-    bad = [name for name, norm in _object(record, "grad_norms").items() if _is_non_finite(norm)]
-    if _is_non_finite(record.get("grad_norm")) and not bad:
+    bad = [name for name, norm in _ev_common._object(record, "grad_norms").items() if _ev_common._is_non_finite(norm)]
+    if _ev_common._is_non_finite(record.get("grad_norm")) and not bad:
         bad.append("<total>")
-    if _is_non_finite(record.get("clip_grad_norm")):
+    if _ev_common._is_non_finite(record.get("clip_grad_norm")):
         bad.append("<total before clipping>")
     return bad
 
@@ -451,18 +451,18 @@ def overflowed_stats(stats: Mapping[str, Any]) -> list[str]:
     that is not finite cannot be an overflow and is raised. Measured on an Apple M1 Pro (PyTorch 2.15.0): 4,096 values
     of 1e35 give a std of 0 and a mean of inf on MPS, and 4,096 values of +-1e18 a mean of 0 and a std of inf."""
     peak = stats.get("abs_max")
-    if isinstance(peak, bool) or not isinstance(peak, (int, float)) or _is_non_finite(peak):
+    if isinstance(peak, bool) or not isinstance(peak, (int, float)) or _ev_common._is_non_finite(peak):
         return []
-    return [name for name in SUMMED_STATS if _is_non_finite(stats.get(name)) and abs(peak) >= OVERFLOW_PEAK[name]]
+    return [name for name in SUMMED_STATS if _ev_common._is_non_finite(stats.get(name)) and abs(peak) >= OVERFLOW_PEAK[name]]
 
 
 def _non_finite_layers(record: Mapping[str, Any]) -> list[str]:
     """The layers of a record that held a NaN or an infinity: a statistic not finite that is not one
     `overflowed_stats` excuses."""
     bad = []
-    for name, stats in layer_entries(record):
+    for name, stats in _ev_common.layer_entries(record):
         excused = overflowed_stats(stats)
-        if any(_is_non_finite(v) for key, v in stats.items() if key not in excused):
+        if any(_ev_common._is_non_finite(v) for key, v in stats.items() if key not in excused):
             bad.append(name)
     return bad
 
@@ -484,7 +484,7 @@ class _LayerOverflow:
     def feed(self, records: Iterable[Mapping[str, Any]]) -> None:
         for record in records:
             hit = False
-            for name, stats in layer_entries(record):
+            for name, stats in _ev_common.layer_entries(record):
                 names = overflowed_stats(stats)
                 if not names:
                     continue

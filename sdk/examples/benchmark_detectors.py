@@ -508,8 +508,7 @@ def run_child(args: argparse.Namespace) -> None:
                 rows_read[0] += len(rows)
                 return rows
 
-            for module in (evidence, evidence_records, evidence_status, evidence_all_ranks):
-                module._read_part = counting
+            evidence_records._read_part = counting
             started = time.perf_counter()
             kept = len(evidence.load_records(run_dir, rank=0, all_attempts=True))
             seconds = time.perf_counter() - started

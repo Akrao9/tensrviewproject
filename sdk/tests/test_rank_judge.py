@@ -790,7 +790,7 @@ def test_an_error_while_the_evidence_is_built_does_not_stop_the_judge(monkeypatc
             raise ZeroDivisionError("a builder broke")
         return real(*args, **kwargs)
 
-    for module in (ev, evidence_rank): monkeypatch.setattr(module, "kind_checks", failing)
+    monkeypatch.setattr(evidence_checks, "kind_checks", failing)
     judge = ev.RankJudge()
     judge.feed(records[:100])
     with pytest.raises(ZeroDivisionError):
@@ -1541,9 +1541,8 @@ def test_the_work_and_the_state_of_the_stall_rule_do_not_grow_with_the_checks_fe
         judge.feed([_stalling(s, waiting) for s in range(history, history + 100)])
         handed = [0]
         real = ev._optimizer_evidence
-        for module in (ev, evidence_weights):
-            monkeypatch.setattr(module, "_optimizer_evidence", lambda ownership, names: handed.__setitem__(
-                0, handed[0] + len(names)) or real(ownership, names))
+        monkeypatch.setattr(evidence_weights, "_optimizer_evidence", lambda ownership, names: handed.__setitem__(
+            0, handed[0] + len(names)) or real(ownership, names))
         judge.evidence()
         monkeypatch.undo()
         rule = judge.stalled

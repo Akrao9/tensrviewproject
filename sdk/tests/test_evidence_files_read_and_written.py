@@ -251,8 +251,10 @@ def test_o_beside_a_records_file_not_written_yet_is_watched(tmp_path, monkeypatc
     written yet, with -o naming an evidence file already there, is watched as before."""
     out = tmp_path / "run.evidence.json"
     out.write_text("{}", encoding="utf-8")
+    from tensorquill import evidence_watch
+
     watched = []
-    monkeypatch.setattr(ev, "watch", lambda source, output, **options: watched.append((source, output)))
+    monkeypatch.setattr(evidence_watch, "watch", lambda source, output, **options: watched.append((source, output)))
     monkeypatch.setattr("sys.argv", ["tensorquill", str(tmp_path / "run.rank0.jsonl"), "--watch", "-o", str(out)])
     ev.main()
     assert watched == [(tmp_path / "run.rank0.jsonl", out)]

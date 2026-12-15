@@ -348,9 +348,8 @@ def nothing_is_judged_here(monkeypatch):
     """The all-ranks view of a store opens no part and runs no comparison of its own."""
     def refuse(*_args, **_kwargs):
         raise AssertionError("the store's view must take the server's result, not compute one")
-    for module in (ev, evidence_records, evidence_status, evidence_all_ranks):
-        monkeypatch.setattr(module, "_read_part", refuse)
-    for module in (ev, evidence_replica, evidence_all_ranks): monkeypatch.setattr(module, "_replica_judged", refuse)
+    monkeypatch.setattr(evidence_records, "_read_part", refuse)
+    monkeypatch.setattr(evidence_replica, "_replica_judged", refuse)
 
 
 def _server_object(case: str) -> dict:

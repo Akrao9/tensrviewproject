@@ -17,28 +17,22 @@ import json
 import time
 from typing import Any, Iterable, Mapping
 
-from .evidence_system import describe_system
+from . import evidence_system as _ev_system
 from .resume_config_checks import describe as _describe_resume_config
 from .kind_support import proven_words
-from .evidence_common import (
-    ACT_RECENT, ACT_WINDOW, ALL_RANKS_VIEW, AT_RISK_UNIT, ATTN_KINDS, FROM_A_STORES_REPORT, SPIKE_FACTOR, STALL_STEPS,
-    STARVE_WINDOW, _rank_ranges, _with_score, first_of_incidents, score_words,
-)
-from .evidence_kinds import INCIDENT_CLASS_NAMES, incident_class, no_compute_at_risk_kinds
-from .evidence_records import lines_left_out_line
-from .evidence_moe import MOE_START_GRACE, _flagged_sample, moe_source_words
-from .evidence_steps import PARTIAL_STEP_WORDS
-from .evidence_weights import BELOW_PRECISION_REASON
-from .evidence_frozen import describe as _describe_frozen
-from .evidence_liveness import _capture_stopped_text, rank_is_stopped
-from .evidence_thresholds import _same_threshold, thresholds_line
-from .evidence_checks import checked_line
-from .evidence_status import (
-    CAPTURE_STOPPED_LOOK, _clock_reason, _ended_stop, _status_old_words, _stop_said, capture_stopped_words,
-    judged_to_stop_words, status_time_ms,
-)
-from .evidence_replica import replica_line
-from .evidence_all_ranks import _activation_line, _on_ranks, all_ranks_checked_line
+from . import evidence_common as _ev_common
+from . import evidence_kinds as _ev_kinds
+from . import evidence_records as _ev_records
+from . import evidence_moe as _ev_moe
+from . import evidence_steps as _ev_steps
+from . import evidence_weights as _ev_weights
+from . import evidence_frozen as _ev_frozen
+from . import evidence_liveness as _ev_liveness
+from . import evidence_thresholds as _ev_thresholds
+from . import evidence_checks as _ev_checks
+from . import evidence_status as _ev_status
+from . import evidence_replica as _ev_replica
+from . import evidence_all_ranks as _ev_all_ranks
 
 
 def stopped_stacks_line(found: Mapping[str, Any] | None) -> str | None:
@@ -49,7 +43,7 @@ def stopped_stacks_line(found: Mapping[str, Any] | None) -> str | None:
     without = found.get("ranks_without_stack") or []
     tail = ""
     if without:
-        tail = (f" Rank{'s' if len(without) != 1 else ''} {_rank_ranges(without, 8)} sent no stack"
+        tail = (f" Rank{'s' if len(without) != 1 else ''} {_ev_common._rank_ranges(without, 8)} sent no stack"
                 " (no heartbeat, stopped for less than `stack_seconds`, or unresponsive), so"
                 f" {'they are' if len(without) != 1 else 'it is'} not compared.")
 
@@ -97,13 +91,13 @@ def run_end_line(evidence: Mapping[str, Any]) -> str | None:
         return None
     if end.get("state") == "closed":
         when = end.get("closed_at")
-        stamp = status_time_ms(when * 1000 if isinstance(when, (int, float)) and not isinstance(when, bool) else None)
+        stamp = _ev_status.status_time_ms(when * 1000 if isinstance(when, (int, float)) and not isinstance(when, bool) else None)
         at = " at " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp / 1000.0)) if stamp is not None else ""
         if end.get("outcome") == "raised":
             return f"Run end: the session was closed{at} by an exception ({end.get('exception', 'unknown')})."
         return f"Run end: the session closed the file{at}."
     if end.get("state") == "capture_stopped":
-        said = _stop_said(_ended_stop(0, end) or {"reason": end.get("reason")})
+        said = _ev_status._stop_said(_ev_status._ended_stop(0, end) or {"reason": end.get("reason")})
         return f"Run end: capture stopped while training went on ({said}); the file holds the steps before the stop."
     return f"Run end: not known to have finished: {end.get('detail', end.get('state'))}."
 
@@ -125,7 +119,7 @@ def _leading_start(seq: list[Mapping[str, Any]]) -> int:
     if not seq or seq[0]["step"] != 0:
         return 0
     leading = 0
-    while leading < len(seq) and _flagged_sample(seq[leading]):
+    while leading < len(seq) and _ev_moe._flagged_sample(seq[leading]):
         leading += 1
     return leading
 
@@ -148,12 +142,12 @@ def first_incident(evidence: Mapping[str, Any]) -> dict[str, Any] | None:
     found: list[tuple[int, Any, dict[str, Any]]] = []
     for seq in _routed_by_router(evidence.get("samples", ())):
         leading = _leading_start(seq)
-        if leading >= MOE_START_GRACE:
-            reportable = int(seq[MOE_START_GRACE - 1]["step"])
+        if leading >= _ev_moe.MOE_START_GRACE:
+            reportable = int(seq[_ev_moe.MOE_START_GRACE - 1]["step"])
             found.append((reportable, seq[0]["layer"],
                           {**seq[0], "since_start": True, "reportable_step": reportable}))
             continue
-        later = next((sample for sample in seq[leading:] if _flagged_sample(sample)), None)
+        later = next((sample for sample in seq[leading:] if _ev_moe._flagged_sample(sample)), None)
         if later is not None:
             found.append((int(later["step"]), later["layer"], dict(later)))
     if not found:
@@ -304,7 +298,7 @@ def _starved_line(evidence: Mapping[str, Any]) -> str | None:
         f"Layer {e['layer']:02} expert {e['expert']} ({e['window_share'] * 100:.3f}%)" for e in listed
     )
     more = len(hit["experts"]) - len(listed)
-    window = evidence.get("starve_window", STARVE_WINDOW)
+    window = evidence.get("starve_window", _ev_common.STARVE_WINDOW)
     return (
         f"Starved experts (share over {window} steps, from step {hit['step']}): {text}"
         + (f", and {more} more" if more > 0 else "")
@@ -312,7 +306,7 @@ def _starved_line(evidence: Mapping[str, Any]) -> str | None:
 
 
 def _legend(evidence: Mapping[str, Any]) -> str:
-    window = evidence.get("starve_window", STARVE_WINDOW)
+    window = evidence.get("starve_window", _ev_common.STARVE_WINDOW)
     return (
         "Heatmap: blue = active, amber = overloaded, red = dead,"
         f" violet = starved over {window} steps, gray = no tokens this step"
@@ -373,7 +367,7 @@ def _describe_stream(incident: Mapping[str, Any]) -> str:
     tail += "]"
     if corroboration == "collective_hang":
         tail = " PyTorch's Flight Recorder shows a stuck collective." + tail
-    tail = _describe_stuck(incident) + _capture_stopped_text(incident) + tail
+    tail = _describe_stuck(incident) + _ev_liveness._capture_stopped_text(incident) + tail
     started_again = [r.get("rank") for r in incident.get("ranks", ()) if r.get("attempt_without_steps")]
     if started_again:
         tail = (f" Rank{'s' if len(started_again) != 1 else ''} {', '.join(str(r) for r in started_again[:8])}"
@@ -424,7 +418,7 @@ def _lost_text(incident: Mapping[str, Any]) -> str:
     lost = [r for r in incident.get("lost_ranks") or () if r is not None]
     who = (f"rank{'s' if len(lost) != 1 else ''} {', '.join(str(r) for r in lost[:8])}"
            + (f" and {len(lost) - 8} more" if len(lost) > 8 else "")) if lost else "the stopped ranks"
-    waiting = len(lost) < len([r for r in incident.get("ranks", ()) if rank_is_stopped(r)])
+    waiting = len(lost) < len([r for r in incident.get("ranks", ()) if _ev_liveness.rank_is_stopped(r)])
     return (
         f" The connection of {who} dropped and did not come back: read as a lost connection, not a hang."
         " The process was most likely killed or crashed (an out-of-memory kill looks like this), or the network to the"
@@ -439,13 +433,13 @@ def _describe_attention(incident: Mapping[str, Any]) -> str:
     more = f", and {incident['affected'] - 1} more modules" if incident["affected"] > 1 else ""
     if kind == "attention_collapse":
         what = (f"Attention entropy collapse at step {incident['step']} in {top['module']}: mean entropy share"
-                f" {top['value']:.2f}, {top['ratio']:.2f}× its earlier probes ({top['baseline']:.2f}){_with_score(top)}")
+                f" {top['value']:.2f}, {top['ratio']:.2f}× its earlier probes ({top['baseline']:.2f}){_ev_common._with_score(top)}")
     elif kind == "attention_uniform":
         what = (f"Attention gone uniform at step {incident['step']} in {top['module']}: mean entropy share"
                 f" {top['baseline']:.2f} → {top['value']:.2f} (1.0 is uniform over every key)")
     else:
         what = (f"Attention logit growth at step {incident['step']} in {top['module']}: largest logit"
-                f" {top['value']:.3g}, {top['ratio']:.2g}× its earlier probes ({top['baseline']:.3g}){_with_score(top)}")
+                f" {top['value']:.3g}, {top['ratio']:.2g}× its earlier probes ({top['baseline']:.3g}){_ev_common._with_score(top)}")
     probes = incident["affected_probes"]
     return (
         f"{what}{more}; held on the probe at step {incident['confirmed_step']} too ({probes} probe"
@@ -536,12 +530,12 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             others = len(incident["parameters"]) - 1
             ratio = incident.get("ratio")
             total = (
-                f"the total norm, {incident['grad_norm']:.3g}, was {ratio:.1f}× its median{_with_score(incident)}"
+                f"the total norm, {incident['grad_norm']:.3g}, was {ratio:.1f}× its median{_ev_common._with_score(incident)}"
                 if isinstance(ratio, (int, float)) else f"the total norm was {incident['grad_norm']:.3g}"
             )
             return (
                 f"Gradient spike in one parameter from step {incident['step']}: {top['name']} at"
-                f" {top['ratio']:.0f}× its own median{_with_score(top)}, and still at {SPIKE_FACTOR:g}× or more"
+                f" {top['ratio']:.0f}× its own median{_ev_common._with_score(top)}, and still at {_ev_common.SPIKE_FACTOR:g}× or more"
                 f" {incident['sustained']} recorded steps in a row"
                 + (f" ({others} more parameter{'s' if others > 1 else ''} from the same step)" if others > 0 else "")
                 + f"; {total}, so the total alone did not show it"
@@ -551,14 +545,14 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             top = incident["parameters"][0]
             where = (
                 f", first in {top['name']} ({top['ratio']:.0f}× its median"
-                + (f", {words}" if (words := score_words(top)) else "")
+                + (f", {words}" if (words := _ev_common.score_words(top)) else "")
                 + (f", rising since step {top['rising_since']}" if top["rising_since"] != incident["step"] else "")
                 + ")"
             )
         more = incident["spike_count"] - 1
         return (
             f"Gradient spike at step {incident['step']}: norm {incident['grad_norm']:.3g},"
-            f" {incident['ratio']:.0f}× the median of recent steps{_with_score(incident)}{where}"
+            f" {incident['ratio']:.0f}× the median of recent steps{_ev_common._with_score(incident)}{where}"
             + (f"; {more} more spike{'s' if more > 1 else ''}" if more > 0 else "")
         )
     if kind == "stalled_weights":
@@ -629,10 +623,10 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             more = f", and {incident['affected'] - 1} more modules"
             if largest["module"] != top["module"]:
                 more += (f" (the largest, {largest['stat']} {largest['ratio']:.0f}×"
-                         + (f", {words}" if (words := score_words(largest)) else "") + f", is in {largest['module']})")
+                         + (f", {words}" if (words := _ev_common.score_words(largest)) else "") + f", is in {largest['module']})")
         return (
             f"Activation spike at step {incident['step']} {'first ' if more else ''}in {top['module']}: {top['stat']}"
-            f" {top['ratio']:.0f}× its recent median{_with_score(top)}{more}"
+            f" {top['ratio']:.0f}× its recent median{_ev_common._with_score(top)}{more}"
             f"; {incident['affected_steps']} step{'s' if incident['affected_steps'] != 1 else ''} affected"
         )
     if kind == "activation_drift":
@@ -640,8 +634,8 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         direction = "grew" if top["ratio"] > 1 else "shrank"
         return (
             f"Activation drift from step {incident['step']} in {top['module']}: {top['stat']}"
-            f" {direction} to {top['ratio']:.2g}× its level over the {ACT_WINDOW} records before its last {ACT_RECENT}"
-            f"{_with_score(top)}"
+            f" {direction} to {top['ratio']:.2g}× its level over the {_ev_common.ACT_WINDOW} records before its last {_ev_common.ACT_RECENT}"
+            f"{_ev_common._with_score(top)}"
             + (f", and {incident['affected'] - 1} more modules" if incident["affected"] > 1 else "")
         )
     if kind == "dead_activations":
@@ -651,14 +645,14 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             f" {top['baseline']:.0%} → {top['recent']:.0%}"
             + (f", and {incident['affected'] - 1} more modules" if incident["affected"] > 1 else "")
         )
-    if kind in ATTN_KINDS:
+    if kind in _ev_common.ATTN_KINDS:
         return _describe_attention(incident)
     if kind == "routing_entropy_collapse":
         more = incident.get("routers_total", 1) - 1
         return (
             f"Routing entropy collapse at step {incident['step']} in {incident['router']}: its tokens' mean entropy"
             f" share {incident['share']:.2f} (1.0 is uniform over its {incident['n_experts']} experts),"
-            f" {incident['ratio']:.2f}× its earlier records ({incident['baseline']:.2f}){_with_score(incident)},"
+            f" {incident['ratio']:.2f}× its earlier records ({incident['baseline']:.2f}){_ev_common._with_score(incident)},"
             f" for {incident['consecutive']} records in a row to step {incident['confirmed_step']}"
             + (f", and {more} more router{'s' if more > 1 else ''}" if more > 0 else "")
             + f"; judged against {incident['baseline_records']} earlier records of this attempt"
@@ -808,7 +802,7 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
     if kind == "resume_config_mismatch":
         return _describe_resume_config(incident)
     if kind == "frozen_weights_changed":
-        return _describe_frozen(incident)
+        return _ev_frozen.describe(incident)
     if kind == "loss_mask_empty":
         mbs = incident.get("microbatches") or ()
         mb_nums = [str(m["mb"]) for m in mbs if isinstance(m, Mapping) and "mb" in m]
@@ -852,7 +846,7 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
     if kind == "duplicate_batches":
         return (
             f"Ranks {', '.join(map(str, incident['ranks']))} drew the same batch at step {incident['step']}"
-            f" ({incident['duplicated_steps']} steps duplicated among ranks {_rank_ranges(incident['ranks_compared'])})."
+            f" ({incident['duplicated_steps']} steps duplicated among ranks {_ev_common._rank_ranges(incident['ranks_compared'])})."
             " Each rank should read its own share: a sampler without the rank, or an IterableDataset not split by rank or worker"
         )
     if kind == "loss_scale_trouble":
@@ -866,7 +860,7 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         return (
             f"Loss scaling in trouble at step {incident['step']}: {why}; "
             f"{incident['skipped_steps']} of {incident['recorded_steps']} steps skipped in all"
-            + (f", and {PARTIAL_STEP_WORDS.format(n=partial)}" if partial else "")
+            + (f", and {_ev_steps.PARTIAL_STEP_WORDS.format(n=partial)}" if partial else "")
         )
     if kind == "non_finite":
         parts = [*incident.get("layers", ()), *incident.get("gradients", ())]
@@ -880,14 +874,14 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         text += f", {bad} with NaN or Inf weights on some replica" if bad else ""
         if incident.get("source") == "replica":
             group = incident.get("group") or ()
-            text += (f", from the observations of ranks {_rank_ranges(group, 8)} in launch"
+            text += (f", from the observations of ranks {_ev_common._rank_ranges(group, 8)} in launch"
                      f" {str(incident.get('launch'))[:8]}")
             text += _attribution_words(incident.get("attribution") or ())
             for other in incident.get("also") or ():
                 text += f"; a gathered spread ({other.get('source')}) shows drift on that step too"
             text += _settings_words(incident)
         return text
-    return describe_system(incident)
+    return _ev_system.describe_system(incident)
 
 
 def _settings_words(incident: Mapping[str, Any]) -> str:
@@ -899,7 +893,7 @@ def _settings_words(incident: Mapping[str, Any]) -> str:
         return ""
     if settings.get("not_recorded"):
         missing = [rank for rank in settings["not_recorded"] if isinstance(rank, int)]
-        said = (f"; the numerical settings of rank{'s' if len(missing) != 1 else ''} {_rank_ranges(missing, 8)} were"
+        said = (f"; the numerical settings of rank{'s' if len(missing) != 1 else ''} {_ev_common._rank_ranges(missing, 8)} were"
                 " not recorded (an older capture), so whether they differed is not known")
     elif settings.get("same") is False:
         names = list(settings.get("differ") or ())
@@ -932,7 +926,7 @@ def _attribution_words(attributed: Iterable[Mapping[str, Any]]) -> str:
     for entry in attributed:
         if entry.get("verdict") == "attributed":
             ranks = list(entry.get("outliers") or ())
-            parts.append(f"{entry.get('parameter')}: rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 8)}"
+            parts.append(f"{entry.get('parameter')}: rank{'s' if len(ranks) != 1 else ''} {_ev_common._rank_ranges(ranks, 8)}"
                          " apart from the majority")
         else:
             parts.append(f"{entry.get('parameter')}: no rank named ("
@@ -951,12 +945,12 @@ def below_precision_line(evidence: Mapping[str, Any]) -> str | None:
     names = [str(name) for name in below.get("parameters") or ()]
     count = below.get("count") if isinstance(below.get("count"), int) else len(names)
     ranks = [rank for rank in below.get("ranks") or () if isinstance(rank, int)]
-    where = f" on rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 8)}" if ranks else ""
+    where = f" on rank{'s' if len(ranks) != 1 else ''} {_ev_common._rank_ranges(ranks, 8)}" if ranks else ""
     shown = ", ".join(names[:5]) + (f" and {count - min(len(names), 5)} more" if count > min(len(names), 5) else "")
     trained = below.get("trained_before")
     return (f"Stalled weights held as 16-bit floats{where}, shown and not an incident: {count}"
-            f" parameter{'s' if count != 1 else ''}{' on a rank at most' if ranks else ''} unchanged on {STALL_STEPS}"
-            f" weight checks in a row from step {below.get('step')} ({shown}): {below.get('reason') or BELOW_PRECISION_REASON}"
+            f" parameter{'s' if count != 1 else ''}{' on a rank at most' if ranks else ''} unchanged on {_ev_common.STALL_STEPS}"
+            f" weight checks in a row from step {below.get('step')} ({shown}): {below.get('reason') or _ev_weights.BELOW_PRECISION_REASON}"
             + (f"; {trained} of them had changed before" if isinstance(trained, int) and trained else "")
             + f"; {optimizer_words(below.get('optimizer'))}"
             + (f"; classed at a later check, their onset row not read ({_classed_words(below['classed_at'])})"
@@ -975,7 +969,7 @@ def optimizer_words(optimizer: Any) -> str:
         why = optimizer.get("reason") if isinstance(optimizer, Mapping) else None
         ranks = [rank for rank in (optimizer.get("ranks") or ()) if isinstance(rank, int)] if isinstance(
             optimizer, Mapping) else []
-        on = f" on rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 8)}" if ranks else ""
+        on = f" on rank{'s' if len(ranks) != 1 else ''} {_ev_common._rank_ranges(ranks, 8)}" if ranks else ""
         return f"whether an optimizer that stepped holds them is not known{on}" + (f" ({why})" if why else "")
     return "an optimizer that stepped holds them"
 
@@ -987,11 +981,11 @@ def compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
     line. Never says "wasted". None with no incident, and none for a store's report whose only incidents are
     observations other than a stall, which put no compute at risk (`no_compute_at_risk_kinds`)."""
     if "compute_at_risk" not in evidence:
-        passed_over = no_compute_at_risk_kinds()
+        passed_over = _ev_kinds.no_compute_at_risk_kinds()
         if not any(not isinstance(i, Mapping) or i.get("kind") not in passed_over for i in evidence.get("incidents") or ()):
             return None
         if (evidence.get("detection") or {}).get("source") == "server":
-            return f"Compute at risk: {FROM_A_STORES_REPORT}."
+            return f"Compute at risk: {_ev_common.FROM_A_STORES_REPORT}."
         return None
     found = evidence["compute_at_risk"]
     if not isinstance(found, Mapping):
@@ -1011,23 +1005,23 @@ def run_compute_at_risk_line(evidence: Mapping[str, Any]) -> str | None:
     found = evidence.get("compute_at_risk")
     if "compute_at_risk" not in evidence:
         listed = [group.get("incident") if isinstance(group, Mapping) else group for group in evidence.get("incident_groups") or ()]
-        passed_over = no_compute_at_risk_kinds()
+        passed_over = _ev_kinds.no_compute_at_risk_kinds()
         has = bool(evidence.get("run_incidents")) or any(
             not isinstance(i, Mapping) or i.get("kind") not in passed_over for i in listed)
-        return f"Compute at risk: {FROM_A_STORES_REPORT}." if has else None
+        return f"Compute at risk: {_ev_common.FROM_A_STORES_REPORT}." if has else None
     if not isinstance(found, Mapping):
         return None
     without = [n for n in found.get("ranks_without_incident") or () if isinstance(n, int)]
-    rest = (f"; rank{'s' if len(without) != 1 else ''} {_rank_ranges(without, 8)} had no incident and"
+    rest = (f"; rank{'s' if len(without) != 1 else ''} {_ev_common._rank_ranges(without, 8)} had no incident and"
             f" {'is' if len(without) == 1 else 'are'} not counted") if without else ""
     unknown = [n for n in found.get("ranks_unknown") or () if isinstance(n, int)]
     if unknown:
-        rest += (f"; rank{'s' if len(unknown) != 1 else ''} {_rank_ranges(unknown, 8)}"
+        rest += (f"; rank{'s' if len(unknown) != 1 else ''} {_ev_common._rank_ranges(unknown, 8)}"
                  f" {'is' if len(unknown) == 1 else 'are'} unknown and not counted")
     head = f"Compute at risk since the run's first incident (step {found.get('since_step')}, rank {found.get('since_rank')})"
     total = found.get("rank_hours")
     if isinstance(total, (int, float)) and not isinstance(total, bool):
-        return f"{head}: {total:.2f} {AT_RISK_UNIT}, each rank from its own first incident{rest}."
+        return f"{head}: {total:.2f} {_ev_common.AT_RISK_UNIT}, each rank from its own first incident{rest}."
     return f"{head}: not known, as {found.get('reason') or 'a rank has no number'}{rest}."
 
 
@@ -1052,11 +1046,11 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
 
     Evidence from the all-ranks view (`"view": "all_ranks"`) gets the cross-rank summary. The line of
     `compute_at_risk_line` follows the lines of the first incident (`first_of_incidents`)."""
-    if evidence.get("view") == ALL_RANKS_VIEW:
+    if evidence.get("view") == _ev_common.ALL_RANKS_VIEW:
         return _all_ranks_summary(evidence)
     lines: list[str] = []
     incidents = evidence.get("incidents", ())
-    first = first_of_incidents(incidents)
+    first = _ev_common.first_of_incidents(incidents)
     at_risk = compute_at_risk_line(evidence)
     moe_incident = next((i for i in incidents if i.get("kind") == "moe_imbalance"), None)
     if moe_incident is not None:
@@ -1067,7 +1061,7 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
         moe = first_incident(evidence)
     if moe is not None:
         lines += _moe_lines(evidence, moe)
-        source = moe_source_words(evidence).get(str(moe.get("router")))
+        source = _ev_moe.moe_source_words(evidence).get(str(moe.get("router")))
         if source is not None:
             lines.append(f"  The counts of router {moe.get('router')} are {source}.")
         if moe_incident is not None:
@@ -1108,7 +1102,7 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
             " would have tolerated them: set the server's --silent-seconds to it or more. This is a measurement of"
             " what happened so far, not a guarantee"
         )
-    checked = checked_line(evidence)
+    checked = _ev_checks.checked_line(evidence)
     notes = [checked] if checked else []
     notes += [
         f"Not checked ({item['check']}): {item['reason']}"
@@ -1117,7 +1111,7 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
     ]
     notes += partial_reason_lines(evidence)
     notes += _source_lines(evidence)
-    applied = thresholds_line(evidence)
+    applied = _ev_thresholds.thresholds_line(evidence)
     if applied:
         notes.append(applied)
     ended = run_end_line(evidence)
@@ -1126,7 +1120,7 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
     writers = evidence.get("writers")
     if isinstance(writers, Mapping) and writers.get("detail"):
         notes.append(f"Writers: {writers['detail']}.")
-    left_out = lines_left_out_line(evidence)
+    left_out = _ev_records.lines_left_out_line(evidence)
     if left_out:
         notes.append(left_out)
     if not lines:
@@ -1219,33 +1213,33 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
             tail = (f"{many} {'is' if many == 1 else 'are'} unknown, and nothing is said about incidents on"
                     f" {'it' if many == 1 else 'them'}")
         else:
-            tail = f"{many} {'is' if many == 1 else 'are'} unknown: {capture_stopped_words(stopped)}"
-            if (judged_said := judged_to_stop_words(evidence.get("judged_to_stop"))) is not None:
+            tail = f"{many} {'is' if many == 1 else 'are'} unknown: {_ev_status.capture_stopped_words(stopped)}"
+            if (judged_said := _ev_status.judged_to_stop_words(evidence.get("judged_to_stop"))) is not None:
                 tail += f"; {judged_said}"
             if not_counted:
                 tail += (f"; nothing is said about incidents on rank{'s' if len(not_counted) != 1 else ''}"
-                         f" {_rank_ranges(not_counted, 8)}")
+                         f" {_ev_common._rank_ranges(not_counted, 8)}")
         if judged or not counted:
             lines.append(f"{len(judged)} of {total} ranks are judged from tensorquill-server's current reports{through};"
                          f" {tail}.")
         else:
-            lines.append(f"No rank's report is current: {capture_stopped_words(stopped)}; "
-                         f"{judged_to_stop_words(evidence.get('judged_to_stop')) or 'nothing is judged'}"
+            lines.append(f"No rank's report is current: {_ev_status.capture_stopped_words(stopped)}; "
+                         f"{_ev_status.judged_to_stop_words(evidence.get('judged_to_stop')) or 'nothing is judged'}"
                          + (f"; nothing is said about incidents on rank{'s' if len(not_counted) != 1 else ''}"
-                            f" {_rank_ranges(not_counted, 8)}" if not_counted else "") + ".")
+                            f" {_ev_common._rank_ranges(not_counted, 8)}" if not_counted else "") + ".")
         if judged and not groups:
             lines.append(f"No incidents on the {len(judged)} judged rank{'s' if len(judged) != 1 else ''}"
-                         f" (ranks {_rank_ranges(judged, 8)}).")
+                         f" (ranks {_ev_common._rank_ranges(judged, 8)}).")
     common = [g for g in groups if g["on_all_judged_ranks"]]
     partial = [g for g in groups if not g["on_all_judged_ranks"]]
     if common:
         only = len(counted) == 1
         lines.append(
-            f"On the only judged rank ({_rank_ranges(counted)}):" if only and not stopped
-            else f"On rank {_rank_ranges(counted)}, judged up to its stop:" if only
-            else f"Common to all {len(counted)} judged ranks ({_rank_ranges(counted, 8)}):" if not stopped
+            f"On the only judged rank ({_ev_common._rank_ranges(counted)}):" if only and not stopped
+            else f"On rank {_ev_common._rank_ranges(counted)}, judged up to its stop:" if only
+            else f"Common to all {len(counted)} judged ranks ({_ev_common._rank_ranges(counted, 8)}):" if not stopped
             else f"Common to all {len(counted)} ranks judged, up to the stop on rank{'s' if len(stopped) != 1 else ''}"
-                 f" {_rank_ranges([int(n) for n in stopped], 8)} ({_rank_ranges(counted, 8)}):"
+                 f" {_ev_common._rank_ranges([int(n) for n in stopped], 8)} ({_ev_common._rank_ranges(counted, 8)}):"
         )
         for group in common:
             lines += [f"  - {_group_line(group)}", *_proven_lines(group["kind"], "    ")]
@@ -1254,7 +1248,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
         for group in partial[:SUMMARY_PARTIAL_LINES]:
             ranks = group["ranks"]
             who = (f"rank {ranks[0]} only" if len(ranks) == 1
-                   else f"ranks {_rank_ranges(ranks, 8)} ({len(ranks)} of {len(counted)})")
+                   else f"ranks {_ev_common._rank_ranges(ranks, 8)} ({len(ranks)} of {len(counted)})")
             lines.append(f"  - {who}: {_group_line(group)}")
             lines += _proven_lines(group["kind"], "    ")
         rest = partial[SUMMARY_PARTIAL_LINES:]
@@ -1266,18 +1260,18 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
             lines.append(f"  - and {len(rest)} more distinct incidents on other ranks ({named}); see incident_groups in"
                          " the evidence file")
     if groups and clean:
-        lines.append(f"No incidents on rank{'s' if len(clean) != 1 else ''} {_rank_ranges(clean, 8)}"
+        lines.append(f"No incidents on rank{'s' if len(clean) != 1 else ''} {_ev_common._rank_ranges(clean, 8)}"
                      f" ({len(clean)} of {len(judged)} judged).")
     if not_counted:
         by_state = evidence.get("ranks_by_state", {})
         entries = {entry["rank"]: entry for entry in evidence.get("ranks", ())}
         lines.append("Unknown (their reports are not current, so these ranks are not counted as having no incidents):")
         for state, ranks in by_state.items():
-            if state in ("current", CAPTURE_STOPPED_LOOK) or not any(r in not_counted for r in ranks):
+            if state in ("current", _ev_status.CAPTURE_STOPPED_LOOK) or not any(r in not_counted for r in ranks):
                 continue
             first = entries.get(ranks[0], {})
             reason = (first.get("detection") or {}).get("reason", "")
-            line = (f"  - rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 8)} ({state}): {reason}")
+            line = (f"  - rank{'s' if len(ranks) != 1 else ''} {_ev_common._rank_ranges(ranks, 8)} ({state}): {reason}")
             held = [(r, entries[r].get("last_report")) for r in ranks if entries.get(r, {}).get("last_report")]
             if held:
                 rank, report = held[0]
@@ -1294,8 +1288,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
                      " judges a rank again only when the rank sends again):")
         for found in differing:
             changed = ", ".join(f"{name} {value!r}" for name, value in found["thresholds"].items()
-                                if found is differing[0] or not _same_threshold(value, usual.get(name)))
-            lines.append(f"  - rank{'s' if len(found['ranks']) != 1 else ''} {_rank_ranges(found['ranks'], 8)}: {changed}")
+                                if found is differing[0] or not _ev_thresholds._same_threshold(value, usual.get(name)))
+            lines.append(f"  - rank{'s' if len(found['ranks']) != 1 else ''} {_ev_common._rank_ranges(found['ranks'], 8)}: {changed}")
     for incident in evidence.get("run_incidents", ()):
         lines.append(incident_line(incident))
         lines += _proven_lines(incident.get("kind"), "  ")
@@ -1319,13 +1313,13 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     below = below_precision_line(evidence)
     if below:
         lines.append(below)
-    replica = replica_line(evidence)
+    replica = _ev_replica.replica_line(evidence)
     if replica:
         lines.append(replica)
-    activation = _activation_line(evidence)
+    activation = _ev_all_ranks._activation_line(evidence)
     if activation:
         lines.append(activation)
-    checked = all_ranks_checked_line(evidence)
+    checked = _ev_all_ranks.all_ranks_checked_line(evidence)
     if checked:
         lines.append(checked)
     lines += [
@@ -1333,11 +1327,11 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
         for item in evidence.get("not_checked", ())
         if item["check"] != "resume_lr"
     ]
-    lines += [f"Not checked {_on_ranks(ranks)} ({item.get('check')}): {item.get('reason')}"
+    lines += [f"Not checked {_ev_all_ranks._on_ranks(ranks)} ({item.get('check')}): {item.get('reason')}"
               for item, ranks in rank_not_checked(evidence) if item.get("check") != "resume_lr"]
     lines += partial_reason_lines(evidence, [item for item, _ in rank_not_checked(evidence)])
     lines += _source_lines(evidence)
-    applied = thresholds_line(evidence)
+    applied = _ev_thresholds.thresholds_line(evidence)
     if applied:
         lines.append(applied)
     return "\n".join(lines)
@@ -1365,12 +1359,12 @@ def _class_line(incidents: Iterable[Mapping[str, Any]]) -> str | None:
     by_class: dict[str, list[str]] = {}
     for incident in incidents:
         kind = str(incident.get("kind"))
-        named = by_class.setdefault(incident_class(kind) or "unclassified", [])
+        named = by_class.setdefault(_ev_kinds.incident_class(kind) or "unclassified", [])
         if kind not in named:
             named.append(kind)
     if not by_class:
         return None
-    order = [*INCIDENT_CLASS_NAMES, "unclassified"]
+    order = [*_ev_kinds.INCIDENT_CLASS_NAMES, "unclassified"]
     parts = [f"{name} {', '.join(by_class[name])}" for name in order if name in by_class]
     note = " (observations claim no failure and do not make the run unhealthy)" if "observation" in by_class else ""
     return f"By class: {'; '.join(parts)}{note}"
@@ -1384,14 +1378,14 @@ def _source_lines(evidence: Mapping[str, Any]) -> list[str]:
     if status.get("summary") == "server_stopped":
         lines.append("The server has stopped: nothing is watching this run for stalls, and no new steps are stored.")
     elif status.get("not_written_for_seconds") is not None and isinstance(status.get("status_clock"), Mapping):
-        words = _status_old_words(status["not_written_for_seconds"], status["status_clock"])
+        words = _ev_status._status_old_words(status["not_written_for_seconds"], status["status_clock"])
         lines.append(f"{words[0].upper()}{words[1:]}. Nothing is watching this run for stalls.")
     elif status.get("not_written_for_seconds") is not None:
         lines.append(
             f"The server's status was last written {status['not_written_for_seconds']:.0f} s ago: the server is not"
             " running, or was restarted and no rank of this run has reconnected. Nothing is watching this run for stalls."
         )
-    if (said := _clock_reason(status.get("status_clock") if isinstance(status.get("status_clock"), dict) else None)):
+    if (said := _ev_status._clock_reason(status.get("status_clock") if isinstance(status.get("status_clock"), dict) else None)):
         lines.append(f"{said['detail'][0].upper()}{said['detail'][1:]}.")
     detection = evidence.get("detection")
     if detection:

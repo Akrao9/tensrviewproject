@@ -14,12 +14,9 @@ import math
 from collections import deque
 from typing import Any, Iterable, Mapping
 
-from .evidence_system import _median, _number as _finite
-from .evidence_common import (
-    SPIKE_FACTOR, SPIKE_MIN_HISTORY, SPIKE_SUSTAIN, SPIKE_WINDOW, UPDATE_ALPHA, UPDATE_WINDOW, _gradient_key, _lr_list,
-    _object, robust_score,
-)
-from .evidence_moe import _Said
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_moe as _ev_moe
 
 
 class _Baseline:
@@ -47,10 +44,10 @@ class _Baseline:
 def detect_grad_spikes(
     records: list[dict[str, Any]],
     *,
-    factor: float = SPIKE_FACTOR,
-    window: int = SPIKE_WINDOW,
-    min_history: int = SPIKE_MIN_HISTORY,
-    sustain: int = SPIKE_SUSTAIN,
+    factor: float = _ev_common.SPIKE_FACTOR,
+    window: int = _ev_common.SPIKE_WINDOW,
+    min_history: int = _ev_common.SPIKE_MIN_HISTORY,
+    sustain: int = _ev_common.SPIKE_SUSTAIN,
 ) -> dict[str, Any] | None:
     """Return the first gradient-norm spike and the parameters that spiked most, or None.
 
@@ -80,7 +77,7 @@ def detect_grad_spikes(
     total is judged. The total is the pre-clipping `clip_grad_norm` whenever the run clips,
     since per-parameter norms are read after clipping, and `grad_norm` otherwise.
     """
-    key = _gradient_key(records)
+    key = _ev_common._gradient_key(records)
     state = _GradSpikes(key, factor=factor, window=window, min_history=min_history, sustain=sustain)
     state.feed(records)
     return state.result()
@@ -103,8 +100,8 @@ class _GradSpikes:
     newest), each parameter's last `window` norms (`_spiking_parameters`), its `_Baseline`, the
     count of totals for `min_history`, and the first 20 spike steps with their count."""
 
-    def __init__(self, key: str, *, factor: float = SPIKE_FACTOR, window: int = SPIKE_WINDOW,
-                 min_history: int = SPIKE_MIN_HISTORY, sustain: int = SPIKE_SUSTAIN) -> None:
+    def __init__(self, key: str, *, factor: float = _ev_common.SPIKE_FACTOR, window: int = _ev_common.SPIKE_WINDOW,
+                 min_history: int = _ev_common.SPIKE_MIN_HISTORY, sustain: int = _ev_common.SPIKE_SUSTAIN) -> None:
         self.key, self.factor, self.window, self.min_history, self.sustain = key, factor, window, min_history, sustain
         self.totals: Any = deque(maxlen=window + 1) if window > 0 else []
         self.total_count = 0
@@ -119,12 +116,12 @@ class _GradSpikes:
         per_param, baselines = self.per_param, self.baselines
         for record in sorted(records, key=lambda r: r["step"]):
             step = int(record["step"])
-            if record.get("step_skipped") or _finite(record.get(key)) is None:
+            if record.get("step_skipped") or _ev_system._number(record.get(key)) is None:
                 self._span_unjudged(step)
                 continue
-            total = _finite(record.get(key))
+            total = _ev_system._number(record.get(key))
             totals = list(self.totals)
-            baseline = _median(totals[-window:]) if self.total_count >= min_history else None
+            baseline = _ev_system._median(totals[-window:]) if self.total_count >= min_history else None
             if baseline is not None and baseline > 0 and total >= factor * baseline:
                 self.spike_count += 1
                 if len(self.spike_steps) < 20:
@@ -135,15 +132,15 @@ class _GradSpikes:
                         "grad_norm": total,
                         "baseline": baseline,
                         "ratio": total / baseline,
-                        **robust_score(total, totals[-window:]),
+                        **_ev_common.robust_score(total, totals[-window:]),
                         "parameters": _spiking_parameters(record, per_param, factor, window),
                     }
             self.totals.append(total)
             self.total_count += 1
             totals.append(total)
             lasted: list[dict[str, Any]] = []
-            for name, value in _object(record, "grad_norms").items():
-                norm = _finite(value)
+            for name, value in _ev_common._object(record, "grad_norms").items():
+                norm = _ev_system._number(value)
                 if norm is None:
                     own = baselines.get(name)
                     if own is not None and own.last_step is not None and step == own.last_step + 1:
@@ -157,7 +154,7 @@ class _GradSpikes:
                 if own is None:
                     own = baselines[name] = _Baseline()
                 if len(own.values) >= min_history and norm >= factor * own.low:
-                    usual = _median(list(own.values))
+                    usual = _ev_system._median(list(own.values))
                     if usual > 0 and norm >= factor * usual:
                         if own.last_step is not None and step != own.last_step + 1:
                             own.count = 0
@@ -166,7 +163,7 @@ class _GradSpikes:
                                 "step": step, "total": total, "total_baseline": baseline,
                                 "total_window": totals[-(window + 1):-1],
                                 "parameter": {"name": name, "grad_norm": norm, "baseline": usual,
-                                              "ratio": norm / usual, **robust_score(norm, own.values),
+                                              "ratio": norm / usual, **_ev_common.robust_score(norm, own.values),
                                               "rising_since": step},
                             }
                         own.count += 1
@@ -187,7 +184,7 @@ class _GradSpikes:
                     "grad_norm": starts[0]["total"],
                     "baseline": usual,
                     "ratio": starts[0]["total"] / usual if usual else None,
-                    **(robust_score(starts[0]["total"], starts[0]["total_window"]) if usual else {}),
+                    **(_ev_common.robust_score(starts[0]["total"], starts[0]["total_window"]) if usual else {}),
                     "parameters": parameters[:10],
                     "trigger": "parameter",
                     "sustained": sustain,
@@ -213,7 +210,7 @@ count as flat: float32's machine epsilon, the spacing of the update sizes the ca
 
 
 def detect_update_spikes(
-    records: list[dict[str, Any]], *, window: int = UPDATE_WINDOW, alpha: float = UPDATE_ALPHA
+    records: list[dict[str, Any]], *, window: int = _ev_common.UPDATE_WINDOW, alpha: float = _ev_common.UPDATE_ALPHA
 ) -> dict[str, Any] | None:
     """Return the first jump in the size of the optimizer's update and the parameters whose
     own update moved most, or None.
@@ -318,12 +315,12 @@ def update_spike_not_checked(not_compared: Mapping[str, int] | None) -> dict[str
 
 
 def _update_spikes_judged(
-    records: list[dict[str, Any]], *, window: int = UPDATE_WINDOW, alpha: float = UPDATE_ALPHA
+    records: list[dict[str, Any]], *, window: int = _ev_common.UPDATE_WINDOW, alpha: float = _ev_common.UPDATE_ALPHA
 ) -> tuple[dict[str, Any] | None, dict[str, int] | None]:
     """`detect_update_spikes`'s incident, and the pairs it did not compare because a split total
     met more than one clip call: `{"comparisons", "step", "compared"}`, with `compared` the pairs
     it did compare, or None when every pair was compared."""
-    state = _UpdateSpikes(_gradient_key(records), window, alpha)
+    state = _UpdateSpikes(_ev_common._gradient_key(records), window, alpha)
     return state.feed(sorted(records, key=lambda r: r["step"])).result()
 
 
@@ -332,7 +329,7 @@ class _UpdateSpikes:
     whole-run fact, `_gradient_key`). Keeps the record before (its update sizes, norms and learning
     rates), the last `window` changes, the first incident and the first 20 flagged steps."""
 
-    def __init__(self, key: str, window: int = UPDATE_WINDOW, alpha: float = UPDATE_ALPHA) -> None:
+    def __init__(self, key: str, window: int = _ev_common.UPDATE_WINDOW, alpha: float = _ev_common.UPDATE_ALPHA) -> None:
         self.key, self.window, self.alpha = key, window, alpha
         self.before: tuple[Any, float, dict[str, float], Mapping[str, Any] | None, list[float] | None,
                            int | None] | None = None
@@ -356,10 +353,10 @@ class _UpdateSpikes:
             if record.get("step_skipped"):
                 continue
             sizes = record.get("update_rms")
-            total = _finite(record.get(key))
+            total = _ev_system._number(record.get(key))
             if not isinstance(sizes, Mapping) or total is None:
                 continue
-            own = {str(name): size for name, size in ((n, _finite(v)) for n, v in sizes.items()) if size is not None}
+            own = {str(name): size for name, size in ((n, _ev_system._number(v)) for n, v in sizes.items()) if size is not None}
             if not own:
                 continue
             attempt = record.get("attempt", 0)
@@ -397,7 +394,7 @@ class _UpdateSpikes:
                                  for name in shared),
                                 key=lambda p: (-p["change"], p["name"]),
                             )
-                            lr, lr_before = _lr_list(record), before[4]
+                            lr, lr_before = _ev_common._lr_list(record), before[4]
                             self.first = {
                                 "step": step, "update_rms": largest, "previous": was, "change": change,
                                 "baseline": baseline, "threshold": threshold, **({"flat_history": True} if flat else {}),
@@ -406,7 +403,7 @@ class _UpdateSpikes:
                                 **({"lr": lr} if lr is not None else {}),
                                 **({"lr_before": lr_before} if lr_before is not None else {}),
                             }
-            before = (attempt, total, own, grads, _lr_list(record), calls)
+            before = (attempt, total, own, grads, _ev_common._lr_list(record), calls)
         if before is not None and before[3] is not None:
             before = (*before[:3], dict(before[3]), *before[4:])
         self.before = before
@@ -434,13 +431,13 @@ def _split_totals(
     shared = [name for name in grads if name in grads_before]
     sides = []
     for side, norms in ((total, grads), (before, grads_before)):
-        values = [_finite(v) for v in norms.values()]
+        values = [_ev_system._number(v) for v in norms.values()]
         if not shared or any(v is None for v in values):
             return None
         whole = math.fsum(v * v for v in values)
         if whole <= 0:
             return None
-        part = math.fsum(norm * norm for norm in (_finite(norms[name]) for name in shared))
+        part = math.fsum(norm * norm for norm in (_ev_system._number(norms[name]) for name in shared))
         sides.append(side * math.sqrt(part / whole))
     return sides[0], sides[1]
 
@@ -485,7 +482,7 @@ def grads_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[str
     was read always stands; and the run is `degraded`, as for any entry. A rank's report carries the
     entry as the judge wrote it, and a reader takes it from there (wave AF: no second pass adds this one).
     """
-    return grads_not_read_entry(_Said("grads_not_read").feed(records))
+    return grads_not_read_entry(_ev_moe._Said("grads_not_read").feed(records))
 
 
 def grads_not_read_entry(said: "_Said") -> dict[str, Any] | None:
@@ -521,12 +518,12 @@ def _spiking_parameters(
     window: int,
 ) -> list[dict[str, Any]]:
     found = []
-    for name, value in _object(record, "grad_norms").items():
-        norm = _finite(value)
+    for name, value in _ev_common._object(record, "grad_norms").items():
+        norm = _ev_system._number(value)
         past = list(per_param.get(name, ()))[-window:]
         if norm is None or len(past) < 2:
             continue
-        baseline = _median([v for _, v in past])
+        baseline = _ev_system._median([v for _, v in past])
         if baseline <= 0 or norm < factor * baseline:
             continue
         rising = int(record["step"])
@@ -537,7 +534,7 @@ def _spiking_parameters(
                 break
         found.append(
             {"name": name, "grad_norm": norm, "baseline": baseline,
-             "ratio": norm / baseline, **robust_score(norm, [v for _, v in past]), "rising_since": rising}
+             "ratio": norm / baseline, **_ev_common.robust_score(norm, [v for _, v in past]), "rising_since": rising}
         )
     found.sort(key=lambda p: (p["rising_since"], -p["ratio"]))
     return found[:10]

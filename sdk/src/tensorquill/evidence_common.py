@@ -17,7 +17,7 @@ from array import array
 from typing import Any, Container, Iterable, Mapping
 
 from .flight_rows import _encodable
-from .evidence_system import _median, _number as _finite
+from . import evidence_system as _ev_system
 
 
 OVERLOAD_THRESHOLD = 0.35
@@ -234,11 +234,11 @@ def robust_score(value: float, window: Iterable[Any]) -> dict[str, Any]:
     MAD)` over the finite values of `window`, which never holds `value` itself. With fewer than
     SCORE_MIN_HISTORY finite values the note is `short_history`; with a MAD of 0 (more than half the
     window one value) nothing is divided and the note is `no_dispersion`."""
-    earlier = [v for v in (_finite(x) for x in window) if v is not None]
+    earlier = [v for v in (_ev_system._number(x) for x in window) if v is not None]
     if len(earlier) < SCORE_MIN_HISTORY:
         return {"score": None, "score_note": "short_history"}
-    centre = _median(earlier)
-    spread = _median([abs(v - centre) for v in earlier])
+    centre = _ev_system._median(earlier)
+    spread = _ev_system._median([abs(v - centre) for v in earlier])
     if spread == 0:
         return {"score": None, "score_note": "no_dispersion"}
     return {"score": (value - centre) / (SCORE_SCALE * spread)}
@@ -250,7 +250,7 @@ def score_words(entry: Mapping[str, Any]) -> str | None:
     never shown as 0, and its words are never left out."""
     if not isinstance(entry, Mapping) or "score" not in entry:
         return None
-    score = _finite(entry.get("score"))
+    score = _ev_system._number(entry.get("score"))
     if score is not None:
         return f"score {score:.1f}"
     return _SCORE_WORDS.get(entry.get("score_note"), "no score")  # type: ignore[arg-type]
@@ -327,7 +327,7 @@ class _ScalarContext:
                         numbers.append(float(value))
                         kinds.append(1)
                     else:
-                        finite = _finite(value)
+                        finite = _ev_system._number(value)
                         numbers.append(math.nan if finite is None else finite)
                         kinds.append(2)
                         self.extras[len(numbers) - 1] = value
@@ -377,7 +377,7 @@ class _ScalarContext:
                     number = numbers[self.row_start[row] + place]
                     if number == number:
                         before.append(number)
-            context[name] = {"value": self._value(start + offset), "median_before": _median(before) if before else None}
+            context[name] = {"value": self._value(start + offset), "median_before": _ev_system._median(before) if before else None}
         return context
 
 
@@ -387,7 +387,7 @@ def _lr_list(record: Mapping[str, Any]) -> list[float] | None:
     lr = record.get("lr")
     if not isinstance(lr, list) or not lr:
         return None
-    values = [_finite(v) for v in lr]
+    values = [_ev_system._number(v) for v in lr]
     return None if any(v is None for v in values) else values  # type: ignore[return-value]
 
 
@@ -467,7 +467,7 @@ class _Stamps:
             if self.ordered and self.steps and step < self.steps[-1]:
                 self.ordered = False
             self.steps.append(step)
-            value = _finite(record["ts"]) if "ts" in record else None
+            value = _ev_system._number(record["ts"]) if "ts" in record else None
             self.stamps.append(math.nan if value is None else value)
             self.kinds.append(_TS_MISSING if "ts" not in record else _TS_NUMBER if value is not None else _TS_NOT_A_NUMBER)
         return self

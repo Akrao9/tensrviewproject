@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .identity import MAX_EXPECTED_RANKS
-from .evidence_system import _number as _finite
-from .evidence_common import _rank_order, _rank_ranges
-from .evidence_kinds import with_classes
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_kinds as _ev_kinds
 
 
 def _library_file(name: str) -> bool:
@@ -135,20 +135,20 @@ def group_stopped_stacks(status: Mapping[str, Any] | None) -> dict[str, Any] | N
         return None
     by_place: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
     without: list[Any] = []
-    for rank in sorted(stopped, key=lambda r: _rank_order(r.get("rank"))):
+    for rank in sorted(stopped, key=lambda r: _ev_common._rank_order(r.get("rank"))):
         signature = stack_signature(rank)
         if signature is None:
             without.append(rank.get("rank"))
         else:
             by_place.setdefault(signature, []).append(rank)
     with_stack = [r.get("rank") for members in by_place.values() for r in members]
-    ordered = sorted(by_place.values(), key=lambda members: (-len(members), _rank_order(members[0].get("rank"))))
+    ordered = sorted(by_place.values(), key=lambda members: (-len(members), _ev_common._rank_order(members[0].get("rank"))))
     groups = []
     for members in ordered:
         place = stuck_at(members[0]) or {}
         ranks = [m.get("rank") for m in members]
         groups.append({
-            "ranks": ranks, "rank_ranges": _rank_ranges(ranks),
+            "ranks": ranks, "rank_ranges": _ev_common._rank_ranges(ranks),
             "where": {k: place[k] for k in ("function", "file", "line") if k in place},
             **({"caller": place["caller"]} if "caller" in place else {}),
             **({"in_tensorquill": place["in_tensorquill"]} if "in_tensorquill" in place else {}),
@@ -170,8 +170,8 @@ def group_stopped_stacks(status: Mapping[str, Any] | None) -> dict[str, Any] | N
     else:
         verdict = "no_clear_odd_group"
     return {
-        "stopped_ranks": sorted((r.get("rank") for r in stopped), key=_rank_order),
-        "ranks_with_stack": sorted(with_stack, key=_rank_order),
+        "stopped_ranks": sorted((r.get("rank") for r in stopped), key=_ev_common._rank_order),
+        "ranks_with_stack": sorted(with_stack, key=_ev_common._rank_order),
         "ranks_without_stack": without,
         "verdict": verdict,
         "odd_group": odd,
@@ -212,7 +212,7 @@ def detect_watchdog_incidents(status: Mapping[str, Any] | None) -> list[dict[str
     duplicates = status.get("duplicate_batches") if status else None
     found = [{"kind": "duplicate_batches", **duplicates}] if isinstance(duplicates, Mapping) else []
     found = _progress_incidents(status) + found
-    with_classes(found)
+    _ev_kinds.with_classes(found)
     return found
 
 
@@ -350,7 +350,7 @@ def _capture_stopped_text(incident: Mapping[str, Any]) -> str:
                                     key=lambda r: r.get("rank", 0)) if "capture_last_step" in r), {})
     said = incident["capture_stopped"]
     reason = said.get("reason") if isinstance(said, Mapping) else said
-    ago = _finite(said.get("seconds")) if isinstance(said, Mapping) else None
+    ago = _ev_system._number(said.get("seconds")) if isinstance(said, Mapping) else None
     why = f"{reason}" + (f", {ago:.0f} s ago" if ago is not None else "")
     last = incident.get("capture_last_step")
     when = capture_stopped_step_words(said) or (

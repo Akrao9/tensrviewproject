@@ -56,7 +56,7 @@ from pathlib import Path
 
 import inputs
 from inputs import ev
-from tensorquill import evidence_moe
+from tensorquill import evidence_common, evidence_moe
 
 SPIKE_FACTORS = [3.0, 4.0, 5.0, 8.0]
 SPIKE_SUSTAINS = [2, 3, 5]
@@ -383,12 +383,12 @@ def measure_spike(rows: list[dict]) -> dict:
 
 @contextmanager
 def diversity_drop(line: float):
-    kept = ev.DIVERSITY_DROP
-    ev.DIVERSITY_DROP = evidence_moe.DIVERSITY_DROP = line
+    kept = evidence_common.DIVERSITY_DROP
+    evidence_common.DIVERSITY_DROP = line
     try:
         yield
     finally:
-        ev.DIVERSITY_DROP = evidence_moe.DIVERSITY_DROP = kept
+        evidence_common.DIVERSITY_DROP = kept
 
 
 def samples_at(rows: list[dict], drop: float) -> tuple[list[dict], list[float]]:
@@ -405,12 +405,12 @@ def samples_at(rows: list[dict], drop: float) -> tuple[list[dict], list[float]]:
         seen.append(diversity / median if median else None)
         return rule(counts, k, diversity, window)
 
-    ev._jump_overloaded = evidence_moe._jump_overloaded = watched
+    evidence_moe._jump_overloaded = watched
     try:
         with diversity_drop(drop):
             samples = ev._moe_samples(rows, sizes, top_k, ev.OVERLOAD_THRESHOLD)
     finally:
-        ev._jump_overloaded = evidence_moe._jump_overloaded = rule
+        evidence_moe._jump_overloaded = rule
     return samples, seen
 
 

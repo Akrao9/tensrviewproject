@@ -25,20 +25,13 @@ from . import manifest as _manifest
 from .jsontext import loads as _json_loads
 from .identity import MAX_EXPECTED_RANKS
 from .runs_not_stored import rows_not_newer_note
-from .evidence_common import SPIKE_SUSTAIN, _rank_ranges
-from .evidence_kinds import INCIDENT_CLASSES, KIND_CHECK_VALUES, KIND_INPUTS, SERVER_KINDS, incident_class, with_classes
-from .evidence_records import (
-    _attempt_place, _newest_part, _newest_stamp, _own_rank, _read_part, _whole_attempt, rank_number,
-    stored_attempt_order,
-)
-from .evidence_trends import MEASUREMENT_BLOCKS
-from .evidence_liveness import (
-    _check_other_sources, _missing_counted, _missing_listed, capture_stopped_step_words, detect_watchdog_incidents,
-)
-from .evidence_thresholds import _count, _given_thresholds, _read_thresholds, _same_threshold, check_thresholds
-from .evidence_checks import (
-    LIVENESS_KINDS, _NO_STATUS, _liveness_not_checked, checked_where_reported, other_kind_checks,
-)
+from . import evidence_common as _ev_common
+from . import evidence_kinds as _ev_kinds
+from . import evidence_records as _ev_records
+from . import evidence_trends as _ev_trends
+from . import evidence_liveness as _ev_liveness
+from . import evidence_thresholds as _ev_thresholds
+from . import evidence_checks as _ev_checks
 
 
 def _watchdog_beside(source: Any) -> Path | None:
@@ -46,7 +39,7 @@ def _watchdog_beside(source: Any) -> Path | None:
         return None
     directory = Path(source).resolve()
     status = directory / "watchdog.json"
-    if rank_number(directory.name) is not None and not status.is_file():
+    if _ev_records.rank_number(directory.name) is not None and not status.is_file():
         return directory.parent / status.name
     return status
 
@@ -142,7 +135,7 @@ def _missing_reason(folder: Path, status: Any = _STATUS_UNREAD) -> str:
         return MISSING_SERVER_STOPPED.format(written=_written(status))
     state = status.get("run_state")
     reasons = state.get("reasons") if isinstance(state, Mapping) else None
-    number = rank_number(folder.name)
+    number = _ev_records.rank_number(folder.name)
     for reason in reasons if isinstance(reasons, list) else ():
         if not isinstance(reason, Mapping) or reason.get("code") != "ranks_unknown":
             continue
@@ -202,12 +195,12 @@ def read_server_report(
     as `build_evidence` does (L15, Nov 20, 2026: it read as `other_thresholds`, or as `current`
     for a bool equal to the server's value).
     """
-    check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
+    _ev_thresholds.check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                      starve_window=starve_window, starve_ratio=starve_ratio,
                      update_window=update_window, below_precision=below_precision)
     folder = Path(folder)
-    stored, _, unknown = _newest_part(folder)
-    order, attempt_order = stored_attempt_order(folder)
+    stored, _, unknown = _ev_records._newest_part(folder)
+    order, attempt_order = _ev_records.stored_attempt_order(folder)
 
     revision: str | None = None
 
@@ -232,7 +225,7 @@ def read_server_report(
     revision = hashlib.sha256(text.encode("utf-8")).hexdigest()
     if (
         not isinstance(report, dict) or report.get("schema_version") != 1 or report.get("source") != "tensorquill-server"
-        or not isinstance(report.get("incidents"), list) or _whole_attempt(report.get("attempt")) is None
+        or not isinstance(report.get("incidents"), list) or _ev_records._whole_attempt(report.get("attempt")) is None
         or not isinstance(report.get("checked") or [], list) or not isinstance(report.get("thresholds") or {}, dict)
     ):
         return result("unusable", "incidents.json is not a report this version can read")
@@ -240,31 +233,31 @@ def read_server_report(
                            for i in report["incidents"]]
     if f"rank={report.get('rank')}" != folder.resolve().name or str(report.get("run_id")) != folder.resolve().parent.name:
         return result("unusable", f"incidents.json is for run {report.get('run_id')!r} rank {report.get('rank')!r}, not this folder")
-    absent = [kind for kind in SERVER_KINDS if kind not in (report.get("checked") or ())]
+    absent = [kind for kind in _ev_kinds.SERVER_KINDS if kind not in (report.get("checked") or ())]
     if absent:
         return result("unusable", f"the server's report does not cover {', '.join(absent)} (an older server wrote it)", report)
     if unknown or stored is None:
         return result("unusable", "the stored parts are not named by attempt and step, so the report cannot be dated", report)
     applied = report.get("thresholds") or {}
-    if applied.get("spike_sustain") != SPIKE_SUSTAIN:
+    if applied.get("spike_sustain") != _ev_common.SPIKE_SUSTAIN:
         return result("unusable", "the server's report was made without the per-parameter gradient and stalled-weight"
                       " rules (an older server wrote it)", report)
-    asked = _given_thresholds({
+    asked = _ev_thresholds._given_thresholds({
         "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
         "starve_window": starve_window, "starve_ratio": starve_ratio,
         "update_window": update_window, "below_precision": below_precision,
     })
-    applied = {**applied, "below_precision": _read_thresholds(report)[0]["below_precision"]}
-    differing = [name for name, value in asked.items() if not _same_threshold(value, applied.get(name))]
+    applied = {**applied, "below_precision": _ev_thresholds._read_thresholds(report)[0]["below_precision"]}
+    differing = [name for name, value in asked.items() if not _ev_thresholds._same_threshold(value, applied.get(name))]
     if differing:
         what = ", ".join(f"{name} {applied.get(name)!r} where {asked[name]!r} was asked for" for name in differing)
         return result("other_thresholds", f"the server applied {what}", report)
-    last_step = _whole_attempt(report.get("last_step"))
+    last_step = _ev_records._whole_attempt(report.get("last_step"))
     reported = (report["attempt"], last_step if last_step is not None else -(2**63))
     where = f"step {last_step} of attempt {report['attempt']}"
     if reported == stored:
         return result("current", f"the server's report is current through {where}", report)
-    if (_attempt_place(order, reported[0]), reported[1]) < (_attempt_place(order, stored[0]), stored[1]):
+    if (_ev_records._attempt_place(order, reported[0]), reported[1]) < (_ev_records._attempt_place(order, stored[0]), stored[1]):
         return result("behind", f"the server's report stops at {where} and the store holds step {stored[1]} of"
                       f" attempt {stored[0]}", report)
     return result("unusable", f"the server's report reaches {where}, past the stored step {stored[1]} of"
@@ -308,7 +301,7 @@ def _report_evidence(
     if status is not None and isinstance(status.get("incidents"), list):
         stream_incidents = [dict(incident) for incident in status["incidents"]]
     else:
-        stream_incidents = detect_watchdog_incidents(status)
+        stream_incidents = _ev_liveness.detect_watchdog_incidents(status)
     incidents.extend(stream_incidents)
     not_checked = [
         dict(item) for item in report.get("not_checked") or ()
@@ -316,18 +309,18 @@ def _report_evidence(
     ]
 
     def newest_ts() -> float | None:
-        _, part, _ = _newest_part(folder)
-        return _newest_stamp(_read_part(part) if part else ())
+        _, part, _ = _ev_records._newest_part(folder)
+        return _ev_records._newest_stamp(_ev_records._read_part(part) if part else ())
 
-    last_step = _whole_attempt(report.get("last_step")) or 0
-    traincheck_summary, recorder_summary = _check_other_sources(
+    last_step = _ev_records._whole_attempt(report.get("last_step")) or 0
+    traincheck_summary, recorder_summary = _ev_liveness._check_other_sources(
         incidents, stream_incidents, not_checked, last_step=last_step, newest_ts=newest_ts,
         traincheck=traincheck, flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix,
     )
     incidents.extend(i for i in record_incidents if i.get("kind") == "replica_drift")
-    with_classes(incidents)
-    applied, assumed = _read_thresholds(report)
-    own_rank = report.get("rank") if _whole_attempt(report.get("rank")) is not None else _own_rank(folder)
+    _ev_kinds.with_classes(incidents)
+    applied, assumed = _ev_thresholds._read_thresholds(report)
+    own_rank = report.get("rank") if _ev_records._whole_attempt(report.get("rank")) is not None else _ev_records._own_rank(folder)
     evidence = {
         "schema_version": 1,
         "run_id": report.get("run_id"),
@@ -346,7 +339,7 @@ def _report_evidence(
         **({"resume_config": dict(config)} if isinstance(config := report.get("resume_config"), Mapping) else {}),
         **({"head_trends": dict(heads)} if isinstance(heads := report.get("head_trends"), Mapping) and heads else {}),
         **({"moe_source": dict(source)} if isinstance(source := report.get("moe_source"), Mapping) and source else {}),
-        **{name: dict(block) for name in MEASUREMENT_BLOCKS if isinstance(block := report.get(name), Mapping) and block},
+        **{name: dict(block) for name in _ev_trends.MEASUREMENT_BLOCKS if isinstance(block := report.get(name), Mapping) and block},
         **({"flight_recorder": recorder_summary} if recorder_summary else {}),
         **({"traincheck": traincheck_summary} if traincheck_summary else {}),
         **({"watchdog": {**{k: status[k] for k in (
@@ -356,18 +349,18 @@ def _report_evidence(
     }
     rank_checks = report.get("kind_checks")
     if isinstance(rank_checks, Mapping) and all(
-        isinstance(rank_checks.get(kind), Mapping) and rank_checks[kind].get("value") in KIND_CHECK_VALUES
-        for kind in SERVER_KINDS
+        isinstance(rank_checks.get(kind), Mapping) and rank_checks[kind].get("value") in _ev_kinds.KIND_CHECK_VALUES
+        for kind in _ev_kinds.SERVER_KINDS
     ):
-        others = other_kind_checks(
+        others = _ev_checks.other_kind_checks(
             status=status, status_expected=True, not_checked=not_checked,
             flight_recorder=flight_recorder is not None, traincheck=traincheck is not None,
         )
-        evidence["kind_checks"] = checked_where_reported({
-            kind: dict({**rank_checks, **others}[kind]) for kind in INCIDENT_CLASSES
+        evidence["kind_checks"] = _ev_checks.checked_where_reported({
+            kind: dict({**rank_checks, **others}[kind]) for kind in _ev_kinds.INCIDENT_CLASSES
         }, incidents)
     evidence["run_state"] = _per_rank_run_state(evidence, status, _status_age(status), steps_judged=bool(report.get("steps")),
-                                                attempt=_whole_attempt(report.get("attempt")))
+                                                attempt=_ev_records._whole_attempt(report.get("attempt")))
     return evidence
 
 
@@ -385,7 +378,7 @@ def _reason(state: str, code: str, detail: str, **extra: Any) -> dict[str, Any]:
 def newest_attempt(records: Iterable[Mapping[str, Any]]) -> int | None:
     """The newest attempt among `records` (a record that names none is attempt 0), or None for
     none: the one that first appears last (contract 1), not the highest number."""
-    places = dict.fromkeys(_whole_attempt(r.get("attempt", 0)) or 0 for r in records)
+    places = dict.fromkeys(_ev_records._whole_attempt(r.get("attempt", 0)) or 0 for r in records)
     return next(reversed(places), None)
 
 
@@ -436,9 +429,9 @@ def _kinds_judged(checks: Any) -> dict[str, Any]:
     `judged_to_stop`; empty when its report or evidence does not say."""
     if not isinstance(checks, Mapping):
         return {}
-    own = [checks.get(kind) for kind in KIND_INPUTS]
+    own = [checks.get(kind) for kind in _ev_kinds.KIND_INPUTS]
     return {"kinds_checked": sum(1 for check in own if isinstance(check, Mapping) and check.get("value") == "checked"),
-            "kinds": len(KIND_INPUTS)}
+            "kinds": len(_ev_kinds.KIND_INPUTS)}
 
 
 def judged_to_stop_words(judged: Mapping[Any, Any] | None) -> str | None:
@@ -491,7 +484,7 @@ def _stop_said(stop: Any) -> str:
         last = stop.get("last_stored_step")
         return (f"{reason}, its step not readable from the stop notice"
                 + (f"; the file's last stored step is {last}" if isinstance(last, int) and not isinstance(last, bool) else ""))
-    words = capture_stopped_step_words(stop)
+    words = _ev_liveness.capture_stopped_step_words(stop)
     return f"{reason}, {words}" if words else reason
 
 
@@ -551,7 +544,7 @@ def _not_current_by_status(status: Mapping[str, Any], judged: Mapping[int, int |
         rank = entry.get("rank")
         if not isinstance(rank, int) or isinstance(rank, bool) or rank not in judged:
             continue
-        shown, was = _whole_attempt(entry.get("attempt")), judged[rank]
+        shown, was = _ev_records._whole_attempt(entry.get("attempt")), judged[rank]
         if entry.get("attempt_without_steps") is True and shown is not None and shown == was:
             continue
         if entry.get("attempt_without_steps") is True:
@@ -637,8 +630,8 @@ def run_state(
     """
     reasons: list[dict[str, Any]] = []
     listed = list(incidents)
-    observed = [i for i in listed if incident_class(i.get("kind")) == "observation"]
-    incidents = [i for i in listed if incident_class(i.get("kind")) != "observation"]
+    observed = [i for i in listed if _ev_kinds.incident_class(i.get("kind")) == "observation"]
+    incidents = [i for i in listed if _ev_kinds.incident_class(i.get("kind")) != "observation"]
     if incidents:
         kinds = list(dict.fromkeys(str(i.get("kind")) for i in incidents))
         reasons.append(_reason("unhealthy", "incidents", f"{len(incidents)} incident{'s' if len(incidents) != 1 else ''}"
@@ -658,10 +651,10 @@ def run_state(
         judged = set(judged_ranks)
         listed = {r.get("rank") for r in status.get("ranks") or () if isinstance(r, Mapping)}
         world_size = status.get("world_size")
-        expected = set(_missing_listed(status))
+        expected = set(_ev_liveness._missing_listed(status))
         if isinstance(world_size, int) and not isinstance(world_size, bool) and 0 < world_size <= MAX_EXPECTED_RANKS:
             expected |= set(range(world_size)) - listed
-        expected |= set(_missing_counted(status))
+        expected |= set(_ev_liveness._missing_counted(status))
         for rank in sorted(expected - judged):
             unknown.setdefault(rank, "the server's status expects it and it has not connected")
         for rank, why in _not_current_by_status(status, judged_attempts or {}).items():
@@ -676,7 +669,7 @@ def run_state(
                 if all(str(n) in {str(k) for k in (judged_to_stop or {})} for n in ranks)
                 else f"nothing is said about incidents on them, but {judged_said}")
         reasons.append(_reason("unknown", "ranks_unknown", f"{len(ranks)} rank{'s' if len(ranks) != 1 else ''} without"
-                               f" a current report ({_rank_ranges(ranks, 8)}): {tail}", ranks=ranks[:LISTED_RANKS],
+                               f" a current report ({_ev_common._rank_ranges(ranks, 8)}): {tail}", ranks=ranks[:LISTED_RANKS],
                                **({"ranks_omitted": len(ranks) - LISTED_RANKS} if len(ranks) > LISTED_RANKS else {})))
     entries = [r for r in (status.get("ranks") or () if status is not None else ()) if isinstance(r, Mapping)]
     stopped = {r.get("rank"): r["capture_stopped"] for r in entries if r.get("capture_stopped") is not None}
@@ -704,7 +697,7 @@ def run_state(
             ranks=ranks, states=words))
     if status is None:
         if status_expected:
-            reasons.append(_reason("degraded", "no_status", _NO_STATUS))
+            reasons.append(_reason("degraded", "no_status", _ev_checks._NO_STATUS))
     else:
         summary = status.get("summary")
         if summary == "server_stopped":
@@ -719,13 +712,13 @@ def run_state(
         if summary not in (*_STATUS_HEALTHY, "server_stopped"):
             reasons.append(_reason("unknown", "status_summary", f"the server's status says {summary!r}",
                                    summary=summary))
-    unjudged, why = _liveness_not_checked(status)
+    unjudged, why = _ev_checks._liveness_not_checked(status)
     if unjudged:
         reasons.append(_reason(
             "degraded", "liveness_not_checked",
-            f"{' and '.join(LIVENESS_KINDS)} not checked on {len(unjudged)} rank{'s' if len(unjudged) != 1 else ''}:"
+            f"{' and '.join(_ev_checks.LIVENESS_KINDS)} not checked on {len(unjudged)} rank{'s' if len(unjudged) != 1 else ''}:"
             f" {'; '.join(why)}",
-            ranks=unjudged[:LISTED_RANKS], kinds=list(LIVENESS_KINDS),
+            ranks=unjudged[:LISTED_RANKS], kinds=list(_ev_checks.LIVENESS_KINDS),
             **({"ranks_omitted": len(unjudged) - LISTED_RANKS} if len(unjudged) > LISTED_RANKS else {})))
     checks = [item for item in not_checked if isinstance(item, Mapping)]
     if checks:
@@ -1142,7 +1135,7 @@ def _same_place(reported: tuple[Any, Any], stored: Any) -> bool:
     """Whether a report's `(attempt, last_step)` names the stored part's: each a whole number (`_whole_attempt`) and
     equal. A bool or a float is never a step or an attempt here, where `==` took `True` and `1.0` for 1 (lane H1)."""
     places = (*reported, *tuple(stored))
-    return len(places) == 4 and all(_whole_attempt(value) is not None for value in places) and tuple(reported) == tuple(stored)
+    return len(places) == 4 and all(_ev_records._whole_attempt(value) is not None for value in places) and tuple(reported) == tuple(stored)
 
 
 def _report_freshness(look: Mapping[str, Any], judged: bool) -> dict[str, Any] | None:
@@ -1172,12 +1165,12 @@ def _rows_not_newer(entries: Iterable[Any]) -> dict[str, Any] | None:
         if not isinstance(entry, Mapping):
             continue
         rank, count = entry.get("rank"), entry.get("rows_not_newer")
-        if not (type(rank) is int and rank >= 0) or not _count(count):
+        if not (type(rank) is int and rank >= 0) or not _ev_thresholds._count(count):
             continue
         ranks.append(rank)
         rows += count
         confirmed = entry.get("late_steps_confirmed")
-        late += confirmed if _count(confirmed) else 0
+        late += confirmed if _ev_thresholds._count(confirmed) else 0
     if not ranks:
         return None
     return {"rows": rows, **({"late_steps_confirmed": late} if late else {}), "ranks": sorted(ranks)}
@@ -1200,7 +1193,7 @@ def _rows_not_newer_said(found: Mapping[str, Any], *, ranges: bool) -> dict[str,
     an `unavailable` kind would read such a run `degraded`."""
     return {"rows": found["rows"],
             **({"late_steps_confirmed": found["late_steps_confirmed"]} if "late_steps_confirmed" in found else {}),
-            **({"rank_ranges": _rank_ranges(found["ranks"], 8)} if ranges else {}),
+            **({"rank_ranges": _ev_common._rank_ranges(found["ranks"], 8)} if ranges else {}),
             "includes_replays": True,
             "note": rows_not_newer_note(found["rows"], found.get("late_steps_confirmed", 0)),
             "repeated_steps_note": REPEATS_NOT_SEEN}
@@ -1231,12 +1224,12 @@ def _dropped_rows_said(status: Mapping[str, Any] | None) -> dict[str, Any]:
     found = dropped_rows(status)
     if found is not None:
         said["dropped_rows"] = {"rows": found["rows"], **({"by_key": found["by_key"]} if found.get("by_key") else {}),
-                                "rank_ranges": _rank_ranges((item["rank"] for item in found["ranks"]), 8),
+                                "rank_ranges": _ev_common._rank_ranges((item["rank"] for item in found["ranks"]), 8),
                                 "upper_bound": True, "note": found["note"]}
     refused = refused_batches(status)
     if refused is not None:
         said["refused_batches"] = {"batches": refused["batches"], **({"by_key": refused["by_key"]} if refused.get("by_key") else {}),
-                                   "rank_ranges": _rank_ranges((item["rank"] for item in refused["ranks"]), 8),
+                                   "rank_ranges": _ev_common._rank_ranges((item["rank"] for item in refused["ranks"]), 8),
                                    "note": refused["note"]}
     entries = status.get("ranks") if isinstance(status, Mapping) else None
     not_newer = _rows_not_newer(entries) if isinstance(entries, list) else None

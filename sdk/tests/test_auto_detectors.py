@@ -173,8 +173,10 @@ def test_the_all_ranks_view_runs_no_detector_and_asks_for_no_binary(tmp_path, mo
     a binary, with `--watch` or without."""
     monkeypatch.setattr(judge, "find_binary", lambda *a, **k: pytest.fail("the binary was looked for"))
     monkeypatch.setattr(judge, "binary_protocol", lambda *a, **k: pytest.fail("a binary was asked its protocol"))
+    from tensorquill import evidence_watch
+
     asked = []
-    monkeypatch.setattr(ev, "watch", lambda *a, **options: asked.append(options) or tmp_path / "x.json")
+    monkeypatch.setattr(evidence_watch, "watch", lambda *a, **options: asked.append(options) or tmp_path / "x.json")
     for typed in (("--watch",), ()):
         status, _, err = run_main(monkeypatch, capsys, tmp_path, "--rank", "all", *typed)
         assert (status, err) == (0, "")

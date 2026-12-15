@@ -13,12 +13,10 @@ import math
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .evidence_system import _number as _finite
-from .evidence_common import _carried, _object, _wire_float, layer_entries
-from .evidence_records import attempts_first_seen, scalar_points_in_order, set_apart_scalars
-from .evidence_summary import (
-    _SampleLookup, _TABLE_LOOKUP, _missing_sample, expert_load_table, first_incident, incident_summary,
-)
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_records as _ev_records
+from . import evidence_summary as _ev_summary
 
 
 MISSING_COLOR = (48, 54, 64)
@@ -87,14 +85,14 @@ def export_rerun(
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    hit = first_incident(evidence)
+    hit = _ev_summary.first_incident(evidence)
     incident_layer = hit["layer"] if hit is not None else 1
     run_id = str(evidence.get("run_id") or "tensorquill-run")
 
     rr.init("tensorquill", recording_id=run_id)
     try:
         rr.save(out_path)
-        rr.log("/incident/summary", rr.TextDocument(incident_summary(evidence)), static=True)
+        rr.log("/incident/summary", rr.TextDocument(_ev_summary.incident_summary(evidence)), static=True)
 
         all_samples = list(evidence.get("samples", ()))
         steps = sorted({int(sample["step"]) for sample in all_samples})
@@ -123,19 +121,19 @@ def export_rerun(
                     name="MoE routing",
                 )
             )
-            looked_up = _TABLE_LOOKUP.set(_SampleLookup(evidence))
+            looked_up = _ev_summary._TABLE_LOOKUP.set(_ev_summary._SampleLookup(evidence))
             try:
                 for step in steps:
                     rr.set_time("training_step", sequence=step)
                     rr.log(
                         "/incident/expert_load",
                         rr.TextDocument(
-                            expert_load_table(evidence, step, incident_layer),
+                            _ev_summary.expert_load_table(evidence, step, incident_layer),
                             media_type=rr.MediaType.MARKDOWN,
                         ),
                     )
             finally:
-                _TABLE_LOOKUP.reset(looked_up)
+                _ev_summary._TABLE_LOOKUP.reset(looked_up)
             for layer in range(1, layer_count + 1):
                 rr.log(
                     f"/routing/layers/layer-{layer:02}",
@@ -145,7 +143,7 @@ def export_rerun(
             for step in steps:
                 rr.set_time("training_step", sequence=step)
                 step_samples = [
-                    by_key.get((step, layer)) or _missing_sample(step, layer, expert_count)
+                    by_key.get((step, layer)) or _ev_summary._missing_sample(step, layer, expert_count)
                     for layer in range(1, layer_count + 1)
                 ]
                 shares = np.full((layer_count, expert_count), np.nan, dtype=np.float32)
@@ -191,43 +189,43 @@ def export_rerun(
         probe_invalid = [False]
         if records is not None:
             records = list(records)
-            order = attempt_order if attempt_order is not None else attempts_first_seen(records)
-            records, scalar_only = set_apart_scalars(records)
+            order = attempt_order if attempt_order is not None else _ev_records.attempts_first_seen(records)
+            records, scalar_only = _ev_records.set_apart_scalars(records)
             standing: dict[str, dict[int, Any]] = {}
-            for point in scalar_points_in_order(scalar_only, order=order):
+            for point in _ev_records.scalar_points_in_order(scalar_only, order=order):
                 for name, val in (point.get("scalars") or {}).items() if isinstance(point.get("scalars"), Mapping) else ():
                     if val is not None:
                         standing.setdefault(str(name), {})[int(point["step"])] = val
             overridden = {name: set(at) for name, at in standing.items()}
             for record in records:
                 rr.set_time("training_step", sequence=int(record["step"]))
-                grad_norm = _finite(record.get("grad_norm"))
+                grad_norm = _ev_system._number(record.get("grad_norm"))
                 if grad_norm is not None:
                     rr.log("/training/grad_norm", rr.Scalars(grad_norm))
                     training_paths["/training/grad_norm"] = "Gradient norm"
-                clip_norm = _finite(record.get("clip_grad_norm"))
+                clip_norm = _ev_system._number(record.get("clip_grad_norm"))
                 if clip_norm is not None:
                     rr.log("/training/clip_grad_norm", rr.Scalars(clip_norm))
                     training_paths["/training/clip_grad_norm"] = "Pre-clipping gradient norm"
-                weights = [v for v in _object(record, "weight_norms").values() if _finite(v) is not None]
+                weights = [v for v in _ev_common._object(record, "weight_norms").values() if _ev_system._number(v) is not None]
                 if weights:
                     rr.log("/training/weight_norm", rr.Scalars(math.sqrt(sum(v * v for v in weights))))
                     training_paths["/training/weight_norm"] = "Weight norm"
                 lr = record.get("lr")
-                if isinstance(lr, list) and lr and _carried(lr[0]):
-                    rr.log("/training/lr", rr.Scalars(float(_wire_float(lr[0]))))
+                if isinstance(lr, list) and lr and _ev_common._carried(lr[0]):
+                    rr.log("/training/lr", rr.Scalars(float(_ev_common._wire_float(lr[0]))))
                     training_paths["/training/lr"] = "Learning rate"
-                scale = _finite(record.get("grad_scale"))
+                scale = _ev_system._number(record.get("grad_scale"))
                 if scale is not None:
                     rr.log("/training/grad_scale", rr.Scalars(scale))
                     training_paths["/training/grad_scale"] = "Loss scale"
                 if "step_skipped" in record:
                     rr.log("/training/step_skipped", rr.Scalars(float(bool(record["step_skipped"]))))
                     training_paths["/training/step_skipped"] = "Update skipped (by the loss scaler or the caller)"
-                for name, val in _object(record, "scalars").items():
+                for name, val in _ev_common._object(record, "scalars").items():
                     if int(record["step"]) in overridden.get(name, ()):
                         continue
-                    value = _finite(val)
+                    value = _ev_system._number(val)
                     if value is not None:
                         entity = _logged_entity(rr, str(name))
                         rr.log(entity, rr.Scalars(value))
@@ -235,9 +233,9 @@ def export_rerun(
                 probe = record.get("probe")
                 if probe and isinstance(probe, Mapping):
                     probe_series |= _log_probe(rr, probe, probe_hist, probe_maps, probe_invalid)
-                for layer_name, stats in layer_entries(record):
+                for layer_name, stats in _ev_common.layer_entries(record):
                     for key, val in stats.items():
-                        val = _finite(val)
+                        val = _ev_system._number(val)
                         if val is not None:
                             entity = (f"/layers/{rr.escape_entity_path_part(str(layer_name))}"
                                       f"/{rr.escape_entity_path_part(str(key))}")
@@ -246,7 +244,7 @@ def export_rerun(
             for name, at in standing.items():
                 entity = _logged_entity(rr, name)
                 for step, val in sorted(at.items()):
-                    value = _finite(val)
+                    value = _ev_system._number(val)
                     if value is not None:
                         rr.set_time("training_step", sequence=step)
                         rr.log(entity, rr.Scalars(value))
@@ -300,14 +298,14 @@ def _log_probe(
     logit and entropy series. Returns whether any series was logged."""
     import numpy as np
 
-    for layer, hist in _object(probe, "histograms").items():
+    for layer, hist in _ev_common._object(probe, "histograms").items():
         if not isinstance(hist, Mapping):
             continue
         counts = hist.get("counts")
-        lo, hi = _finite(hist.get("lo")), _finite(hist.get("hi"))
+        lo, hi = _ev_system._number(hist.get("lo")), _ev_system._number(hist.get("hi"))
         if not isinstance(counts, list) or not counts or lo is None or hi is None:
             continue
-        if any(_finite(count) is None for count in counts):
+        if any(_ev_system._number(count) is None for count in counts):
             continue
         width = (hi - lo) / len(counts)
         entity = f"/probe/histograms/{rr.escape_entity_path_part(layer)}"
@@ -318,22 +316,22 @@ def _log_probe(
         ))
         hist_paths[entity] = layer
     series = False
-    for layer, att in _object(probe, "attention").items():
+    for layer, att in _ev_common._object(probe, "attention").items():
         if not isinstance(att, Mapping):
             continue
         part = rr.escape_entity_path_part(str(layer))
-        logits = [v for v in (_finite(x) for x in _listed(att.get("max_logit"))) if v is not None]
+        logits = [v for v in (_ev_system._number(x) for x in _listed(att.get("max_logit"))) if v is not None]
         if logits:
             rr.log(f"/probe/max_logit/{part}", rr.Scalars(max(logits)))
             series = True
-        shares = [v for v in (_finite(x) for x in _listed(att.get("entropy_share"))) if v is not None]
-        if not shares and _finite(att.get("max_entropy")):
+        shares = [v for v in (_ev_system._number(x) for x in _listed(att.get("entropy_share"))) if v is not None]
+        if not shares and _ev_system._number(att.get("max_entropy")):
             top = float(att["max_entropy"])
-            shares = [v / top for v in (_finite(x) for x in _listed(att.get("entropy"))) if v is not None]
+            shares = [v / top for v in (_ev_system._number(x) for x in _listed(att.get("entropy"))) if v is not None]
         if shares:
             rr.log(f"/probe/entropy/{part}", rr.Scalars(sum(shares) / len(shares)))
             series = True
-        invalid_rows = _finite(att.get("invalid_rows"))
+        invalid_rows = _ev_system._number(att.get("invalid_rows"))
         if invalid_rows:
             rr.log(f"/probe/invalid_rows/{part}", rr.Scalars(invalid_rows))
             invalid_series[0] = True

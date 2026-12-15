@@ -35,16 +35,13 @@ from tensorquill import evidence_all_ranks, evidence_rank, evidence_records, evi
 from tensorquill.trigger import Trigger
 from test_report_wait import hand_run, write_status
 
-WATCHDOG_READERS = (ev, evidence_status, evidence_rank, evidence_watch, evidence_all_ranks)
-
 
 @pytest.fixture(autouse=True)
 def parts_are_never_read(monkeypatch):
     def refuse(path):
         raise AssertionError(f"a watcher with a current report read {path}")
 
-    for module in (ev, evidence_records, evidence_status, evidence_all_ranks):
-        monkeypatch.setattr(module, "_read_part", refuse)
+    monkeypatch.setattr(evidence_records, "_read_part", refuse)
 
 
 def edit_json(path: Path, change) -> None:
@@ -98,9 +95,7 @@ def watch_with_changes(monkeypatch, target: Path, out: Path, changes: dict[int, 
             changes[looks]()
         return real(path)
 
-    for module in WATCHDOG_READERS:
-        if hasattr(module, "read_watchdog"):
-            monkeypatch.setattr(module, "read_watchdog", between)
+    monkeypatch.setattr(evidence_status, "read_watchdog", between)
     written: list[dict] = []
     told: list[dict] = []
 

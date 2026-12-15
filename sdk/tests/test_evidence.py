@@ -1057,8 +1057,7 @@ def test_watch_follows_a_growing_jsonl_file_and_new_parquet_parts(tmp_path):
 
 
 def test_reading_one_rank_leaves_the_other_ranks_parts_unread(tmp_path, monkeypatch):
-    from tensorquill import evidence
-    from tensorquill import evidence_all_ranks, evidence_records, evidence_status
+    from tensorquill import evidence_records
 
     pq = pytest.importorskip("pyarrow.parquet")
     import pyarrow as pa
@@ -1069,9 +1068,8 @@ def test_reading_one_rank_leaves_the_other_ranks_parts_unread(tmp_path, monkeypa
     run_dir = tmp_path / "runs" / "r"
     _write_parts(run_dir, [record for group in ranks.values() for record in group], rows_per_part=10)
     read = []
-    real = evidence._read_part
-    for module in (evidence, evidence_records, evidence_status, evidence_all_ranks):
-        monkeypatch.setattr(module, "_read_part", lambda path: (read.append(path), real(path))[1])
+    real = evidence_records._read_part
+    monkeypatch.setattr(evidence_records, "_read_part", lambda path: (read.append(path), real(path))[1])
 
     def steps_of(records):
         return [(r["rank"], r["step"]) for r in records]
@@ -1081,7 +1079,7 @@ def test_reading_one_rank_leaves_the_other_ranks_parts_unread(tmp_path, monkeypa
         assert steps_of(tensorquill.load_records(run_dir, rank=rank, all_attempts=True)) == steps_of(written)
         assert len(read) == -(-len(written) // 10) and {p.parent.parent.name for p in read} == {f"rank={rank}"}
         read.clear()
-        tail = evidence._Tail(run_dir, rank)
+        tail = evidence_records._Tail(run_dir, rank)
         assert tail.poll() and steps_of(tail.records) == steps_of(written)
         assert {p.parent.parent.name for p in read} == {f"rank={rank}"}
         read.clear()
@@ -1090,7 +1088,7 @@ def test_reading_one_rank_leaves_the_other_ranks_parts_unread(tmp_path, monkeypa
     assert tensorquill.load_records(run_dir, rank=7) == [] and not read  # no folder for that rank
     everyone = tensorquill.load_records(run_dir, all_attempts=True)
     assert sorted(steps_of(everyone)) == sorted(steps_of([r for group in ranks.values() for r in group]))
-    assert evidence._parquet_parts(run_dir, 1) == [p for p in evidence._parquet_parts(run_dir) if "rank=1" in p.parts]
+    assert evidence_records._parquet_parts(run_dir, 1) == [p for p in evidence_records._parquet_parts(run_dir) if "rank=1" in p.parts]
 
     # Without the server's folders nothing can be skipped by name, and the records are filtered.
     flat = tmp_path / "flat"
@@ -1098,7 +1096,7 @@ def test_reading_one_rank_leaves_the_other_ranks_parts_unread(tmp_path, monkeypa
     mixed = [r for step in range(6) for rank in range(3) for r in _steps(1, [step], rank=rank)]
     pq.write_table(pa.Table.from_batches([records_to_batch(mixed)]), flat / "part-00000000-00000005.parquet")
     assert steps_of(tensorquill.load_records(flat, rank=1, all_attempts=True)) == [(1, s) for s in range(6)]
-    tail = evidence._Tail(flat, 2)
+    tail = evidence_records._Tail(flat, 2)
     assert tail.poll() and steps_of(tail.records) == [(2, s) for s in range(6)]
 
 

@@ -20,23 +20,14 @@ from typing import Any, Mapping
 
 from .identity import MalformedRecordError
 from .sink import is_records_path, read_end_marker
-from .evidence_common import ALL_RANKS, _rank_ranges
-from .evidence_records import (
-    _Tail, _json_text, _own_rank, _rank_dirs, _rank_folder, _whole_attempt, _write_output, default_evidence_path,
-    rank_number,
-)
-from .evidence_liveness import _missing_listed, _missing_omitted, detect_watchdog_incidents, stack_signature
-from .evidence_thresholds import (
-    THRESHOLD_DEFAULTS, THRESHOLD_NAMES, _given_thresholds, _thresholds_moved, applied_thresholds, check_thresholds,
-)
-from .evidence_checks import _unread_entry
-from .evidence_status import (
-    REPORT_GRACE_SECONDS, _StatusAgeTracker, _detection, capture_stopped_in, _dropped_rows_said, _per_rank_run_state, _report_evidence,
-    _report_freshness, _status_clock, _watchdog_beside, read_server_report, read_status_once,
-    read_watchdog,
-)
-from .evidence_rank import RankJudge, _BUILD_OPTIONS, _build_evidence
-from .evidence_all_ranks import _RankMemory, _all_ranks_source, _all_ranks_status_file, _all_ranks_whole, _look_at_ranks
+from . import evidence_common as _ev_common
+from . import evidence_records as _ev_records
+from . import evidence_liveness as _ev_liveness
+from . import evidence_thresholds as _ev_thresholds
+from . import evidence_checks as _ev_checks
+from . import evidence_status as _ev_status
+from . import evidence_rank as _ev_rank
+from . import evidence_all_ranks as _ev_all_ranks
 
 
 def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) -> Any:
@@ -45,7 +36,7 @@ def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) ->
     ranks = [r for r in status.get("ranks") or () if isinstance(r, Mapping)] if status else []
     return status and (
         status.get("summary"),
-        tuple(_missing_listed(status)) + _omitted_stamp(status),
+        tuple(_ev_liveness._missing_listed(status)) + _omitted_stamp(status),
         json.dumps(status.get("pauses", {}), sort_keys=True),
         status.get("recommended_silent_seconds"),
         tuple(
@@ -54,7 +45,7 @@ def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) ->
             for r in ranks
         ),
         status_age is not None,
-        tuple((r.get("rank"), stack_signature(r)) for r in ranks if r.get("stack")),
+        tuple((r.get("rank"), _ev_liveness.stack_signature(r)) for r in ranks if r.get("stack")),
         tuple(json.dumps(status.get(name), default=str) for name in _STATUS_SHOWN),
         _not_stored_stamp(status),
     )
@@ -81,7 +72,7 @@ def _not_stored_stamp(status: Mapping[str, Any] | None) -> tuple[Any, ...]:
             said.append((json.dumps(entry.get("rank"), default=str),
                          json.dumps({name: entry[name] for name in _RANK_SAID if name in entry}, sort_keys=True,
                                     default=str)))
-    if stopped := capture_stopped_in(status):
+    if stopped := _ev_status.capture_stopped_in(status):
         said.append(("capture_stopped", json.dumps(stopped, sort_keys=True, default=str)))
     return tuple(said)
 
@@ -89,7 +80,7 @@ def _not_stored_stamp(status: Mapping[str, Any] | None) -> tuple[Any, ...]:
 def _omitted_stamp(status: Mapping[str, Any] | None) -> tuple[Any, ...]:
     """The count of missing ranks a status does not list, for the watcher's stamps: nothing for a
     status with no count, so its stamp is as before."""
-    omitted = _missing_omitted(status)
+    omitted = _ev_liveness._missing_omitted(status)
     return (("omitted", omitted),) if omitted else ()
 
 
@@ -101,12 +92,12 @@ def _grace_alert_key(status: Mapping[str, Any] | None, status_age: float | None,
     incidents = (
         status["incidents"]
         if status and isinstance(status.get("incidents"), list)
-        else (detect_watchdog_incidents(status) if status else [])
+        else (_ev_liveness.detect_watchdog_incidents(status) if status else [])
     )
     summary = status.get("summary") if status and status.get("summary") in ("stalled", "degraded", "server_stopped") else None
     return (
         summary,
-        tuple(_missing_listed(status)) + _omitted_stamp(status) if status else (),
+        tuple(_ev_liveness._missing_listed(status)) + _omitted_stamp(status) if status else (),
         json.dumps(incidents, sort_keys=True),
         status_age is not None,
         other_stamp,
@@ -178,7 +169,7 @@ def watch(
     polls: int | None = None,
     on_update: Any = None,
     server_reports: bool = True,
-    report_grace: float = REPORT_GRACE_SECONDS,
+    report_grace: float = _ev_status.REPORT_GRACE_SECONDS,
     compact_window: int | None = None,
     trigger: Any = None,
     **build_options: Any,
@@ -263,14 +254,14 @@ def watch(
     `unavailable`, the run `degraded`), `on_update` and `trigger` are handed it, and the error is then raised, so the
     watcher ends as a single look does. Before, the earlier evidence file was left, reading as it did.
     """
-    unknown = [name for name in build_options if name not in _BUILD_OPTIONS]
+    unknown = [name for name in build_options if name not in _ev_rank._BUILD_OPTIONS]
     if unknown:
         raise TypeError(f"watch() got an unexpected keyword argument {unknown[0]!r}")
-    check_thresholds(**{name: build_options[name] for name in THRESHOLD_NAMES if name in build_options})
+    _ev_thresholds.check_thresholds(**{name: build_options[name] for name in _ev_thresholds.THRESHOLD_NAMES if name in build_options})
     check_interval(interval)
     if isinstance(rank, str):
-        if rank != ALL_RANKS:
-            raise ValueError(f"rank must be a rank number or {ALL_RANKS!r}, not {rank!r}")
+        if rank != _ev_common.ALL_RANKS:
+            raise ValueError(f"rank must be a rank number or {_ev_common.ALL_RANKS!r}, not {rank!r}")
         return watch_all_ranks(
             source, output, interval=interval, polls=polls, on_update=on_update,
             server_reports=server_reports, report_grace=report_grace, compact_window=compact_window,
@@ -278,14 +269,14 @@ def watch(
         )
     source = Path(source)
     picked_rank = rank
-    tail = _Tail(source, picked_rank)
+    tail = _ev_records._Tail(source, picked_rank)
     memo = _Incremental() if _INCREMENTAL_WATCH else None
     written: Path | None = None
     done = 0
     status_file = build_options.pop("watchdog", None)
-    status_file = Path(status_file) if isinstance(status_file, (str, Path)) else _watchdog_beside(source)
-    thresholds = _given_thresholds(build_options)
-    for name in THRESHOLD_NAMES:
+    status_file = Path(status_file) if isinstance(status_file, (str, Path)) else _ev_status._watchdog_beside(source)
+    thresholds = _ev_thresholds._given_thresholds(build_options)
+    for name in _ev_thresholds.THRESHOLD_NAMES:
         build_options.pop(name, None)
     adopted: dict[str, Any] = {}
     other_sources = {
@@ -298,7 +289,7 @@ def watch(
     last_current_revision: str | None = None
     emitted: Any = None
     emitted_grace: Any = None
-    status_clock = _StatusAgeTracker()
+    status_clock = _ev_status._StatusAgeTracker()
     others_seen: set[int] = set()
     told_absent: list[int] | None = None
     def run_looks() -> None:
@@ -310,28 +301,28 @@ def watch(
             done += 1
             if trigger is not None:
                 trigger.tick()
-            status = ((read_status_once(status_file) if polls == 1 else read_watchdog(status_file))
+            status = ((_ev_status.read_status_once(status_file) if polls == 1 else _ev_status.read_watchdog(status_file))
                       if status_file is not None else None)
             status_age = status_clock.check(status)
             stamp = _status_stamp(status, status_age)
             other_stamp = _other_sources_stamp(**other_sources)
 
-            dirs = _rank_dirs(source) if picked_rank is None else None
+            dirs = _ev_records._rank_dirs(source) if picked_rank is None else None
             if picked_rank is None and default_rank is not None and dirs is not None:
                 world_size = status.get("world_size") if status else None
                 if len(dirs) > 1 or (dirs and isinstance(world_size, int) and world_size > 1):
                     picked_rank = default_rank
-                    others_seen = {n for d in dirs if (n := rank_number(d.name)) is not None}
+                    others_seen = {n for d in dirs if (n := _ev_records.rank_number(d.name)) is not None}
                     others_seen |= tail.ranks_read
                     if tail.ranks_read - {picked_rank}:
                         emitted = None
                         emitted_grace = None
-                        tail = _Tail(source, picked_rank)
+                        tail = _ev_records._Tail(source, picked_rank)
                         memo = _Incremental() if _INCREMENTAL_WATCH else None
                     else:
                         tail.rank = picked_rank
                     dirs = None
-            new_folder = _rank_folder(source, picked_rank, dirs) if server_reports else None
+            new_folder = _ev_records._rank_folder(source, picked_rank, dirs) if server_reports else None
             if new_folder != folder:
                 if folder is not None and picked_rank is not None:
                     emitted = None
@@ -345,9 +336,9 @@ def watch(
             refused: MalformedRecordError | None = None
             in_grace = False
             if folder is not None:
-                look = read_server_report(folder, **thresholds)
+                look = _ev_status.read_server_report(folder, **thresholds)
                 if look["state"] in ("current", "behind", "other_thresholds"):
-                    adopted = {n: v for n, v in applied_thresholds(look["report"]).items() if n not in thresholds}
+                    adopted = {n: v for n, v in _ev_thresholds.applied_thresholds(look["report"]).items() if n not in thresholds}
                 if look["state"] == "current":
                     waiting_since, was_current = None, True
                     last_current_report, last_current_revision = look["report"], look.get("revision")
@@ -355,7 +346,7 @@ def watch(
                 elif look["state"] in ("missing", "behind", "unreadable") and was_current and last_current_report is not None:
                     waiting_since = time.monotonic() if waiting_since is None else waiting_since
                     if time.monotonic() - waiting_since < report_grace:
-                        if _thresholds_moved(look, last_current_report):
+                        if _ev_thresholds._thresholds_moved(look, last_current_report):
                             pass
                         else:
                             in_grace = True
@@ -378,7 +369,7 @@ def watch(
                 )
                 if seen == emitted or (in_grace and grace_key == emitted_grace):
                     continue
-                evidence = _report_evidence(folder, report_look, status, **other_sources)
+                evidence = _ev_status._report_evidence(folder, report_look, status, **other_sources)
                 run_id = str(report.get("run_id") or source.name)
                 path = Path(output) if output else Path(f"{run_id}.evidence.json")
             else:
@@ -389,10 +380,10 @@ def watch(
                         if len(ranks_seen) > 1:
                             picked_rank = default_rank
                             others_seen |= ranks_seen
-                            tail = _Tail(source, picked_rank)
+                            tail = _ev_records._Tail(source, picked_rank)
                             memo = _Incremental() if _INCREMENTAL_WATCH else None
                             grown = tail.poll()
-                            folder = _rank_folder(source, picked_rank) if server_reports else None
+                            folder = _ev_records._rank_folder(source, picked_rank) if server_reports else None
                             emitted = None
                             emitted_grace = None
                             waiting_since, was_current, last_current_report = None, False, None
@@ -409,7 +400,7 @@ def watch(
                     if rank is None and picked_rank is not None and present and present != told_absent:
                         told_absent = present
                         warnings.warn(
-                            f"rank {picked_rank} has no records here yet, and ranks {_rank_ranges(present, 8)} do: no"
+                            f"rank {picked_rank} has no records here yet, and ranks {_ev_common._rank_ranges(present, 8)} do: no"
                             f" evidence is written until rank {picked_rank} has a step. Choose another with rank=N"
                             f" (--rank N), or every rank with rank='all' (--rank all)",
                             RuntimeWarning, stacklevel=2,
@@ -418,42 +409,42 @@ def watch(
                 if not grown and seen == emitted:
                     continue
                 here = {**adopted, **thresholds}
-                judge = (memo.judge_tail(tail, {**THRESHOLD_DEFAULTS, **here})
+                judge = (memo.judge_tail(tail, {**_ev_thresholds.THRESHOLD_DEFAULTS, **here})
                          if memo is not None and not build_options.get("attempt_order") else None)
-                evidence = _build_evidence(
+                evidence = _ev_rank._build_evidence(
                     tail.records if judge is None else [], memo if judge is None else None, identity_checked=True,
                     judge=judge,
                     **{"run_manifest": source, "records_file": source, **build_options, **here,
                        **({"watchdog": status_file} if status_file else {})},
-                    unread_from=_unread_entry(refused) if refused is not None else None,
+                    unread_from=_ev_checks._unread_entry(refused) if refused is not None else None,
                 )
                 if look is not None:
-                    evidence["detection"] = {**_detection(look, "python", picked_rank),
-                                             "thresholds": {**THRESHOLD_DEFAULTS, **here}}
+                    evidence["detection"] = {**_ev_status._detection(look, "python", picked_rank),
+                                             "thresholds": {**_ev_thresholds.THRESHOLD_DEFAULTS, **here}}
                 if tail.left_out:
                     evidence["lines_left_out"] = tail.left_out
-                path = Path(output) if output else default_evidence_path(source, tail.records)
+                path = Path(output) if output else _ev_records.default_evidence_path(source, tail.records)
             if status_age is not None and "watchdog" in evidence:
                 evidence["watchdog"]["not_written_for_seconds"] = round(status_age, 1)
-            if (clock := _status_clock(status)) is not None and "watchdog" in evidence:
+            if (clock := _ev_status._status_clock(status)) is not None and "watchdog" in evidence:
                 evidence["watchdog"]["status_clock"] = dict(clock)
             judged = bool(report_look["report"].get("steps")) if report_look is not None else bool(tail.records)
-            attempt = (_whole_attempt(report_look["report"].get("attempt")) if report_look is not None
+            attempt = (_ev_records._whole_attempt(report_look["report"].get("attempt")) if report_look is not None
                        else tail.newest_attempt())
-            if report_look is not None and (block := _report_freshness(report_look, judged)) is not None:
+            if report_look is not None and (block := _ev_status._report_freshness(report_look, judged)) is not None:
                 evidence["freshness"] = block
-            evidence["run_state"] = _per_rank_run_state(evidence, status, status_age, steps_judged=judged, attempt=attempt,
+            evidence["run_state"] = _ev_status._per_rank_run_state(evidence, status, status_age, steps_judged=judged, attempt=attempt,
                                                         report_awaited=in_grace)
             emitted = seen
             emitted_grace = grace_key
             samples_text = None
             if report_look is None and compact_window is None and memo is not None:
                 samples_text = memo.samples_text(evidence)
-            written = _write_output(evidence, path, output is not None, compact_window, samples_text)
+            written = _ev_records._write_output(evidence, path, output is not None, compact_window, samples_text)
             if on_update is not None:
                 on_update(evidence, written)
             if trigger is not None:
-                own = (_own_rank(folder) if report_look is not None
+                own = (_ev_records._own_rank(folder) if report_look is not None
                        else min(tail.ranks_read) if tail.ranks_read else picked_rank or 0)
                 trigger.look(evidence, written, rank=own)
             if report_look is None and refused is not None:
@@ -473,7 +464,7 @@ def watch_all_ranks(
     polls: int | None = None,
     on_update: Any = None,
     server_reports: bool = True,
-    report_grace: float = REPORT_GRACE_SECONDS,
+    report_grace: float = _ev_status.REPORT_GRACE_SECONDS,
     compact_window: int | None = None,
     trigger: Any = None,
     **build_options: Any,
@@ -516,21 +507,21 @@ def watch_all_ranks(
     Every rank's incidents come from its report, which the judge made (`python -m tensorquill serve`), and no
     detector runs here. Returns the evidence path, or None if nothing was written.
     """
-    source = _all_ranks_source(source)
+    source = _ev_all_ranks._all_ranks_source(source)
     if not server_reports:
         raise ValueError(
             "rank='all' cannot recompute: that would read the parts and run the detectors for every rank, one after"
             " another, on every change (about 8 s a rank at 10,000 steps); recompute one rank with rank=<n>"
         )
-    status_file = _all_ranks_status_file(source, build_options.pop("watchdog", None))
-    check_thresholds(**{name: build_options[name] for name in THRESHOLD_NAMES if name in build_options})
+    status_file = _ev_all_ranks._all_ranks_status_file(source, build_options.pop("watchdog", None))
+    _ev_thresholds.check_thresholds(**{name: build_options[name] for name in _ev_thresholds.THRESHOLD_NAMES if name in build_options})
     check_interval(interval)
-    thresholds = _given_thresholds(build_options)
+    thresholds = _ev_thresholds._given_thresholds(build_options)
     other_sources = {
         name: build_options.get(name) for name in ("traincheck", "flight_recorder", "flight_recorder_prefix")
     }
-    memory: dict[int, _RankMemory] = {}
-    status_clock = _StatusAgeTracker()
+    memory: dict[int, _ev_all_ranks._RankMemory] = {}
+    status_clock = _ev_status._StatusAgeTracker()
     emitted: Any = None
     written: Path | None = None
     done = 0
@@ -542,23 +533,23 @@ def watch_all_ranks(
             done += 1
             if trigger is not None:
                 trigger.tick()
-            status = read_status_once(status_file) if polls == 1 else read_watchdog(status_file)
+            status = _ev_status.read_status_once(status_file) if polls == 1 else _ev_status.read_watchdog(status_file)
             status_age = status_clock.check(status)
             stamp = (_status_stamp(status, status_age), _other_sources_stamp(**other_sources))
             if isinstance(status, Mapping) and "replica" in status:
                 stamp = (*stamp, json.dumps(status["replica"], sort_keys=True, default=str))
-            if dropped := _dropped_rows_said(status):
+            if dropped := _ev_status._dropped_rows_said(status):
                 stamp = (*stamp, json.dumps(dropped, sort_keys=True))
-            folders, looks, keys = _look_at_ranks(source, status, memory, thresholds, report_grace)
+            folders, looks, keys = _ev_all_ranks._look_at_ranks(source, status, memory, thresholds, report_grace)
             if not looks and status is None:
                 continue
             seen = (keys, stamp)
             if seen == emitted:
                 continue
-            evidence = _all_ranks_whole(source, folders, looks, status, status_age, other_sources)
+            evidence = _ev_all_ranks._all_ranks_whole(source, folders, looks, status, status_age, other_sources)
             path = Path(output) if output else Path(f"{evidence['run_id']}.all-ranks.evidence.json")
             emitted = seen
-            written = _write_output(evidence, path, output is not None, compact_window)
+            written = _ev_records._write_output(evidence, path, output is not None, compact_window)
             if on_update is not None:
                 on_update(evidence, written)
             if trigger is not None:
@@ -610,9 +601,9 @@ class _Incremental:
         self.consumed = 0
         self.path: tuple[str, Any] = ("full", "first look")
         self.texts: list[str] = []
-        self.current: RankJudge | None = None
+        self.current: _ev_rank.RankJudge | None = None
 
-    def judge_tail(self, tail: _Tail, options: Mapping[str, Any]) -> "RankJudge":
+    def judge_tail(self, tail: _ev_records._Tail, options: Mapping[str, Any]) -> "RankJudge":
         """The judge of `tail.records` with `options` (the six detector options, every one given), for
         `watch`: `judge`'s rule, with the records judged before told by a cursor rather than compared.
 
@@ -657,7 +648,7 @@ class _Incremental:
                 if why == "a whole-run fact changed":
                     why = "thresholds or a whole-run fact changed"
         if why is not None:
-            self.current = RankJudge(**options)
+            self.current = _ev_rank.RankJudge(**options)
             self.texts = []
             self.current.feed(records)
             self.path = ("full", why)
@@ -687,7 +678,7 @@ class _Incremental:
                 if why == "a whole-run fact changed":
                     why = "thresholds or a whole-run fact changed"
         if why is not None:
-            self.current = RankJudge(**options)
+            self.current = _ev_rank.RankJudge(**options)
             self.current._take(records)
             self.texts = []
             self.path = ("full", why)
@@ -706,5 +697,5 @@ class _Incremental:
                 or len(self.texts) > len(samples)):
             return None
         for sample in samples[len(self.texts):]:
-            self.texts.append(_json_text(sample))
+            self.texts.append(_ev_records._json_text(sample))
         return "[" + ",".join(self.texts) + "]"

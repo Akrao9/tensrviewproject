@@ -15,13 +15,9 @@ import math
 from collections import deque
 from typing import Any, Iterable, Mapping
 
-from .evidence_system import _median, _number as _finite
-from .evidence_common import (
-    ACT_DEAD_RISE, ACT_DRIFT_FACTOR, ACT_DRIFT_NEEDS, ACT_MIN_HISTORY, ACT_RECENT, ACT_SPIKE_FACTOR, ACT_WINDOW,
-    ATTN_COLLAPSE_RATIO, ATTN_KINDS, ATTN_LOGIT_FACTOR, ATTN_MIN_HISTORY, ATTN_MODULES, ATTN_SUSTAIN, ATTN_UNIFORM,
-    ATTN_UNIFORM_RISE, ATTN_WINDOW, layer_entries, robust_score,
-)
-from .evidence_moe import _Said
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_moe as _ev_moe
 
 
 LAYERS_NOT_READ_KINDS = ("activation_spike", "activation_drift", "dead_activations")
@@ -31,7 +27,7 @@ def layers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     """The `layers` entry of `not_checked`: the modules the capture said it could not read, under
     `layers_not_read` (module to why), with `coverage` "partial" when some record carried layer
     statistics and "none" when none did, and then the activation kinds under `kinds`."""
-    return layers_not_read_entry(_Said("layers_not_read").feed(records))
+    return layers_not_read_entry(_ev_moe._Said("layers_not_read").feed(records))
 
 
 NEVER_READ = "no record carried its output: it was not called on any step recorded"
@@ -141,48 +137,48 @@ class _ActivationAnomalies:
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> None:
         history, rows, baselines = self.history, self.rows, self.baselines
-        outlier = lambda kept: _median([a / s for s, a, _ in kept if s > 0] or [0.0])
+        outlier = lambda kept: _ev_system._median([a / s for s, a, _ in kept if s > 0] or [0.0])
         for record in sorted(records, key=lambda r: r["step"]):
             step = int(record["step"])
             spikes, drifts, dead = [], [], []
-            for name, stats in layer_entries(record):
-                std, amax, zfrac = (_finite(stats.get(k)) for k in ("std", "abs_max", "zero_frac"))
+            for name, stats in _ev_common.layer_entries(record):
+                std, amax, zfrac = (_ev_system._number(stats.get(k)) for k in ("std", "abs_max", "zero_frac"))
                 if std is None or amax is None or zfrac is None:
                     continue
                 kept = history.get(name)
                 if kept is None:
-                    kept = history[name] = deque(maxlen=ACT_WINDOW + ACT_RECENT)
-                if rows.get(name, 0) >= ACT_MIN_HISTORY:
-                    recent = list(kept)[-ACT_WINDOW:]
+                    kept = history[name] = deque(maxlen=_ev_common.ACT_WINDOW + _ev_common.ACT_RECENT)
+                if rows.get(name, 0) >= _ev_common.ACT_MIN_HISTORY:
+                    recent = list(kept)[-_ev_common.ACT_WINDOW:]
                     for key, value, earlier in (
                         ("abs_max", amax, [p[1] for p in recent]),
                         ("std", std, [p[0] for p in recent]),
                     ):
-                        base = _median(earlier)
-                        if base > 0 and value >= ACT_SPIKE_FACTOR * base:
+                        base = _ev_system._median(earlier)
+                        if base > 0 and value >= _ev_common.ACT_SPIKE_FACTOR * base:
                             spikes.append({"module": name, "stat": key, "value": value,
-                                           "baseline": base, "ratio": value / base, **robust_score(value, earlier)})
+                                           "baseline": base, "ratio": value / base, **_ev_common.robust_score(value, earlier)})
                             break
                 kept.append((std, amax, zfrac))
                 count = rows[name] = rows.get(name, 0) + 1
-                past = list(kept) if count >= ACT_WINDOW + ACT_RECENT or count >= ACT_DRIFT_NEEDS else None
-                if count >= ACT_DRIFT_NEEDS:
-                    last, trail = past[-ACT_RECENT:], past[-(ACT_WINDOW + ACT_RECENT):-ACT_RECENT]
+                past = list(kept) if count >= _ev_common.ACT_WINDOW + _ev_common.ACT_RECENT or count >= _ev_common.ACT_DRIFT_NEEDS else None
+                if count >= _ev_common.ACT_DRIFT_NEEDS:
+                    last, trail = past[-_ev_common.ACT_RECENT:], past[-(_ev_common.ACT_WINDOW + _ev_common.ACT_RECENT):-_ev_common.ACT_RECENT]
                     for key, base, now, earlier in (
-                        ("std", _median([p[0] for p in trail]), _median([p[0] for p in last]), [p[0] for p in trail]),
+                        ("std", _ev_system._median([p[0] for p in trail]), _ev_system._median([p[0] for p in last]), [p[0] for p in trail]),
                         ("abs_max/std", outlier(trail), outlier(last), [a / s for s, a, _ in trail if s > 0]),
                     ):
-                        if base > 0 and now > 0 and max(now / base, base / now) >= ACT_DRIFT_FACTOR:
+                        if base > 0 and now > 0 and max(now / base, base / now) >= _ev_common.ACT_DRIFT_FACTOR:
                             drifts.append({"module": name, "stat": key, "baseline": base,
-                                           "recent": now, "ratio": now / base, **robust_score(now, earlier)})
+                                           "recent": now, "ratio": now / base, **_ev_common.robust_score(now, earlier)})
                             break
-                if count >= ACT_WINDOW + ACT_RECENT:
-                    last = past[-ACT_RECENT:]
+                if count >= _ev_common.ACT_WINDOW + _ev_common.ACT_RECENT:
+                    last = past[-_ev_common.ACT_RECENT:]
                     if name not in baselines:
-                        baselines[name] = _median([p[2] for p in past[:ACT_WINDOW]])
+                        baselines[name] = _ev_system._median([p[2] for p in past[:_ev_common.ACT_WINDOW]])
                     base_zero = baselines[name]
-                    now_zero = _median([p[2] for p in last])
-                    if now_zero - base_zero >= ACT_DEAD_RISE:
+                    now_zero = _ev_system._median([p[2] for p in last])
+                    if now_zero - base_zero >= _ev_common.ACT_DEAD_RISE:
                         dead.append({"module": name, "baseline": base_zero, "recent": now_zero})
             self._report("activation_spike", step, _first_in_forward_pass_leads(spikes))
             self._report("activation_drift", step, drifts)
@@ -200,9 +196,9 @@ def _attention_values(stats: Any) -> tuple[float | None, float | None, int]:
     `-inf` logit of a head with no visible score are left out; with none left, None."""
     if not isinstance(stats, dict):
         return None, None, 0
-    shares = [v for v in (_finite(x) for x in stats.get("entropy_share") or ()) if v is not None] \
+    shares = [v for v in (_ev_system._number(x) for x in stats.get("entropy_share") or ()) if v is not None] \
         if isinstance(stats.get("entropy_share"), list) else []
-    logits = [v for v in (_finite(x) for x in stats.get("max_logit") or ()) if v is not None] \
+    logits = [v for v in (_ev_system._number(x) for x in stats.get("max_logit") or ()) if v is not None] \
         if isinstance(stats.get("max_logit"), list) else []
     share = math.fsum(shares) / len(shares) if shares else None
     return share, (max(logits) if logits else None), len(shares)
@@ -221,10 +217,10 @@ class _AttentionSeries:
 
 def _attention_hit(kind: str, value: float, base: float) -> bool:
     if kind == "attention_collapse":
-        return base > 0 and value <= ATTN_COLLAPSE_RATIO * base
+        return base > 0 and value <= _ev_common.ATTN_COLLAPSE_RATIO * base
     if kind == "attention_uniform":
-        return value >= ATTN_UNIFORM and value - base >= ATTN_UNIFORM_RISE
-    return base > 0 and value >= ATTN_LOGIT_FACTOR * base
+        return value >= _ev_common.ATTN_UNIFORM and value - base >= _ev_common.ATTN_UNIFORM_RISE
+    return base > 0 and value >= _ev_common.ATTN_LOGIT_FACTOR * base
 
 
 def detect_attention_anomalies(
@@ -307,10 +303,10 @@ class _AttentionAnomalies:
                     if value is None:
                         series.runs.clear()
                         continue
-                    if len(series.baseline) < ATTN_MIN_HISTORY:
+                    if len(series.baseline) < _ev_common.ATTN_MIN_HISTORY:
                         series.baseline.append(value)
                         continue
-                    base = _median(list(series.baseline))
+                    base = _ev_system._median(list(series.baseline))
                     flagged = False
                     for kind in kinds:
                         if not _attention_hit(kind, value, base):
@@ -325,29 +321,29 @@ class _AttentionAnomalies:
                             }
                         length += 1
                         series.runs[kind] = (index, length, onset)
-                        if length >= ATTN_SUSTAIN:
+                        if length >= _ev_common.ATTN_SUSTAIN:
                             steps = affected.setdefault(kind, set())
                             steps.update(probe_steps[index - length + 1 : index + 1])
-                        if length == ATTN_SUSTAIN:
+                        if length == _ev_common.ATTN_SUSTAIN:
                             hit = {"module": module, "value": onset["value"], "baseline": onset["baseline"]}
                             if kind == "attention_uniform":
                                 hit["rise"] = onset["value"] - onset["baseline"]
                             else:
                                 hit["ratio"] = onset["value"] / onset["baseline"]
-                                hit.update(robust_score(onset["value"], onset["earlier"]))
+                                hit.update(_ev_common.robust_score(onset["value"], onset["earlier"]))
                             hit.update(baseline_probes=onset["baseline_probes"], heads=onset["heads"])
                             confirmed.setdefault(kind, []).append(hit)
                     if not flagged:
                         series.baseline.append(value)
-                        if len(series.baseline) > ATTN_WINDOW:
+                        if len(series.baseline) > _ev_common.ATTN_WINDOW:
                             series.baseline.popleft()
             for kind, hits in confirmed.items():
                 if kind not in found:
                     found[kind] = {
                         "kind": kind,
-                        "step": probe_steps[index - ATTN_SUSTAIN + 1],
+                        "step": probe_steps[index - _ev_common.ATTN_SUSTAIN + 1],
                         "confirmed_step": step,
-                        "modules": hits[:ATTN_MODULES],
+                        "modules": hits[:_ev_common.ATTN_MODULES],
                         "affected": len(hits),
                     }
         self.asked, self.failed, self.first_failure, self.off = asked, failed, first_failure, off
@@ -362,7 +358,7 @@ class _AttentionAnomalies:
             step, error = first_failure
             not_checked.append({
                 "check": "probe",
-                "kinds": list(ATTN_KINDS),
+                "kinds": list(_ev_common.ATTN_KINDS),
                 "reason": f"{failed} of {asked} probe{'s' if asked != 1 else ''} failed, the first at step {step}:"
                           f" {error if isinstance(error, str) else json.dumps(error, separators=(',', ':'))}",
                 "step": step,
@@ -371,8 +367,8 @@ class _AttentionAnomalies:
             step, why = off
             not_checked.append({
                 "check": "probe",
-                "kinds": list(ATTN_KINDS),
+                "kinds": list(_ev_common.ATTN_KINDS),
                 "reason": f"the probe was not run: {why if isinstance(why, str) else json.dumps(why, separators=(',', ':'))}",
                 "step": step,
             })
-        return [found[kind] for kind in ATTN_KINDS if kind in found]
+        return [found[kind] for kind in _ev_common.ATTN_KINDS if kind in found]

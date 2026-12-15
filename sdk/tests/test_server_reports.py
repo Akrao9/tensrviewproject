@@ -73,8 +73,7 @@ def no_part_is_read(monkeypatch) -> None:
     def refuse(path):
         raise AssertionError(f"a watcher with a current report read {path}")
 
-    for module in (ev, evidence_records, evidence_status, evidence_all_ranks):
-        monkeypatch.setattr(module, "_read_part", refuse)
+    monkeypatch.setattr(evidence_records, "_read_part", refuse)
 
 
 def test_a_current_report_with_no_incidents_is_said_to_be_current(tmp_path, monkeypatch):
@@ -148,8 +147,7 @@ def test_the_incidents_of_a_current_report_are_python_s_and_the_summary_shows_th
     records = everything()
     stream = Stream(tmp_path, *FAST, *QUICK_STATUS)
     stream.send(records)
-    for module in (ev, evidence_records, evidence_status, evidence_all_ranks):
-        monkeypatch.setattr(module, "_read_part", lambda path: pytest.fail("a part was read"))
+    monkeypatch.setattr(evidence_records, "_read_part", lambda path: pytest.fail("a part was read"))
     evidence, summary = look(stream, tmp_path)
     assert evidence["detection"]["source"] == "server"
     assert differences(reference(records), evidence["incidents"]) == []

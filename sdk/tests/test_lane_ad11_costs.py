@@ -262,7 +262,7 @@ def watched(monkeypatch):
             super().__init__()
             made.append(self)
 
-    for module in (ev, evidence_watch): monkeypatch.setattr(module, "_Incremental", Kept)
+    monkeypatch.setattr(evidence_watch, "_Incremental", Kept)
     return made
 
 
@@ -373,7 +373,7 @@ def test_the_server_s_thresholds_moving_under_the_watcher_judges_every_record_ag
     other = {**LISTED, "overload_threshold": 0.7, "starve_window": 10}
 
     def play(root, incremental):
-        for module in (ev, evidence_watch): monkeypatch.setattr(module, "_INCREMENTAL_WATCH", incremental)
+        monkeypatch.setattr(evidence_watch, "_INCREMENTAL_WATCH", incremental)
         run = _run(root)
         folder = run / "rank=0"
         seen = []
@@ -455,8 +455,7 @@ def test_a_look_after_steps_are_appended_feeds_the_states_only_the_new_records(t
         monkeypatch.setattr(state, "feed", counting)
     texts = []
     real_text = ev._json_text
-    for module in (ev, evidence_records, evidence_watch):
-        monkeypatch.setattr(module, "_json_text", lambda value: texts.append(1) or real_text(value))
+    monkeypatch.setattr(evidence_records, "_json_text", lambda value: texts.append(1) or real_text(value))
     looks = []
     changes = [lambda: path.write_text(_lines(_record(s) for s in range(200))),
                lambda: (fed.clear(), texts.clear(), _append(path, [_record(s) for s in range(200, 205)]))]

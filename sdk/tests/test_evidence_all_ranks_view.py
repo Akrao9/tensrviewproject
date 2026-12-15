@@ -97,9 +97,8 @@ def _refuse_parts(monkeypatch) -> None:
     """From here on, opening a part or comparing observations here fails the test."""
     def refuse(*_args, **_kwargs):
         raise AssertionError("the store's all-ranks view opened a part")
-    for module in (ev, evidence_records, evidence_status, evidence_all_ranks):
-        monkeypatch.setattr(module, "_read_part", refuse)
-    for module in (ev, evidence_replica, evidence_all_ranks): monkeypatch.setattr(module, "_replica_judged", refuse)
+    monkeypatch.setattr(evidence_records, "_read_part", refuse)
+    monkeypatch.setattr(evidence_replica, "_replica_judged", refuse)
 
 
 @pytest.fixture

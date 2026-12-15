@@ -101,10 +101,8 @@ def test_two_runs_of_one_project_are_listed_under_it_by_name_and_an_older_run_un
 def test_the_listing_runs_no_detector_and_says_when_it_has_no_evidence_or_an_old_one(tmp_path, monkeypatch):
     folder = tmp_path / "out"
     path = local_run(folder, "run-1", spiked("run-1"), project="granite", name="baseline")
-    for module in (ev, evidence_rank):
-        monkeypatch.setattr(module, "build_evidence", lambda *a, **k: pytest.fail("the listing ran a detector"))
-    for module in (ev, evidence_records):
-        monkeypatch.setattr(module, "load_records", lambda *a, **k: pytest.fail("the listing read every record"))
+    monkeypatch.setattr(evidence_rank, "build_evidence", lambda *a, **k: pytest.fail("the listing ran a detector"))
+    monkeypatch.setattr(evidence_records, "load_records", lambda *a, **k: pytest.fail("the listing read every record"))
     (row,) = tensorquill.list_runs(folder)
     assert (row["run_state"], row["incidents"], row["first_incident"], row["kinds_checked"]) == (None, None, None, None)
     assert row["last_step"] == 59 and row["evidence"]["state"] == "missing"
@@ -1053,10 +1051,8 @@ def test_a_file_of_several_ranks_is_listed_with_its_ranks_and_never_as_one(tmp_p
     folder = tmp_path / "out"
     both = shared_file(folder, "both.jsonl", (0, 1), run="both", spike_on=1)
     # The listing stays cheap: no detector, and no file read whole.
-    for module in (ev, evidence_rank):
-        monkeypatch.setattr(module, "build_evidence", lambda *a, **k: pytest.fail("the listing ran a detector"))
-    for module in (ev, evidence_records):
-        monkeypatch.setattr(module, "load_records", lambda *a, **k: pytest.fail("the listing read every record"))
+    monkeypatch.setattr(evidence_rank, "build_evidence", lambda *a, **k: pytest.fail("the listing ran a detector"))
+    monkeypatch.setattr(evidence_records, "load_records", lambda *a, **k: pytest.fail("the listing read every record"))
     monkeypatch.setattr(cmp, "_read_local", lambda *a, **k: pytest.fail("the listing read every record"))
 
     # No manifest: the first and last records name ranks 0 and 1, and nothing says there are no more.
@@ -1373,10 +1369,8 @@ def test_where_runs_of_several_ranks_part_reads_a_live_resumed_file_as_its_whole
 
 def cheap(monkeypatch) -> None:
     """The listing runs no detector and reads no file whole."""
-    for module in (ev, evidence_rank):
-        monkeypatch.setattr(module, "build_evidence", lambda *a, **k: pytest.fail("the listing ran a detector"))
-    for module in (ev, evidence_records):
-        monkeypatch.setattr(module, "load_records", lambda *a, **k: pytest.fail("the listing read every record"))
+    monkeypatch.setattr(evidence_rank, "build_evidence", lambda *a, **k: pytest.fail("the listing ran a detector"))
+    monkeypatch.setattr(evidence_records, "load_records", lambda *a, **k: pytest.fail("the listing read every record"))
     monkeypatch.setattr(cmp, "_read_local", lambda *a, **k: pytest.fail("the listing read every record"))
 
 

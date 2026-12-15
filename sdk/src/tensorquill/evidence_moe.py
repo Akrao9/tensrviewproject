@@ -16,18 +16,14 @@ import math
 from collections import deque
 from typing import Any, Iterable, Mapping
 
-from .evidence_system import _median, _number as _finite
-from .evidence_common import (
-    DIVERSITY_DROP, ENTROPY_COLLAPSE_RATIO, ENTROPY_GAP, ENTROPY_MIN_HISTORY, ENTROPY_ROUTERS, ENTROPY_STEPS_SHOWN,
-    ENTROPY_SUSTAIN, ENTROPY_WINDOW, OVERLOAD_JUMP, OVERLOAD_MIN_HISTORY, OVERLOAD_THRESHOLD, OVERLOAD_WINDOW,
-    STARVE_MIN_EXPECTED, _UNCARRIED, _recorded_diversity, _router_counts, _router_total, layer_entries, robust_score,
-)
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
 
 
 def effective_overload_threshold(
     n_experts: int,
     routed_tokens: int,
-    base_threshold: float = OVERLOAD_THRESHOLD,
+    base_threshold: float = _ev_common.OVERLOAD_THRESHOLD,
 ) -> float:
     """Calibrate the overload share threshold for router size and sample count.
 
@@ -183,7 +179,7 @@ class _StarvedMarks:
             "routers": names,
             "step": min(self.low[name] for name in names),
             "reason": "; ".join(f"router {name}: every window of {self.window} steps expected fewer than"
-                                f" {STARVE_MIN_EXPECTED} tokens an expert, so starvation was not judged" for name in names),
+                                f" {_ev_common.STARVE_MIN_EXPECTED} tokens an expert, so starvation was not judged" for name in names),
         }
 
     def feed(self, samples: Iterable[dict[str, Any]]) -> None:
@@ -208,7 +204,7 @@ class _StarvedMarks:
             if len(recent) < window:
                 continue
             name = str(sample.get("router", sample["layer"]))
-            if tokens * even < STARVE_MIN_EXPECTED:
+            if tokens * even < _ev_common.STARVE_MIN_EXPECTED:
                 self.low.setdefault(name, int(sample["step"]))
                 continue
             self.judged[name] = self.judged.get(name, 0) + 1
@@ -285,7 +281,7 @@ def _entropy_mean(entry: Any) -> float | None:
     tokens = entry.get("tokens")
     if type(tokens) is not int or tokens <= 0:
         return None
-    mean = _finite(entry.get("mean"))
+    mean = _ev_system._number(entry.get("mean"))
     return mean if mean is not None and mean >= 0 else None
 
 
@@ -297,7 +293,7 @@ class _EntropySeries:
     __slots__ = ("baseline", "last", "length", "onset")
 
     def __init__(self) -> None:
-        self.baseline: deque[float] = deque(maxlen=ENTROPY_WINDOW)
+        self.baseline: deque[float] = deque(maxlen=_ev_common.ENTROPY_WINDOW)
         self.last, self.length = -2, 0
         self.onset: dict[str, Any] = {}
 
@@ -370,7 +366,7 @@ class _RoutingEntropy:
         self.seen = 0
         self.first: dict[str, int] = {}
         self.judged_by: dict[str, int] = {}
-        self.attempt: Any = _UNCARRIED
+        self.attempt: Any = _ev_common._UNCARRIED
         self.found: dict[str, Any] | None = None
         self.refused: dict[str, tuple[int, str]] = {}
         self.read: set[str] = set()
@@ -389,7 +385,7 @@ class _RoutingEntropy:
             for name in self.first:
                 if name not in judged:
                     at = self.missed_at.setdefault(name, [[], step])
-                    if len(at[0]) < ENTROPY_STEPS_SHOWN:
+                    if len(at[0]) < _ev_common.ENTROPY_STEPS_SHOWN:
                         at[0].append(step)
                     at[1] = step
         return self
@@ -417,7 +413,7 @@ class _RoutingEntropy:
         if not readable:
             return judged
         if attempt != self.attempt:
-            if self.attempt is not _UNCARRIED:
+            if self.attempt is not _ev_common._UNCARRIED:
                 self.series.clear()
             self.attempt = attempt
         step = int(record["step"])
@@ -443,25 +439,25 @@ class _RoutingEntropy:
             series = self.series.setdefault(name, _EntropySeries())
             gap = place - series.last - 1
             series.last = place
-            if len(series.baseline) < ENTROPY_MIN_HISTORY:
+            if len(series.baseline) < _ev_common.ENTROPY_MIN_HISTORY:
                 series.baseline.append(share)
                 continue
-            base = _median(list(series.baseline))
-            if not (base > 0 and share <= ENTROPY_COLLAPSE_RATIO * base):
+            base = _ev_system._median(list(series.baseline))
+            if not (base > 0 and share <= _ev_common.ENTROPY_COLLAPSE_RATIO * base):
                 series.length = 0
                 series.baseline.append(share)
                 continue
-            if series.length and gap > ENTROPY_GAP:
+            if series.length and gap > _ev_common.ENTROPY_GAP:
                 series.length = 0
             if not series.length:
                 series.onset = {"step": step, "share": share, "baseline": base, "earlier": list(series.baseline)}
             series.length += 1
-            if series.length == ENTROPY_SUSTAIN:
+            if series.length == _ev_common.ENTROPY_SUSTAIN:
                 onset = series.onset
                 confirmed.append({
                     "router": name, "share": onset["share"], "baseline": onset["baseline"],
                     "ratio": onset["share"] / onset["baseline"], "n_experts": size,
-                    "baseline_records": len(onset["earlier"]), **robust_score(onset["share"], onset["earlier"]),
+                    "baseline_records": len(onset["earlier"]), **_ev_common.robust_score(onset["share"], onset["earlier"]),
                 })
         self.judged += judged_here
         if confirmed and self.found is None:
@@ -471,8 +467,8 @@ class _RoutingEntropy:
                 "step": self.series[first["router"]].onset["step"],
                 "confirmed_step": step,
                 **first,
-                "consecutive": ENTROPY_SUSTAIN,
-                "routers": confirmed[:ENTROPY_ROUTERS],
+                "consecutive": _ev_common.ENTROPY_SUSTAIN,
+                "routers": confirmed[:_ev_common.ENTROPY_ROUTERS],
                 "routers_total": len(confirmed),
             }
         return judged
@@ -576,9 +572,9 @@ def _jump_overloaded(
     counts: list[int], k: int, diversity: float, window: list[tuple[list[int], int, float]]
 ) -> list[int]:
     """In a router whose diversity just dropped, the experts that took the extra tokens."""
-    if len(window) < OVERLOAD_MIN_HISTORY:
+    if len(window) < _ev_common.OVERLOAD_MIN_HISTORY:
         return []
-    if diversity >= DIVERSITY_DROP * _median([d for _, _, d in window]):
+    if diversity >= _ev_common.DIVERSITY_DROP * _ev_system._median([d for _, _, d in window]):
         return []
     tokens = sum(counts) / k
     base_tokens = sum(total for _, total, _ in window) / k
@@ -587,7 +583,7 @@ def _jump_overloaded(
     overloaded = []
     for expert, count in enumerate(counts, 1):
         base = sum(c[expert - 1] for c, _, _ in window if expert - 1 < len(c)) / base_tokens
-        if count / tokens - base >= OVERLOAD_JUMP:
+        if count / tokens - base >= _ev_common.OVERLOAD_JUMP:
             overloaded.append(expert)
     return overloaded
 
@@ -648,7 +644,7 @@ def _router_sizes(records: list[dict[str, Any]]) -> dict[str, int]:
         if not isinstance(moe, Mapping):
             continue
         for name, value in moe.items():
-            counts = _router_counts(value)
+            counts = _ev_common._router_counts(value)
             if counts is None:
                 continue
             size = len(counts)
@@ -714,7 +710,7 @@ class _Said:
         latest = field == "update_not_read"
         for record in records:
             if layers:
-                entries = layer_entries(record)
+                entries = _ev_common.layer_entries(record)
                 self.read = self.read or bool(entries)
                 self.seen.update(str(name) for name, _ in entries)
                 named = record.get("layers_named")
@@ -790,7 +786,7 @@ class _NegativeCounts:
                         continue
                 except (TypeError, ValueError):
                     continue
-                counts = _router_counts(value)
+                counts = _ev_common._router_counts(value)
                 if counts is None:
                     continue
                 step = int(record["step"])
@@ -850,7 +846,7 @@ class _RoutersRead:
                 name = str(name)
                 if read.get(name):
                     continue
-                total = _router_total(value)
+                total = _ev_common._router_total(value)
                 if total is None:
                     continue
                 read[name] = total > 0
@@ -964,7 +960,7 @@ class _MoeSamples:
                 moe_stats = {}
             for layer_idx, router_name in enumerate(routers, 1):
                 expected_experts = router_sizes[router_name]
-                given = _router_counts(moe.get(router_name)) if router_name in moe else None
+                given = _ev_common._router_counts(moe.get(router_name)) if router_name in moe else None
                 if given is None:
                     counts = [0] * expected_experts
                     missing = True
@@ -981,7 +977,7 @@ class _MoeSamples:
                     overloaded: list[int] = []
                     dead: list[int] = []
                 elif not imbalance_step_judged(n_experts, k, tokens, share_threshold):
-                    recorded = _recorded_diversity(moe_stats.get(router_name))
+                    recorded = _ev_common._recorded_diversity(moe_stats.get(router_name))
                     diversity = recorded if recorded is not None else _diversity_from_counts(counts, n_experts)
                     overloaded, dead = [], []
                     rule = {"rule": "traffic", "threshold": share_threshold,
@@ -992,13 +988,13 @@ class _MoeSamples:
                 else:
                     self.judged[str(router_name)] = self.judged.get(str(router_name), 0) + 1
                     shares = [c / tokens for c in counts]
-                    recorded = _recorded_diversity(moe_stats.get(router_name))
+                    recorded = _ev_common._recorded_diversity(moe_stats.get(router_name))
                     diversity = recorded if recorded is not None else _diversity_from_counts(counts, n_experts)
                     window = history[router_name]
                     if k >= 3:
                         overloaded = _jump_overloaded(counts, k, diversity, window)
                         rule: dict[str, Any] = {
-                            "rule": "diversity_drop", "drop": DIVERSITY_DROP, "jump": OVERLOAD_JUMP
+                            "rule": "diversity_drop", "drop": _ev_common.DIVERSITY_DROP, "jump": _ev_common.OVERLOAD_JUMP
                         }
                     else:
                         threshold = effective_overload_threshold(n_experts, tokens, overload_threshold)
@@ -1012,7 +1008,7 @@ class _MoeSamples:
                         )
                         else []
                     )
-                    if k >= 3 and len(window) < OVERLOAD_MIN_HISTORY and dead:
+                    if k >= 3 and len(window) < _ev_common.OVERLOAD_MIN_HISTORY and dead:
                         mean_share = 1.0 / n_experts
                         se_share = math.sqrt(mean_share * (1.0 - mean_share) / tokens)
                         collapse_threshold = max(2.0 * mean_share, mean_share + 3.0 * se_share)
@@ -1024,7 +1020,7 @@ class _MoeSamples:
                         rule = {"rule": "collapse", "threshold": collapse_threshold}
                     if k >= 3 and not (overloaded or dead):
                         window.append((counts, tokens, diversity))
-                        if len(window) > OVERLOAD_WINDOW:
+                        if len(window) > _ev_common.OVERLOAD_WINDOW:
                             window.pop(0)
                 sample: dict[str, Any] = {
                     "step": step,

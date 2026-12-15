@@ -18,22 +18,14 @@ from .flight_rows import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead
 from .identity import MalformedRecordError
 from .data_checks import CHANGES_LISTED, _hash as _batch_hash, _int as _data_int, has_loss_mask_stats
 from .resume_config_checks import has_resume_config_load
-from .evidence_frozen import frozen_input
+from . import evidence_frozen as _ev_frozen
 from .reply_terminator import has_reply_endings
-from .evidence_system import _number as _finite
-from .evidence_common import (
-    STARVE_WINDOW, UNREAD_SPREAD_STEPS_KEPT, UPDATE_WINDOW, _carried, _gradient_key, _held_spread_table,
-    _held_update_sizes, _object, _rank_ranges, _router_total, _unchanged_names, layer_entries,
-)
-from .evidence_kinds import (
-    COLUMN_KINDS, INCIDENT_CLASSES, INPUT_NEEDS, KIND_CHECK_VALUES, KIND_INPUTS, RECORDS_NEEDED, SERVER_KINDS,
-    _CHECK_KINDS,
-)
-from .evidence_moe import (
-    ENTROPY_CHECK, MOE_ROUTING_CHECK, MOE_START_GRACE, _RoutingEntropy, _entropy_refusals, _router_sizes,
-)
-from .evidence_steps import _lr_values, skipped_by
-from .evidence_weights import ZERO_LR_CHECK
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_kinds as _ev_kinds
+from . import evidence_moe as _ev_moe
+from . import evidence_steps as _ev_steps
+from . import evidence_weights as _ev_weights
 
 
 COLUMNS_NOT_READ_CHECK = "columns_not_read"
@@ -79,7 +71,7 @@ class _ColumnsUnread:
                                                           else len(JSON_OBJECT_COLUMNS), c)):
             count, first, last, why = self.columns[column]
             replaced = count - (counted.columns[column][0] if counted is not None and column in counted.columns else 0)
-            kinds = list(COLUMN_KINDS.get(column, ()))
+            kinds = list(_ev_kinds.COLUMN_KINDS.get(column, ()))
             where = f"step {first}" if first == last else f"steps {first} to {last}"
             if replaced:
                 rows = "a row that does" if replaced == 1 else "rows that do"
@@ -189,7 +181,7 @@ def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
                                    "last_step": max(last) if last else None}
     if not out:
         return None
-    counted = (f", but for a rank's gathered spreads past its lowest {UNREAD_SPREAD_STEPS_KEPT} steps listed, which it"
+    counted = (f", but for a rank's gathered spreads past its lowest {_ev_common.UNREAD_SPREAD_STEPS_KEPT} steps listed, which it"
                " counts under not_raised_more")
     out["whole_lists"] = _WHOLE_LISTS + (counted if "spread_rows_more" in out else "")
     return out
@@ -208,7 +200,7 @@ def _withheld_words(summary: Mapping[str, Any]) -> str:
 
     def ranks(entry: Mapping[str, Any]) -> str:
         group = [r for r in entry.get("group") or () if isinstance(r, int)]
-        text = _rank_ranges(group, 8) if group else "not known"
+        text = _ev_common._rank_ranges(group, 8) if group else "not known"
         return text + (f" (of {entry['group_size']})" if entry.get("group_size") else "")
 
     held = summary.get("not_raised") or {}
@@ -237,7 +229,7 @@ def _withheld_words(summary: Mapping[str, Any]) -> str:
         count, of = spread_rows["rows"], spread_rows.get("ranks")
         said.append(f"{count} more {'row' if count == 1 else 'rows'} of {of} {'rank' if of == 1 else 'ranks'} held a"
                     f" gathered spread over the tolerance not raised for a row not read, past the first"
-                    f" {UNREAD_SPREAD_STEPS_KEPT} steps of each rank listed (of such rows{where})")
+                    f" {_ev_common.UNREAD_SPREAD_STEPS_KEPT} steps of each rank listed (of such rows{where})")
     left = summary.get("not_compared") or {}
     for entry in left.get("listed") or ():
         said.append(f"the observations of ranks {ranks(entry)} at step {entry.get('step')} were left"
@@ -267,7 +259,7 @@ class _RowsUnread(_ColumnsUnread):
     __slots__ = ()
 
 
-_PARTIAL_CHECKS = frozenset({"clip_groups", ENTROPY_CHECK, ZERO_LR_CHECK})
+_PARTIAL_CHECKS = frozenset({"clip_groups", _ev_moe.ENTROPY_CHECK, _ev_weights.ZERO_LR_CHECK})
 
 
 def _partial_check(item: Mapping[str, Any]) -> bool:
@@ -278,10 +270,10 @@ def _partial_check(item: Mapping[str, Any]) -> bool:
     one without the key, written before it, reads as before it."""
     if item.get("check") not in _PARTIAL_CHECKS:
         return False
-    if item.get("check") == ENTROPY_CHECK:
+    if item.get("check") == _ev_moe.ENTROPY_CHECK:
         read = item.get("routers_read")
         return type(read) is int and read > 0
-    if item.get("check") == ZERO_LR_CHECK:
+    if item.get("check") == _ev_weights.ZERO_LR_CHECK:
         judged = item.get("judged")
         return type(judged) is int and judged > 0
     compared = item.get("compared")
@@ -315,8 +307,8 @@ def input_counts(records: Iterable[Mapping[str, Any]]) -> dict[str, int]:
     Gradient spike coverage counts the total series selected by `_gradient_key`.
     """
     records = list(records)
-    counts = _InputCounts(_gradient_key(records)).feed(records).result()
-    counts["token_entropy"] = _RoutingEntropy(_router_sizes(records), _entropy_refusals(records)).feed(records).judged
+    counts = _InputCounts(_ev_common._gradient_key(records)).feed(records).result()
+    counts["token_entropy"] = _ev_moe._RoutingEntropy(_ev_moe._router_sizes(records), _ev_moe._entropy_refusals(records)).feed(records).judged
     return counts
 
 
@@ -327,7 +319,7 @@ class _InputCounts:
     __slots__ = ("counts", "grad_key")
 
     def __init__(self, grad_key: str) -> None:
-        self.counts = dict.fromkeys(INPUT_NEEDS, 0)
+        self.counts = dict.fromkeys(_ev_kinds.INPUT_NEEDS, 0)
         self.grad_key = grad_key
 
     def result(self) -> dict[str, int]:
@@ -339,27 +331,27 @@ class _InputCounts:
             counts["steps"] += 1
             moe = record.get("moe")
             if isinstance(moe, Mapping) and any(
-                    (total := _router_total(value)) is not None and total > 0 for value in moe.values()):
+                    (total := _ev_common._router_total(value)) is not None and total > 0 for value in moe.values()):
                 counts["moe"] += 1
-            has_raw_norm = _carried(record.get("grad_norm"))
-            has_clip_norm = _carried(record.get("clip_grad_norm"))
+            has_raw_norm = _ev_common._carried(record.get("grad_norm"))
+            has_clip_norm = _ev_common._carried(record.get("clip_grad_norm"))
             total = has_raw_norm or has_clip_norm
-            norms, layers = bool(_object(record, "grad_norms")), bool(layer_entries(record))
+            norms, layers = bool(_ev_common._object(record, "grad_norms")), bool(_ev_common.layer_entries(record))
             counts["grad_total"] += has_clip_norm if self.grad_key == "clip_grad_norm" else has_raw_norm
-            counts["update"] += total and _held_update_sizes(record) and not record.get("step_skipped")
-            counts["weight_check"] += _unchanged_names(record) is not None and norms
+            counts["update"] += total and _ev_common._held_update_sizes(record) and not record.get("step_skipped")
+            counts["weight_check"] += _ev_common._unchanged_names(record) is not None and norms
             counts["loss_scale"] += record.get("step_skipped") is not None and (
-                skipped_by(record) != "caller" or record.get("scaler_applied") is True)
-            counts["lr"] += _lr_values(record) is not None
+                _ev_steps.skipped_by(record) != "caller" or record.get("scaler_applied") is True)
+            counts["lr"] += _ev_steps._lr_values(record) is not None
             data = record.get("data")
             counts["data"] += isinstance(data, Mapping)
             counts["data_hash"] += isinstance(data, Mapping) and _batch_hash(data) is not None and (
                 _data_int(data.get("batches")) or 0) > 0
             counts["data_loss_mask"] += has_loss_mask_stats(data)
             counts["resume_config"] += has_resume_config_load(record)
-            counts["frozen_check"] += frozen_input(record)
+            counts["frozen_check"] += _ev_frozen.frozen_input(record)
             counts["data_reply_endings"] += has_reply_endings(data)
-            counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None
+            counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _ev_system._number(record.get("grad_scale")) is not None
             counts["layers"] += layers
             probe = record.get("probe")
             counts["attention"] += (
@@ -367,7 +359,7 @@ class _InputCounts:
                 and isinstance(probe.get("attention"), dict) and bool(probe["attention"])
             )
             counts["numbers"] += layers or total or norms
-            counts["replica_spread"] += bool(_held_spread_table(record))
+            counts["replica_spread"] += bool(_ev_common._held_spread_table(record))
             system = record.get("system")
             for part in ("cuda", "nvml"):
                 counts[part] += isinstance(system, dict) and isinstance(system.get(part), dict)
@@ -376,7 +368,7 @@ class _InputCounts:
         return self
 
 def _finite_number(value: Any) -> float | None:
-    return _finite(value)
+    return _ev_system._number(value)
 
 
 def _kinds_not_checked(not_checked: Iterable[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
@@ -387,7 +379,7 @@ def _kinds_not_checked(not_checked: Iterable[Mapping[str, Any]]) -> dict[str, Ma
             continue
         kinds = item.get("kinds")
         if not isinstance(kinds, (list, tuple)):
-            kinds = _CHECK_KINDS.get(str(item.get("check")), ())
+            kinds = _ev_kinds._CHECK_KINDS.get(str(item.get("check")), ())
         for kind in kinds:
             named.setdefault(str(kind), item)
     return named
@@ -397,11 +389,11 @@ def _unavailable(entry: Mapping[str, Any], **extra: Any) -> dict[str, Any]:
     return {"value": "unavailable", **extra, "check": entry.get("check"), "reason": entry.get("reason")}
 
 
-def records_needed(starve_window: int = STARVE_WINDOW, update_window: int = UPDATE_WINDOW) -> dict[str, int]:
+def records_needed(starve_window: int = _ev_common.STARVE_WINDOW, update_window: int = _ev_common.UPDATE_WINDOW) -> dict[str, int]:
     """`RECORDS_NEEDED` as a run applies it: `starved_experts` needs the window the run was
     judged with (the `starve_window` option) and `update_spike` the baseline it was judged with
     (the `update_window` option, and two records more); every other kind its constant."""
-    return {**RECORDS_NEEDED, "starved_experts": int(starve_window), "update_spike": int(update_window) + 2}
+    return {**_ev_kinds.RECORDS_NEEDED, "starved_experts": int(starve_window), "update_spike": int(update_window) + 2}
 
 
 KIND_NOTES: dict[str, str] = {
@@ -418,8 +410,8 @@ def _noted(kind: str, value: Any) -> dict[str, str]:
 
 
 def kind_checks(
-    counts: Mapping[str, int], not_checked: Iterable[Mapping[str, Any]], *, starve_window: int = STARVE_WINDOW,
-    update_window: int = UPDATE_WINDOW,
+    counts: Mapping[str, int], not_checked: Iterable[Mapping[str, Any]], *, starve_window: int = _ev_common.STARVE_WINDOW,
+    update_window: int = _ev_common.UPDATE_WINDOW,
 ) -> dict[str, dict[str, Any]]:
     """The value of each of the server's kinds (`KIND_INPUTS`), from how many records carried
     its input (`input_counts`) and the checks that could not be made.
@@ -442,14 +434,14 @@ def kind_checks(
     """
     if counts.get("moe", 0) > 0:
         not_checked = [item for item in not_checked
-                       if not (isinstance(item, Mapping) and item.get("check") == MOE_ROUTING_CHECK)]
+                       if not (isinstance(item, Mapping) and item.get("check") == _ev_moe.MOE_ROUTING_CHECK)]
     named = _kinds_not_checked(not_checked)
     needed = records_needed(starve_window, update_window)
     checks: dict[str, dict[str, Any]] = {}
-    for kind, counter in KIND_INPUTS.items():
+    for kind, counter in _ev_kinds.KIND_INPUTS.items():
         records = int(counts.get(counter, 0))
         history = {"records": records, "records_needed": needed[kind], "enough_history": records >= needed[kind],
-                   "needs": INPUT_NEEDS[counter]}
+                   "needs": _ev_kinds.INPUT_NEEDS[counter]}
         if kind in named:
             checks[kind] = _unavailable(named[kind], **history)
         else:
@@ -485,7 +477,7 @@ def checked_where_reported(
     out = dict(checks)
     for kind in reported:
         check = out.get(kind)
-        if kind in SERVER_KINDS and isinstance(check, Mapping) and check.get("value") == "not_configured":
+        if kind in _ev_kinds.SERVER_KINDS and isinstance(check, Mapping) and check.get("value") == "not_configured":
             out[kind] = {**check, "value": "checked", "note": REPORTED_NOTES.get(str(kind), REPORTED_NOTE)}
     return out
 
@@ -577,11 +569,11 @@ def checked_counts(evidence: Mapping[str, Any]) -> dict[str, Any] | None:
     checks = evidence.get("kind_checks")
     if not isinstance(checks, Mapping):
         return None
-    of = {value: [kind for kind in INCIDENT_CLASSES if isinstance(checks.get(kind), Mapping)
-                  and checks[kind].get("value") == value] for value in KIND_CHECK_VALUES}
+    of = {value: [kind for kind in _ev_kinds.INCIDENT_CLASSES if isinstance(checks.get(kind), Mapping)
+                  and checks[kind].get("value") == value] for value in _ev_kinds.KIND_CHECK_VALUES}
     history = {kind: kind_history(checks[kind]) for kind in of["checked"]}
     warming = [kind for kind, found in history.items() if found == "not_enough"]
-    return {"kinds": len(INCIDENT_CLASSES), **{value: len(kinds) for value, kinds in of.items()},
+    return {"kinds": len(_ev_kinds.INCIDENT_CLASSES), **{value: len(kinds) for value, kinds in of.items()},
             "unavailable_kinds": of["unavailable"], "not_enough_history": len(warming),
             "not_enough_history_kinds": warming,
             "history_not_stated": sum(found == "not_stated" for found in history.values())}
@@ -646,7 +638,7 @@ def checked_line(evidence: Mapping[str, Any]) -> str | None:
             starting = checks[kind].get("starting_state")
             if isinstance(starting, list) and starting and all(isinstance(r, Mapping) for r in starting):
                 said = f"{kind}: " + ", ".join(
-                    f"router {r.get('router')} flagged since step 0 on {r.get('samples')} of {MOE_START_GRACE} samples"
+                    f"router {r.get('router')} flagged since step 0 on {r.get('samples')} of {_ev_moe.MOE_START_GRACE} samples"
                     for r in starting)
             else:
                 said = f"{kind} {seen} of {needed}" if seen is not None and needed is not None else kind
@@ -715,5 +707,5 @@ def _unread_entry(error: MalformedRecordError) -> dict[str, Any]:
     """The `not_checked` entry `watch` writes when a later look meets a record whose identity is not valid: every
     kind judged from a rank's records (`KIND_INPUTS`) is `unavailable`, with the refusal's own words (the field, the
     value and the line), so the run reads degraded and never healthy over a line that could not be read."""
-    return {"check": UNREAD_RECORD_CHECK, "kinds": [kind for kind in INCIDENT_CLASSES if kind in KIND_INPUTS],
+    return {"check": UNREAD_RECORD_CHECK, "kinds": [kind for kind in _ev_kinds.INCIDENT_CLASSES if kind in _ev_kinds.KIND_INPUTS],
             "reason": f"{error}; nothing from that record on is judged"}

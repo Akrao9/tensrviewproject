@@ -33,8 +33,7 @@ def parts_are_never_read(monkeypatch):
     def refuse(path):
         raise AssertionError(f"a watcher with a current report read {path}")
 
-    for module in (ev, evidence_records, evidence_status, evidence_all_ranks):
-        monkeypatch.setattr(module, "_read_part", refuse)
+    monkeypatch.setattr(evidence_records, "_read_part", refuse)
 
 
 def write_report(folder: Path, rank: int, last_step: int) -> None:
@@ -87,8 +86,7 @@ def test_one_ranks_file_written_inside_the_wait_is_rewritten_when_the_same_repor
             (rank / "incidents.json").write_text(good)
         return real(path)
 
-    for module in (ev, evidence_status, evidence_rank, evidence_watch):
-        monkeypatch.setattr(module, "read_watchdog", between_looks)
+    monkeypatch.setattr(evidence_status, "read_watchdog", between_looks)
     written: list[dict] = []
     out = ev.watch(rank, tmp_path / "rank0.json", interval=0.0, polls=4, report_grace=3600.0,
                    on_update=lambda evidence, path: written.append(evidence))
@@ -118,7 +116,7 @@ def test_a_rank_inside_its_wait_reads_as_its_last_current_report_when_another_ra
             return {**found, "state": "behind", "reason": "a part has been stored and its report has not followed yet"}
         return found
 
-    for module in (ev, evidence_all_ranks, evidence_watch): monkeypatch.setattr(module, "read_server_report", flicker)
+    monkeypatch.setattr(evidence_status, "read_server_report", flicker)
     written: list[dict] = []
 
     def on_update(evidence, path):

@@ -1514,7 +1514,7 @@ def test_a_healthy_run_s_spreads_cost_the_rank_s_feed_nothing(monkeypatch):
         calls[0] += 1
         return real(value)
 
-    for module in (ev, evidence_common, evidence_replica): monkeypatch.setattr(module, "_spread_values", counted)
+    monkeypatch.setattr(evidence_common, "_spread_values", counted)
     names = [f"p{i}" for i in range(200)]
     records = [{"run_id": "m", "rank": 0, "attempt": 1, "step": s, "replica_spread": {n: [0.0, 0.0, 0.0] for n in names}}
                for s in range(50)]

@@ -22,38 +22,19 @@ from typing import Any, Iterable, Mapping
 from . import manifest as _manifest
 from .data_checks import empty_step_fields
 from .identity import MAX_EXPECTED_RANKS
-from .evidence_system import detect_memory_imbalance
-from .evidence_common import (
-    ALL_RANKS_VIEW, ATTN_KINDS, DRIFT_TOLERANCE, NO_PEER_WORDS, _rank_key, _rank_ranges, run_compute_at_risk,
-)
-from .evidence_kinds import (
-    INCIDENT_CLASSES, INPUT_NEEDS, KIND_CHECK_VALUES, KIND_INPUTS, SERVER_KINDS, _class_key, no_compute_at_risk_kinds, with_classes,
-)
-from .evidence_records import (
-    _newest_part, _newest_stamp, _own_rank, _read_part, _whole_attempt, in_attempt_order, rank_number,
-)
-from .evidence_gradients import GRADS_NOT_READ_NAMED
-from .evidence_activations import LAYERS_NOT_READ_KINDS
-from .evidence_trends import MEASUREMENT_BLOCKS
-from .evidence_weights import BELOW_PRECISION_REASON
-from .evidence_liveness import (
-    _check_other_sources, _missing_counted, _missing_listed, detect_watchdog_incidents, group_stopped_stacks,
-)
-from .evidence_thresholds import (
-    _count, _given_thresholds, _judged_thresholds, _off_default, _thresholds_by_rank, _thresholds_moved,
-    applied_thresholds, check_thresholds, thresholds_assumed,
-)
-from .evidence_checks import (
-    COLUMNS_NOT_READ_CHECK, _NO_STATUS, _checkpoint_tensors_by_rank, _cross_unread, _cross_unread_check,
-    _cross_unread_not_checked, _finite_number, _kinds_not_checked, _unavailable, checked_counts, checked_where_reported,
-    kinds_by_value, other_kind_checks,
-)
-from .evidence_status import (
-    CAPTURE_STOPPED_LOOK, EARLIER_ATTEMPT, REPORT_GRACE_SECONDS, _clock_said, _detection, _dropped_rows_said,
-    _ended_stop, _kinds_judged, _not_current_by_status, _report_freshness, _status_age, _status_clock, _watchdog_beside,
-    capture_stopped_in, capture_stopped_words, freshness_block, read_server_report, read_status_once, run_state,
-)
-from .evidence_replica import _fold_replica, _observation, _replica_from_status, _replica_judged, _replica_object
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_kinds as _ev_kinds
+from . import evidence_records as _ev_records
+from . import evidence_gradients as _ev_gradients
+from . import evidence_activations as _ev_activations
+from . import evidence_trends as _ev_trends
+from . import evidence_weights as _ev_weights
+from . import evidence_liveness as _ev_liveness
+from . import evidence_thresholds as _ev_thresholds
+from . import evidence_checks as _ev_checks
+from . import evidence_status as _ev_status
+from . import evidence_replica as _ev_replica
 
 
 ALL_RANKS_VIEW_VERSION = 1
@@ -65,7 +46,7 @@ def _discover_rank_folders(source: Path) -> dict[int, Path]:
     try:
         with os.scandir(source) as entries:
             for entry in entries:
-                number = rank_number(entry.name)
+                number = _ev_records.rank_number(entry.name)
                 if number is not None and entry.is_dir():
                     found[number] = Path(entry.path)
     except OSError:
@@ -92,10 +73,10 @@ def _ranks_without_folder(folders: Mapping[int, Path], status: Mapping[str, Any]
         number = item.get("rank") if isinstance(item, dict) else None
         if isinstance(number, int) and number not in folders:
             reasons[number] = "the server saw this rank connect, and nothing is stored for it (no rank folder)"
-    for number in _missing_listed(status):
+    for number in _ev_liveness._missing_listed(status):
         if number not in folders:
             reasons[number] = "the server's status lists this rank as never connected, and nothing is stored for it"
-    for number in _missing_counted(status):
+    for number in _ev_liveness._missing_counted(status):
         if number not in folders:
             reasons.setdefault(number, "the server's status counts this rank as never connected (beyond the ranks it "
                                        "lists), and nothing is stored for it")
@@ -135,7 +116,7 @@ def _rank_look(
     if folder is None:
         memory.reset()
         return {"state": "nothing_stored", "reason": absent, "stored": None, "report": None}, False
-    look = read_server_report(folder, **thresholds, status=status)
+    look = _ev_status.read_server_report(folder, **thresholds, status=status)
     state = look["state"]
     in_grace = False
     if state == "current":
@@ -171,7 +152,7 @@ def _incident_identity(incident: Mapping[str, Any]) -> str:
         parts = sorted(str(name) for name in incident.get("parameters") or ())
     elif kind in ("activation_spike", "activation_drift", "dead_activations"):
         parts = [[m.get("module"), m.get("stat")] for m in incident.get("modules") or ()]
-    elif kind in ATTN_KINDS:
+    elif kind in _ev_common.ATTN_KINDS:
         parts = [incident.get("confirmed_step"), [m.get("module") for m in incident.get("modules") or ()]]
     elif kind == "routing_entropy_collapse":
         parts = [incident.get("confirmed_step"), [r.get("router") for r in incident.get("routers") or ()]]
@@ -280,7 +261,7 @@ def _group_incidents(
     groups: dict[str, dict[str, Any]] = {}
     for number in judged:
         counted: set[str] = set()
-        with_classes(i for i in looks[number]["report"]["incidents"] if isinstance(i, dict) and "kind" in i)
+        _ev_kinds.with_classes(i for i in looks[number]["report"]["incidents"] if isinstance(i, dict) and "kind" in i)
         for incident in looks[number]["report"]["incidents"]:
             if not isinstance(incident, dict) or "kind" not in incident:
                 continue
@@ -298,7 +279,7 @@ def _group_incidents(
                 group["members"].append(incident)
                 if not group["numbers_differ"] and _without_scalars(incident) != _without_scalars(group["incident"]):
                     group["numbers_differ"] = True
-    order = {kind: i for i, kind in enumerate(SERVER_KINDS)}
+    order = {kind: i for i, kind in enumerate(_ev_kinds.SERVER_KINDS)}
     found = sorted(
         groups.values(),
         key=lambda g: (order.get(g["kind"], len(order)), g["step"] if isinstance(g["step"], int) else -1, g["ranks"][0]),
@@ -374,7 +355,7 @@ def _group_incidents(
             }
             synth: dict[str, Any] = {
                 "kind": "loss_mask_empty",
-                **_class_key("loss_mask_empty"),
+                **_ev_kinds._class_key("loss_mask_empty"),
                 "step": first_full,
                 **history,
                 "scope": "update",
@@ -405,8 +386,8 @@ def _group_incidents(
     for index, group in enumerate(found):
         inc = group["incident"]
         out.append({
-            "id": index, "kind": group["kind"], **_class_key(group["kind"]), "step": group["step"],
-            "ranks": group["ranks"], "rank_ranges": _rank_ranges(group["ranks"]),
+            "id": index, "kind": group["kind"], **_ev_kinds._class_key(group["kind"]), "step": group["step"],
+            "ranks": group["ranks"], "rank_ranges": _ev_common._rank_ranges(group["ranks"]),
             "on_all_judged_ranks": len(group["ranks"]) == len(judged),
             "numbers_differ": group["numbers_differ"], "incident_rank": group["incident_rank"],
             "incident": inc,
@@ -433,21 +414,21 @@ def stated_kind_checks(report: Any) -> Mapping[str, Any] | None:
     never `not_configured` (`checked_where_reported`)."""
     checks = report.get("kind_checks") if isinstance(report, Mapping) else None
     if isinstance(checks, Mapping) and all(
-        isinstance(checks.get(kind), Mapping) and checks[kind].get("value") in KIND_CHECK_VALUES for kind in SERVER_KINDS
+        isinstance(checks.get(kind), Mapping) and checks[kind].get("value") in _ev_kinds.KIND_CHECK_VALUES for kind in _ev_kinds.SERVER_KINDS
     ):
         incidents = report.get("incidents")
-        return checked_where_reported(checks, incidents if isinstance(incidents, (list, tuple)) else ())
+        return _ev_checks.checked_where_reported(checks, incidents if isinstance(incidents, (list, tuple)) else ())
     return None
 
 
 def _worst_value(by_rank: Mapping[int, Mapping[str, Any]]) -> str:
     """The worst judged rank's value: `KIND_CHECK_VALUES` is in that order, best first."""
-    return max((check["value"] for check in by_rank.values()), key=KIND_CHECK_VALUES.index)
+    return max((check["value"] for check in by_rank.values()), key=_ev_kinds.KIND_CHECK_VALUES.index)
 
 
 def _ranks_by_value(by_rank: Mapping[int, Mapping[str, Any]]) -> dict[str, list[int]]:
     found: dict[str, list[int]] = {}
-    for value in KIND_CHECK_VALUES:
+    for value in _ev_kinds.KIND_CHECK_VALUES:
         ranks = sorted(rank for rank, check in by_rank.items() if check["value"] == value)
         if ranks:
             found[value] = ranks
@@ -517,7 +498,7 @@ def _run_below_precision(check: dict[str, Any], by_rank: Mapping[int, Mapping[st
         **({"count": max(counts)} if counts else {}), "optimizer": optimizer,
         **({"classed_at": dict(list(classed.items())[:20])} if classed else {}),
         "reason": next((entry["reason"] for entry in held.values() if isinstance(entry.get("reason"), str)),
-                       BELOW_PRECISION_REASON),
+                       _ev_weights.BELOW_PRECISION_REASON),
     }
     check["below_precision_by_rank"] = {str(rank): entry for rank, entry in held.items()}
 
@@ -553,8 +534,8 @@ def _run_starting_state(check: dict[str, Any], by_rank: Mapping[int, Mapping[str
         for item in lists[rank]:
             name = str(item.get("router"))
             held = merged.get(name)
-            fewer = held is not None and _count(item.get("samples")) and (
-                not _count(held.get("samples")) or item["samples"] < held["samples"])
+            fewer = held is not None and _ev_thresholds._count(item.get("samples")) and (
+                not _ev_thresholds._count(held.get("samples")) or item["samples"] < held["samples"])
             if held is None or fewer:
                 merged[name] = {"router": item.get("router"), "samples": item.get("samples")}
     check["starting_state"] = list(merged.values())
@@ -591,12 +572,12 @@ def run_kind_checks(
     the server's status or None.
     """
     checks: dict[str, dict[str, Any]] = {
-        kind: _run_check({rank: found[kind] for rank, found in rank_checks.items()}, INPUT_NEEDS[KIND_INPUTS[kind]])
-        for kind in SERVER_KINDS
+        kind: _run_check({rank: found[kind] for rank, found in rank_checks.items()}, _ev_kinds.INPUT_NEEDS[_ev_kinds.KIND_INPUTS[kind]])
+        for kind in _ev_kinds.SERVER_KINDS
     }
-    _run_parameters_not_judged(checks[GRADS_NOT_READ_NAMED], {rank: found[GRADS_NOT_READ_NAMED] for rank, found in rank_checks.items()})
+    _run_parameters_not_judged(checks[_ev_gradients.GRADS_NOT_READ_NAMED], {rank: found[_ev_gradients.GRADS_NOT_READ_NAMED] for rank, found in rank_checks.items()})
     _run_below_precision(checks["stalled_weights"], {rank: found["stalled_weights"] for rank, found in rank_checks.items()})
-    for kind in LAYERS_NOT_READ_KINDS:
+    for kind in _ev_activations.LAYERS_NOT_READ_KINDS:
         _run_names_not_judged(checks[kind], {rank: found[kind] for rank, found in rank_checks.items()}, "modules_not_judged")
     for kind, key in (("starved_experts", "routers_not_judged"), ("moe_imbalance", "routers_not_judged"),
                       ("data_stalled", "reasons_not_judged")):
@@ -618,7 +599,7 @@ def run_kind_checks(
 
     def peak(rank: int) -> bool:
         reading = memory.get(rank)
-        return isinstance(reading, Mapping) and _finite_number(reading.get("peak_allocated")) is not None
+        return isinstance(reading, Mapping) and _ev_checks._finite_number(reading.get("peak_allocated")) is not None
 
     checks["memory_imbalance"] = _cross_rank_check("memory_imbalance", brings(peak, _MEMORY_KIND))
     recorded = [rank for rank in rank_checks if rank_checks[rank][_DATA_KIND].get("records")]
@@ -627,7 +608,7 @@ def run_kind_checks(
         duplicates = _cross_rank_check("duplicate_batches", brings(lambda rank: rank in recorded, _DATA_KIND))
         if duplicates["value"] == "checked":
             if status is None:
-                duplicates = {**_unavailable({"check": "status", "reason": _NO_STATUS}, enough_history=False,
+                duplicates = {**_ev_checks._unavailable({"check": "status", "reason": _ev_checks._NO_STATUS}, enough_history=False,
                                              needs=duplicates["needs"])}
             else:
                 duplicates["note"] = ("the server compares the ranks whose stores it has read since it started, and"
@@ -638,21 +619,21 @@ def run_kind_checks(
         missed = sorted(rank for rank in recorded if rank not in compared)
         if len(recorded) == 1 and not listed:
             duplicates["value"], duplicates["enough_history"] = "not_configured", False
-            duplicates["note"] = NO_PEER_WORDS
+            duplicates["note"] = _ev_common.NO_PEER_WORDS
         elif missed:
             duplicates["not_compared_ranks"] = missed
             many = len(missed) != 1
             duplicates["note"] = (
-                f"rank{'s' if many else ''} {_rank_ranges(missed, 8)} recorded data and {'are' if many else 'is'} not"
+                f"rank{'s' if many else ''} {_ev_common._rank_ranges(missed, 8)} recorded data and {'are' if many else 'is'} not"
                 " in the server's `ranks_compared`: the judge compares the ranks whose parts it has read since it started"
                 " (none right after a restart), and only batches with a batch hash")
-    unread = _cross_unread(status, "data_json")
+    unread = _ev_checks._cross_unread(status, "data_json")
     if unread:
-        duplicates = _cross_unread_check("duplicate_batches", "data_json", duplicates, unread)
+        duplicates = _ev_checks._cross_unread_check("duplicate_batches", "data_json", duplicates, unread)
     checks["duplicate_batches"] = duplicates
     probe = checks["replica_activation_mismatch"]
     checks["replica_activation_mismatch"] = {**probe, "needs": _CROSS_RANK_NEEDS["replica_activation_mismatch"]}
-    return {kind: checks[kind] for kind in INCIDENT_CLASSES}
+    return {kind: checks[kind] for kind in _ev_kinds.INCIDENT_CLASSES}
 
 
 def _ranks_compared(status: Mapping[str, Any] | None) -> list[int] | None:
@@ -681,7 +662,7 @@ def _all_ranks_kind_checks(
     stated = {n: found for n in judged if (found := stated_kind_checks(looks[n]["report"])) is not None}
     for entry in evidence["ranks"]:
         if entry["rank"] in stated:
-            entry["kind_counts"] = {**(checked_counts({"kind_checks": stated[entry["rank"]]}) or {}), "kinds": len(SERVER_KINDS)}
+            entry["kind_counts"] = {**(_ev_checks.checked_counts({"kind_checks": stated[entry["rank"]]}) or {}), "kinds": len(_ev_kinds.SERVER_KINDS)}
     silent = [n for n in judged if n not in stated]
     if not judged:
         evidence["kind_checks_not_stated"] = {
@@ -692,12 +673,12 @@ def _all_ranks_kind_checks(
     if silent:
         evidence["kind_checks_not_stated"] = {
             "code": "report_without_kind_checks", "ranks": silent,
-            "detail": f"the report of rank{'s' if len(silent) != 1 else ''} {_rank_ranges(silent, 8)} does not say what was"
+            "detail": f"the report of rank{'s' if len(silent) != 1 else ''} {_ev_common._rank_ranges(silent, 8)} does not say what was"
                       " checked (`kind_checks`: an older tensorquill-server wrote it), so the kinds are not counted for"
                       " the run",
         }
         return
-    others = other_kind_checks(
+    others = _ev_checks.other_kind_checks(
         status=status, status_expected=True, not_checked=evidence.get("not_checked", ()),
         flight_recorder=flight_recorder, traincheck=traincheck,
     )
@@ -716,7 +697,7 @@ def combine_rank_evidence(
     unknown_ranks: Mapping[int, str] | None = None,
     memory: Mapping[int, Any] | None = None,
     replica_records: Iterable[Mapping[str, Any]] | None = None,
-    drift_tolerance: float = DRIFT_TOLERANCE,
+    drift_tolerance: float = _ev_common.DRIFT_TOLERANCE,
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
 ) -> dict[str, Any]:
     """The run-level part of the all-ranks view, built from one evidence per judged rank.
@@ -751,21 +732,21 @@ def combine_rank_evidence(
     moved to the unknown ranks, as `earlier_attempt` with why, and is in no value (L6).
     """
     unknown = dict(unknown_ranks or {})
-    named = capture_stopped_in(status, [*per_rank, *unknown],
+    named = _ev_status.capture_stopped_in(status, [*per_rank, *unknown],
                                {n: found.get("run_end") for n, found in per_rank.items()})
     if status is not None:
-        earlier = _not_current_by_status(status, {
-            n: _whole_attempt((per_rank[n].get("detection") or {}).get("report_attempt")) for n in per_rank})
+        earlier = _ev_status._not_current_by_status(status, {
+            n: _ev_records._whole_attempt((per_rank[n].get("detection") or {}).get("report_attempt")) for n in per_rank})
         for number, why in earlier.items():
-            unknown[number] = f"{EARLIER_ATTEMPT}: {why}"
+            unknown[number] = f"{_ev_status.EARLIER_ATTEMPT}: {why}"
         per_rank = {n: found for n, found in per_rank.items() if n not in earlier}
     stopped = {n: stop for n, stop in named.items() if n in per_rank}
     for number in stopped:
-        unknown[number] = f"{CAPTURE_STOPPED_LOOK}: {capture_stopped_words({number: stopped[number]})}"
+        unknown[number] = f"{_ev_status.CAPTURE_STOPPED_LOOK}: {_ev_status.capture_stopped_words({number: stopped[number]})}"
     counted = sorted(per_rank)
     judged = [n for n in counted if n not in stopped]
     basis = judged or sorted(stopped)
-    stream = ((list(status["incidents"]) if isinstance(status.get("incidents"), list) else detect_watchdog_incidents(status))
+    stream = ((list(status["incidents"]) if isinstance(status.get("incidents"), list) else _ev_liveness.detect_watchdog_incidents(status))
               if status is not None else [])
     looks = {n: {"report": {"incidents": [dict(i) for i in per_rank[n].get("incidents") or ()
                                           if isinstance(i, Mapping) and not (status is not None and i.get("kind") in _STATUS_INCIDENT_KINDS)]}}
@@ -773,13 +754,13 @@ def combine_rank_evidence(
     groups = _group_incidents(looks, counted, unknown_count=len(unknown), status=status)
     readings = {n: (memory or {}).get(n, per_rank[n].get("memory")) for n in judged}
     run_incidents = [dict(i) for i in stream]
-    imbalance = detect_memory_imbalance(readings)
+    imbalance = _ev_system.detect_memory_imbalance(readings)
     if imbalance is not None:
         run_incidents.append(imbalance)
-    with_classes(run_incidents)
+    _ev_kinds.with_classes(run_incidents)
     not_checked = [dict(item) for n in basis for item in per_rank[n].get("not_checked") or () if isinstance(item, Mapping)]
     steps = [s for n in basis if isinstance(s := per_rank[n].get("last_step"), int) and not isinstance(s, bool)]
-    by_thresholds = _thresholds_by_rank({n: _judged_thresholds(per_rank[n]) for n in basis})
+    by_thresholds = _ev_thresholds._thresholds_by_rank({n: _ev_thresholds._judged_thresholds(per_rank[n]) for n in basis})
     differing = len(by_thresholds) > 1
     combined: dict[str, Any] = {
         "rank_count": len(set(judged) | set(unknown)),
@@ -790,23 +771,23 @@ def combine_rank_evidence(
         **({"judged_to_stop_ranks": sorted(stopped),
             "judged_to_stop": {str(n): {"through_step": per_rank[n].get("last_step"),
                                         "incidents": sum(1 for group in groups if n in group["ranks"]),
-                                        **_kinds_judged(stated_kind_checks(per_rank[n]))}
+                                        **_ev_status._kinds_judged(stated_kind_checks(per_rank[n]))}
                                for n in sorted(stopped)}} if stopped else {}),
         "ranks_with_incidents": sorted({n for group in groups for n in group["ranks"]}),
         "last_step": {"min": min(steps), "max": max(steps)} if steps else None,
         **({"thresholds": by_thresholds[0]["thresholds"]}
-           if by_thresholds and (differing or _off_default(by_thresholds[0]["thresholds"])) else {}),
+           if by_thresholds and (differing or _ev_thresholds._off_default(by_thresholds[0]["thresholds"])) else {}),
         **({"thresholds_by_rank": by_thresholds} if differing else {}),
         "incident_groups": groups,
         "run_incidents": run_incidents,
-        "compute_at_risk": run_compute_at_risk({n: per_rank[n] for n in counted}, unknown,
-                                               observations=no_compute_at_risk_kinds()),
-        **({"stopped_stacks": stacks} if (stacks := group_stopped_stacks(status)) else {}),
+        "compute_at_risk": _ev_common.run_compute_at_risk({n: per_rank[n] for n in counted}, unknown,
+                                               observations=_ev_kinds.no_compute_at_risk_kinds()),
+        **({"stopped_stacks": stacks} if (stacks := _ev_liveness.group_stopped_stacks(status)) else {}),
         **({"head_trends_by_rank": heads} if (heads := _head_trends_by_rank(
             {n: per_rank[n].get("head_trends") for n in judged})) else {}),
         **({"skipped_updates_by_rank": skips} if (skips := _skipped_updates_by_rank(
             {n: per_rank[n].get("skipped_updates") for n in judged})) else {}),
-        **({"checkpoint_tensors_by_rank": blocks} if (blocks := _checkpoint_tensors_by_rank(
+        **({"checkpoint_tensors_by_rank": blocks} if (blocks := _ev_checks._checkpoint_tensors_by_rank(
             {n: per_rank[n].get("checkpoint_tensors") for n in judged})) else {}),
         **_rank_blocks({n: per_rank[n] for n in judged}),
         **({"not_checked_by_rank": unchecked} if (unchecked := _not_checked_by_rank(
@@ -814,7 +795,7 @@ def combine_rank_evidence(
         **({"watchdog": {**{k: status[k] for k in (
             "summary", "written_at_ms", "world_size", "pauses", "recommended_silent_seconds",
             "silent_floor_seconds", "critical_seconds",
-        ) if k in status}, **said}} if (said := _dropped_rows_said(status)) else {}),
+        ) if k in status}, **said}} if (said := _ev_status._dropped_rows_said(status)) else {}),
     }
     stated = {n: found for n in basis if (found := stated_kind_checks(per_rank[n])) is not None}
     silent = [n for n in basis if n not in stated]
@@ -824,27 +805,27 @@ def combine_rank_evidence(
     elif silent:
         combined["kind_checks_not_stated"] = {
             "code": "report_without_kind_checks", "ranks": silent,
-            "detail": f"the evidence of rank{'s' if len(silent) != 1 else ''} {_rank_ranges(silent, 8)} does not say what"
+            "detail": f"the evidence of rank{'s' if len(silent) != 1 else ''} {_ev_common._rank_ranges(silent, 8)} does not say what"
                       " was checked (`kind_checks`: an older version wrote it), so the kinds are not counted for the run",
         }
     else:
-        others = other_kind_checks(status=status, status_expected=status_expected, not_checked=not_checked,
+        others = _ev_checks.other_kind_checks(status=status, status_expected=status_expected, not_checked=not_checked,
                                    flight_recorder=False, traincheck=False)
         checks = run_kind_checks(stated, others, memory=readings, status=status)
         if status is None and not status_expected:
             checks["duplicate_batches"] = {"value": "not_configured", "enough_history": False,
                                            "needs": _CROSS_RANK_NEEDS["duplicate_batches"]}
         combined["kind_checks"] = checks
-        _cross_unread_not_checked({"duplicate_batches": checks["duplicate_batches"]}, not_checked)
+        _ev_checks._cross_unread_not_checked({"duplicate_batches": checks["duplicate_batches"]}, not_checked)
     replica_records = None if replica_records is None else list(replica_records)
     if replica_records is not None:
         listed = [dict(r) for r in replica_records]
-        if any(_observation(r) is not None for r in listed):
-            result, details = _replica_judged(listed, drift_tolerance, attempt_order)
-            _fold_replica(combined, _replica_object(result, drift_tolerance), None, run_incidents, not_checked, details)
+        if any(_ev_replica._observation(r) is not None for r in listed):
+            result, details = _ev_replica._replica_judged(listed, drift_tolerance, attempt_order)
+            _ev_replica._fold_replica(combined, _ev_replica._replica_object(result, drift_tolerance), None, run_incidents, not_checked, details)
     else:
-        _fold_replica(combined, *_replica_from_status(status), run_incidents, not_checked)
-    _cross_unread_not_checked({"replica_drift": (combined.get("kind_checks") or {}).get("replica_drift")}, not_checked)
+        _ev_replica._fold_replica(combined, *_ev_replica._replica_from_status(status), run_incidents, not_checked)
+    _ev_checks._cross_unread_not_checked({"replica_drift": (combined.get("kind_checks") or {}).get("replica_drift")}, not_checked)
     if replica_records is not None:
         _fold_activation(combined, activation_across_ranks(replica_records, attempt_order=attempt_order), run_incidents,
                          not_checked)
@@ -852,14 +833,14 @@ def combine_rank_evidence(
         found = status.get("replica") if isinstance(status, Mapping) else None
         _fold_activation(combined, found.get("probe") if isinstance(found, Mapping) else None, run_incidents, not_checked,
                          replica=found)
-    with_classes(run_incidents)
+    _ev_kinds.with_classes(run_incidents)
     incidents = [group["incident"] for group in groups] + run_incidents
-    combined["run_state"] = run_state(
+    combined["run_state"] = _ev_status.run_state(
         incidents=incidents, steps_judged=bool(steps) or bool(stopped),
-        status=status, status_age=_status_age(status), not_checked=not_checked, unknown_ranks=unknown,
+        status=status, status_age=_ev_status._status_age(status), not_checked=not_checked, unknown_ranks=unknown,
         judged_ranks=judged, status_expected=status_expected,
-        judged_attempts={n: _whole_attempt((per_rank[n].get("detection") or {}).get("report_attempt")) for n in judged},
-        stopped_here={n: stop for n in counted if (stop := _ended_stop(n, per_rank[n].get("run_end"))) is not None},
+        judged_attempts={n: _ev_records._whole_attempt((per_rank[n].get("detection") or {}).get("report_attempt")) for n in judged},
+        stopped_here={n: stop for n in counted if (stop := _ev_status._ended_stop(n, per_rank[n].get("run_end"))) is not None},
         judged_to_stop=combined.get("judged_to_stop"),
     )
     return combined
@@ -878,7 +859,7 @@ def activation_across_ranks(
     if not any(isinstance(r.get("replica_probe"), Mapping) for r in listed):
         return None
     if attempt_order:
-        listed = in_attempt_order(listed, attempt_order)
+        listed = _ev_records.in_attempt_order(listed, attempt_order)
     return _ac.bounded(_ac.compare_probes(listed))
 
 
@@ -908,16 +889,16 @@ def _fold_activation(
     if not isinstance(checks, dict) or not isinstance(checks.get(kind), Mapping):
         return
     needs = _CROSS_RANK_NEEDS[kind]
-    named = _kinds_not_checked([item for entry in evidence.get("ranks") or () if isinstance(entry, Mapping)
+    named = _ev_checks._kinds_not_checked([item for entry in evidence.get("ranks") or () if isinstance(entry, Mapping)
                                 for item in entry.get("not_checked") or () if isinstance(item, Mapping)])
     if kind in named and checks[kind].get("value") != "unavailable":
         checks[kind] = {"value": "unavailable", "enough_history": False, "needs": needs,
                         "check": named[kind].get("check"), "reason": named[kind].get("reason")}
     own = checks[kind].get("value") == "unavailable"
     check, gap = (dict(checks[kind]), None) if own else _ac.kind_check(found, needs)
-    unread = _cross_unread({"replica": replica}, "extra_json") if isinstance(replica, Mapping) else {}
+    unread = _ev_checks._cross_unread({"replica": replica}, "extra_json") if isinstance(replica, Mapping) else {}
     if unread and isinstance(found, Mapping):
-        check = _cross_unread_check(kind, "extra_json", check, unread)
+        check = _ev_checks._cross_unread_check(kind, "extra_json", check, unread)
         withheld = _ac.not_raised_words(found)
         if withheld:
             check["not_raised"] = [dict(e) for e in found["not_raised"] if isinstance(e, Mapping)]
@@ -925,7 +906,7 @@ def _fold_activation(
                 check["not_raised_steps"] = dict(found["not_raised_steps"])
             check["reason"] += "; " + withheld
             evidence["activation_not_raised"] = withheld
-        gap = {"check": COLUMNS_NOT_READ_CHECK, "column": "extra_json", "kinds": [kind],
+        gap = {"check": _ev_checks.COLUMNS_NOT_READ_CHECK, "column": "extra_json", "kinds": [kind],
                "ranks": list(check["not_read_ranks"]), "reason": check.get("reason")}
     checks[kind] = check
     if gap is not None:
@@ -960,7 +941,7 @@ def _skipped_updates_by_rank(found: Mapping[int, Any]) -> list[dict[str, Any]]:
 #: The blocks of one rank's evidence or report that say how its observations were made, or what
 #: they measured, carried into the all-ranks view as `<block>_by_rank` (WAVE_AF_CONTRACT.md,
 #: section 2, EV-04): each rank's are its own, so they are not added up or merged.
-RANK_BLOCKS = ("moe_source", *MEASUREMENT_BLOCKS)
+RANK_BLOCKS = ("moe_source", *_ev_trends.MEASUREMENT_BLOCKS)
 
 
 def _rank_blocks(found: Mapping[int, Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -1004,7 +985,7 @@ def _some(parts: list[str]) -> str:
 
 def _on_ranks(ranks: Iterable[int]) -> str:
     ranks = list(ranks)
-    return f"on rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 4)}"
+    return f"on rank{'s' if len(ranks) != 1 else ''} {_ev_common._rank_ranges(ranks, 4)}"
 
 
 def all_ranks_checked_line(evidence: Mapping[str, Any]) -> str | None:
@@ -1017,7 +998,7 @@ def all_ranks_checked_line(evidence: Mapping[str, Any]) -> str | None:
     checked it; ranks are named wherever the judged ranks differ, and the ranks that are not
     judged are named as not counted. A kind checked on some ranks only says so when those
     ranks are still short of history."""
-    counts = checked_counts(evidence)
+    counts = _ev_checks.checked_counts(evidence)
     if counts is None:
         missing = evidence.get("kind_checks_not_stated")
         if isinstance(missing, Mapping) and missing.get("code") != "no_judged_rank":
@@ -1028,13 +1009,13 @@ def all_ranks_checked_line(evidence: Mapping[str, Any]) -> str | None:
     stopped = evidence.get("capture_stopped") if isinstance(evidence.get("capture_stopped"), Mapping) else {}
     if unknown:
         others = [n for n in unknown if str(n) not in stopped]
-        why = [*([f"rank{'s' if len(others) != 1 else ''} {_rank_ranges(others, 4)} not judged"] if others else []),
-               *([f"rank{'s' if len(stopped) != 1 else ''} {_rank_ranges(sorted(int(n) for n in stopped), 4)} unknown since"
+        why = [*([f"rank{'s' if len(others) != 1 else ''} {_ev_common._rank_ranges(others, 4)} not judged"] if others else []),
+               *([f"rank{'s' if len(stopped) != 1 else ''} {_ev_common._rank_ranges(sorted(int(n) for n in stopped), 4)} unknown since"
                   f" {'its capture' if len(stopped) == 1 else 'their capture'} stopped"] if stopped else [])]
         to_stop = list(evidence.get("judged_to_stop_ranks") or ())
         if not judged and to_stop:
             where = (f"on the steps stored before the capture stopped, on rank{'s' if len(to_stop) != 1 else ''}"
-                     f" {_rank_ranges(to_stop, 4)} of {len(unknown)}")
+                     f" {_ev_common._rank_ranges(to_stop, 4)} of {len(unknown)}")
         else:
             where = (f"on the {len(judged)} judged rank{'s' if len(judged) != 1 else ''} of {len(judged) + len(unknown)}"
                      f" ({'; '.join(why)}, so not counted)")
@@ -1062,7 +1043,7 @@ def all_ranks_checked_line(evidence: Mapping[str, Any]) -> str | None:
         line += (f", {counts['history_not_stated']} of them with no word on their history on some rank (an older"
                  " tensorquill-server wrote its report)")
     line += f", {counts['not_configured']} not configured"
-    partly = [kind for kind in INCIDENT_CLASSES if isinstance(checks.get(kind), Mapping)
+    partly = [kind for kind in _ev_kinds.INCIDENT_CLASSES if isinstance(checks.get(kind), Mapping)
               and checks[kind].get("value") == "not_configured" and (checks[kind].get("ranks") or {}).get("checked")]
     if partly:
         each = []
@@ -1098,7 +1079,7 @@ def all_ranks_kinds(evidence: Mapping[str, Any]) -> dict[str, Any] | None:
       that show it.
     - `judged_ranks` and `ranks_not_counted`: who the values are about, and who they are not.
     """
-    found = kinds_by_value(evidence)
+    found = _ev_checks.kinds_by_value(evidence)
     if found is None:
         return None
     checks, reported = evidence["kind_checks"], _all_ranks_reported(evidence)
@@ -1106,22 +1087,22 @@ def all_ranks_kinds(evidence: Mapping[str, Any]) -> dict[str, Any] | None:
     for kind, entry in found["not_enough_history"].items():
         short = checks[kind].get("not_enough_history_ranks") or ()
         if short and len(short) < len(judged):
-            entry["ranks"] = _rank_ranges(short)
+            entry["ranks"] = _ev_common._rank_ranges(short)
         if reported.get(kind, set()) & set(short):
             entry["reported"] = True
     differs = {
-        kind: {**{value: _rank_ranges(ranks) for value, ranks in check["ranks"].items()},
-               **({"not_enough_history": _rank_ranges(check["not_enough_history_ranks"])}
+        kind: {**{value: _ev_common._rank_ranges(ranks) for value, ranks in check["ranks"].items()},
+               **({"not_enough_history": _ev_common._rank_ranges(check["not_enough_history_ranks"])}
                   if check.get("not_enough_history_ranks") else {}),
-               **({"history_not_stated": _rank_ranges(check["history_not_stated_ranks"])}
+               **({"history_not_stated": _ev_common._rank_ranges(check["history_not_stated_ranks"])}
                   if check.get("history_not_stated_ranks") else {})}
         for kind, check in checks.items() if isinstance(check, Mapping) and isinstance(check.get("ranks"), Mapping)
     }
     return {
         **found,
         **({"differs_by_rank": differs} if differs else {}),
-        "judged_ranks": _rank_ranges(judged),
-        "ranks_not_counted": _rank_ranges(evidence.get("unknown_ranks") or ()),
+        "judged_ranks": _ev_common._rank_ranges(judged),
+        "ranks_not_counted": _ev_common._rank_ranges(evidence.get("unknown_ranks") or ()),
     }
 
 
@@ -1137,15 +1118,15 @@ def _all_ranks_evidence(
 ) -> dict[str, Any]:
     """The evidence for the whole run (see `watch_all_ranks`)."""
     judged = sorted(n for n, look in looks.items() if look["state"] == "current")
-    named = capture_stopped_in(status, looks)
-    stopped = {n: stop for n, stop in named.items() if looks[n]["state"] == CAPTURE_STOPPED_LOOK}
+    named = _ev_status.capture_stopped_in(status, looks)
+    stopped = {n: stop for n, stop in named.items() if looks[n]["state"] == _ev_status.CAPTURE_STOPPED_LOOK}
     counted = sorted([*judged, *stopped])
     basis = judged or sorted(stopped)
     groups = _group_incidents(looks, counted, unknown_count=len(looks) - len(judged), status=status)
     by_rank: dict[int, list[dict[str, Any]]] = {n: [] for n in counted}
     for group in groups:
         for number in group["ranks"]:
-            by_rank[number].append({"kind": group["kind"], **_class_key(group["kind"]), "step": group["step"],
+            by_rank[number].append({"kind": group["kind"], **_ev_kinds._class_key(group["kind"]), "step": group["step"],
                                     "group": group["id"]})
     streams: dict[int, dict[str, Any]] = {}
     for item in (status or {}).get("ranks") or ():
@@ -1158,7 +1139,7 @@ def _all_ranks_evidence(
     for number in sorted(looks):
         look = looks[number]
         report = look.get("report") or {}
-        detection = {k: v for k, v in _detection(look, "server", number).items() if k not in ("source", "rank")}
+        detection = {k: v for k, v in _ev_status._detection(look, "server", number).items() if k not in ("source", "rank")}
         detection["judged"] = number in judged
         if number in named:
             detection["capture_stopped"] = dict(named[number])
@@ -1166,19 +1147,19 @@ def _all_ranks_evidence(
         if number in by_rank:
             if report.get("moe_flagged") is not None:
                 detection["moe_flagged"] = report["moe_flagged"]
-            if assumed := thresholds_assumed(report):
+            if assumed := _ev_thresholds.thresholds_assumed(report):
                 detection["thresholds_assumed"] = assumed
             entry["incidents"] = by_rank[number]
             unchecked = [dict(i) for i in report.get("not_checked") or ()
                          if isinstance(i, dict) and i.get("check") not in ("flight_recorder", "traincheck")]
             if unchecked:
                 entry["not_checked"] = unchecked
-        elif look["state"] in ("behind", "stale", EARLIER_ATTEMPT) and report:
+        elif look["state"] in ("behind", "stale", _ev_status.EARLIER_ATTEMPT) and report:
             entry["last_report"] = {
                 "attempt": report.get("attempt"), "last_step": report.get("last_step"), "steps": report.get("steps"),
                 "incidents": [dict(i) for i in report.get("incidents") or () if isinstance(i, dict)],
             }
-            with_classes(entry["last_report"]["incidents"])
+            _ev_kinds.with_classes(entry["last_report"]["incidents"])
         if number in streams:
             entry["stream"] = streams[number]
         if isinstance(look.get("freshness"), Mapping):
@@ -1188,9 +1169,9 @@ def _all_ranks_evidence(
     if status is not None and isinstance(status.get("incidents"), list):
         stream_incidents = [dict(i) for i in status["incidents"]]
     else:
-        stream_incidents = detect_watchdog_incidents(status)
+        stream_incidents = _ev_liveness.detect_watchdog_incidents(status)
     run_incidents = list(stream_incidents)
-    imbalance = detect_memory_imbalance({n: looks[n]["report"].get("memory") for n in judged})
+    imbalance = _ev_system.detect_memory_imbalance({n: looks[n]["report"].get("memory") for n in judged})
     if imbalance is not None:
         run_incidents.append(imbalance)
     not_checked: list[dict[str, Any]] = []
@@ -1199,23 +1180,23 @@ def _all_ranks_evidence(
         newest = max(((look["stored"], n) for n, look in looks.items() if look.get("stored")), default=None)
         if newest is None or newest[1] not in folders:
             return None
-        _, part, _ = _newest_part(folders[newest[1]])
-        return _newest_stamp(_read_part(part) if part else ())
+        _, part, _ = _ev_records._newest_part(folders[newest[1]])
+        return _ev_records._newest_stamp(_ev_records._read_part(part) if part else ())
 
     last_step = max((look["stored"][1] for look in looks.values() if look.get("stored")), default=0)
-    traincheck_summary, recorder_summary = _check_other_sources(
+    traincheck_summary, recorder_summary = _ev_liveness._check_other_sources(
         run_incidents, stream_incidents, not_checked, last_step=last_step, newest_ts=newest_ts,
         traincheck=traincheck, flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix,
     )
-    with_classes(run_incidents)
+    _ev_kinds.with_classes(run_incidents)
     states: dict[str, list[int]] = {}
     for number in sorted(looks):
         states.setdefault(looks[number]["state"], []).append(number)
     steps = [looks[n]["report"].get("last_step") for n in basis if isinstance(looks[n]["report"].get("last_step"), int)]
     run_ids = [str(r["run_id"]) for n in judged if (r := looks[n]["report"]).get("run_id") is not None]
-    by_thresholds = _thresholds_by_rank({number: applied_thresholds(looks[number]["report"]) for number in basis})
+    by_thresholds = _ev_thresholds._thresholds_by_rank({number: _ev_thresholds.applied_thresholds(looks[number]["report"]) for number in basis})
     evidence = {
-        "view": ALL_RANKS_VIEW,
+        "view": _ev_common.ALL_RANKS_VIEW,
         "view_version": ALL_RANKS_VIEW_VERSION,
         "run_id": run_ids[0] if run_ids else source.name,
         "run": _manifest.run_block(run_ids[0] if run_ids else source.name, _manifest.find_manifest(source)),
@@ -1230,7 +1211,7 @@ def _all_ranks_evidence(
             "capture_stopped": {str(n): dict(stop) for n, stop in named.items()}} if named else {}),
         **({"judged_to_stop_ranks": sorted(stopped),
             "judged_to_stop": {str(n): {"through_step": looks[n]["report"].get("last_step"), "incidents": len(by_rank[n]),
-                                        **_kinds_judged(stated_kind_checks(looks[n]["report"]))}
+                                        **_ev_status._kinds_judged(stated_kind_checks(looks[n]["report"]))}
                                for n in sorted(stopped)}} if stopped else {}),
         "ranks_with_incidents": [n for n in counted if by_rank[n]],
         "never_reporting_ranks": states.get("nothing_stored", []),
@@ -1240,12 +1221,12 @@ def _all_ranks_evidence(
         **({"thresholds_by_rank": by_thresholds} if len(by_thresholds) > 1 else {}),
         "incident_groups": groups,
         "run_incidents": run_incidents,
-        **({"stopped_stacks": stacks} if (stacks := group_stopped_stacks(status)) else {}),
+        **({"stopped_stacks": stacks} if (stacks := _ev_liveness.group_stopped_stacks(status)) else {}),
         **({"head_trends_by_rank": heads} if (heads := _head_trends_by_rank(
             {n: looks[n]["report"].get("head_trends") for n in judged})) else {}),
         **({"skipped_updates_by_rank": skips} if (skips := _skipped_updates_by_rank(
             {n: looks[n]["report"].get("skipped_updates") for n in judged})) else {}),
-        **({"checkpoint_tensors_by_rank": blocks} if (blocks := _checkpoint_tensors_by_rank(
+        **({"checkpoint_tensors_by_rank": blocks} if (blocks := _ev_checks._checkpoint_tensors_by_rank(
             {n: looks[n]["report"].get("checkpoint_tensors") for n in judged})) else {}),
         **_rank_blocks({n: looks[n]["report"] for n in judged}),
         "ranks": entries,
@@ -1255,16 +1236,16 @@ def _all_ranks_evidence(
         **({"watchdog": {**{k: status[k] for k in (
             "summary", "written_at_ms", "world_size", "pauses", "recommended_silent_seconds",
             "silent_floor_seconds", "critical_seconds",
-        ) if k in status}, **_dropped_rows_said(status), **_clock_said(status)}} if status else {}),
+        ) if k in status}, **_ev_status._dropped_rows_said(status), **_ev_status._clock_said(status)}} if status else {}),
     }
     _all_ranks_kind_checks(evidence, looks, status, flight_recorder=flight_recorder is not None,
                            traincheck=traincheck is not None)
-    _fold_replica(evidence, *_replica_from_status(status), run_incidents, not_checked)
-    _cross_unread_not_checked(evidence.get("kind_checks"), not_checked)
+    _ev_replica._fold_replica(evidence, *_ev_replica._replica_from_status(status), run_incidents, not_checked)
+    _ev_checks._cross_unread_not_checked(evidence.get("kind_checks"), not_checked)
     found = status.get("replica") if isinstance(status, Mapping) else None
     _fold_activation(evidence, found.get("probe") if isinstance(found, Mapping) else None, run_incidents, not_checked,
                      replica=found)
-    with_classes(run_incidents)
+    _ev_kinds.with_classes(run_incidents)
     if not_checked:
         evidence["not_checked"] = not_checked
     return evidence
@@ -1282,8 +1263,8 @@ def _all_ranks_run_state(evidence: Mapping[str, Any], looks: Mapping[int, Mappin
     unknown = {n: f"{look['state']}: {look['reason']}" for n, look in looks.items() if n not in judged}
     steps = any((looks[n].get("report") or {}).get("steps")
                 for n in [*judged, *(evidence.get("judged_to_stop_ranks") or ())])
-    attempts = {n: _whole_attempt((looks[n].get("report") or {}).get("attempt")) for n in judged}
-    return run_state(incidents=incidents, steps_judged=steps, status=status, status_age=status_age,
+    attempts = {n: _ev_records._whole_attempt((looks[n].get("report") or {}).get("attempt")) for n in judged}
+    return _ev_status.run_state(incidents=incidents, steps_judged=steps, status=status, status_age=status_age,
                      not_checked=not_checked, unknown_ranks=unknown, judged_ranks=judged, judged_attempts=attempts,
                      judged_to_stop=evidence.get("judged_to_stop"))
 
@@ -1293,13 +1274,13 @@ def _all_ranks_source(source: str | Path) -> Path:
     source = Path(source)
     if source.exists() and not source.is_dir():
         raise ValueError(f"rank='all' needs a run folder in a server's store (runs/<run_id>), not the file {source}")
-    if _own_rank(source) is not None:
+    if _ev_records._own_rank(source) is not None:
         raise ValueError(f"{source} is one rank's folder; rank='all' needs the run folder that holds the rank=<n> folders")
     return source
 
 
 def _all_ranks_status_file(source: Path, watchdog: Any) -> Path:
-    return Path(watchdog) if isinstance(watchdog, (str, Path)) else _watchdog_beside(source) or source / "watchdog.json"
+    return Path(watchdog) if isinstance(watchdog, (str, Path)) else _ev_status._watchdog_beside(source) or source / "watchdog.json"
 
 
 def _look_at_ranks(
@@ -1330,15 +1311,15 @@ def _look_at_ranks(
             held.last_current_look = look
         elif in_grace and held.last_current_look is not None:
             last = held.last_current_look
-            if _thresholds_moved(look, last.get("report")):
-                look = {**look, "freshness": freshness_block(
+            if _ev_thresholds._thresholds_moved(look, last.get("report")):
+                look = {**look, "freshness": _ev_status.freshness_block(
                     (last.get("report") or {}).get("last_step"), (look.get("stored") or (None, None))[1],
                     "thresholds_changed")}
             else:
-                block = _report_freshness({**last, "state": look["state"], "stored": look.get("stored")}, True)
+                block = _ev_status._report_freshness({**last, "state": look["state"], "stored": look.get("stored")}, True)
                 look = {**last, **({"freshness": block} if block else {})}
         looks[number] = look
-        keys.append((number, _rank_key(look)))
+        keys.append((number, _ev_common._rank_key(look)))
     return folders, looks, tuple(keys)
 
 
@@ -1352,13 +1333,13 @@ def _earlier_attempt_looks(looks: Mapping[int, Mapping[str, Any]],
     key it compares looks by (the status's stamp carries the flag, so it changing is news)."""
     if status is None:
         return dict(looks)
-    attempts = {n: _whole_attempt((look.get("report") or {}).get("attempt"))
+    attempts = {n: _ev_records._whole_attempt((look.get("report") or {}).get("attempt"))
                 for n, look in looks.items() if look["state"] == "current"}
-    found = {n: (EARLIER_ATTEMPT, why) for n, why in _not_current_by_status(status, attempts).items()}
-    for n, stop in capture_stopped_in(status, found).items():
-        found[n] = (EARLIER_ATTEMPT, f"{found[n][1]}; {capture_stopped_words({n: stop})}")
-    for n, stop in capture_stopped_in(status, attempts).items():
-        found.setdefault(n, (CAPTURE_STOPPED_LOOK, capture_stopped_words({n: stop})))
+    found = {n: (_ev_status.EARLIER_ATTEMPT, why) for n, why in _ev_status._not_current_by_status(status, attempts).items()}
+    for n, stop in _ev_status.capture_stopped_in(status, found).items():
+        found[n] = (_ev_status.EARLIER_ATTEMPT, f"{found[n][1]}; {_ev_status.capture_stopped_words({n: stop})}")
+    for n, stop in _ev_status.capture_stopped_in(status, attempts).items():
+        found.setdefault(n, (_ev_status.CAPTURE_STOPPED_LOOK, _ev_status.capture_stopped_words({n: stop})))
     return {n: ({**look, "state": found[n][0], "reason": found[n][1]} if n in found else look)
             for n, look in looks.items()}
 
@@ -1375,7 +1356,7 @@ def _all_ranks_whole(
     when that is too old, and the run state. A rank whose current report the status shows to be
     an earlier attempt's is `earlier_attempt` here (`_earlier_attempt_looks`)."""
     looks = _earlier_attempt_looks(looks, status)
-    looks = {n: ({**look, "freshness": freshness_block(
+    looks = {n: ({**look, "freshness": _ev_status.freshness_block(
                  (look.get("report") or {}).get("last_step"), (look.get("stored") or (None, None))[1],
                  "thresholds_changed")}
                  if look.get("state") == "other_thresholds" and not look.get("freshness") else look)
@@ -1383,7 +1364,7 @@ def _all_ranks_whole(
     evidence = _all_ranks_evidence(source, folders, looks, status, **other_sources)
     if status_age is not None and "watchdog" in evidence:
         evidence["watchdog"]["not_written_for_seconds"] = round(status_age, 1)
-    if (clock := _status_clock(status)) is not None and "watchdog" in evidence:
+    if (clock := _ev_status._status_clock(status)) is not None and "watchdog" in evidence:
         evidence["watchdog"]["status_clock"] = dict(clock)
     if (block := _all_ranks_freshness(evidence, looks)) is not None:
         evidence["freshness"] = block
@@ -1403,12 +1384,12 @@ def _all_ranks_freshness(evidence: Mapping[str, Any], looks: Mapping[int, Mappin
     judged = [b["judged_to_step"] for b in blocks if type(b.get("judged_to_step")) is int]
     stored = [b["records_to_step"] for b in blocks if type(b.get("records_to_step")) is int]
     if any(b.get("why") == "thresholds_changed" for b in blocks):
-        return freshness_block(min(judged, default=None), max(stored, default=None), "thresholds_changed")
+        return _ev_status.freshness_block(min(judged, default=None), max(stored, default=None), "thresholds_changed")
     if not evidence.get("judged_ranks") and not evidence.get("judged_to_stop_ranks"):
         steps = [look["stored"][1] for look in looks.values() if look.get("stored")]
-        return freshness_block(None, max(steps), "nothing_judged") if steps else None
+        return _ev_status.freshness_block(None, max(steps), "nothing_judged") if steps else None
     if blocks:
-        return freshness_block(min(judged, default=None), max(stored, default=None), "records_newer")
+        return _ev_status.freshness_block(min(judged, default=None), max(stored, default=None), "records_newer")
     return None
 
 
@@ -1451,11 +1432,11 @@ def all_ranks_evidence(
         "starve_window": starve_window, "starve_ratio": starve_ratio,
         "update_window": update_window, "below_precision": below_precision,
     }
-    check_thresholds(**given)
+    _ev_thresholds.check_thresholds(**given)
     source = _all_ranks_source(source)
-    status = read_status_once(_all_ranks_status_file(source, watchdog))
-    thresholds = _given_thresholds(given)
-    folders, looks, _ = _look_at_ranks(source, status, {}, thresholds, REPORT_GRACE_SECONDS)
+    status = _ev_status.read_status_once(_all_ranks_status_file(source, watchdog))
+    thresholds = _ev_thresholds._given_thresholds(given)
+    folders, looks, _ = _look_at_ranks(source, status, {}, thresholds, _ev_status.REPORT_GRACE_SECONDS)
     other_sources = {"traincheck": traincheck, "flight_recorder": flight_recorder,
                      "flight_recorder_prefix": flight_recorder_prefix}
-    return _all_ranks_whole(source, folders, looks, status, _status_age(status), other_sources)
+    return _all_ranks_whole(source, folders, looks, status, _ev_status._status_age(status), other_sources)

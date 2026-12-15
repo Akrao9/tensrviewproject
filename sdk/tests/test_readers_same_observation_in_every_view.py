@@ -263,11 +263,15 @@ def test_the_python_detectors_decide_unread_gradients_in_one_place(monkeypatch):
     calls = []
     # `grads_not_read_entry` makes the entry from the judge's state (`RankJudge`), as
     # `grads_not_read_not_checked` makes it from records in hand.
-    for name in ("grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"):
-        real = getattr(ev, name)
-        for module in (ev, evidence_gradients, evidence_rank):
-            if hasattr(module, name):
-                monkeypatch.setattr(module, name, lambda *a, _real=real, _name=name, **k: calls.append(_name) or _real(*a, **k))
+    from tensorquill import evidence_activations
+
+    for name, module in (
+        ("grads_not_read_entry", evidence_gradients),
+        ("name_gradients_not_judged", evidence_gradients),
+        ("name_modules_not_judged", evidence_activations),
+    ):
+        real = getattr(module, name)
+        monkeypatch.setattr(module, name, lambda *a, _real=real, _name=name, **k: calls.append(_name) or _real(*a, **k))
     python = ev.build_evidence(records)
     assert set(calls) == {"grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"}
     entry = [i for i in python["not_checked"] if i["check"] == "gradients"]

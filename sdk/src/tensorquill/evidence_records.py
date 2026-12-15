@@ -29,14 +29,14 @@ from .identity import (
 from .sink import (
     MEMBER_MOST_BYTES, _inflate, beside_records, is_gzip_records, is_records_path, read_members, records_lines,
 )
-from .evidence_system import _number as _finite
+from . import evidence_system as _ev_system
 
 
 def _newest_stamp(records: Iterable[Mapping[str, Any]]) -> float | None:
     """The latest `ts` of `records` that is a finite number (`_finite`), or None: the time of the
     last recorded step that a Flight Recorder dump is compared with. A bool, text and an integer too
     large for a float are no time (wave AO)."""
-    stamps = [stamp for stamp in (_finite(r.get("ts")) for r in records) if stamp is not None]
+    stamps = [stamp for stamp in (_ev_system._number(r.get("ts")) for r in records) if stamp is not None]
     return max(stamps) if stamps else None
 
 
@@ -428,7 +428,7 @@ def attempt_order_report(
             if attempt in here:
                 continue
             here.append(attempt)
-            ts, stamps = _finite(record.get("ts")), firsts.setdefault(key, {})
+            ts, stamps = _ev_system._number(record.get("ts")), firsts.setdefault(key, {})
             if attempt not in stamps:
                 stamps[attempt] = ts
             elif ts is not None and (stamps[attempt] is None or ts < stamps[attempt]):  # type: ignore[operator]

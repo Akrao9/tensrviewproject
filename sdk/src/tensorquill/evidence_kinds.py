@@ -12,13 +12,9 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from .data_checks import DATA_STALL_STEPS
-from .evidence_frozen import FROZEN_RECORDS_NEEDED
-from .evidence_system import INPUT_WINDOW, MEMORY_GROWTH_READINGS, SYSTEM_KINDS
-from .evidence_common import (
-    ACT_DRIFT_NEEDS, ACT_MIN_HISTORY, ACT_RECENT, ACT_WINDOW, ATTN_KINDS, ATTN_MIN_HISTORY, ATTN_SUSTAIN,
-    ENTROPY_MIN_HISTORY, ENTROPY_SUSTAIN, OVERLOAD_MIN_HISTORY, SCALE_SKIP_RUN, SPIKE_MIN_HISTORY, SPIKE_SUSTAIN,
-    STALL_STEPS, STARVE_WINDOW, UPDATE_WINDOW,
-)
+from . import evidence_frozen as _ev_frozen
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
 
 
 SERVER_KINDS = (
@@ -27,8 +23,8 @@ SERVER_KINDS = (
     "loss_mask_empty", "resume_config_mismatch",
     "frozen_weights_changed",
     "reply_terminator_masked",
-    "activation_spike", "activation_drift", "dead_activations", *ATTN_KINDS, "non_finite", "replica_drift",
-    *SYSTEM_KINDS, "routing_entropy_collapse",
+    "activation_spike", "activation_drift", "dead_activations", *_ev_common.ATTN_KINDS, "non_finite", "replica_drift",
+    *_ev_system.SYSTEM_KINDS, "routing_entropy_collapse",
 )
 INCIDENT_CLASS_NAMES = ("invariant", "anomaly", "observation")
 INCIDENT_CLASSES: dict[str, str] = {
@@ -147,13 +143,13 @@ KIND_INPUTS: dict[str, str] = {
     "gpu_throttled": "nvml", "input_starvation": "data_wait", "routing_entropy_collapse": "token_entropy",
 }
 RECORDS_NEEDED: dict[str, int] = {
-    "moe_imbalance": OVERLOAD_MIN_HISTORY + 1,
-    "starved_experts": STARVE_WINDOW,
-    "grad_spike": SPIKE_MIN_HISTORY + SPIKE_SUSTAIN,
-    "update_spike": UPDATE_WINDOW + 2,
-    "stalled_weights": STALL_STEPS,
+    "moe_imbalance": _ev_common.OVERLOAD_MIN_HISTORY + 1,
+    "starved_experts": _ev_common.STARVE_WINDOW,
+    "grad_spike": _ev_common.SPIKE_MIN_HISTORY + _ev_common.SPIKE_SUSTAIN,
+    "update_spike": _ev_common.UPDATE_WINDOW + 2,
+    "stalled_weights": _ev_common.STALL_STEPS,
     "repeated_steps": 1,
-    "loss_scale_trouble": SCALE_SKIP_RUN,
+    "loss_scale_trouble": _ev_common.SCALE_SKIP_RUN,
     "resume_lr_change": 1,
     "resume_data_mismatch": 1,
     "resume_incomplete": 1,
@@ -161,23 +157,23 @@ RECORDS_NEEDED: dict[str, int] = {
     "epoch_order_repeated": 4,
     "loss_mask_empty": 1,
     "resume_config_mismatch": 1,
-    "frozen_weights_changed": FROZEN_RECORDS_NEEDED,
+    "frozen_weights_changed": _ev_frozen.FROZEN_RECORDS_NEEDED,
     "reply_terminator_masked": 1,
-    "activation_spike": ACT_MIN_HISTORY + 1,
-    "activation_drift": ACT_DRIFT_NEEDS,
-    "dead_activations": ACT_WINDOW + ACT_RECENT,
-    "attention_collapse": ATTN_MIN_HISTORY + ATTN_SUSTAIN,
-    "attention_uniform": ATTN_MIN_HISTORY + ATTN_SUSTAIN,
-    "attention_logit_growth": ATTN_MIN_HISTORY + ATTN_SUSTAIN,
+    "activation_spike": _ev_common.ACT_MIN_HISTORY + 1,
+    "activation_drift": _ev_common.ACT_DRIFT_NEEDS,
+    "dead_activations": _ev_common.ACT_WINDOW + _ev_common.ACT_RECENT,
+    "attention_collapse": _ev_common.ATTN_MIN_HISTORY + _ev_common.ATTN_SUSTAIN,
+    "attention_uniform": _ev_common.ATTN_MIN_HISTORY + _ev_common.ATTN_SUSTAIN,
+    "attention_logit_growth": _ev_common.ATTN_MIN_HISTORY + _ev_common.ATTN_SUSTAIN,
     "non_finite": 1,
     "replica_drift": 1,
-    "memory_growth": MEMORY_GROWTH_READINGS,
+    "memory_growth": _ev_system.MEMORY_GROWTH_READINGS,
     "memory_pressure": 1,
     "allocator_retries": 1,
     "hardware_errors": 2,
     "gpu_throttled": 1,
-    "input_starvation": INPUT_WINDOW + 1,
-    "routing_entropy_collapse": ENTROPY_MIN_HISTORY + ENTROPY_SUSTAIN,
+    "input_starvation": _ev_system.INPUT_WINDOW + 1,
+    "routing_entropy_collapse": _ev_common.ENTROPY_MIN_HISTORY + _ev_common.ENTROPY_SUSTAIN,
 }
 _CHECK_KINDS: dict[str, tuple[str, ...]] = {
     "resume_lr": ("resume_lr_change",),
@@ -189,8 +185,8 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
     "reply_terminator_policy": ("reply_terminator_masked",),
     "reply_endings_unread": ("reply_terminator_masked",),
     "reply_endings_eligible": ("reply_terminator_masked",),
-    "attention": ATTN_KINDS,
-    "probe": ATTN_KINDS,
+    "attention": _ev_common.ATTN_KINDS,
+    "probe": _ev_common.ATTN_KINDS,
     "update_size": ("update_spike",),
     "flight_recorder": ("collective_hang", "collective_desync"),
     "traincheck": ("traincheck_violation",),
@@ -199,7 +195,7 @@ COLUMN_KINDS: dict[str, tuple[str, ...]] = {
     "extra_json": ("moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
                    "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
                    "non_finite", "routing_entropy_collapse", "replica_activation_mismatch", "frozen_weights_changed"),
-    "probe_json": ATTN_KINDS,
+    "probe_json": _ev_common.ATTN_KINDS,
     "data_json": ("resume_data_mismatch", "data_stalled", "epoch_order_repeated", "loss_mask_empty",
                   "reply_terminator_masked"),
     "checkpoint_json": ("resume_incomplete", "resume_lr_change", "resume_config_mismatch"),

@@ -278,7 +278,7 @@ def test_a_file_that_goes_or_is_torn_while_watched_never_raises(tmp_path, monkey
         raise RuntimeError("boom")
 
     run2 = _run_folder(tmp_path / "2", clock, refresh=1.0)
-    for module in (ev, evidence_status): monkeypatch.setattr(module, "_looked", broken)
+    monkeypatch.setattr(evidence_status, "_looked", broken)
     assert ev.read_status_once(run2 / "watchdog.json")["run_id"] == RUN  # the status as read, with no clock
     assert ev.read_status_once(tmp_path / "nothing.json") is None and ev.read_status_once(None) is None
 

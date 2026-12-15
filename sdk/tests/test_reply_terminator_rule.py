@@ -178,9 +178,8 @@ def test_a_reader_that_does_not_know_the_kind_never_reads_healthy(monkeypatch):
 
     records = [clean(0), masked(1), clean(2)]
     incidents = hits(tensorquill.build_evidence(records))
-    for module in (evidence_kinds, evidence_status):
-        monkeypatch.setattr(module, "INCIDENT_CLASSES", {k: v for k, v in evidence_kinds.INCIDENT_CLASSES.items()
-                                                       if k != KIND}, raising=False)
+    monkeypatch.setattr(evidence_kinds, "INCIDENT_CLASSES", {k: v for k, v in evidence_kinds.INCIDENT_CLASSES.items()
+                                                             if k != KIND}, raising=False)
     state = ev.run_state(incidents=[{k: v for k, v in i.items() if k != "class"} for i in incidents],
                          steps_judged=True, status=None, status_expected=False)
     assert state["state"] == "unhealthy"

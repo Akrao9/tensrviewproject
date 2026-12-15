@@ -14,20 +14,18 @@ import json
 import math
 from typing import Any, Mapping
 
-from .evidence_common import (
-    ALL_RANKS_VIEW, DRIFT_TOLERANCE, OVERLOAD_THRESHOLD, STARVE_RATIO, STARVE_WINDOW, UPDATE_WINDOW, _rank_ranges,
-)
-from .evidence_weights import BELOW_PRECISION_INCIDENT, BELOW_PRECISION_SHOWN, BELOW_PRECISION_VALUES
+from . import evidence_common as _ev_common
+from . import evidence_weights as _ev_weights
 
 
 THRESHOLD_NAMES = ("overload_threshold", "drift_tolerance", "starve_window", "starve_ratio", "update_window",
                    "below_precision")
 THRESHOLD_DEFAULTS: dict[str, Any] = {
-    "overload_threshold": OVERLOAD_THRESHOLD, "drift_tolerance": DRIFT_TOLERANCE,
-    "starve_window": STARVE_WINDOW, "starve_ratio": STARVE_RATIO,
-    "update_window": UPDATE_WINDOW, "below_precision": BELOW_PRECISION_SHOWN,
+    "overload_threshold": _ev_common.OVERLOAD_THRESHOLD, "drift_tolerance": _ev_common.DRIFT_TOLERANCE,
+    "starve_window": _ev_common.STARVE_WINDOW, "starve_ratio": _ev_common.STARVE_RATIO,
+    "update_window": _ev_common.UPDATE_WINDOW, "below_precision": _ev_weights.BELOW_PRECISION_SHOWN,
 }
-BELOW_PRECISION_UNLISTED = BELOW_PRECISION_INCIDENT
+BELOW_PRECISION_UNLISTED = _ev_weights.BELOW_PRECISION_INCIDENT
 
 
 def _threshold_problem(name: str, value: Any) -> str | None:
@@ -42,8 +40,8 @@ def _threshold_problem(name: str, value: Any) -> str | None:
     elif name in ("starve_window", "update_window"):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             return f"{name} must be at least 1 and a whole number, got {value!r}"
-    elif name == "below_precision" and (not isinstance(value, str) or value not in BELOW_PRECISION_VALUES):
-        return f"below_precision must be one of {', '.join(BELOW_PRECISION_VALUES)}, got {value!r}"
+    elif name == "below_precision" and (not isinstance(value, str) or value not in _ev_weights.BELOW_PRECISION_VALUES):
+        return f"below_precision must be one of {', '.join(_ev_weights.BELOW_PRECISION_VALUES)}, got {value!r}"
     return None
 
 
@@ -87,7 +85,7 @@ def _read_thresholds(report: Mapping[str, Any] | None) -> tuple[dict[str, Any], 
         if _count(listed.get(name)):
             out[name] = listed[name]
             read.add(name)
-    if listed.get("below_precision") in BELOW_PRECISION_VALUES:
+    if listed.get("below_precision") in _ev_weights.BELOW_PRECISION_VALUES:
         out["below_precision"] = listed["below_precision"]
         read.add("below_precision")
     else:
@@ -130,7 +128,7 @@ def _thresholds_by_rank(sets: Mapping[int, Mapping[str, Any]]) -> list[dict[str,
     judged_by: dict[str, dict[str, Any]] = {}
     for number, values in sets.items():
         judged_by.setdefault(json.dumps(values, sort_keys=True), {"ranks": [], "thresholds": dict(values)})["ranks"].append(number)
-    return [{"ranks": found["ranks"], "rank_ranges": _rank_ranges(found["ranks"]), "thresholds": found["thresholds"]}
+    return [{"ranks": found["ranks"], "rank_ranges": _ev_common._rank_ranges(found["ranks"]), "thresholds": found["thresholds"]}
             for found in judged_by.values()]
 
 
@@ -180,8 +178,8 @@ def thresholds_line(evidence: Mapping[str, Any]) -> str | None:
     `view`) are read as the all-ranks view is, set by set: some may be judged by their server's
     report and some here (lane AD1).
     """
-    if evidence.get("view") == ALL_RANKS_VIEW or ("judged_ranks" in evidence and "detection" not in evidence):
-        who = "the server applied" if evidence.get("view") == ALL_RANKS_VIEW else "the ranks were judged with"
+    if evidence.get("view") == _ev_common.ALL_RANKS_VIEW or ("judged_ranks" in evidence and "detection" not in evidence):
+        who = "the server applied" if evidence.get("view") == _ev_common.ALL_RANKS_VIEW else "the ranks were judged with"
         sets = evidence.get("thresholds_by_rank")
         if isinstance(sets, list) and len(sets) > 1:
             named = []
@@ -189,7 +187,7 @@ def thresholds_line(evidence: Mapping[str, Any]) -> str | None:
                 ranks = [r for r in found.get("ranks") or () if isinstance(r, int)]
                 off = _off_default(found.get("thresholds"))
                 if off:
-                    named.append(f"on rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 8)}: {', '.join(off)}")
+                    named.append(f"on rank{'s' if len(ranks) != 1 else ''} {_ev_common._rank_ranges(ranks, 8)}: {', '.join(off)}")
             off = ["; ".join(named)] if named else []
         else:
             off = _off_default(evidence.get("thresholds"))

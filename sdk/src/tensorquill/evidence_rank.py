@@ -25,47 +25,23 @@ from .identity import check as check_identity, in_list, is_scalar_record
 from .sink import is_records_path, read_end_marker, writers_block
 from .data_checks import DataStalled, EpochOrder, LossMaskEmpty, ResumeState, resume_state_result
 from .resume_config_checks import ResumeConfig, mark_related, resume_config_incident
-from .evidence_frozen import FROZEN_KIND, FrozenWeightsChanged
+from . import evidence_frozen as _ev_frozen
 from .reply_terminator import ReplyTerminatorMasked
-from .evidence_system import SystemIncidents, _LatestMemory, _number as _finite
-from .evidence_common import (
-    DRIFT_TOLERANCE, OVERLOAD_THRESHOLD, STARVE_RATIO, STARVE_WINDOW, UPDATE_WINDOW, _ScalarContext, _carried,
-    _gradient_key, _held_spread_table, _Stamps, compute_at_risk,
-)
-from .evidence_kinds import INCIDENT_CLASSES, no_compute_at_risk_kinds, with_classes
-from .evidence_records import (
-    _Superseded, _load_counted, run_of, _whole_attempt, check_one_run, in_attempt_order, set_apart_scalars,
-)
-from .evidence_moe import (
-    _LastTopK, _MoeSamples, _MoeSource, _NegativeCounts, _RouterStarts, _RoutersRead, _RoutingEntropy, _Said,
-    _StarvedFirsts, _StarvedMarks, _entropy_refusals, name_routers_not_judged, _name_starting_state, _router_sizes, _top_k_at_end,
-    refused_routers_entry, routers_not_read_entry,
-)
-from .evidence_steps import (
-    _LayerOverflow, _LossScale, _NonFinite, _RepeatedSteps, _ResumeLr, _SkippedUpdates, _lr_values, resume_lr_incident,
-)
-from .evidence_gradients import (
-    _GradSpikes, _UpdateSpikes, grads_not_read_entry, name_gradients_not_judged, update_not_read_entry,
-    update_spike_not_checked,
-)
-from .evidence_activations import (
-    _ActivationAnomalies, _AttentionAnomalies, layers_not_read_entry, name_modules_not_judged,
-)
-from .evidence_trends import _Measurements
-from .evidence_weights import BELOW_PRECISION_SHOWN, _StalledWeights
-from .evidence_liveness import _check_other_sources, detect_watchdog_incidents
-from .evidence_thresholds import _off_default, check_thresholds
-from .evidence_checks import (
-    _ColumnsUnread, _InputCounts, _RowsUnread, _unavailable, checked_where_reported, checkpoint_tensors_block,
-    kind_checks, other_kind_checks,
-)
-from .evidence_status import (
-    RUN_STATES, _clock_said, _ended_stop, _per_rank_run_state, _reason, _status_age, _watchdog_beside, read_watchdog,
-    run_state,
-)
-from .evidence_replica import (
-    _ReplicaDrift, _ReplicaObservations, _observation, _replica_incident, _replica_object, replica_kind_check,
-)
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_kinds as _ev_kinds
+from . import evidence_records as _ev_records
+from . import evidence_moe as _ev_moe
+from . import evidence_steps as _ev_steps
+from . import evidence_gradients as _ev_gradients
+from . import evidence_activations as _ev_activations
+from . import evidence_trends as _ev_trends
+from . import evidence_weights as _ev_weights
+from . import evidence_liveness as _ev_liveness
+from . import evidence_thresholds as _ev_thresholds
+from . import evidence_checks as _ev_checks
+from . import evidence_status as _ev_status
+from . import evidence_replica as _ev_replica
 
 
 START_OVER = "start_over"
@@ -75,7 +51,7 @@ def _arrival_mark(record: Mapping[str, Any]) -> int:
     """Whether a record holds a replica observation (1), a gathered spread the column holds (2) and the store's
     mark of a column not read (4): the values of a record that `feed_all`'s first reading judges for good
     (`_ReplicaObservations`, `_ColumnsUnread`), besides its step, attempt, rank and run ID."""
-    return ((_observation(record) is not None) | ((_held_spread_table(record) is not None) << 1)
+    return ((_ev_replica._observation(record) is not None) | ((_ev_common._held_spread_table(record) is not None) << 1)
             | (isinstance(record.get(COLUMNS_NOT_READ), ColumnsNotRead) << 2))
 
 
@@ -83,8 +59,8 @@ def _whole_run_fact(record: Mapping[str, Any]) -> tuple[Any, ...]:
     """What a record says of the whole-run facts (`_router_sizes`, `_gradient_key`): its routers
     with their sizes, in its order, and whether its `clip_grad_norm` holds a value."""
     moe = record.get("moe")
-    sizes = tuple(_router_sizes([record]).items()) if isinstance(moe, Mapping) else ()
-    return sizes, _carried(record.get("clip_grad_norm")), tuple(sorted(_entropy_refusals([record]), key=repr))
+    sizes = tuple(_ev_moe._router_sizes([record]).items()) if isinstance(moe, Mapping) else ()
+    return sizes, _ev_common._carried(record.get("clip_grad_norm")), tuple(sorted(_ev_moe._entropy_refusals([record]), key=repr))
 
 
 class RankJudge:
@@ -202,15 +178,15 @@ class RankJudge:
         self,
         *,
         rank: int | None = None,
-        overload_threshold: float = OVERLOAD_THRESHOLD,
-        drift_tolerance: float = DRIFT_TOLERANCE,
-        starve_window: int = STARVE_WINDOW,
-        starve_ratio: float = STARVE_RATIO,
-        update_window: int = UPDATE_WINDOW,
+        overload_threshold: float = _ev_common.OVERLOAD_THRESHOLD,
+        drift_tolerance: float = _ev_common.DRIFT_TOLERANCE,
+        starve_window: int = _ev_common.STARVE_WINDOW,
+        starve_ratio: float = _ev_common.STARVE_RATIO,
+        update_window: int = _ev_common.UPDATE_WINDOW,
         samples: bool = True,
-        below_precision: str = BELOW_PRECISION_SHOWN,
+        below_precision: str = _ev_weights.BELOW_PRECISION_SHOWN,
     ) -> None:
-        check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
+        _ev_thresholds.check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                          starve_window=starve_window, starve_ratio=starve_ratio,
                          update_window=update_window, below_precision=below_precision, none_given=True)
         self.rank = rank
@@ -332,7 +308,7 @@ class RankJudge:
                 check_identity(item, in_list(index))
                 index += 1
                 given.append(item)
-            training, _ = set_apart_scalars(given)
+            training, _ = _ev_records.set_apart_scalars(given)
             given = chunk = item = None  # type: ignore[assignment]
             if self.rank is not None:
                 training = [r for r in training if r.get("rank", 0) == self.rank]
@@ -343,15 +319,15 @@ class RankJudge:
     def _own(self, given: list[dict[str, Any]], held: set[int], ranks: set[int], runs: set[Any]) -> list[dict[str, Any]]:
         """The training records of the judged rank among `given`; the ranks and runs seen are added
         to the sets given, and the runs of the scalar-only records to the judge's own."""
-        training, scalar_only = set_apart_scalars(given)
+        training, scalar_only = _ev_records.set_apart_scalars(given)
         held.update(int(r.get("rank", 0)) for r in training)
         if self.rank is not None:
             training = [r for r in training if r.get("rank", 0) == self.rank]
             scalar_only = [r for r in scalar_only if r.get("rank", 0) == self.rank]
         ranks.update(int(r.get("rank", 0)) for r in training)
         for record in scalar_only:
-            self._scalar_runs.setdefault(record.get("rank", 0), set()).add(run_of(record))
-        runs.update(run_of(r) for r in training)
+            self._scalar_runs.setdefault(record.get("rank", 0), set()).add(_ev_records.run_of(record))
+        runs.update(_ev_records.run_of(r) for r in training)
         return training
 
     def _check_ranks(self, ranks: set[int], runs: set[Any]) -> None:
@@ -359,7 +335,7 @@ class RankJudge:
             raise ValueError(f"these records come from ranks {sorted(ranks)}; pass rank= to read one of them")
         scalar_runs = (set().union(*self._scalar_runs.values()) if not ranks
                        else self._scalar_runs.get(next(iter(ranks)), set()))
-        check_one_run([{"run_id": run} for run in runs | scalar_runs])
+        _ev_records.check_one_run([{"run_id": run} for run in runs | scalar_runs])
 
     def _refuse(self) -> None:
         """Raises the error that stopped this judge, if one did, and refuses a judge that answered
@@ -413,52 +389,52 @@ class RankJudge:
         """The states, before any record. The rule states that read the whole-run facts are made by
         `_rule_states` once the facts are known."""
         options = self.options
-        self.superseded = _Superseded()
-        self.repeated = _RepeatedSteps()
-        self.replica = _ReplicaObservations(options["drift_tolerance"])
+        self.superseded = _ev_records._Superseded()
+        self.repeated = _ev_steps._RepeatedSteps()
+        self.replica = _ev_replica._ReplicaObservations(options["drift_tolerance"])
         self.observed = False
-        self.resume_lr = _ResumeLr(rank)
+        self.resume_lr = _ev_steps._ResumeLr(rank)
         self.resume_state = ResumeState(rank)
         self.resume_config = ResumeConfig(rank)
-        self.unread_rows = _RowsUnread()
+        self.unread_rows = _ev_checks._RowsUnread()
 
     def _rule_states(self) -> None:
         options = self.options
-        self.moe = _MoeSamples(dict(self._router_sizes), {}, options["overload_threshold"])
+        self.moe = _ev_moe._MoeSamples(dict(self._router_sizes), {}, options["overload_threshold"])
         self.moe.keep = self.keep_samples
-        self.starved = _StarvedMarks(options["starve_window"], options["starve_ratio"])
-        self.starved_firsts = _StarvedFirsts()
-        self.entropy = _RoutingEntropy(self._router_sizes, self._entropy_dropped)
-        self.starts = _RouterStarts()
-        self.grad = _GradSpikes(self._grad_key)
-        self.activation = _ActivationAnomalies()
-        self.non_finite = _NonFinite()
-        self.layer_overflow = _LayerOverflow()
-        self.inputs = _InputCounts(self._grad_key)
-        self.unread_columns = _ColumnsUnread()
-        self.said = {field: _Said(field) for field in ("moe_refused", "update_not_read", "grads_not_read",
+        self.starved = _ev_moe._StarvedMarks(options["starve_window"], options["starve_ratio"])
+        self.starved_firsts = _ev_moe._StarvedFirsts()
+        self.entropy = _ev_moe._RoutingEntropy(self._router_sizes, self._entropy_dropped)
+        self.starts = _ev_moe._RouterStarts()
+        self.grad = _ev_gradients._GradSpikes(self._grad_key)
+        self.activation = _ev_activations._ActivationAnomalies()
+        self.non_finite = _ev_steps._NonFinite()
+        self.layer_overflow = _ev_steps._LayerOverflow()
+        self.inputs = _ev_checks._InputCounts(self._grad_key)
+        self.unread_columns = _ev_checks._ColumnsUnread()
+        self.said = {field: _ev_moe._Said(field) for field in ("moe_refused", "update_not_read", "grads_not_read",
                                                        "layers_not_read")}
-        self.routers_read = _RoutersRead()
-        self.negative = _NegativeCounts()
-        self.moe_source = _MoeSource()
-        self.skipped = _SkippedUpdates()
-        self.memory = _LatestMemory()
-        self.top_k = _LastTopK()
-        self.update = _UpdateSpikes(self._grad_key, options["update_window"])
-        self.loss_scale = _LossScale()
-        self.stalled = _StalledWeights()
-        self.attention = _AttentionAnomalies()
+        self.routers_read = _ev_moe._RoutersRead()
+        self.negative = _ev_moe._NegativeCounts()
+        self.moe_source = _ev_moe._MoeSource()
+        self.skipped = _ev_steps._SkippedUpdates()
+        self.memory = _ev_system._LatestMemory()
+        self.top_k = _ev_moe._LastTopK()
+        self.update = _ev_gradients._UpdateSpikes(self._grad_key, options["update_window"])
+        self.loss_scale = _ev_steps._LossScale()
+        self.stalled = _ev_weights._StalledWeights()
+        self.attention = _ev_activations._AttentionAnomalies()
         self.data_stalled = DataStalled()
         self.epoch_order = EpochOrder()
         self.loss_mask_empty = LossMaskEmpty()
-        self.frozen_weights = FrozenWeightsChanged()
+        self.frozen_weights = _ev_frozen.FrozenWeightsChanged()
         self.reply_terminator = ReplyTerminatorMasked()
-        self.system = SystemIncidents()
-        self.replica_drift = _ReplicaDrift(options["drift_tolerance"])
+        self.system = _ev_system.SystemIncidents()
+        self.replica_drift = _ev_replica._ReplicaDrift(options["drift_tolerance"])
         self.replica_records = 0
-        self.measurements = _Measurements(self._grad_key)
-        self.scalars = _ScalarContext()
-        self.stamps = _Stamps()
+        self.measurements = _ev_trends._Measurements(self._grad_key)
+        self.scalars = _ev_common._ScalarContext()
+        self.stamps = _ev_common._Stamps()
         self.count = 0
         self.max_step = 0
         self.newest_ts: float | None = None
@@ -590,7 +566,7 @@ class RankJudge:
                         same[0].get(record.get("attempt", 0)) != attempts[place]
                         or same[2].get(_whole_run_fact(record)) != same[1][place]
                         or _arrival_mark(record) != same[3][place]
-                        or int(record.get("rank", 0)) != rank or run_of(record) not in self._runs)):
+                        or int(record.get("rank", 0)) != rank or _ev_records.run_of(record) not in self._runs)):
                     raise RuntimeError("feed_all's chunks gave other records the second time they were read")
                 number = attempts[place]
                 place += 1
@@ -628,7 +604,7 @@ class RankJudge:
 
     def _resume_row(self, attempt: Any, step: int, record: Mapping[str, Any]) -> None:
         self.resume_state.row(attempt, step, record)
-        self.resume_lr.row(attempt, step, _lr_values(record), self.resume_state.placed)
+        self.resume_lr.row(attempt, step, _ev_steps._lr_values(record), self.resume_state.placed)
         self.resume_config.row(attempt, step, record)
 
     def _refused(self, records: list[dict[str, Any]]) -> str | None:
@@ -652,15 +628,15 @@ class RankJudge:
                 return "a row at or before a step judged"
             last = step
         sizes = self._router_sizes
-        for name, size in _router_sizes(records).items():
+        for name, size in _ev_moe._router_sizes(records).items():
             if name not in sizes or size > sizes[name]:
                 return "a whole-run fact changed"
-        if self._grad_key != "clip_grad_norm" and _gradient_key(records) == "clip_grad_norm":
+        if self._grad_key != "clip_grad_norm" and _ev_common._gradient_key(records) == "clip_grad_norm":
             return "a whole-run fact changed"
         seen = set(self.entropy.first) | {str(name) for record in records
                                           if isinstance(record.get("token_entropy"), Mapping)
                                           for name in record["token_entropy"]}
-        for attempt, name in _entropy_refusals(records):
+        for attempt, name in _ev_moe._entropy_refusals(records):
             if (attempt, name) not in self.entropy.dropped and name in seen:
                 return "a whole-run fact changed"
         return None
@@ -681,7 +657,7 @@ class RankJudge:
         self.repeated.feed(records)
         self.replica.feed(records)
         if not self.observed:
-            self.observed = any(_observation(r) is not None for r in records)
+            self.observed = any(_ev_replica._observation(r) is not None for r in records)
 
     def _feed_rules(self, records: list[dict[str, Any]]) -> None:
         """Feeds the rules kept in states the records that count, in step order."""
@@ -689,13 +665,13 @@ class RankJudge:
         self.count += len(records)
         for record in records:
             self.max_step = max(self.max_step, int(record["step"]))
-            stamp = _finite(record.get("ts"))
+            stamp = _ev_system._number(record.get("ts"))
             if stamp is not None and (self.newest_ts is None or stamp > self.newest_ts):
                 self.newest_ts = stamp
             if not self.has_scalars and record.get("scalars"):
                 self.has_scalars = True
-            self.step_attempts.setdefault(_whole_attempt(record.get("attempt", 0)) or 0)
-            self.replica_records += _observation(record) is not None or _held_spread_table(record) is not None
+            self.step_attempts.setdefault(_ev_records._whole_attempt(record.get("attempt", 0)) or 0)
+            self.replica_records += _ev_replica._observation(record) is not None or _ev_common._held_spread_table(record) is not None
         self.inputs.feed(records)
         self.unread_columns.feed(records)
         for said in self.said.values():
@@ -752,7 +728,7 @@ class RankJudge:
         options = self.options
         router_sizes = self._router_sizes
         routers = list(router_sizes)
-        router_top_k = _top_k_at_end(self.top_k.found, routers)
+        router_top_k = _ev_moe._top_k_at_end(self.top_k.found, routers)
         self.handed = list(self.moe.samples)
         samples = self.handed
         incidents: list[dict[str, Any]] = []
@@ -782,7 +758,7 @@ class RankJudge:
             if hit is not None:
                 incidents.append(hit)
         not_checked: list[dict[str, Any]] = copy.deepcopy(self.resume_lr.skipped)
-        resume_hit = resume_lr_incident(self.resume_lr.changes)
+        resume_hit = _ev_steps.resume_lr_incident(self.resume_lr.changes)
         if resume_hit is not None:
             incidents.append(resume_hit)
         incidents.extend(hit for hit in resume_state_result([self.resume_state], not_checked) if hit is not None)
@@ -815,10 +791,10 @@ class RankJudge:
         if non_finite_hit is not None:
             incidents.append(non_finite_hit)
         incidents.extend(self.system.result(not_checked))
-        refused = refused_routers_entry(self.said["moe_refused"])
+        refused = _ev_moe.refused_routers_entry(self.said["moe_refused"])
         if refused is not None:
             not_checked.append(refused)
-        unread_routers = routers_not_read_entry(self.routers_read.read)
+        unread_routers = _ev_moe.routers_not_read_entry(self.routers_read.read)
         if unread_routers is not None:
             not_checked.append(unread_routers)
         low_traffic = self.starved.entry()
@@ -830,19 +806,19 @@ class RankJudge:
         entropy_unread = self.entropy.entry()
         if entropy_unread is not None:
             not_checked.append(entropy_unread)
-        not_read = update_not_read_entry(self.said["update_not_read"])
+        not_read = _ev_gradients.update_not_read_entry(self.said["update_not_read"])
         if not_read is not None:
             not_checked.append(not_read)
-        clip_groups = update_spike_not_checked(update_judged[1])
+        clip_groups = _ev_gradients.update_spike_not_checked(update_judged[1])
         if clip_groups is not None:
             not_checked.append(clip_groups)
         zero_lr = self.stalled.zero_lr_entry()
         if zero_lr is not None:
             not_checked.append(zero_lr)
-        grads_unread = grads_not_read_entry(self.said["grads_not_read"])
+        grads_unread = _ev_gradients.grads_not_read_entry(self.said["grads_not_read"])
         if grads_unread is not None:
             not_checked.append(grads_unread)
-        layers_unread = layers_not_read_entry(self.said["layers_not_read"])
+        layers_unread = _ev_activations.layers_not_read_entry(self.said["layers_not_read"])
         if layers_unread is not None:
             not_checked.append(layers_unread)
         overflowed = self.layer_overflow.entry()
@@ -864,19 +840,19 @@ class RankJudge:
         not_checked.extend(unread_entries)
         counts = self.inputs.result()
         counts["token_entropy"] = self.entropy.judged
-        rank_checks = kind_checks(counts, not_checked, starve_window=options["starve_window"],
+        rank_checks = _ev_checks.kind_checks(counts, not_checked, starve_window=options["starve_window"],
                                   update_window=options["update_window"])
-        _name_starting_state(rank_checks, self.starts.starting())
-        name_gradients_not_judged(rank_checks, not_checked)
-        name_modules_not_judged(rank_checks, not_checked)
-        name_routers_not_judged(rank_checks, not_checked)
+        _ev_moe._name_starting_state(rank_checks, self.starts.starting())
+        _ev_gradients.name_gradients_not_judged(rank_checks, not_checked)
+        _ev_activations.name_modules_not_judged(rank_checks, not_checked)
+        _ev_moe.name_routers_not_judged(rank_checks, not_checked)
         self.data_stalled.name_not_judged(rank_checks, not_checked)
         below = self.stalled.below_precision(options["below_precision"])
         if below is not None:
             rank_checks["stalled_weights"]["below_precision"] = below
         frozen_cover = self.frozen_weights.coverage_block()
         if frozen_cover is not None:
-            rank_checks[FROZEN_KIND]["coverage"] = frozen_cover
+            rank_checks[_ev_frozen.FROZEN_KIND]["coverage"] = frozen_cover
         return {
             "samples": samples, "incidents": incidents, "not_checked": not_checked, "rank_checks": rank_checks,
             "tensors": tensor_entries, "routers": routers, "expert_count": max(router_sizes.values(), default=0),
@@ -913,19 +889,19 @@ def build_evidence(
     source: str | Path | Iterable[Mapping[str, Any]],
     *,
     rank: int | None = None,
-    overload_threshold: float = OVERLOAD_THRESHOLD,
-    drift_tolerance: float = DRIFT_TOLERANCE,
-    starve_window: int = STARVE_WINDOW,
-    starve_ratio: float = STARVE_RATIO,
+    overload_threshold: float = _ev_common.OVERLOAD_THRESHOLD,
+    drift_tolerance: float = _ev_common.DRIFT_TOLERANCE,
+    starve_window: int = _ev_common.STARVE_WINDOW,
+    starve_ratio: float = _ev_common.STARVE_RATIO,
     watchdog: str | Path | Mapping[str, Any] | None = None,
     flight_recorder: str | Path | None = None,
     flight_recorder_prefix: str | None = None,
     traincheck: str | Path | None = None,
     run_manifest: str | Path | Mapping[str, Any] | None = None,
-    update_window: int = UPDATE_WINDOW,
+    update_window: int = _ev_common.UPDATE_WINDOW,
     records_file: str | Path | None = None,
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
-    below_precision: str = BELOW_PRECISION_SHOWN,
+    below_precision: str = _ev_weights.BELOW_PRECISION_SHOWN,
 ) -> dict[str, Any]:
     """Build viewer-neutral detector evidence from captured step records.
 
@@ -1002,19 +978,19 @@ def _build_evidence(
     memo: "_Incremental | None",
     *,
     rank: int | None = None,
-    overload_threshold: float = OVERLOAD_THRESHOLD,
-    drift_tolerance: float = DRIFT_TOLERANCE,
-    starve_window: int = STARVE_WINDOW,
-    starve_ratio: float = STARVE_RATIO,
+    overload_threshold: float = _ev_common.OVERLOAD_THRESHOLD,
+    drift_tolerance: float = _ev_common.DRIFT_TOLERANCE,
+    starve_window: int = _ev_common.STARVE_WINDOW,
+    starve_ratio: float = _ev_common.STARVE_RATIO,
     watchdog: str | Path | Mapping[str, Any] | None = None,
     flight_recorder: str | Path | None = None,
     flight_recorder_prefix: str | None = None,
     traincheck: str | Path | None = None,
     run_manifest: str | Path | Mapping[str, Any] | None = None,
-    update_window: int = UPDATE_WINDOW,
+    update_window: int = _ev_common.UPDATE_WINDOW,
     records_file: str | Path | None = None,
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
-    below_precision: str = BELOW_PRECISION_SHOWN,
+    below_precision: str = _ev_weights.BELOW_PRECISION_SHOWN,
     identity_checked: bool = False,
     judge: "RankJudge | None" = None,
     unread_from: Mapping[str, Any] | None = None,
@@ -1026,7 +1002,7 @@ def _build_evidence(
     records are the source (`RankJudge.evidence`): nothing is read, and its rules' states are used.
     `unread_from` (`watch`, `_unread_entry`) is a `not_checked` entry for a line the source holds that could not be
     read: it is listed, and every kind it names reads `unavailable` with its reason."""
-    check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
+    _ev_thresholds.check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                      starve_window=starve_window, starve_ratio=starve_ratio,
                      update_window=update_window, below_precision=below_precision, none_given=True)
     held_ranks: list[int] | None = None
@@ -1040,19 +1016,19 @@ def _build_evidence(
     if judge is not None:
         pass
     elif rank is not None and whole:
-        everything, left_out = _load_counted(source, None, checked=identity_checked, scalars=True)
+        everything, left_out = _ev_records._load_counted(source, None, checked=identity_checked, scalars=True)
         held_ranks = sorted({int(r.get("rank", 0)) for r in everything if not is_scalar_record(r)})
         own = [r for r in everything if r.get("rank", 0) == rank]
     else:
-        own, left_out = _load_counted(source, rank, checked=identity_checked, scalars=whole)
+        own, left_out = _ev_records._load_counted(source, rank, checked=identity_checked, scalars=whole)
     if judge is None:
-        every_attempt, scalar_only = set_apart_scalars(own)
+        every_attempt, scalar_only = _ev_records.set_apart_scalars(own)
         if attempt_order:
-            every_attempt = in_attempt_order(every_attempt, attempt_order)
+            every_attempt = _ev_records.in_attempt_order(every_attempt, attempt_order)
         ranks = sorted({int(r.get("rank", 0)) for r in every_attempt})
         if len(ranks) > 1:
             raise ValueError(f"these records come from ranks {ranks}; pass rank= to read one of them")
-        check_one_run([*every_attempt, *(r for r in scalar_only if not ranks or r.get("rank", 0) == ranks[0])])
+        _ev_records.check_one_run([*every_attempt, *(r for r in scalar_only if not ranks or r.get("rank", 0) == ranks[0])])
     samples: list[dict[str, Any]]
     incidents: list[dict[str, Any]]
     not_checked: list[dict[str, Any]]
@@ -1066,7 +1042,7 @@ def _build_evidence(
         else:
             judge = RankJudge(**options)
             judge._take(every_attempt)
-    status = read_watchdog(watchdog if watchdog is not None else _watchdog_beside(source))
+    status = _ev_status.read_watchdog(watchdog if watchdog is not None else _ev_status._watchdog_beside(source))
     ruled = judge._ruled()
     samples, incidents, not_checked, rank_checks = (
         ruled["samples"], ruled["incidents"], ruled["not_checked"], ruled["rank_checks"])
@@ -1078,12 +1054,12 @@ def _build_evidence(
     status_expected = watchdog is not None or (
         isinstance(source, (str, Path)) and (Path(source).is_dir() or Path(source).suffix == ".parquet")
     )
-    stream_incidents = detect_watchdog_incidents(status)
+    stream_incidents = _ev_liveness.detect_watchdog_incidents(status)
     incidents.extend(stream_incidents)
     last_step = parts["last_step"]
     newest_ts = parts["newest_ts"]
 
-    traincheck_summary, recorder_summary = _check_other_sources(
+    traincheck_summary, recorder_summary = _ev_liveness._check_other_sources(
         incidents, stream_incidents, not_checked, last_step=last_step, newest_ts=newest_ts,
         traincheck=traincheck, flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix,
     )
@@ -1093,11 +1069,11 @@ def _build_evidence(
     replica: dict[str, Any] | None = None
     if parts["replica"] is not None:
         result, replica_details = parts["replica"]
-        replica = _replica_object(result, drift_tolerance)
-        observed_hit = _replica_incident(replica, replica_details)
+        replica = _ev_replica._replica_object(result, drift_tolerance)
+        observed_hit = _ev_replica._replica_incident(replica, replica_details)
         if observed_hit is not None:
             incidents.append(observed_hit)
-        rank_checks["replica_drift"] = replica_kind_check(
+        rank_checks["replica_drift"] = _ev_replica.replica_kind_check(
             rank_checks["replica_drift"], replica, all_ranks=False,
             records=parts["replica_records"],
             held_ranks=held_ranks or ())
@@ -1107,8 +1083,8 @@ def _build_evidence(
             context = parts["context"](incident["step"])
             if context:
                 incident["scalars"] = context
-    with_classes(incidents)
-    at_risk = compute_at_risk(incidents, parts["stamps"], observations=no_compute_at_risk_kinds())
+    _ev_kinds.with_classes(incidents)
+    at_risk = _ev_common.compute_at_risk(incidents, parts["stamps"], observations=_ev_kinds.no_compute_at_risk_kinds())
 
     run_id = parts["run_id"]
     trends = parts["trends"]
@@ -1129,7 +1105,7 @@ def _build_evidence(
         "top_k": router_top_k,
         "starve_window": starve_window,
         "starve_ratio": starve_ratio,
-        **({"thresholds": ran_with} if _off_default(ran_with := {
+        **({"thresholds": ran_with} if _ev_thresholds._off_default(ran_with := {
             "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
             "starve_window": starve_window, "starve_ratio": starve_ratio,
             "update_window": update_window, "below_precision": below_precision,
@@ -1141,7 +1117,7 @@ def _build_evidence(
         **({"run_end": read_end_marker(ended)} if (ended := _records_file(source, records_file)) else {}),
         **({"not_checked": not_checked} if not_checked else {}),
         **({"skipped_updates": skipped} if (skipped := parts["skipped_updates"]) else {}),
-        **({"checkpoint_tensors": tensors_block} if (tensors_block := checkpoint_tensors_block(tensor_entries)) else {}),
+        **({"checkpoint_tensors": tensors_block} if (tensors_block := _ev_checks.checkpoint_tensors_block(tensor_entries)) else {}),
         **({"resume_config": config_block} if (config_block := parts.get("resume_config")) else {}),
         **({"lines_left_out": left_out} if left_out else {}),
         **({"superseded_rows": late} if (late := parts["superseded"]) else {}),
@@ -1154,21 +1130,21 @@ def _build_evidence(
         **({"watchdog": {**{k: status[k] for k in (
             "summary", "written_at_ms", "world_size", "pauses", "recommended_silent_seconds",
             "silent_floor_seconds", "critical_seconds",
-        ) if k in status}, **_clock_said(status)}} if status else {}),
+        ) if k in status}, **_ev_status._clock_said(status)}} if status else {}),
     }
     if unread_from is not None:
         for kind in unread_from.get("kinds") or ():
             check = rank_checks.get(kind)
             if isinstance(check, Mapping) and check.get("value") != "unavailable":
-                rank_checks[kind] = _unavailable(unread_from, **{key: check[key] for key in (
+                rank_checks[kind] = _ev_checks._unavailable(unread_from, **{key: check[key] for key in (
                     "records", "records_needed", "enough_history", "needs") if key in check})
-    others = other_kind_checks(
+    others = _ev_checks.other_kind_checks(
         status=status, status_expected=status_expected, not_checked=not_checked,
         flight_recorder=flight_recorder is not None, traincheck=traincheck is not None,
     )
-    evidence["kind_checks"] = checked_where_reported(
-        {kind: {**rank_checks, **others}[kind] for kind in INCIDENT_CLASSES}, incidents)
-    evidence["run_state"] = _per_rank_run_state(evidence, status, _status_age(status), steps_judged=parts["steps_judged"],
+    evidence["kind_checks"] = _ev_checks.checked_where_reported(
+        {kind: {**rank_checks, **others}[kind] for kind in _ev_kinds.INCIDENT_CLASSES}, incidents)
+    evidence["run_state"] = _ev_status._per_rank_run_state(evidence, status, _ev_status._status_age(status), steps_judged=parts["steps_judged"],
                                                 attempt=parts["attempt"])
     ended = _records_file(source, records_file)
     return with_writers(evidence, writers_block(ended) if ended else None)
@@ -1183,10 +1159,10 @@ def with_writers(evidence: dict[str, Any], writers: Mapping[str, Any] | None) ->
     if not writers:
         return evidence
     found = dict(evidence.get("run_state") or {})
-    state = found.get("state") if found.get("state") in RUN_STATES else "unknown"
-    if RUN_STATES.index(state) < RUN_STATES.index("unknown"):
+    state = found.get("state") if found.get("state") in _ev_status.RUN_STATES else "unknown"
+    if _ev_status.RUN_STATES.index(state) < _ev_status.RUN_STATES.index("unknown"):
         state = "unknown"
-    reason = _reason("unknown", "several_writers", str(writers.get("detail") or "two processes wrote this rank"))
+    reason = _ev_status._reason("unknown", "several_writers", str(writers.get("detail") or "two processes wrote this rank"))
     return {**evidence, "writers": dict(writers),
             "run_state": {**found, "state": state, "reasons": [*(found.get("reasons") or ()), reason]}}
 
@@ -1208,12 +1184,12 @@ def with_run_end(evidence: Mapping[str, Any], run_end: Mapping[str, Any]) -> dic
     rank = evidence.get("rank", 0)
     stopped = isinstance(run_end, Mapping) and run_end.get("state") == "capture_stopped"
     if stopped and not any(r.get("code") == "capture_stopped" for r in reasons):
-        made = run_state(incidents=(), steps_judged=True, status=None, status_expected=False,
-                         stopped_here={rank: _ended_stop(rank, run_end) or {"reason": run_end.get("reason")}})
+        made = _ev_status.run_state(incidents=(), steps_judged=True, status=None, status_expected=False,
+                         stopped_here={rank: _ev_status._ended_stop(rank, run_end) or {"reason": run_end.get("reason")}})
         reason = next(r for r in made["reasons"] if r["code"] == "capture_stopped")
         at = next((i for i, r in enumerate(reasons) if r.get("code") in _AFTER_CAPTURE_STOPPED), len(reasons))
         reasons.insert(at, reason)
-    state = max((r.get("state") for r in reasons if r.get("state") in RUN_STATES), key=RUN_STATES.index,
+    state = max((r.get("state") for r in reasons if r.get("state") in _ev_status.RUN_STATES), key=_ev_status.RUN_STATES.index,
                 default="healthy")
     return {**evidence, "run_end": dict(run_end), "run_state": {**found, "state": state, "reasons": reasons}}
 

@@ -41,8 +41,7 @@ def nothing_but_the_reports_is_used(monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("the all-ranks look ran the detectors")
 
-    for module in (ev, evidence_rank):
-        monkeypatch.setattr(module, "build_evidence", refuse)
+    monkeypatch.setattr(evidence_rank, "build_evidence", refuse)
     yield
     for server in test_watch_all_ranks.STARTED:
         if server.process.poll() is None:

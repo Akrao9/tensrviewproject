@@ -102,10 +102,9 @@ def counted(monkeypatch):
             super().__init__()
             made.append(self)
 
-    for module in (ev, evidence_watch):
-        monkeypatch.setattr(module, "_Incremental", Kept)
+    monkeypatch.setattr(evidence_watch, "_Incremental", Kept)
     _Sealing.made = []
-    monkeypatch.setattr(evidence_watch, "_Tail", _Sealing)
+    monkeypatch.setattr(evidence_records, "_Tail", _Sealing)
     return fed, made
 
 
@@ -174,16 +173,14 @@ def play(path: Path, out: Path, changes, *, incremental: bool, fed=None, made=No
                          sum(fed) if fed is not None else None, written.read_text()))
 
     previous = evidence_watch._INCREMENTAL_WATCH
-    for module in (ev, evidence_watch):
-        setattr(module, "_INCREMENTAL_WATCH", incremental)
+    setattr(evidence_watch, "_INCREMENTAL_WATCH", incremental)
     error = None
     try:
         ev.watch(path, out, interval=0.0, polls=len(changes), trigger=Script(), default_rank=default_rank)
     except MalformedRecordError as raised:
         error = raised
     finally:
-        for module in (ev, evidence_watch):
-            setattr(module, "_INCREMENTAL_WATCH", previous)
+        setattr(evidence_watch, "_INCREMENTAL_WATCH", previous)
     return seen, error
 
 

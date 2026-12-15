@@ -14,9 +14,9 @@ import math
 from typing import Any, Iterable, Mapping
 
 from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
-from .evidence_system import _number as _finite
-from .evidence_common import STALL_ONSETS, STALL_STEPS, _UNCARRIED, _lr_list, _object, _unchanged_names, _wire_float
-from .evidence_steps import skipped_by
+from . import evidence_system as _ev_system
+from . import evidence_common as _ev_common
+from . import evidence_steps as _ev_steps
 
 
 def _optimizer_evidence(ownership: Mapping[str, Any] | None, stalled: list[str]) -> dict[str, Any]:
@@ -65,7 +65,7 @@ def _held_as_16bit(record: Mapping[str, Any]) -> bool | frozenset[str]:
 
 
 def detect_stalled_weights(
-    records: list[dict[str, Any]], *, steps: int = STALL_STEPS, below_precision: str = BELOW_PRECISION_SHOWN,
+    records: list[dict[str, Any]], *, steps: int = _ev_common.STALL_STEPS, below_precision: str = BELOW_PRECISION_SHOWN,
 ) -> dict[str, Any] | None:
     """Return the parameters with a gradient that stopped changing, and when each did, or None.
 
@@ -196,7 +196,7 @@ class _StallTrack:
             self.onset_at.add(step)
             trained = [name for name in fresh if name in changed]
             listed = trained + [name for name in fresh if name not in changed]
-            if len(self.onsets) < STALL_ONSETS:
+            if len(self.onsets) < _ev_common.STALL_ONSETS:
                 self.onsets.append({"step": step, "parameters": listed[:20], "stalled": len(fresh),
                                     "trained_before": len(trained), "optimizer": _optimizer_evidence(ownership, fresh)})
         if self.first is None:
@@ -239,7 +239,7 @@ class _StallTrack:
                      "optimizer": found, **classed}
             self.onsets.append(entry)
             self.onsets.sort(key=lambda e: e["step"])
-            del self.onsets[STALL_ONSETS:]
+            del self.onsets[_ev_common.STALL_ONSETS:]
         first = self.first
         if first is None or step < first["step"]:
             self.first = {"kind": "stalled_weights", "step": step, "parameters": [name], "stalled": 1,
@@ -283,7 +283,7 @@ class _StalledWeights:
     that were the only ones stalled on a check, how many such checks there were (`waiting`), from which the readings
     take it in, at each look on a copy, and for good once it is classed `other` or `unread`."""
 
-    def __init__(self, steps: int = STALL_STEPS) -> None:
+    def __init__(self, steps: int = _ev_common.STALL_STEPS) -> None:
         self.steps = steps
         self.streak: dict[str, int] = {}
         self.order: dict[str, int] = {}
@@ -342,21 +342,21 @@ class _StalledWeights:
                 for name in self._pending() if self.waits else ():
                     self._settle(name, "unread", None)
             attempt_before = attempt
-            at, rates = int(record["step"]), _lr_list(record)
+            at, rates = int(record["step"]), _ev_common._lr_list(record)
             zero = rates is not None and not any(rates) and (self.rate_step is None or at == self.rate_step + 1)
             self.rate_zero, self.rate_step = zero and self.rate_zero is not False, at
-            unchanged = _unchanged_names(record)
+            unchanged = _ev_common._unchanged_names(record)
             if unchanged is None:
                 continue
-            total = _wire_float(record.get("grad_norm"))
-            evidence = (total is None or total is _UNCARRIED or math.isfinite(total)) and skipped_by(record) is None
-            grads = _object(record, "grad_norms")
+            total = _ev_common._wire_float(record.get("grad_norm"))
+            evidence = (total is None or total is _ev_common._UNCARRIED or math.isfinite(total)) and _ev_steps.skipped_by(record) is None
+            grads = _ev_common._object(record, "grad_norms")
             unchanged_set = set(unchanged)
             for name in streak:
                 if name not in unchanged_set:
                     streak[name] = 0
             for name, value in grads.items():
-                grad = _finite(value)
+                grad = _ev_system._number(value)
                 if grad is None or grad <= 0 or name not in unchanged_set:
                     streak[name] = 0
                 elif evidence:
@@ -390,7 +390,7 @@ class _StalledWeights:
             new = [name for name in stalled if name not in reported]
             reported.update(new)
             step = int(record["step"])
-            with_gradients = sum(1 for v in grads.values() if (_finite(v) or 0) > 0)
+            with_gradients = sum(1 for v in grads.values() if (_ev_system._number(v) or 0) > 0)
             ownership, dtypes = record.get("optimizer_ownership"), record.get("weight_dtypes")
             for name in new:
                 if readable:

@@ -13,8 +13,9 @@ modules before it in this order: `evidence_common`, `evidence_frozen`, `evidence
 `evidence_weights`, `evidence_liveness`, `evidence_thresholds`, `evidence_checks`,
 `evidence_status`, `evidence_replica`, `evidence_rank`, `evidence_all_ranks`, `evidence_watch`,
 `evidence_summary`, `evidence_rerun`. This module keeps the command line (`main`) and imports every
-name of theirs again, so `tensorquill.evidence.<name>` finds each as before. A test that replaces a
-name for its duration replaces it on each module whose code reads it.
+name of theirs again, so `tensorquill.evidence.<name>` finds each as before. Cross-module names are
+read through the defining module (`from . import evidence_<mod> as _ev_<mod>`), so a test that
+replaces a name replaces it once on the module that defines it.
 """
 
 from __future__ import annotations
@@ -227,11 +228,20 @@ from .evidence_rerun import (
     DEAD_COLOR, IDLE_COLOR, MISSING_COLOR, OVERLOADED_COLOR, STARVED_COLOR, _listed, _log_probe, _logged_entity,
     export_rerun, routing_colors,
 )
+from . import evidence_common as _ev_common
+from . import evidence_rank as _ev_rank
+from . import evidence_records as _ev_records
+from . import evidence_rerun as _ev_rerun
+from . import evidence_status as _ev_status
+from . import evidence_summary as _ev_summary
+from . import evidence_thresholds as _ev_thresholds
+from . import evidence_watch as _ev_watch
+from . import evidence_weights as _ev_weights
 
 
 def _rank_argument(value: str) -> int | str:
-    if value == ALL_RANKS:
-        return ALL_RANKS
+    if value == _ev_common.ALL_RANKS:
+        return _ev_common.ALL_RANKS
     try:
         return int(value)
     except ValueError:
@@ -249,7 +259,7 @@ def _main_all_ranks(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     shown: list[str] = []
 
     def report(evidence: dict[str, Any], path: Path) -> None:
-        summary, state = incident_summary(evidence), run_state_line(evidence)
+        summary, state = _ev_summary.incident_summary(evidence), _ev_status.run_state_line(evidence)
         if [summary, state] != shown:
             shown[:] = [summary, state]
             print(summary)
@@ -260,8 +270,8 @@ def _main_all_ranks(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     if args.watch:
         print(f"watching every rank of {args.input} every {args.interval:g} s; Ctrl-C to stop", flush=True)
     try:
-        written = watch(
-            args.input, args.output, interval=args.interval, rank=ALL_RANKS, polls=None if args.watch else 1,
+        written = _ev_watch.watch(
+            args.input, args.output, interval=args.interval, rank=_ev_common.ALL_RANKS, polls=None if args.watch else 1,
             on_update=report, report_grace=args.report_grace, **args.thresholds,
             flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
             traincheck=args.traincheck, compact_window=args.compact_window, trigger=args.trigger,
@@ -287,7 +297,7 @@ def _records_folder_file(source: Path, rank: int | None, parser: argparse.Argume
         return source
     run, files = runs[0], runs[0]["files"]
     ranks = sorted(files)
-    held = f"rank{'s' if len(ranks) > 1 else ''} {_rank_ranges(ranks, 8)}"
+    held = f"rank{'s' if len(ranks) > 1 else ''} {_ev_common._rank_ranges(ranks, 8)}"
     if rank is not None and rank not in files:
         parser.error(f"the run written to last in {source}, {run['run_id']}, has records of {held}, not of "
                      f"rank {rank}: choose a rank it has with --rank N, or pass a records file")
@@ -308,7 +318,7 @@ def _say_nothing_read(source: Path) -> None:
     try:
         from .runs import _is_run_folder
 
-        if not source.is_dir() or (source / "runs").is_dir() or _is_run_folder(source) or _own_rank(source) is not None:
+        if not source.is_dir() or (source / "runs").is_dir() or _is_run_folder(source) or _ev_records._own_rank(source) is not None:
             return
         if any(entry.is_dir() and _is_run_folder(entry) for entry in source.iterdir()):
             return
@@ -391,7 +401,7 @@ def _main() -> None:
     parser.add_argument(
         "--report-grace",
         type=float,
-        default=REPORT_GRACE_SECONDS,
+        default=_ev_status.REPORT_GRACE_SECONDS,
         help="with --watch on a server's store: seconds the server's report may stay behind the stored parts "
         "before it is called stale and the detectors run here (default: 30; a judge started on a store it has not "
         "judged reads each rank from its first part first: 10.7 s for one rank of 6,500 Granite records, measured on an "
@@ -455,7 +465,7 @@ def _main() -> None:
     )
     parser.add_argument(
         "--below-precision",
-        choices=BELOW_PRECISION_VALUES,
+        choices=_ev_weights.BELOW_PRECISION_VALUES,
         help="what a stall of a weight held as a 16-bit float (BF16 or float16) is: shown (the default) lists it under "
         "kind_checks.stalled_weights.below_precision with its reason, an update below the weight's precision, and it "
         "neither marks the run unhealthy nor fires --on-incident or --webhook; incident makes it a stalled_weights "
@@ -468,20 +478,20 @@ def _main() -> None:
     args = parser.parse_args()
     args.compact_window = _compact.window_from_args(args)
     args.trigger = _trigger.from_args(args, parser)
-    args.thresholds = _given_thresholds(vars(args))
+    args.thresholds = _ev_thresholds._given_thresholds(vars(args))
     try:
-        check_thresholds(**args.thresholds)
+        _ev_thresholds.check_thresholds(**args.thresholds)
         if args.watch:
-            check_interval(args.interval)
+            _ev_watch.check_interval(args.interval)
     except ValueError as error:
         parser.error(str(error))
 
-    if args.rank != ALL_RANKS:
+    if args.rank != _ev_common.ALL_RANKS:
         args.input = _records_folder_file(args.input, args.rank, parser)
     if args.output is not None and (is_records_path(args.output) or (
             args.output.exists() and args.input.exists() and args.output.samefile(args.input))):
         parser.error(f"-o {args.output} names a records file or the input: the evidence is never written over records")
-    if args.rank == ALL_RANKS:
+    if args.rank == _ev_common.ALL_RANKS:
         _main_all_ranks(args, parser)
         return
     rank = args.rank
@@ -497,10 +507,10 @@ def _main() -> None:
 
         def report(evidence: dict[str, Any], path: Path) -> None:
             nonlocal announced_rank
-            if args.rank is None and not announced_rank and len(_rank_dirs(args.input)) > 1:
+            if args.rank is None and not announced_rank and len(_ev_records._rank_dirs(args.input)) > 1:
                 announced_rank = True
                 print("several ranks here; reading rank 0 (choose another with --rank N, or every rank with --rank all)")
-            summary, state = incident_summary(evidence), run_state_line(evidence)
+            summary, state = _ev_summary.incident_summary(evidence), _ev_status.run_state_line(evidence)
             if [summary, state] != shown:
                 shown[:] = [summary, state]
                 print(summary)
@@ -509,7 +519,7 @@ def _main() -> None:
             print(f"updated {path}", flush=True)
 
         print(f"watching {args.input} every {args.interval:g} s; Ctrl-C to stop", flush=True)
-        watch(
+        _ev_watch.watch(
             args.input, args.output, interval=args.interval, rank=rank,
             default_rank=0 if rank is None else None, on_update=report,
             server_reports=not args.recompute, report_grace=args.report_grace, **args.thresholds,
@@ -519,39 +529,39 @@ def _main() -> None:
         return
 
     whole_file = not args.input.is_dir()
-    every, left_out = _load_counted(args.input, None if whole_file else rank, scalars=whole_file or args.rerun is not None)
+    every, left_out = _ev_records._load_counted(args.input, None if whole_file else rank, scalars=whole_file or args.rerun is not None)
     if not every and not left_out and not whole_file:
         _say_nothing_read(args.input)
-    records, scalar_only = set_apart_scalars(every)
+    records, scalar_only = _ev_records.set_apart_scalars(every)
     held = sorted({int(r.get("rank", 0)) for r in records})
     if whole_file and rank is None and len(held) > 1:
-        parser.error(f"{args.input} holds ranks {_rank_ranges(held, 8)}: choose one with --rank N (the evidence is one "
+        parser.error(f"{args.input} holds ranks {_ev_common._rank_ranges(held, 8)}: choose one with --rank N (the evidence is one "
                      "rank's), or compare every rank with python -m tensorquill compare")
     judged = rank if rank is not None else held[0] if len(held) == 1 else None
     own = records if rank is None else [r for r in records if r.get("rank", 0) == rank]
     try:
-        check_one_run([*own, *(r for r in scalar_only if judged is None or r.get("rank", 0) == judged)])
+        _ev_records.check_one_run([*own, *(r for r in scalar_only if judged is None or r.get("rank", 0) == judged)])
     except ValueError as error:
         parser.error(str(error))
-    beside = _watchdog_beside(args.input)
-    looked = read_status_once(beside)
-    evidence = build_evidence(
+    beside = _ev_status._watchdog_beside(args.input)
+    looked = _ev_status.read_status_once(beside)
+    evidence = _ev_rank.build_evidence(
         records, rank=rank, **args.thresholds, watchdog=looked if looked is not None else beside,
         flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
         traincheck=args.traincheck, run_manifest=args.input, records_file=args.input,
     )
     if left_out:
         evidence["lines_left_out"] = left_out
-    out_json = _write_output(
-        evidence, args.output or default_evidence_path(args.input, records), args.output is not None,
+    out_json = _ev_records._write_output(
+        evidence, args.output or _ev_records.default_evidence_path(args.input, records), args.output is not None,
         args.compact_window,
     )
-    print(incident_summary(evidence))
-    print(run_state_line(evidence))
+    print(_ev_summary.incident_summary(evidence))
+    print(_ev_status.run_state_line(evidence))
     print(f"wrote {'evidence' if args.compact_window is None else 'compact evidence'} -> {out_json}")
     if args.rerun is not None:
         exported = [r for r in every if judged is None or r.get("rank", 0) == judged]
-        export_rerun(evidence, args.rerun, records=resolve_attempts(exported), attempt_order=attempts_first_seen(exported))
+        _ev_rerun.export_rerun(evidence, args.rerun, records=_ev_records.resolve_attempts(exported), attempt_order=_ev_records.attempts_first_seen(exported))
         print(f"wrote Rerun recording -> {args.rerun}")
 
 
