@@ -150,6 +150,29 @@ from .capture_options import (
     _check_given_optimizers, _select_replica_params, _beat_interval, _compress_form, _min_free_bytes,
     _ownership, _holds_shard_view, _ddp_config_verdict,
 )
+from .capture_step import (
+    FOREIGN_STEPS_WARNING,
+    _CALLER_SKIPPED,
+    _CLIP_CALLS,
+    _CLOSURE_READER,
+    _DYNAMO_DIR,
+    _ON_A_DEVICE,
+    _SCALED_OPTIMIZERS,
+    _SKIPPED_OPTIMIZERS,
+    _ScalerWatch,
+    _StepAccount,
+    _caller_frame,
+    _closure_reader,
+    _frame_key,
+    _given_rates,
+    _group_sizes,
+    _install_scaler_watch,
+    _learning_rates,
+    _on_stack,
+    _optimizer_snapshot,
+    _scaler_watch,
+    _steps_optimizer,
+)
 from .capture_frozen import (
     FROZEN_SAMPLES, _META as _FROZEN_META, check_options as _frozen_options, enabled as _frozen_enabled,
     record_entry as _frozen_record, start as _frozen_start,
@@ -166,12 +189,7 @@ EXIT_CLOSE_SECONDS = 10.0
 STOP_SAID = ("no later step is written, nor a scalar still pending, and the records file gets no end marker: once "
              "the writer has ended, <name>.stop.json beside it says capture stopped, with the reason and the step, so "
              "the file reads as stopped, not as closed. The cause is session.writer_error.")
-FOREIGN_STEPS_WARNING = 10
 INDEX_CACHE_SIZE = 32
-_CALLER_SKIPPED = "caller_skipped"
-_CLIP_CALLS = "clip_calls"
-_SKIPPED_OPTIMIZERS = "scaler_skipped_optimizers"
-_SCALED_OPTIMIZERS = "scaler_optimizers"
 
 
 _log = logging.getLogger("tensorquill")
@@ -302,9 +320,6 @@ def _finite_or_text(value: float) -> float | str:
 
 _clip_sessions: list["Session"] = []
 _clip_original: Callable[..., Any] | None = None
-
-
-_DYNAMO_DIR = str(Path(torch._dynamo.__file__).parent)
 
 
 def _queue_rings(every: int) -> int:
@@ -446,65 +461,6 @@ def _noop_hook(*args: Any, **kwargs: Any) -> None:
     return None
 
 
-def _caller_frame(depth: int) -> Any:
-    """The frame `depth` levels above the caller, not counting `torch.compiler.disable`'s own."""
-    frame = sys._getframe(depth + 1)
-    while frame is not None and frame.f_code.co_filename.startswith(_DYNAMO_DIR):
-        frame = frame.f_back
-    return frame
-
-
-def _frame_key(frame: Any, optimizer: Any) -> tuple[int, Any, Any]:
-    """What a session keeps of the optimizer step it is in (`_outer_frame`), to tell a step taken inside it: the step
-    wrapper's frame by its `id` and code, and a weak reference to the stepping optimizer (None for one that cannot be
-    referred to weakly), never the frame or the optimizer. A frame cannot be referred to weakly, and one kept after a
-    step that raised (whose post-hook never runs) would keep that step's locals: its arguments, the optimizer, the
-    closure and the hook that refers back to the session, so a closed session would be freed only by a garbage
-    collection (Dec 14, 2026)."""
-    try:
-        ref = weakref.ref(optimizer)
-    except TypeError:
-        ref = None
-    return id(frame), frame.f_code, ref
-
-
-def _on_stack(key: tuple[int, Any, Any] | None, start: Any, limit: int = 64) -> bool:
-    """Whether the step `key` names (`_frame_key`) is still in progress on the stack at `start` or a caller of it,
-    within `limit` frames: a frame of that `id` and code is there, and it is the step of that same optimizer, still
-    alive (its `self`, or the first of its `args`, read from the frame's locals only when `id` and code match). A key
-    left by a step that raised names a frame that may be gone, whose `id` a later frame of the same code can take
-    (PyTorch's step wrapper has one code for every optimizer): that frame matches only if it is a step of the same
-    optimizer, and a step of that optimizer on the stack above is one in progress, so the answer is right whichever
-    frame it is. An optimizer that cannot be referred to weakly (none that subclasses `torch.optim.Optimizer`) never
-    matches, so a step inside its step is counted as a step of its own. The search starts at the caller of the step
-    asking, so a step's own frame, which may take the `id` of its earlier step that raised, is never looked at.
-    Never raises."""
-    if key is None:
-        return False
-    ident, code, ref = key
-    while start is not None and limit > 0:
-        if id(start) == ident and start.f_code is code:
-            return ref is not None and _steps_optimizer(start, ref())
-        start, limit = start.f_back, limit - 1
-    return False
-
-
-def _steps_optimizer(frame: Any, optimizer: Any) -> bool:
-    """Whether `frame`, a frame of PyTorch's optimizer step wrapper, is the step of `optimizer` (not None): its local
-    `self`, or the first of its `args`. False when neither can be read."""
-    if optimizer is None:
-        return False
-    try:
-        local = frame.f_locals
-        stepping = local.get("self", _UNSET)
-        if stepping is _UNSET:
-            args = local.get("args")
-            stepping = args[0] if isinstance(args, tuple) and args else None
-        return stepping is optimizer
-    except Exception:  # noqa: BLE001
-        return False
-
-
 _last_attempt = 0
 
 
@@ -630,50 +586,6 @@ def _unwatch_clipping(session: "Session") -> None:
                 clip_module.clip_grad_norm_ = _clip_original  # type: ignore[assignment]
 
 
-class _ScalerWatch:
-    """The `update` wrapper TensorQuill installs on one `GradScaler`, and its state: the sessions
-    that watch the scaler, in the order they began, and what `scaler.update` was before (an
-    instance attribute someone else installed, or the class's method)."""
-
-    __slots__ = ("sessions", "original", "had_attribute", "wrapper", "__weakref__")
-
-    def __init__(self, original: Callable[..., Any], had_attribute: bool) -> None:
-        self.sessions: list[Session] = []
-        self.original = original
-        self.had_attribute = had_attribute
-        self.wrapper: Callable[..., Any] | None = None
-
-
-def _scaler_watch(scaler: Any) -> _ScalerWatch | None:
-    """The TensorQuill wrapper that is `scaler.update` now, if one is."""
-    watch = getattr(vars(scaler).get("update"), "_tensorquill_watch", None)
-    return watch if isinstance(watch, _ScalerWatch) else None
-
-
-def _install_scaler_watch(scaler: Any) -> _ScalerWatch:
-    had_attribute = "update" in vars(scaler)
-    watch = _ScalerWatch(scaler.update, had_attribute)
-
-    def update(*args: Any, **kwargs: Any) -> Any:
-        sessions = list(watch.sessions)
-        ends = [session._scaler_before_update(scaler) for session in sessions]
-        out = watch.original(*args, **kwargs)
-        try:
-            for session, end in zip(sessions, ends):
-                session._scaler_after_update(end)
-        except BaseException:
-            for session in sessions:
-                session._take_back_step()
-            raise
-        return out
-
-    update = torch.compiler.disable(update)
-    update._tensorquill_watch = watch  # type: ignore[attr-defined]
-    watch.wrapper = update
-    scaler.update = update
-    return watch
-
-
 class Session:
     """One model's capture. Create it with `tensorquill.init`."""
 
@@ -728,8 +640,6 @@ class Session:
         self._update_table = plan.update_table if plan.update_table is not None else _updates.EMPTY
         self._given: list[Callable[[], Any]] = [_weak_or_strong(opt) for opt in (optimizers or ())]
         every, start_step = int(every), int(start_step)
-        self._ends_step: weakref.ref[Any] | None = weakref.ref(ends_step) if ends_step is not None else None
-        self._ends_step_waiting = 0
         grad_every, weight_every = plan.grad_every, plan.weight_every
         self.run = run
         self.attempt = _next_attempt()
@@ -836,12 +746,13 @@ class Session:
         self._ring_update = torch.zeros(every, *self._update.shape, **f32)
         self._update_recorded = False
         self._ring_update_seen: list[bool] = []
+        this = weakref.ref(self)
         self._updates_tracker = _updates.UpdateTracker(
             self._update_table,
             self._params,
             self._param_index,
             self.param_names,
-            index_fn=self._index,
+            index_fn=lambda indices: this()._index(indices),  # type: ignore[union-attr]
             rows_by_put=self._rows_by_put,
             warn_fn=_warn,
             from_signal_fn=_from_signal_handler,
@@ -941,14 +852,8 @@ class Session:
         self._steps: list[int] = []
         self._ring_lr: list[list[float] | None] = []
         self._ring_ts: list[float] = []
-        self._pending_lr: list[float] | None = None
         self._ring_scalars: list[dict[str, Any]] = []
         self._ring_amp: list[dict[str, Any]] = []
-        self._pending_amp: dict[str, Any] = {}
-        self._consumed_verdicts: set[int] = set()
-        self._consumed_now: set[int] = set()
-        self._given_back: set[int] = set()
-        self._skip_found: dict[int, tuple[list[torch.Tensor], torch.device, frozenset[int]]] = {}
         self._pending_scalars: dict[str, Any] = {}
         self._late_said = False
         self._close_said: list[str] | None = None
@@ -979,7 +884,6 @@ class Session:
         self._read_all = False
         self._grads_partial = False
         self._by_hand = self._newest_by_hand = False
-        self._others_at_lead: tuple[weakref.ReferenceType[Any], ...] = ()
         self._dist_opt_seen = False
         self._shards_judged: weakref.WeakKeyDictionary[Any, tuple[int, ...]] = weakref.WeakKeyDictionary()
         self._one_views: tuple[torch.Tensor, dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]], dict[int, Any]] | None = None
@@ -991,27 +895,10 @@ class Session:
         self._owned: weakref.WeakKeyDictionary[Any, tuple[bool, tuple[int, ...]]] = weakref.WeakKeyDictionary()
         self._new_trainable_said: set[str] = set()
         self._trainable_scan_at = 0
-        self._lead: weakref.ref[Any] | None = None
-        self._leading = True
-        self._since_lead: weakref.WeakSet[Any] = weakref.WeakSet()
-        self._lead_mark: tuple[Any, Any, int | None] | None = None
-        self._lead_mark_of: Callable[[], Any] = lambda: None
-        self._shares_lead: weakref.WeakKeyDictionary[Any, tuple[Any, bool]] = weakref.WeakKeyDictionary()
-        self._grads_after_step = False
-        self._in_closure: dict[str, Any] | None = None
-        self._parked_scratch: torch.Tensor | None = None
-        self._stepped = False
-        self._foreign_stepped = False
-        self._weight_check_owed = False
         self._ring_no_optimizer: list[bool] = []
-        self._followers = False
-        self._recheck = False
         self._weights_before: torch.Tensor | None = None
         self._not_exact_before: Any = None
-        self._probe_owed = False
         self._held: dict[str, Any] | None = None
-        self._step_depth = 0
-        self._outer_frame: tuple[int, Any, Any] | None = None
         self._closed = False
         self._pid = os.getpid()
         self._phase = "train"
@@ -1043,16 +930,12 @@ class Session:
         self._queue: _WriterQueue = _WriterQueue(maxsize=_queue_blocks(every))
         self._handing: Any = None
         self._lock_gone = False
-        self._commit_cut: tuple[int, int, int, bool, int] | None = None
-        self._commit_abandoned: tuple[int, int] | None = None
         self._hand_over_saved: tuple[int, list[Any], list[Any]] | None = None
         self._queue_ended = False
         self._close_owed = False
         self._launched: Any = None
         self._update_moved = False
         self._update_spare: torch.Tensor | None = None
-        self._late_spares: dict[str, torch.Tensor] = {}
-        self._late_kept: tuple[int, dict[str, Any] | None] | None = None
         self._stopped = False
         self.writer_error: BaseException | None = None
         self._stop_reason: str | None = None
@@ -1071,9 +954,15 @@ class Session:
         self._close_by: float | None = None
         self._worker = threading.Thread(target=self._drain, name="tensorquill-writer", daemon=True)
         self._clip_watched = clip_norm
-        self._scaler = plan.scaler
-        self._commit_on_update = self._scaler is not None and auto_step
-        self._scaler_watch_of: _ScalerWatch | None = None
+        self._step_account = _StepAccount(
+            self,
+            auto_step=auto_step,
+            scaler=plan.scaler,
+            ends_step=ends_step,
+            warn_fn=_warn,
+            from_signal_fn=_from_signal_handler,
+            capture_ns=globals(),
+        )
         self._optimizer_handles: list[Any] = []
 
         undo: list[Callable[[], Any]] = []
@@ -1155,9 +1044,9 @@ class Session:
         if clip_norm:
             _watch_clipping(self)
             undo.append(lambda: _unwatch_clipping(self))
-        if self._scaler is not None:
-            self._watch_scaler(self._scaler)
-            undo.append(self._unwatch_scaler)
+        if self._step_account.scaler is not None:
+            self._step_account.watch_scaler(self._step_account.scaler)
+            undo.append(self._step_account.unwatch_scaler)
         if plan.mirror_scalars:
             from . import mirror
 
@@ -1165,8 +1054,8 @@ class Session:
             undo.append(lambda: mirror.unwatch(self))
         if auto_step:
             for register, hook in (
-                (register_optimizer_step_pre_hook, torch.compiler.disable(self._before_optimizer_step)),
-                (register_optimizer_step_post_hook, torch.compiler.disable(self._after_optimizer_step)),
+                (register_optimizer_step_pre_hook, torch.compiler.disable(self._step_account.before_optimizer_step)),
+                (register_optimizer_step_post_hook, torch.compiler.disable(self._step_account.after_optimizer_step)),
             ):
                 handle = register(hook)
                 if register is register_optimizer_step_pre_hook:
@@ -1251,7 +1140,7 @@ class Session:
         except Exception:  # noqa: BLE001
             foreign = True
         try:
-            lead = self._lead() if self._lead is not None else None
+            lead = self._step_account.lead() if self._step_account.lead is not None else None
             if self.auto_step and lead is not None and _torch_step(type(lead)) and not self._may_give_back(lead):
                 others: set[int] = set()
                 for optimizer, (owned, _) in list(self._owned.items()):
@@ -1299,13 +1188,13 @@ class Session:
         return self._cadence(self.weight_every)
 
     def _grads_wanted(self) -> bool:
-        return self._should_record_grads() or self._weight_check_owed
+        return self._should_record_grads() or self._step_account.weight_check_owed
 
     def _cadence(self, every: int) -> bool:
         return every > 0 and (self._steps_committed + 1) % every == 0
 
     def _note_foreign_step(self, optimizer: Any = None) -> None:
-        if self._lead is not None or self._foreign_steps < 0:
+        if self._step_account.lead is not None or self._foreign_steps < 0:
             return
         if self._foreign_steps == 0 and optimizer is not None and self._replaced_parameters(optimizer):
             self._foreign_steps = -1
@@ -1338,440 +1227,21 @@ class Session:
         except Exception:  # noqa: BLE001
             return False
 
-    def _before_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> tuple[Any, Any] | None:
-        try:
-            if self._closed:
-                return
-            if not self._owns(optimizer):
-                self._foreign_stepped = True
-                self._note_shards(optimizer)
-                if not self._stopped:
-                    self._note_foreign_step(optimizer)
-                return
-            wrapper = _caller_frame(1)
-            if self._step_depth and _on_stack(self._outer_frame, wrapper.f_back):
-                self._step_depth += 1
-                return
-            if self._step_depth and not self._by_hand:
-                self._grads_recorded = self._grads_partial = self._read_all = False
-                self._read_now.clear()
-            self._step_depth, self._outer_frame = 1, _frame_key(wrapper, optimizer)
-            self._in_closure = None
-            lead = self._lead() if self._lead is not None else None
-            if self._ends_step is not None:
-                ender = self._ends_step()
-                if ender is not None and optimizer is ender:
-                    if lead is not ender:
-                        self._lead, lead = weakref.ref(ender), ender
-                elif lead is None and self._ends_step_waiting >= 0 and not self._stopped:
-                    self._ends_step_waiting += 1
-                    if self._ends_step_waiting == FOREIGN_STEPS_WARNING:
-                        self._ends_step_waiting = -1
-                        _warn(
-                            f"TensorQuill has recorded no steps: {FOREIGN_STEPS_WARNING} steps of optimizers that hold "
-                            "this model's parameters ran, and the optimizer passed as ends_step= has not stepped. A "
-                            "step ends only when that optimizer's step returns; nothing is recorded until it does.",
-                            stacklevel=2,
-                        )
-                self._leading = ender is not None and optimizer is ender
-            elif lead is None:
-                self._lead, lead = weakref.ref(optimizer), optimizer
-            elif optimizer is not lead and self._takes_lead(optimizer, lead):
-                self._lead, lead = weakref.ref(optimizer), optimizer
-                self._followers = False
-            if self._ends_step is None:
-                self._leading = optimizer is lead
-            if self._leading:
-                try:
-                    self._others_at_lead = tuple(weakref.ref(o) for o in self._since_lead)
-                except Exception:  # noqa: BLE001
-                    self._others_at_lead = ()
-                self._since_lead.clear()
-                if self._ends_step is None and not self._commit_on_update:
-                    self._updates_tracker.clear_owners()
-            else:
-                try:
-                    self._since_lead.add(optimizer)
-                except TypeError:
-                    pass
-            if self._stopped:
-                return
-            if self._leading and self._frozen and (self.updates or self._grads_wanted()):
-                self._take_unfrozen()
-            if self._leading and self._probe_owed:
-                self._run_owed_probe()
-            if self._leading and self._snapshot_due:
-                self._snapshot_before = optimizer_entries(optimizer)
-            if self._each_snapshot is not None:
-                if self._leading:
-                    self._each_lead_steps += 1
-                    if self._each_lead_steps > 1:
-                        self._each_snapshot = None
-                if self._each_snapshot is not None and id(optimizer) not in self._each_snapshot:
-                    self._each_snapshot[id(optimizer)] = optimizer_entries(optimizer)
-            closure = kwargs.get("closure", args[1] if len(args) > 1 else None)
-            self._grads_after_step = callable(closure)
-            if self._updates_tracker.pre_readers and self.updates:
-                if self._grads_after_step:
-                    self._updates_tracker.invalidate_before(optimizer)
-                else:
-                    self._updates_tracker.before_step(optimizer, self._next_step)
-            if self._leading and not self._grads_after_step and not self._grads_recorded and self._grads_wanted():
-                self._read_lead_grads(optimizer)
-            elif not self._leading and not self._grads_after_step:
-                self._read_own_grads(optimizer)
-            elif self._grads_after_step:
-                return self._wrap_closure(optimizer, closure, args, kwargs)
-        except Exception as error:  # noqa: BLE001  never into the user's optimizer.step() (AUDIT A-14)
-            if _from_signal_handler(error):
-                raise
-            self._stop(error, f"its hook before an optimizer's step raised {_short(error)}")
+    @property
+    def _followers(self) -> bool:
+        return self._step_account.followers
 
-    def _wrap_closure(self, optimizer: Any, closure: Callable[..., Any], args: Any, kwargs: Any) -> tuple[Any, Any]:
-        """The step's arguments with `closure` replaced by one that calls it and then reads the gradients, for the
-        global step pre-hook to return: PyTorch steps with the arguments a pre-hook returns, on 2.6 and 2.15 alike
-        (`Optimizer.profile_hook_step`), and hands the same ones to the post-hooks. Under `step(closure)` the backward
-        runs inside the step, and an optimizer may change `.grad` in place before its step returns (PyTorch's foreach
-        SGD with Nesterov momentum adds `momentum * buf` into it: 1.9 times the gradient on the first step at 0.9), so
-        a read after the step is not the gradient's (Dec 14, 2026). The step's state on the session (`_in_closure`)
-        names the optimizer by its `id` and holds neither it, the closure nor the wrapper, which only the step's own
-        arguments hold, so none of them outlives the step through the session, also when the closure raised. The read is made each time the closure returns,
-        before the optimizer goes on (`_read_in_closure`), so a closure called several times in one step (LBFGS)
-        leaves its last call's gradient. The user's closure is called with the arguments it is given, outside any
-        handler: what it returns is returned and what it raises goes on unchanged. Only the read is kept from
-        `torch.compile`, so a compiled model called inside the closure compiles as before. A closure called after
-        its step ended, or after `close()`, is only the user's. An optimizer that never calls its closure is read
-        after its step, as before. Every step with a closure is wrapped, and whether to read is judged when the
-        closure returns, since what the closure does (a clipping call, a read by hand) can change it."""
-        state: dict[str, Any] = {"optimizer": id(optimizer), "leading": self._leading, "read": False, "parked": None}
-        self._in_closure = state
-        read = _closure_reader()
+    @_followers.setter
+    def _followers(self, value: bool) -> None:
+        self._step_account.followers = value
 
-        def closure_then_read(*given: Any, **named: Any) -> Any:
-            out = closure(*given, **named)
-            if self._in_closure is state:
-                read(self, optimizer, state)
-            return out
+    @property
+    def _probe_owed(self) -> bool:
+        return self._step_account.probe_owed
 
-        if callable(kwargs.get("closure")):
-            return args, {**kwargs, "closure": closure_then_read}
-        return (args[0], closure_then_read, *args[2:]), kwargs
-
-    @torch.no_grad()
-    def _read_in_closure(self, optimizer: Any, state: dict[str, Any]) -> None:
-        """When a step's closure returns (`_wrap_closure`), before the optimizer changes anything. The optimizer
-        that leads the step (as the pre-hook judged it) reads as it does in the pre-hook without a closure
-        (`_read_lead_grads`), when the step reads gradients and none were recorded by hand; a later call of the
-        closure in the same step restores the norm columns to their pre-closure values, preserving a previous
-        optimizer's read if this call produces no gradient. Another optimizer,
-        when the step pending reads gradients or the step that ended did, may still take the lead or merge into the
-        step that ended once its step returns, so it cannot write the record here: it reads
-        the parameters it holds into a parked scratch on the device (`_parked_scratch`, the held rows cleared
-        first), which the post-hook's reads take in place of `.grad` (`_parked_for`). One gradient read a call, no
-        sync, no transfer. Never raises into training but for an exception a signal handler raised, as the hooks."""
-        try:
-            if self._closed or self._stopped or self._in_closure is not state:
-                return
-            if self._updates_tracker.pre_readers and self.updates:
-                if state.get("evaluated"):
-                    self._updates_tracker.invalidate_before(optimizer)
-                else:
-                    state["evaluated"] = True
-                    self._updates_tracker.before_step(optimizer, self._next_step)
-            if state["leading"]:
-                if self._by_hand or not self._grads_wanted():
-                    return
-                if not state["read"] and (self._grads_partial or self._grads_recorded):
-                    state["prior"] = self._grad[:, :2].clone()
-                if "prior" in state and state["read"]:
-                    self._grad[:, :2].copy_(state["prior"])
-                elif state["read"]:
-                    indices = self._lead_reads(optimizer)
-                    if indices is None:
-                        self._grad[:, :2].zero_()
-                    elif indices:
-                        self._grad[:, :2].index_fill_(0, self._index(tuple(indices)), 0.0)
-                self._read_lead_grads(optimizer)
-                state["read"] = True
-                return
-            if not (self._grads_wanted() or (self._steps and self._ring_grad_seen and self._ring_grad_seen[-1])):
-                return
-            indices = self._held_entry(optimizer)[1]
-            if not indices:
-                return
-            n = len(self._params)
-            index = self._held_index(optimizer)
-            parked = self._parked_scratch
-            if parked is None or parked.shape[0] != n or parked.device != self._grad.device:
-                parked = self._parked_scratch = torch.zeros(n, 2, dtype=self._grad.dtype, device=self._grad.device)
-            elif len(indices) == n:
-                parked.zero_()
-            else:
-                parked.index_fill_(0, index if index is not None else self._index(tuple(indices)), 0.0)
-            self._read_grads(indices, parked, index)
-            state["parked"] = indices
-            state["read"] = True
-        except Exception as error:  # noqa: BLE001  never into the user's optimizer.step() (AUDIT A-14)
-            if _from_signal_handler(error):
-                raise
-            self._stop(error, f"its read of the gradients in an optimizer's closure raised {_short(error)}")
-
-    def _parked_for(self, optimizer: Any) -> tuple[tuple[int, ...], torch.Tensor] | None:
-        """At the end of `optimizer`'s step: the positions its closure's read parked and the scratch that holds them
-        (`_read_in_closure`), or None when none was parked for it this step or the session's parameters changed
-        since (the post-hook then reads `.grad`, as before). Ends the step's closure state, so a closure called
-        later reads nothing. Host work only."""
-        state, self._in_closure = self._in_closure, None
-        if state is None or state["optimizer"] != id(optimizer) or state["parked"] is None:
-            return None
-        parked = self._parked_scratch
-        if parked is None or parked.shape[0] != len(self._params) or self._held_entry(optimizer)[1] != state["parked"]:
-            return None
-        return state["parked"], parked
-
-    def _after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
-        """After every optimizer step (`auto_step`). An exception raised into it (a signal handler's) takes the step
-        in progress back (`_take_back_step`). For an optimizer that steps after the one that ended the step
-        (`follows`), what it writes on that step's record (`_keep_late`: its gradients under `step(closure)`, its
-        update sizes, its parameters' weight check and drift observation, a snapshot after a load) is all or
-        nothing: an exception raised between the first of those writes and the last puts that record back as it
-        was when this hook started (`_put_late_back`), so it never holds the update sizes and not the weight check
-        they go with. A `close()` a signal handler makes inside those writes puts the record back first
-        (`_entered_inside_step_end`), so what it hands over is the record without the follower's part, and if the
-        handler then returns, what the hook goes on to do on the closed session is passed over, an error included
-        (the ring it wrote on is gone). A `flush()` there does nothing, as one inside a hand-over: a handler that
-        returns lets the writes finish and the next flush writes the whole record; one that raises has it put back."""
-        try:
-            if self._closed or not self._owns(optimizer):
-                return
-            if self._step_depth > 1:
-                self._step_depth -= 1
-                return
-            self._step_depth, self._outer_frame = 0, None
-            parked = self._parked_for(optimizer)
-            self._stepped = True
-            if (
-                not self._leading and self._ends_step is None
-                and callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
-            ):
-                lead = self._lead() if self._lead is not None else None
-                if lead is not None and self._backward_since_lead() and self._shares_with_lead(optimizer, lead):
-                    self._lead, self._leading, self._followers = weakref.ref(optimizer), True, False
-                    self._since_lead.clear()
-            if self._leading:
-                self._mark_lead_grad(optimizer)
-            if self._stopped:
-                if self._leading and not self._commit_on_update:
-                    self._count_stopped(None)
-                return
-            follows = not self._leading and not self._commit_on_update and bool(self._steps) and self._ends_step is None
-            if follows:
-                closure = callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
-                self._late_kept = (threading.get_ident(), self._keep_late(optimizer, closure))
-            if not self._leading and callable(kwargs.get("closure", args[1] if len(args) > 1 else None)):
-                self._read_own_grads(optimizer, parked)
-            if self.updates:
-                stepped_with = callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
-                if follows and not self._update_recorded:
-                    self._read_late_updates(optimizer, closure=stepped_with)
-                elif self._updates_tracker.read_step(optimizer, self._update, self._next_step, closure=stepped_with):
-                    self._update_recorded = True
-            if follows:
-                self._follow()
-                self._observe_again(optimizer)
-            if self._each_snapshot is not None and isinstance(self._each_snapshot.get(id(optimizer)), int):
-                taken = _optimizer_snapshot(optimizer, self._each_snapshot[id(optimizer)])
-                self._each_snapshot[id(optimizer)] = None
-                if "load" in self._pending_checkpoint or not self._steps or not self._ring_checkpoint:
-                    self._pending_checkpoint.setdefault("optimizers", []).append(taken)
-                else:
-                    row = self._ring_checkpoint[-1] or {}
-                    self._ring_checkpoint[-1] = {**row, "optimizers": [*row.get("optimizers", ()), taken]}
-            self._late_kept = None
-            if not self._leading:
-                return
-            if self._grads_after_step and not self._grads_recorded and self._grads_wanted():
-                self._read_lead_grads(optimizer, parked)
-            if self._snapshot_due and self._snapshot_before is not None:
-                self._snapshot_due = False
-                self._pending_checkpoint["optimizer"] = {
-                    "entries_before": self._snapshot_before,
-                    "entries_after": optimizer_entries(optimizer),
-                    "step_after": optimizer_step_value(optimizer),
-                }
-            self._pending_lr = _learning_rates(optimizer)
-            if not self._commit_on_update:
-                self._commit(None)
-        except BaseException as error:
-            late, self._late_kept = self._late_kept, None
-            if late is not None and late[1] is not None:
-                self._put_late_back(late[1])
-            elif late is not None and self._closed and isinstance(error, Exception) and not _from_signal_handler(error):
-                return
-            self._take_back_step()
-            if not isinstance(error, Exception) or _from_signal_handler(error):
-                raise
-            self._stop(error, f"its hook after an optimizer's step raised {_short(error)}")
-
-    def _keep_late(self, optimizer: Any, closure: bool) -> dict[str, Any]:
-        """Before an optimizer that steps after the step ended writes on that step's record (`_after_optimizer_step`):
-        the rows of that step this call can write, copied on the device into spares (`_late_spares`; one
-        `_foreach_copy_`, no sync, no transfer), and the host state it may change, by
-        reference (each is replaced, never changed in place). A row is kept only where this call writes it: the
-        update ring's row when the update is read late (`_read_late_updates`), the gradient ring's row of the step
-        when its weight check is made again (`_recheck`, `_follow`), the row its gradients are read into under
-        `step(closure)` (`_newest_row`, `_read_own_grads`), and the drift observation's row and sums when the step
-        was observed (`_observe_again`). A step with none of those copies nothing; the update row's copy is the size of
-        the merge `_read_late_updates` already makes. Each of those five rows has a spare of its own, made the first
-        time that row is kept and again only when the ring's rows change shape or device (parameters added to the
-        session), so the steps of differing cadences (weight checks, drift observations) make none."""
-        last, newest = len(self._steps) - 1, self._newest_row()
-        roles: list[tuple[str, torch.Tensor]] = []
-        if (self.updates and not self._update_recorded and self._ring_update is not None
-                and self._ring_update.numel()):
-            roles.append(("update", self._ring_update[last]))
-        if self._ring_grad is not None and self._ring_grad.numel():
-            if self._recheck:
-                roles.append(("grad", self._ring_grad[last]))
-            if closure and not (self._recheck and newest == last):
-                roles.append(("gradread", self._ring_grad[newest]))
-        obs_seen = self._ring_obs_seen[-1] if self._ring_obs_seen else None
-        if isinstance(obs_seen, dict) and self._ring_obs is not None and self._ring_obs_sig is not None:
-            roles.extend((("obs", self._ring_obs[newest]), ("obs_sig", self._ring_obs_sig[newest])))
-        spares = self._late_spares
-        pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for role, view in roles:
-            spare = spares.get(role)
-            if spare is None or spare.shape != view.shape or spare.dtype != view.dtype or spare.device != view.device:
-                spare = spares[role] = torch.empty_like(view)
-            pairs.append((view, spare))
-        if pairs:
-            torch._foreach_copy_([spare for _, spare in pairs], [view for view, _ in pairs])
-        each = self._each_snapshot
-        return {
-            "rows": pairs,
-            "followers": self._followers, "probe_owed": self._probe_owed, "prev_weight": self._prev_weight,
-            "not_exact": self.__dict__.get("_weights_not_exact"), "dtypes": self._weight_dtypes,
-            "sixteen": self._weight_16bit,
-            "update_seen": self._ring_update_seen[-1] if self._ring_update_seen else None,
-            "weight_seen": self._ring_weight_seen[-1] if self._ring_weight_seen else None,
-            "obs_seen": obs_seen,
-            "checkpoint": self._ring_checkpoint[-1] if self._ring_checkpoint else None,
-            "snapshot": (optimizer, each.get(id(optimizer))) if each is not None and id(optimizer) in each else None,
-            "dirty": set(self._held["dirty"]) if self._held is not None else None,
-        }
-
-    def _put_late_back(self, kept: dict[str, Any]) -> None:
-        """Put the step's record back as `_keep_late` found it, for an exception raised part way through a later
-        optimizer's writes on it: the rows copied back from the spares on the device, the host state set back,
-        and the kept-back step's changed rows (`_mark_held`) as they were. Never raises: a row that cannot be put
-        back is said in a warning (`_warn` never raises)."""
-        try:
-            pairs = kept["rows"]
-            if pairs:
-                torch._foreach_copy_([view for view, _ in pairs], [spare for _, spare in pairs])
-            self._followers, self._probe_owed, self._prev_weight = (kept["followers"], kept["probe_owed"],
-                                                                    kept["prev_weight"])
-            if kept["not_exact"] is not None:
-                self._weights_not_exact = kept["not_exact"]
-            self._weight_dtypes, self._weight_16bit = kept["dtypes"], kept["sixteen"]
-            for name, key in (("_ring_update_seen", "update_seen"), ("_ring_weight_seen", "weight_seen"),
-                              ("_ring_obs_seen", "obs_seen"), ("_ring_checkpoint", "checkpoint")):
-                rows = getattr(self, name)
-                if rows:
-                    rows[-1] = kept[key]
-            if kept["snapshot"] is not None and self._each_snapshot is not None:
-                optimizer, value = kept["snapshot"]
-                self._each_snapshot[id(optimizer)] = value
-            if kept["dirty"] is not None and self._held is not None:
-                self._held["dirty"] = kept["dirty"]
-        except Exception as error:  # noqa: BLE001  the training's own exception is what goes on
-            _warn(f"TensorQuill could not put a step's record back as it was before a later optimizer's step wrote on "
-                  f"it ({_short(error)}); that record may hold part of what that optimizer's step adds.", stacklevel=3)
-
-    def _takes_lead(self, optimizer: Any, lead: Any) -> bool:
-        """Whether `optimizer`, which is not the lead, replaces it from this step on (L9): it holds a
-        parameter the lead holds, and it steps in a later iteration than the lead last did. That is
-        known when a backward has run since the lead's last step (`_backward_since_lead`), or when
-        this optimizer already stepped since then. Two optimizers stepped one after the other in one
-        iteration (a follower, `_after_optimizer_step`) meet neither, and ones that hold none of each
-        other's parameters (two halves of a model, a GAN's two players) never replace each other, so
-        both stay as they were.
-
-        Under `step(closure)` the backward runs inside the step, after this is judged, so it is
-        judged again after the step (`_after_optimizer_step`), before the step is ended. On the
-        host, no device work: a check of one gradient's identity and version on every step of an
-        optimizer that is not the lead, and a pass over two optimizers' parameter lists when their
-        groups change."""
-        try:
-            again = optimizer in self._since_lead
-        except TypeError:
-            again = False
-        if not (again or self._backward_since_lead()):
-            return False
-        return self._shares_with_lead(optimizer, lead)
-
-    def _mark_lead_grad(self, optimizer: Any) -> None:
-        """After the lead's step: one of the model's parameters it holds that has a gradient, that
-        gradient and its version, for `_backward_since_lead`. The parameter is kept while it has a
-        gradient at the lead's step, and chosen again when it has none (a frozen one never does,
-        and a fine-tuned model's first parameters are often frozen); with none, nothing is marked."""
-        try:
-            chosen = self._lead_mark[0]() if self._lead_mark is not None else None
-            if chosen is None or chosen.grad is None or self._lead_mark_of() is not optimizer:
-                chosen = next(
-                    (
-                        p for group in optimizer.param_groups for p in group["params"]
-                        if id(p) in self._model_param_ids and p.grad is not None
-                    ),
-                    None,
-                )
-                if chosen is None:
-                    self._lead_mark = None
-                    return
-                self._lead_mark_of = weakref.ref(optimizer)
-            grad = chosen.grad
-            self._lead_mark = (weakref.ref(chosen), weakref.ref(grad), grad._version)
-        except Exception:  # noqa: BLE001
-            self._lead_mark = None
-
-    def _backward_since_lead(self) -> bool:
-        """Whether the gradient marked at the lead's last step (`_mark_lead_grad`) has changed since:
-        a new gradient (`zero_grad()` sets it to None, a backward makes another), or the same one
-        written in place (`zero_grad(set_to_none=False)`, or a backward that accumulates into it)."""
-        mark = self._lead_mark
-        if mark is None:
-            return False
-        try:
-            param, was, version = mark[0](), mark[1], mark[2]
-            if param is None:
-                return False
-            grad = param.grad
-            if was is None:
-                return grad is not None
-            if grad is None or grad is not was():
-                return True
-            return grad._version != version
-        except Exception:  # noqa: BLE001
-            return False
-
-    def _shares_with_lead(self, optimizer: Any, lead: Any) -> bool:
-        """Whether `optimizer` holds a parameter `lead` holds. Kept for the pair and the sizes of
-        both optimizers' parameter groups, and judged again when those change (as `_owns` is)."""
-        key = (id(lead), _group_sizes(lead), _group_sizes(optimizer))
-        try:
-            found = self._shares_lead.get(optimizer)
-        except TypeError:
-            found = None
-        if found is not None and found[0] == key:
-            return found[1]
-        held = {id(p) for group in lead.param_groups for p in group["params"]}
-        shared = any(id(p) in held for group in optimizer.param_groups for p in group["params"])
-        try:
-            self._shares_lead[optimizer] = (key, shared)
-        except TypeError:
-            pass
-        return shared
+    @_probe_owed.setter
+    def _probe_owed(self, value: bool) -> None:
+        self._step_account.probe_owed = value
 
     @property
     def _update_why_written(self) -> set[str]:
@@ -1781,62 +1251,11 @@ class Session:
     def _update_why_written(self, value: set[str]) -> None:
         self._updates_tracker._why_written = value
 
-    @torch.no_grad()
-    def _read_late_updates(self, optimizer: Any, *, closure: bool = False) -> None:
-        """Read updates for an optimizer that stepped after the lead ended the step, merged into the newest ring row."""
-        if self._updates_tracker.read_late(
-            optimizer,
-            self._update,
-            self._ring_update[len(self._steps) - 1],
-            self._next_step,
-            seen_before=bool(self._ring_update_seen[-1]),
-            closure=closure,
-        ):
-            self._ring_update_seen[-1] = True
-            self._mark_held("update")
-
-    @torch.no_grad()
-    def _follow(self) -> None:
-        """After an optimizer that stepped later than the lead in the same iteration."""
-        first = not self._followers
-        self._followers = True
-        if self._recheck:
-            self._prev_weight = None if self._weights_before is None else self._weights_before.clone()
-            if self._not_exact_before is not None:
-                self._weights_not_exact = self._not_exact_before
-            self._record_weights()
-            self._grad_ring()[len(self._steps) - 1, :, 2:].copy_(self._grad[:, 2:])
-            self._grad[:, 2:].zero_()
-            self._mark_held("grad")
-            self._ring_weight_seen[-1] = self._weight_seen_now()
-        if first and self._probe_fn is not None and self._ring_probe[-1] is not None:
-            self._probe_owed = True
-
     def _run_owed_probe(self) -> None:
-        """The newest step's probe, held until every optimizer of its iteration stepped: run at the
-        lead's next step, or when the next step ends, the ring is flushed or the session closes."""
-        self._probe_owed = False
-        if not self._steps:
-            return
-        buffers = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
-        versions = [b._version for b in buffers]
-        kept = [b.clone() for b in buffers]
-        try:
-            self._ring_probe[-1] = self._probe()
-        finally:
-            with torch.no_grad():
-                for buf, value in zip(buffers, kept):
-                    buf.copy_(value)
-            _restore_versions(buffers, versions)
+        self._step_account.run_owed_probe()
 
     def _follows(self, optimizer: Any) -> bool:
-        """Whether `optimizer` steps after the lead ended the step, so what it brings belongs to
-        the newest step in the ring (for the Lightning callback's loss)."""
-        lead = self._lead() if self._lead is not None else None
-        return (
-            lead is not None and optimizer is not lead and self.auto_step and not self._commit_on_update
-            and self._ends_step is None and bool(self._steps) and not self._closed and not self._stopped and self._owns(optimizer)
-        )
+        return self._step_account.follows(optimizer)
 
     def _add_to_newest(self, name: str, value: Any) -> None:
         """Add `value` to the scalar `name` of the newest step in the ring (or set it there): the
@@ -1857,165 +1276,8 @@ class Session:
                 if locked:
                     self._give()
 
-    def _watch_scaler(self, scaler: Any) -> None:
-        """Have `scaler.update()` end this session's steps (`_scaler_update`), by an instance
-        attribute on the scaler: one wrapper per scaler, shared by every session that watches it,
-        installed by the first and taken out when the last closes (`_unwatch_scaler`)."""
-        watch = _scaler_watch(scaler)
-        if watch is None:
-            watch = _install_scaler_watch(scaler)
-        watch.sessions.append(self)
-        self._scaler_watch_of = watch
-
     def _unwatch_scaler(self) -> None:
-        """Leave the scaler's shared wrapper, and when no session is left on it put the scaler back
-        as it was before the first one: the instance attribute someone else had installed, or
-        none, so the class's own method runs again. A wrapper someone installed on top of ours
-        after `init` is left alone, with ours under it passing every call through."""
-        scaler = self._scaler
-        watch = self._scaler_watch_of
-        self._scaler_watch_of = None
-        if watch is None:
-            return
-        if self in watch.sessions:
-            watch.sessions.remove(self)
-        if watch.sessions:
-            return
-        if vars(scaler).get("update") is watch.wrapper:
-            if watch.had_attribute:
-                scaler.update = watch.original
-            else:
-                del scaler.update
-
-    def _scaler_before_update(self, scaler: Any) -> bool:
-        """Before the scaler's own `update()`: whether it ends this session's step. An `Exception` raised here stops
-        capture with one warning (and the step then ends as a stopped session's does), so the scaler's update still
-        runs; one that is not an `Exception`, or raised from a signal handler, comes out."""
-        if self._closed:
-            return False
-        if not self._stopped:
-            try:
-                ends = self._record_scaler(scaler) or self._stepped
-                if ends and self._commit_on_update and (self._grads_wanted() or self._grads_partial):
-                    self._read_rest()
-                return ends
-            except BaseException as error:
-                if not isinstance(error, Exception) or _from_signal_handler(error):
-                    raise
-                self._stop(error, f"its hook before the scaler's update raised {_short(error)}")
-        return self._stepped or any(
-            state.get("found_inf_per_device") for state in getattr(scaler, "_per_optimizer_states", {}).values()
-        )
-
-    def _scaler_after_update(self, ends: bool) -> None:
-        self._consumed_verdicts.clear()
-        self._given_back.clear()
-        try:
-            if ends and self._commit_on_update and not self._closed and self._stopped:
-                self._count_stopped(None)
-                return
-            if ends and self._commit_on_update and not self._closed:
-                if self._pending_lr is None and self._lead is not None and self._lead() is not None:
-                    self._pending_lr = _learning_rates(self._lead())
-                self._commit(None)
-        except BaseException as error:
-            self._take_back_step()
-            if not isinstance(error, Exception) or _from_signal_handler(error):
-                raise
-            self._stop(error, f"its hook after the scaler's update raised {_short(error)}")
-
-    def _record_scaler(self, scaler: Any, *, manual: bool = False) -> bool:
-        """Read device verdicts once per optimizer, at the first boundary following scaler.step().
-        A manual step may precede scaler.update(). Ignore an unscale without a completed step
-        and remember the consumed optimizer IDs until the scaler resets its state. A verdict given back by a step
-        taken back (`_given_back`) is read only by a manual step called again, never at `scaler.update()`, which
-        would put it on the next step's record.
-        """
-        scale = getattr(scaler, "_scale", None)
-        if scale is None:
-            return False
-        states = scaler._per_optimizer_states
-        if manual or self._consumed_verdicts or self._given_back:
-            states = {key: state for key, state in states.items()
-                      if key not in self._consumed_verdicts
-                      and (manual or key not in self._given_back)
-                      and (not manual or getattr(state.get("stage"), "name", None) == "STEPPED")}
-        found = [f for state in states.values() for f in state["found_inf_per_device"].values()]
-        if not found:
-            return False
-        skipped = torch.stack([f.to(scale.device).reshape(()) for f in found]).sum() > 0
-        self._pending_amp = {"step_skipped": skipped.float(), "grad_scale": scale.detach().clone()}
-        verdicts = [
-            list(state["found_inf_per_device"].values()) for state in states.values()
-            if state["found_inf_per_device"]
-        ]
-        if len(verdicts) > 1:
-            per_optimizer = torch.stack([
-                torch.stack([f.to(scale.device).reshape(()) for f in fs]).sum() > 0 for fs in verdicts
-            ])
-            self._pending_amp[_SKIPPED_OPTIMIZERS] = per_optimizer.sum().float()
-            self._pending_amp[_SCALED_OPTIMIZERS] = len(verdicts)
-        self._note_skipped_updates(states, scale.device)
-        if manual:
-            self._consumed_now = set(states)
-            self._consumed_verdicts.update(states)
-            self._given_back -= self._consumed_now
-        return True
-
-    def _note_skipped_updates(self, states: Mapping[int, Any], device: torch.device) -> None:
-        """For each optimizer the scaler judged this step whose update sizes were read on it (a fused optimizer, whose
-        step is called with the scaler's verdict and returns at once on an overflow, so its read finds the state of
-        the step before; or any optimizer read by hand with `record_updates`, which reads its state whether the scaler
-        called its step or not): its verdict, a device scalar that stays on the device, and the rows it wrote. The
-        record is built on the host after the block's copy, and a parameter of an optimizer the scaler skipped then has
-        no `update_rms` (`_decode`): no update was applied to it on that step. No value is read here.
-
-        With `auto_step=False` the sizes can be read after `scaler.update()`, which clears the scaler's state for the
-        next step: the device scalars it judged with are kept (`_skip_found`, references, no copy) with the rows
-        already noted, and the rows read after it are matched to them when `session.step()` ends the step
-        (`_note_read_after_update`). They are replaced at the next `scaler.update()` and dropped at the step's end.
-        """
-        rows_by = self._updates_tracker.rows_by
-        if self.updates and not self._commit_on_update:
-            self._skip_found = {
-                key: (found, device, frozenset(rows_by.get(key, ())))
-                for key, state in states.items()
-                if (found := list(state["found_inf_per_device"].values()))
-            }
-        if not rows_by:
-            return
-        rows, n = [], 0
-        for key, state in states.items():
-            written = rows_by.get(key)
-            found = list(state["found_inf_per_device"].values())
-            if not written or not found:
-                continue
-            verdict = torch.stack([f.to(device).reshape(()) for f in found]).sum() > 0
-            self._pending_amp[f"{_UPDATE_SKIPPED}{n}"] = verdict.float()
-            rows.append(tuple(sorted(written)))
-            n += 1
-        if rows:
-            self._pending_amp[_UPDATE_ROWS] = rows
-
-    def _note_read_after_update(self) -> None:
-        """At the end of a step ended by `session.step()`: the rows an optimizer the scaler judged at this step's
-        `scaler.update()` wrote after that call (`record_updates` called after it), noted with the verdict kept there
-        (`_skip_found`) as `_note_skipped_updates` notes the rows read before it, so `_decode` leaves the sizes of an
-        optimizer the scaler skipped out of the record. The verdict is worked out on the device from the scalars
-        kept, and only for an optimizer with such rows; no value is read. The kept scalars are dropped here."""
-        found_by, self._skip_found = self._skip_found, {}
-        rows_by = self._updates_tracker.rows_by
-        rows = list(self._pending_amp.get(_UPDATE_ROWS, ()))
-        added: dict[str, Any] = {}
-        for key, (found, device, noted) in found_by.items():
-            written = rows_by.get(key)
-            if not written or written <= noted:
-                continue
-            verdict = torch.stack([f.to(device).reshape(()) for f in found]).sum() > 0
-            added[f"{_UPDATE_SKIPPED}{len(rows)}"] = verdict.float()
-            rows.append(tuple(sorted(written - noted)))
-        if added:
-            self._pending_amp = {**self._pending_amp, **added, _UPDATE_ROWS: rows}
+        self._step_account.unwatch_scaler()
 
     @torch.no_grad()
     def record_grads(self) -> None:
@@ -2227,7 +1489,7 @@ class Session:
             indices = entry[1]
             if not indices:
                 return
-            if not self._commit_on_update and bool(self._steps) and self._ends_step is None:
+            if not self._step_account.commit_on_update and bool(self._steps) and self._step_account.ends_step is None:
                 if not (self._ring_grad_seen and self._ring_grad_seen[-1]):
                     return
                 newest = self._newest_row()
@@ -2342,10 +1604,10 @@ class Session:
         sizes and parameter count, so a step adds one pass over the stepping optimizers' group sizes on the host;
         None when it cannot be told."""
         try:
-            if self._commit_on_update:
+            if self._step_account.commit_on_update:
                 mine = self._held_indices(lead)
                 return None if len(mine) == len(self._params) else mine
-            others = [o for ref in self._others_at_lead if (o := ref()) is not None and o is not lead]
+            others = [o for ref in self._step_account.others_at_lead if (o := ref()) is not None and o is not lead]
             if not others:
                 return None
             sizes = _group_sizes
@@ -3546,11 +2808,11 @@ class Session:
     def _live_optimizers(self) -> list[Any]:
         """The lead optimizer and those seen stepping since it last did: the ones whose state a checkpoint dict may hold."""
         found = []
-        lead = self._lead() if self._lead is not None else None
+        lead = self._step_account.lead() if self._step_account.lead is not None else None
         if lead is not None:
             found.append(lead)
         try:
-            found.extend(o for o in list(self._since_lead) if o is not lead)
+            found.extend(o for o in list(self._step_account.since_lead) if o is not lead)
         except TypeError:
             pass
         return found
@@ -3935,36 +3197,7 @@ class Session:
         optimizer hooks do; one that is not an `Exception` (KeyboardInterrupt), or that is raised from a signal handler,
         comes out after the step is taken back.
         """
-        if self._closed_call("step()"):
-            if self._stopped and not self._closed and not self.auto_step:
-                self._count_stopped(_counted_step(step))
-            return
-        if self.auto_step:
-            raise RuntimeError("step() is called automatically; pass auto_step=False to call it yourself")
-        if skipped is not None and not isinstance(skipped, bool):
-            raise TypeError(f"skipped must be True, False or None, not {type(skipped).__name__}")
-        if step is not None:
-            step = _explicit_step(step, "session.step(step=...): step")
-        rates = _given_rates(lr)
-        if rates is _ON_A_DEVICE:
-            rates = None
-            self._say_lr_on_device(stacklevel=4)
-        if self._restart_held is not None:
-            self._say_numbering(step, stacklevel=3)
-        try:
-            if not self._grads_recorded and self._should_record_grads():
-                self.record_grads()
-            if rates is not None:
-                self._pending_lr = rates
-            if self._scaler is not None:
-                self._consumed_now = set()
-                self._record_scaler(self._scaler, manual=True)
-            self._commit(step, caller_skipped=skipped)
-        except BaseException as error:
-            self._take_back_step()
-            if not isinstance(error, Exception) or _from_signal_handler(error):
-                raise
-            self._stop(error, f"session.step() raised {_short(error)}")
+        self._step_account.manual_step(step=step, lr=lr, skipped=skipped)
 
     def record_step(
         self,
@@ -3993,51 +3226,16 @@ class Session:
         (`_take_back_step`) and comes out. The step's end itself is `step()`, which stops capture with one warning
         instead of raising the capture's own error.
         """
-        if self._closed_call("record_step()"):
-            if self._stopped and not self._closed and not self.auto_step:
-                self._count_stopped(_counted_step(step))
-            return
-        if self.auto_step:
-            raise RuntimeError("record_step() is for auto_step=False; pass auto_step=False to call it yourself")
-        if update_successful is not None and skipped is not None:
-            raise ValueError("pass update_successful= or skipped=, not both")
-        if update_successful is not None:
-            if not isinstance(update_successful, bool):
-                raise TypeError(f"update_successful must be True, False or None, not {type(update_successful).__name__}")
-            skipped_val: bool | None = not update_successful
-        else:
-            if skipped is not None and not isinstance(skipped, bool):
-                raise TypeError(f"skipped must be True, False or None, not {type(skipped).__name__}")
-            skipped_val = skipped
-        if step is not None:
-            step = _explicit_step(step, "session.record_step(step=...): step")
-        if grad_norm is not None and not isinstance(grad_norm, torch.Tensor):
-            grad_norm = float(grad_norm)
-        to_log: dict[str, Any] = dict(scalars) if scalars is not None else {}
-        if loss is not None and loss_name:
-            to_log[loss_name] = loss.detach() if isinstance(loss, torch.Tensor) else loss
-        converted = self._scalar_values(to_log) if to_log else {}
-        rates = _given_rates(lr)
-        if rates is _ON_A_DEVICE:
-            rates = None
-            self._say_lr_on_device(stacklevel=4)
-        if self._restart_held is not None:
-            self._say_numbering(step, stacklevel=3)
-        try:
-            if grad_norm is not None:
-                self.record_grad_norm(grad_norm)
-            if converted:
-                if _is_dynamo_compiling():
-                    if self._evaluating.on:
-                        self._log_late(converted)
-                    else:
-                        self._pending_scalars.update(converted)
-                else:
-                    self._write_scalars(converted)
-            self.step(step=step, lr=rates, skipped=skipped_val)
-        except BaseException:
-            self._take_back_step()
-            raise
+        self._step_account.manual_record_step(
+            step=step,
+            loss=loss,
+            grad_norm=grad_norm,
+            lr=lr,
+            update_successful=update_successful,
+            skipped=skipped,
+            loss_name=loss_name,
+            scalars=scalars,
+        )
 
     def _router_refusals(self) -> dict[str, str]:
         """Each refused router's reason: why, and the fixes for how it was named (`_refusal`). On the
@@ -4175,179 +3373,8 @@ class Session:
                     self._router_problems[name].append(problem)
             offset += size
 
-    @torch.no_grad()
-    def _commit(self, step: int | None, caller_skipped: bool | None = None) -> None:
-        if self._said_later:
-            self._say_later()
-        if self._error is not None and not self._stopped:
-            self._stop(self._error)
-        for held in self._held_forwards:
-            held.n = 0
-        if self._stopped:
-            self._count_stopped(step)
-            return
-        if self._commit_abandoned is not None:
-            self._mend_abandoned()
-        self._take_traced_late()
-        if self._launch_read is None or self._launch_parked:
-            self._start_launch_read()
-        current = self._next_step if step is None else step
-        if self._probe_owed:
-            self._run_owed_probe()
-        if self._held is not None:
-            try:
-                self._hand_over(self._release_held)
-            except Exception as error:  # noqa: BLE001
-                if _from_signal_handler(error):
-                    raise
-                if self._queue_ended:
-                    return
-                self._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
-            if self._stopped:
-                self._count_stopped(step)
-                return
-        if len(self._steps) >= self.every:
-            self._flush(hold_newest=False)
-            if self._stopped:
-                self._count_stopped(step)
-                return
-        self._say_router_problems(stacklevel=4)
-        me = threading.get_ident()
-        self._commit_cut = (len(self._steps), current, self._steps_committed, self._probe_off_written, me)
-        row = len(self._steps)
-        cut = self._commit_cut
-        if cut is not None and cut[0] != row:
-            self._commit_cut = (row, *cut[1:])
-        observed = None
-        compare_due = self._compare and self._cadence_probe()
-        due = (current + 1) % self.replica_every == 0 or compare_due
-        if self._replica_group is not None and self._replica_params and due:
-            if isinstance(self._replica_group, torch.Tensor):
-                if not self._spread_recorded:
-                    self.record_replica_spread(self._replica_group)
-            elif self._obs_group is not None:
-                observed = self._observe_replicas(row)
-        skipped = self._commit_on_update and not self._stepped and not self._foreign_stepped
-        self._stepped = self._foreign_stepped = False
-        check_due = self._should_check_weights() or self._weight_check_owed
-        if self._grads_partial:
-            self._grads_recorded = True
-        weights_checked = check_due and self._grads_recorded and bool(self._params) and not skipped
-        if weights_checked:
-            self._weight_check_owed = False
-            self._weights_before = None if self._prev_weight is None else self._prev_weight.clone()
-            self._not_exact_before = getattr(self, "_weights_not_exact", None)
-            self._record_weights()
-        elif check_due and skipped:
-            self._weight_check_owed = True
-        self._recheck = weights_checked
-        has_act = self._act.numel() > 0
-        hooked = ([self._act] if has_act else []) + self._counts_list + self._entropy_list
-        hooked_versions = [buf._version for buf in hooked]
-        if has_act and self._grads_recorded:
-            torch._foreach_copy_((self._ring_act[row], self._grad_ring()[row]), (self._act, self._grad))
-            torch._foreach_zero_((self._act, self._grad))
-        elif has_act:
-            self._ring_act[row].copy_(self._act)
-            self._act.zero_()
-        elif self._grads_recorded:
-            self._grad_ring()[row].copy_(self._grad)
-            self._grad.zero_()
-        self._ring_grad_seen.append(self._grads_recorded)
-        self._ring_weight_seen.append(self._weight_seen_now() if weights_checked else False)
-        if self._clip_unread is not None:
-            unread, self._clip_unread = self._clip_unread, None
-            self._clip_recorded = False
-            self._clip.zero_()
-            if not self._clip_unread_said:
-                self._clip_unread_said = True
-                _warn(f"TensorQuill did not record a total gradient norm (from clip_grad_norm_ or record_grad_norm): "
-                      f"{unread}, so the step it was given in has no clip_grad_norm. Said once per session.",
-                      stacklevel=4)
-        if self._clip_recorded:
-            self._ring_clip[row].copy_(self._clip)
-            self._clip.zero_()
-        self._ring_clip_seen.append(self._clip_recorded)
-        if self._clip_step_calls > 1 and self._clip_recorded:
-            self._pending_amp = {**self._pending_amp, _CLIP_CALLS: self._clip_step_calls}
-        self._clip_step_calls = 0
-        self._clip_recorded = False
-        if self.updates:
-            no_optimizer = False
-            if self._update_recorded:
-                self._ring_update[row].copy_(self._update)
-                self._update.zero_()
-            elif not self.auto_step:
-                self._updates_tracker.note_no_optimizer(
-                    UPDATES_HOOKS_OFF,
-                    "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
-                )
-            elif self._lead is None:
-                no_optimizer = True
-            self._ring_no_optimizer.append(no_optimizer)
-            self._ring_update_seen.append(self._update_recorded)
-            self._update_recorded = False
-            if self._skip_found:
-                self._note_read_after_update()
-            self._updates_tracker.on_commit(
-                auto_step=self.auto_step,
-                commit_on_update=self._commit_on_update,
-                ends_step=self._ends_step,
-            )
-        if self._spread_recorded and self._spread is not None and self._ring_spread is not None:
-            self._ring_spread[row].copy_(self._spread)
-            self._spread.zero_()
-        self._ring_spread_seen.append(self._spread_recorded)
-        self._ring_scope.append(self._spread_scope if self._spread_recorded else None)
-        self._spread_scope = None
-        self._ring_obs_seen.append(observed)
-        if self._counts_list:
-            torch._foreach_copy_(
-                [ring[row] for ring in self._ring_counts_list], self._counts_list
-            )
-            torch._foreach_zero_(self._counts_list)
-        if self._entropy_list:
-            torch._foreach_copy_([ring[row] for ring in self._ring_entropy_list], self._entropy_list)
-            torch._foreach_zero_(self._entropy_list)
-        if hooked:
-            _restore_versions(hooked, hooked_versions)
-        self._grads_recorded = self._grads_partial = self._read_all = False
-        self._newest_by_hand, self._by_hand = self._by_hand, False
-        self._read_now.clear()
-        self._spread_recorded = 0
-        probe_due = self._cadence_probe()
-        self._steps.append(current)
-        self._ring_probe.append(None)
-        if self._probe_off is not None and not self._probe_off_written:
-            self._probe_off_written = True
-            self._ring_probe[-1] = {"not_run": self._probe_off,
-                                    **({"replica_probe": {"group": list(self._obs_group or []), "not_run": self._compare_off}}
-                                       if self._compare_off is not None else {})}
-        self._ring_lr.append(self._pending_lr)
-        self._ring_ts.append(time.time())
-        self._pending_lr = None
-        if self._frozen_watch is not None:
-            self._pending_amp = self._frozen_watch.step_end(self._steps_committed + 1, current, self._pending_amp)
-        if caller_skipped is not None:
-            self._pending_amp = {**self._pending_amp, _CALLER_SKIPPED: caller_skipped}
-        self._ring_amp.append(self._pending_amp)
-        if self._data_timing:
-            clock = time.perf_counter()
-            last, self._last_step_clock = self._last_step_clock, clock
-            paused, self._paused_seconds, self._pause_began = self._paused_seconds, 0.0, None
-            self._ring_wait.append((self._pending_data_wait, None if last is None else max(clock - last - paused, 0.0)))
-            self._pending_data_wait = 0.0
-        else:
-            self._ring_wait.append(None)
-        self._pending_amp = {}
-        if self._data_step is not None:
-            self._ring_data.append(self._data_step.snapshot())
-            self._data_step = DataStep()
-        else:
-            self._ring_data.append(None)
-        self._ring_checkpoint.append(self._pending_checkpoint or None)
-        self._pending_checkpoint = {}
-        self._next_step = current + 1
+    def _commit_scalars(self) -> None:
+        """Append the pending scalars to the ring and count the committed step under the scalars lock."""
         locked = None
         try:
             locked = self._take()
@@ -4357,109 +3384,37 @@ class Session:
         finally:
             if locked:
                 self._give()
-        self._commit_cut, self._consumed_now = None, set()
-        if self._commit_abandoned is not None:
-            self._mend_abandoned()
-            return
-        if self._phase != "train":
-            self.set_phase("train")
-        if probe_due:
-            if self._followers:
-                self._probe_owed = True
-            else:
-                self._ring_probe[-1] = self._probe()
-        if len(self._steps) == self.every:
-            self._flush(hold_newest=True)
 
-    def _take_back_step(self) -> None:
-        """An exception raised into the training thread (a signal handler's: `sys.exit` in a SIGTERM handler,
-        Ctrl-C's KeyboardInterrupt) cut short the end of a step: in the optimizer hook, `scaler.update()` or
-        `step()`, from where it reads the step's values to where `_commit` commits it. The rule: the step is
-        taken back whole and the exception goes on. Its record is not written and the next step ended takes its
-        number; what was pending for it is thrown away, so the next record holds only the next step's own values:
-        the ring rows and lists it had written are trimmed, the buffers the hooks and `record_grads` fill are
-        zeroed in place on the device (no sync) and their flags cleared, the pending learning rate, scaler
-        verdict, caller's skip, clip-call count, logged values, checkpoint, data step and data wait are reset,
-        and the step clock restarts, so the next record has no `step_time` (it would span two steps). A value
-        logged for the cut step is lost and said so in a warning. An exception out of the job's own
-        `scaler.update()` takes the step back too (that step did not end). A cut after the commit (in the probe or
-        the flush that follows it) leaves the step written; what is thrown away then is only the next step's
-        start, so its record has no `step_time`. Not covered: a cut in the training code itself (the forward, the backward) or in PyTorch's own code between
-        the optimizer's update and its hooks, whose partial values are carried into the step that ends next, as
-        before; and a cut in `step()` before its arguments are checked and converted. A scaler verdict that the cut
-        `session.step()` had read before the commit is given back (`_consumed_now`, `_given_back`) for a
-        `session.step()` called again before `scaler.update()`, whose record then says the scaler's skip; with no such
-        call, `scaler.update()` lets it go, so the next record holds only its own values. A cut after the commit
-        gives nothing back: the verdict is on the record that was kept. Also limits: with two sessions on one
-        optimizer only the session whose hook the exception came through takes its
-        step back; and a rank that takes a step back and goes on is numbered one step behind the other ranks from
-        then on (the drift check pairs ranks by step number). A handler's `close()` that lands just outside the
-        window (before the mark in `_commit`, in `_release_held`, in the post-step hook) finds no step to take back,
-        and puts the interrupted iteration's logged value on the previous step's record, by `close()`'s rule for a
-        value pending at close. A cut in the post-step hook of an optimizer that steps after the step ended (a follower)
-        takes nothing of that ended step back; what the follower had written on its record is put back first
-        (`_put_late_back`), so that record is as it was before the hook. A second signal whose exception comes out of that `close()` before the writer was
-        told to end undoes the close (`close()`), so a later one writes what is left. Never raises: the host
-        stores cannot fail, and a device buffer that cannot be zeroed is said in a warning (`_warn` never raises)."""
+    def _take_back_locked(self, on_take_back: Callable[[], None]) -> list[str]:
+        """Reset ring rows, counts, and pending values under the scalars lock, returning lost labels."""
         locked = None
         try:
             locked = self._take()
-            cut, self._commit_cut = self._commit_cut, None
+            cut, self._step_account.commit_cut = self._step_account.commit_cut, None
             if cut is not None:
                 row, current, steps_committed, probe_off_written, _ = cut
                 for name in _RING_LISTS:
                     del getattr(self, name)[row:]
-                self._next_step, self._steps_committed, self._probe_off_written = (current, steps_committed,
-                                                                                   probe_off_written)
+                self._next_step, self._steps_committed, self._probe_off_written = (
+                    current, steps_committed, probe_off_written,
+                )
             self._grads_recorded = self._clip_recorded = self._update_recorded = False
-            self._in_closure = None
-            self._skip_found = {}
-            self._updates_tracker.on_take_back()
-            given = self._consumed_now & self._consumed_verdicts
-            self._consumed_verdicts -= given
-            self._given_back |= given
-            self._consumed_now = set()
+            on_take_back()
             self._grads_partial = self._read_all = self._by_hand = False
             self._read_now.clear()
             self._clip_unread = None
             self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
-            self._stepped = self._foreign_stepped = False
             lost = sorted(self._pending_scalars) + [
                 f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})" for _ in [0]
                 if self._pending_checkpoint]
-            self._pending_lr, self._pending_amp, self._pending_scalars, self._pending_checkpoint = None, {}, {}, {}
+            self._pending_scalars, self._pending_checkpoint = {}, {}
+            return lost
         finally:
             if locked:
                 self._give()
-        if self._data_step is not None:
-            self._data_step = DataStep()
-        self._pending_data_wait, self._paused_seconds, self._last_step_clock = 0.0, 0.0, None
-        failed = []
-        try:
-            hooked = [buf for buf in [self._act, *self._counts_list, *self._entropy_list]
-                      if buf is not None and buf.numel() > 0]
-            versions = [buf._version for buf in hooked]
-            others = [getattr(self, name, None) for name in ("_grad", "_clip", "_update", "_spread")]
-        except Exception as error:  # noqa: BLE001  the training's own exception is what goes on
-            hooked, versions, others = [], [], []
-            failed.append(error)
-        for buf in hooked + others:
-            if isinstance(buf, torch.Tensor) and buf.numel() > 0:
-                try:
-                    buf.zero_()
-                except Exception as error:  # noqa: BLE001
-                    failed.append(error)
-        if hooked:
-            _restore_versions(hooked, versions)
-        if failed:
-            _warn(f"TensorQuill could not clear a buffer of the step it took back ({_short(failed[0])}); the next "
-                  "step's activation statistics or router counts may include that step's.", stacklevel=3)
-        if lost:
-            shown = ", ".join(n if n.startswith("the checkpoint") else repr(n) for n in lost[:5]) + (
-                f" and {len(lost) - 5} more" if len(lost) > 5 else "")
-            _warn(f"TensorQuill left out {shown}, logged for step "
-                  f"{self._next_step}: an exception raised during that step's end (as a signal handler's) cut it short, "
-                  "so its record is not written and the next step ended takes its number.", stacklevel=3)
+
+    def _take_back_step(self) -> None:
+        self._step_account.take_back_step()
 
     def _cadence_probe(self) -> bool:
         return self._probe_fn is not None and self._cadence(self.probe_every)
@@ -4531,7 +3486,7 @@ class Session:
         self._flush(hold_newest=False)
         self._put_scalar_records()
         if abandon is not None:
-            self._commit_abandoned = abandon
+            self._step_account.commit_abandoned = abandon
 
     def _put_scalar_records(self) -> None:
         """Queue the scalar-only records no block of steps took, in a block with no steps (`_decode`).
@@ -4599,53 +3554,12 @@ class Session:
                 pass
 
     def _entered_inside_step_end(self, what: str) -> tuple[bool, tuple[int, int] | None]:
-        """`flush()` or `close()` called on the thread that is ending a step, part way (a signal handler's, as a
-        SIGTERM handler that closes the session before it exits): the ring is half written or half handed over.
-
-        In `_commit`'s writing of the step, that step is taken back first (`_take_back_step`), said once in a
-        warning, and the call goes on with the ring as it was before the step. If the handler then returns
-        instead of raising, the rest of that `_commit` writes the step into a ring that was handed over; the next
-        flush or step end throws that away (`_mend_abandoned`): the step is not written, and the next one takes
-        its number. In a hand-over, `close()` sets the ring back unless its item was put (`_set_back_unless_put`)
-        and closes; what the hand-over does after the handler returns, on a closed session, is passed over
-        (`_queue_ended`). Inside a later optimizer's writes on the step already ended (`_late_kept`), `close()` puts
-        that record back first (`_put_late_back`) and leaves `_late_kept` holding no record, which tells the hook that
-        what it goes on to do is on a closed session, and a `flush()` does nothing (`_after_optimizer_step`). Returns
-        whether to do nothing (a `flush()` inside a hand-over: the hand-over under way hands the ring over, or is set
-        back if the handler raises, and a later flush does it; a `flush()` inside a later optimizer's writes), and the
-        mark the caller sets once its own flush is done (`_commit_abandoned`), or None."""
-        me = threading.get_ident()
-        late = self._late_kept
-        if late is not None and late[0] == me and late[1] is not None:
-            if what == "flush()":
-                return True, None
-            self._late_kept = (me, None)
-            self._put_late_back(late[1])
-        cut = self._commit_cut
-        if cut is not None and cut[4] == me:
-            current, committed = cut[1], cut[2]
-            self._take_back_step()
-            _warn(f"TensorQuill took step {current} back: {what} was called (from a signal handler) while that step's "
-                  "end was being written, so its record is not written and the next step ended takes its number.",
-                  stacklevel=4)
-            return False, (current, committed)
-        running = self._hand_over_saved
-        if running is not None and running[0] == me:
-            if what == "flush()":
-                return True, None
-            self._hand_over_saved = None
-            self._set_back_unless_put(running[1], running[2])
-        return False, None
+        return self._step_account.entered_inside_step_end(what)
 
     def _mend_abandoned(self) -> None:
-        """After a step taken back by a `flush()` or `close()` inside its end (`_entered_inside_step_end`): what the
-        rest of that `_commit` wrote into the ring once the handler returned is thrown away, and the step number
-        and count are set back. That flush left the ring empty, so it is emptied again. Run where that `_commit`
-        reaches its commit point (the handler returned), else at the next step end or flush (it raised). What the
-        take-back and this mending cost in normal running: two attribute tests and a `threading.get_ident()` call a
-        step end (about 60 ns), and about 1.3 µs a hand-over (`_hand_over`'s snapshot)."""
-        current, committed = self._commit_abandoned
-        self._commit_abandoned = None
+        self._step_account.mend_abandoned()
+
+    def _mend_abandoned_ring(self, current: int, committed: int) -> None:
         for name in _RING_LISTS:
             del getattr(self, name)[:]
         self._next_step, self._steps_committed = current, committed
@@ -4685,8 +3599,8 @@ class Session:
             self._stop(self._error)
         if self._stopped or self._queue_ended:
             return
-        if self._commit_abandoned is not None:
-            self._mend_abandoned()
+        if self._step_account.commit_abandoned is not None:
+            self._step_account.mend_abandoned()
         self._take_traced_late()
         self._say_new_trainable()
         try:
@@ -5515,7 +4429,7 @@ class Session:
         source = held.get("source") if held else None
         if source is not None and not source.queued:
             source.transfer.drop()
-        self._probe_owed = False
+        self._step_account.clear_on_stop()
         self._scalar_records = []
         if not self._lock_gone:
             self._queue.offer(None)
@@ -5532,7 +4446,7 @@ class Session:
             except Exception:  # noqa: BLE001
                 pass
         try:
-            self._unwatch_scaler()
+            self._step_account.unwatch_scaler()
         except Exception:  # noqa: BLE001
             pass
         on_writer = cause is self._error
@@ -5557,7 +4471,7 @@ class Session:
         made a no-op): only the count goes on. Nothing is gathered: the scheduled check issues no
         collective, so a stopped rank leaves no other rank waiting."""
         current = self._next_step if step is None else step
-        self._stepped = self._foreign_stepped = False
+        self._step_account.stepped = self._step_account.foreign_stepped = False
         self._spread_recorded = 0
         self._spread_scope = None
         self._next_step = current + 1
@@ -5707,13 +4621,13 @@ class Session:
             return
         try:
             self._closed, self._close_owed = True, False
-            self._in_closure = None
+            self._step_account.clear_on_close()
             _open_sessions.discard(self)
             for undo in (
                 lambda: datawait.unwatch(self),
                 lambda: [handle.remove() for handle in self._optimizer_handles],
                 lambda: _unwatch_clipping(self),
-                self._unwatch_scaler,
+                self._step_account.unwatch_scaler,
                 self._unwatch_mirror,
                 self._updates_tracker.on_close_cleanup,
             ):
@@ -5744,7 +4658,7 @@ class Session:
                 self._flush(hold_newest=False)
                 self._put_scalar_records()
             if abandon is not None:
-                self._commit_abandoned = abandon
+                self._step_account.commit_abandoned = abandon
             room = max(deadline - time.monotonic(), 0.0)
         except BaseException:
             self._closed, self._close_owed, self._close_by = True, True, None
@@ -6313,15 +5227,6 @@ def _eager_only(hook: Callable[..., Any]) -> Callable[..., Any]:
 
 _UNSET = object()
 
-
-def _group_sizes(optimizer: Any) -> tuple[int, ...]:
-    """How many parameters each of `optimizer`'s groups holds, the key what it holds is kept under (`_owns`,
-    `_held_entry`, `_shares_with_lead`). One group, the common case, without a generator: this runs several times at
-    every optimizer's step, and an optimizer per parameter steps hundreds of times a step."""
-    groups = optimizer.param_groups
-    if len(groups) == 1:
-        return (len(groups[0]["params"]),)
-    return tuple(len(group["params"]) for group in groups)
 _ONE_DTYPES = frozenset((torch.float32, torch.bfloat16, torch.float16))
 
 
@@ -6400,17 +5305,6 @@ def _buffers_device(params: Sequence[torch.Tensor]) -> torch.device:
 
 
 _PRE_HOOK_IDS: set[int] = set()
-_CLOSURE_READER: list[Callable[..., Any]] = []
-
-
-def _closure_reader() -> Callable[..., Any]:
-    """`Session._read_in_closure` kept from `torch.compile` (`torch.compiler.disable`), made once a process at the first
-    step taken with a closure and called with the session as its first argument. It is kept here, not on the session:
-    a session that held a wrapper of its own bound method would be in a reference cycle, and a closed session would
-    then be freed only by a garbage collection."""
-    if not _CLOSURE_READER:
-        _CLOSURE_READER.append(torch.compiler.disable(Session._read_in_closure))
-    return _CLOSURE_READER[0]
 
 
 def _torch_step(cls: type) -> bool:
@@ -6421,58 +5315,6 @@ def _torch_step(cls: type) -> bool:
         if _own_step(klass):
             return klass.__module__.startswith("torch.optim.")
     return False
-
-
-_ON_A_DEVICE: Any = object()
-
-
-def _given_rates(lr: Any) -> Any:
-    """`Session.step`'s `lr=` as a list of floats, on the training thread, decided from types and
-    devices before any value is read. None for None. One value for a single number (any
-    `numbers.Real`, so a NumPy float32 too, and a bool as it was) or anything of no dimension (a CPU
-    0-d tensor, a 0-d NumPy array); one value an entry for a sequence or a CPU tensor of one dimension.
-    `_ON_A_DEVICE` when the tensor, or any entry, is a tensor not on the CPU: reading it would wait
-    for the device (a sync), so the step's learning rate is left out, as `_learning_rates` leaves out a
-    capturable optimizer's. What is not a number raises the `TypeError` or `ValueError` of
-    `float()` or iteration, as before."""
-    if lr is None:
-        return None
-    if isinstance(lr, torch.Tensor) and lr.device.type != "cpu":
-        return _ON_A_DEVICE
-    if isinstance(lr, numbers.Real) or getattr(lr, "ndim", None) == 0:
-        return [float(lr)]
-    values = list(lr)
-    if any(isinstance(v, torch.Tensor) and v.device.type != "cpu" for v in values):
-        return _ON_A_DEVICE
-    return [float(v) for v in values]
-
-
-def _optimizer_snapshot(optimizer: Any, before: int) -> dict[str, Any]:
-    """One optimizer's state around the step after a load (lane H1, round 3): its entries before and after, its step
-    counter after (a detached one-element clone on any device, read at the flush with the lead's, lane H1 round 4), its
-    learning rates, and its
-    parameters' count and sizes, by which it is matched with the checkpoint's optimizer it should have loaded."""
-    step = optimizer_step_value(optimizer)
-    params = [p for group in optimizer.param_groups for p in group.get("params", ())]
-    return {"entries_before": before, "entries_after": optimizer_entries(optimizer),
-            "step_after": step if isinstance(step, torch.Tensor) or (
-                isinstance(step, (int, float)) and not isinstance(step, bool)) else None,
-            "lr": _learning_rates(optimizer), "params": len(params),
-            "sizes": [int(p.numel()) for p in params[:64]]}
-
-
-def _learning_rates(optimizer: Any) -> list[float] | None:
-    rates = []
-    for group in optimizer.param_groups:
-        lr = group.get("lr")
-        if isinstance(lr, torch.Tensor):
-            if lr.device.type != "cpu":
-                return None
-            lr = lr.item()
-        if lr is None:
-            return None
-        rates.append(float(lr))
-    return rates
 
 
 def _close_stream(sink: Any, end: Mapping[str, Any] | None = None) -> None:

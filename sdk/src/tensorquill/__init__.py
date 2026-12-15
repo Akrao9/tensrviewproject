@@ -121,8 +121,9 @@ _LAZY = {
 }
 
 _SUBMODULES = frozenset({
-    "beatfile", "capture", "capture_files", "capture_options", "capture_routers", "capture_stats", "capture_transfer",
-    "data", "datawait", "distributed", "environment", "probe", "router_registry", "system",
+    "beatfile", "capture", "capture_files", "capture_options", "capture_routers", "capture_stats",
+    "capture_step", "capture_transfer", "data", "datawait", "distributed", "environment", "probe",
+    "router_registry", "system",
 })
 
 

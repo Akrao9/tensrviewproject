@@ -146,7 +146,7 @@ def test_a_manual_step_cut_and_called_again_keeps_the_scalers_skip():
     scaler = torch.amp.GradScaler("cpu", init_scale=4.0)
     sink = tq.MemorySink()
     session = tq.init(model, sink=sink, auto_step=False, scaler=scaler, layers=(), weights=False)
-    commit, calls = session._commit, []
+    commit, calls = session._step_account.commit, []
 
     def cut_once(*args, **kwargs):
         calls.append(1)
@@ -154,7 +154,7 @@ def test_a_manual_step_cut_and_called_again_keeps_the_scalers_skip():
             raise KeyboardInterrupt
         return commit(*args, **kwargs)
 
-    session._commit = cut_once
+    session._step_account.commit = cut_once
     for n in range(3):
         opt.zero_grad()
         scaler.scale(model(torch.ones(1, 2)).sum()).backward()
@@ -248,7 +248,7 @@ def _scaled_run(cut, retry, direct_after):
     sink = tq.MemorySink()
     session = tq.init(model, sink=sink, auto_step=False, scaler=scaler, layers=(), weights=False, every=1)
     armed = [False]
-    commit, flush = session._commit, session._flush
+    commit, flush = session._step_account.commit, session._flush
 
     def cut_commit(*args, **kwargs):
         if armed[0] and cut == "before":
@@ -257,12 +257,12 @@ def _scaled_run(cut, retry, direct_after):
         return commit(*args, **kwargs)
 
     def cut_flush(*args, **kwargs):
-        if armed[0] and cut == "after" and session._commit_cut is None:
+        if armed[0] and cut == "after" and session._step_account.commit_cut is None:
             armed[0] = False
             raise KeyboardInterrupt
         return flush(*args, **kwargs)
 
-    session._commit, session._flush = cut_commit, cut_flush
+    session._step_account.commit, session._flush = cut_commit, cut_flush
     for n in range(4):
         opt.zero_grad()
         scaled = n < 2 or not direct_after

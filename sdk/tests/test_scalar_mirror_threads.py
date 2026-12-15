@@ -708,7 +708,7 @@ def test_a_handler_that_logs_inside_the_steps_locked_end_does_not_wait(monkeypat
     monkeypatch.setattr(capture, "SCALARS_LOCK_SECONDS", 5.0)
     session, model, opt = _open()
     _step(model, opt)
-    commit = inspect.unwrap(capture.Session._commit)
+    commit = inspect.unwrap(capture.Session._commit_scalars)
     code = commit.__code__
     source, first = inspect.getsourcelines(commit)
     line = first + next(i for i, text in enumerate(source) if text.strip() == "self._steps_committed += 1")

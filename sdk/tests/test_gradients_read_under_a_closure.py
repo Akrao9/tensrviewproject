@@ -503,9 +503,9 @@ def test_a_key_left_by_a_step_that_raised_never_makes_a_later_step_nested(closur
     planted = []
 
     def plant(frame):
-        stale = session._outer_frame
-        assert session._step_depth == 1 and stale is not None and frame.f_code is stale[1]
-        session._outer_frame = (id(frame), *stale[1:])
+        stale = session._step_account.outer_frame
+        assert session._step_account.step_depth == 1 and stale is not None and frame.f_code is stale[1]
+        session._step_account.outer_frame = (id(frame), *stale[1:])
         planted.append(True)
 
     for i in range(12):
@@ -570,9 +570,9 @@ def test_a_step_taken_inside_an_owned_optimizers_step_is_still_nested_also_after
     def plant(optimizer, args, kwargs):
         if planting and holder and optimizer is outer:
             planting.clear()
-            stale = holder[0]._outer_frame
-            assert holder[0]._step_depth >= 1 and stale is not None
-            holder[0]._outer_frame = (id(sys._getframe(1)), *stale[1:])
+            stale = holder[0]._step_account.outer_frame
+            assert holder[0]._step_account.step_depth >= 1 and stale is not None
+            holder[0]._step_account.outer_frame = (id(sys._getframe(1)), *stale[1:])
 
     handle = register_optimizer_step_pre_hook(plant)
     try:

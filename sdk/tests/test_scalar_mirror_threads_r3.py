@@ -232,7 +232,7 @@ def test_a_handler_that_logs_at_the_entry_of_the_step_ends_give_raises_nothing(m
     armed = [True]
 
     def give(self):
-        if armed[0] and sys._getframe(1).f_code.co_name == "_commit":
+        if armed[0] and sys._getframe(1).f_code.co_name == "_commit_scalars":
             armed[0] = False
             session.log({"from_handler": 1.0})  # what a handler run at _give's entry does
         return real(self)

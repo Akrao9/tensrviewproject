@@ -1044,7 +1044,7 @@ def test_a_step_taken_back_drops_what_its_reader_staged(monkeypatch):
     from tensorquill import capture
 
     calls, commits = [], []
-    real = capture.Session._commit
+    real = capture._StepAccount.commit
 
     def cut_once(self, *args, **kwargs):
         commits.append(1)
@@ -1052,7 +1052,7 @@ def test_a_step_taken_back_drops_what_its_reader_staged(monkeypatch):
             raise KeyboardInterrupt
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(capture.Session, "_commit", cut_once)
+    monkeypatch.setattr(capture._StepAccount, "commit", cut_once)
 
     def reader(optimizer):
         calls.append(1)

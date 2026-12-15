@@ -58,7 +58,7 @@ import torch
 from torch import nn
 
 import tensorquill
-from tensorquill import capture
+from tensorquill import capture, capture_step
 from tensorquill.sink import JsonlSink, end_marker_path, read_end_marker
 
 SRC = str(Path(tensorquill.__file__).resolve().parents[1])
@@ -77,9 +77,11 @@ class Cut(BaseException):
 def _code_lines(name: str, owner: object = None) -> tuple[object, list[int]]:
     """`Session.<name>`'s (or `owner.<name>`'s) code object and the lines that hold code (the decorators' wrappers
     taken off)."""
-    func = inspect.unwrap(getattr(capture.Session if owner is None else owner, name))
+    if owner is None:
+        owner = capture.Session if hasattr(capture.Session, name) else capture_step._StepAccount
+    func = inspect.unwrap(getattr(owner, name))
     code = func.__code__
-    source = inspect.getsource(capture).splitlines()
+    source = inspect.getsource(inspect.getmodule(func) or capture).splitlines()
     # A `try:` line is a NOP where the trace's line event comes before the protected block starts; no signal handler
     # runs there (CPython runs them at a call's return, a function's start and a backward jump), so it is left out.
     return code, sorted({line for _, line in dis.findlinestarts(code)
@@ -204,9 +206,9 @@ def _sweep(tmp_path: Path, name: str, *, least: int = 3, **kwargs) -> None:
 # step 11's commit flushes the ring and keeps step 11 back, step 12's commit releases it. With every=1 every
 # commit releases the step kept back by the one before and keeps its own back.
 SWEEPS = [
-    ("_commit", 50, 10),
-    ("_commit", 4, 11),
-    ("_commit", 1, 5),
+    ("commit", 50, 10),
+    ("commit", 4, 11),
+    ("commit", 1, 5),
     ("_flush_ring", 4, 11),
     ("_flush_ring", 1, 5),
     ("_hold_newest", 4, 11),
@@ -284,7 +286,7 @@ class _SignalingTime:
     def time(self) -> float:
         import time
 
-        if sys._getframe(1).f_code.co_name == "_commit":
+        if sys._getframe(1).f_code.co_name == "commit":
             self.calls += 1
             if self.calls == self.at:
                 signal.raise_signal(self.signum)
@@ -296,7 +298,7 @@ def test_a_signal_whose_handler_raises_in_the_middle_of_a_step_end_loses_no_earl
     """The CI failure's interleaving, in this process: SIGTERM arrives while `_commit` of step 9 is between two
     appends, and the handler raises. Steps 0 to 8 are written, the cut step 9 is not, and the file is closed
     with `outcome: raised`. On db77478 the file was empty and capture stopped by IndexError."""
-    monkeypatch.setattr(capture, "time", _SignalingTime(at=10, signum=signal.SIGTERM))
+    monkeypatch.setattr(capture_step, "time", _SignalingTime(at=10, signum=signal.SIGTERM))
 
     def stop(signum, frame):
         raise Cut("SIGTERM")
@@ -328,7 +330,7 @@ _JOB = textwrap.dedent('''
     import torch
     from torch import nn
     import tensorquill
-    from tensorquill import capture
+    from tensorquill import capture_step
     from tensorquill.sink import JsonlSink
     path, form = Path(sys.argv[1]), sys.argv[2]
 
@@ -340,7 +342,7 @@ _JOB = textwrap.dedent('''
             return getattr(time, name)
         def time(self):
             import time
-            if sys._getframe(1).f_code.co_name == "_commit":
+            if sys._getframe(1).f_code.co_name == "commit":
                 self.calls += 1
                 if self.calls == 10:
                     signal.raise_signal(signal.SIGTERM)
@@ -350,7 +352,7 @@ _JOB = textwrap.dedent('''
         raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, stop)
-    capture.time = SignalingTime()
+    capture_step.time = SignalingTime()
     model = nn.Linear(4, 1)
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
 
@@ -397,8 +399,8 @@ def test_a_close_from_another_thread_in_the_middle_of_a_step_end_loses_no_earlie
     `train()` runs, "from another callback, or from another thread") while the training thread's `_commit` is
     between its appends. A thread switch can land there; it is forced here by running the close at that line.
     The close's flush hands the writer the half-made ring, `_decode` raises IndexError, and no step is written."""
-    code, lines = _code_lines("_commit")
-    line = next(n for n in lines if "self._ring_lr.append" in inspect.getsource(capture).splitlines()[n - 1])
+    code, lines = _code_lines("commit")
+    line = next(n for n in lines if "._ring_lr.append" in inspect.getsource(capture_step).splitlines()[n - 1])
     path = tmp_path / "thread.jsonl"
     model = nn.Linear(4, 1)
     opt = torch.optim.SGD(model.parameters(), lr=0.001)
@@ -553,8 +555,8 @@ def _judge_rich(clean: list[dict], rows: list[dict], session, before: int, where
 
 # (function, owner, every, steps before the cut one, manual, pinned)
 RICH_SWEEPS = [
-    ("_after_optimizer_step", None, 4, 11, False, False),
-    ("_commit", None, 4, 11, False, False),
+    ("after_optimizer_step", capture_step._StepAccount, 4, 11, False, False),
+    ("commit", capture_step._StepAccount, 4, 11, False, False),
     ("_flush_ring", None, 4, 11, False, False),
     ("_hold_newest", None, 4, 11, False, False),
     ("_move_newest_update", None, 4, 11, False, False),
@@ -562,8 +564,8 @@ RICH_SWEEPS = [
     ("_put", None, 4, 11, False, False),
     ("_enqueue", None, 4, 11, False, False),
     ("offer", capture._WriterQueue, 4, 11, False, False),
-    ("step", None, 4, 11, True, False),
-    ("_commit", None, 4, 11, True, False),
+    ("manual_step", capture_step._StepAccount, 4, 11, True, False),
+    ("commit", capture_step._StepAccount, 4, 11, True, False),
     ("_flush_ring_pinned", None, 4, 11, False, True),
     ("_move_newest_update", None, 4, 11, False, True),
     ("_release_held_pinned", None, 4, 12, False, True),
@@ -573,26 +575,26 @@ RICH_SWEEPS = [
 
 def _scaler_update_code() -> object:
     """The code of the wrapper that is `scaler.update` while a session watches the scaler (`_install_scaler_watch`)."""
-    return next(const for const in capture._install_scaler_watch.__code__.co_consts
+    return next(const for const in capture_step._install_scaler_watch.__code__.co_consts
                 if inspect.iscode(const) and const.co_name == "update")
 
 
 # (function, owner, every, steps before the cut one, manual, pinned, variant); owner "scaler" names the wrapper.
 RICH_SWEEPS = [(*row, "full") for row in RICH_SWEEPS] + [
-    ("_after_optimizer_step", None, 4, 11, False, False, "moe"),
-    ("_commit", None, 4, 11, False, False, "moe"),
-    ("_after_optimizer_step", None, 4, 11, False, False, "routers"),
-    ("_commit", None, 4, 11, False, False, "routers"),
-    ("_after_optimizer_step", None, 4, 11, False, False, "entropy"),
-    ("_commit", None, 4, 11, False, False, "entropy"),
+    ("after_optimizer_step", capture_step._StepAccount, 4, 11, False, False, "moe"),
+    ("commit", capture_step._StepAccount, 4, 11, False, False, "moe"),
+    ("after_optimizer_step", capture_step._StepAccount, 4, 11, False, False, "routers"),
+    ("commit", capture_step._StepAccount, 4, 11, False, False, "routers"),
+    ("after_optimizer_step", capture_step._StepAccount, 4, 11, False, False, "entropy"),
+    ("commit", capture_step._StepAccount, 4, 11, False, False, "entropy"),
     ("_flush_ring_pinned", None, 4, 11, False, True, "entropy"),
     ("_release_held_pinned", None, 4, 12, False, True, "entropy"),
     # A cut before the scaler's own update has run leaves the scaler mid-update (its next `unscale_` raises), so the
     # job makes the update again, as it must to go on: that step's record is then complete (round 3).
     ("update", "scaler", 4, 11, False, False, "scaler-retry"),
-    ("_scaler_before_update", None, 4, 11, False, False, "scaler-retry"),
-    ("_scaler_after_update", None, 4, 11, False, False, "scaler"),
-    ("_commit", None, 4, 11, False, False, "scaler"),
+    ("scaler_before_update", capture_step._StepAccount, 4, 11, False, False, "scaler-retry"),
+    ("scaler_after_update", capture_step._StepAccount, 4, 11, False, False, "scaler"),
+    ("commit", capture_step._StepAccount, 4, 11, False, False, "scaler"),
 ]
 
 
@@ -624,15 +626,15 @@ def test_a_cut_leaves_every_field_of_every_record_its_own_steps(tmp_path, monkey
         assert "grad_scale" in clean[0] and clean[0].get("update_rms")
     if owner == "scaler":
         code = _scaler_update_code()
-        source = inspect.getsource(capture).splitlines()
+        source = inspect.getsource(capture_step).splitlines()
         lines = sorted({line for _, line in dis.findlinestarts(code)
                         if line and line != code.co_firstlineno and source[line - 1].strip() != "try:"})
     else:
         code, lines = _code_lines(name, owner)
-    if name == "step":
+    if name in ("step", "manual_step"):
         # Its checks of the arguments come first and raise before anything of the step is read; the rule starts
         # at the `try:` after them (`Session._take_back_step`).
-        source, first = inspect.getsourcelines(inspect.unwrap(capture.Session.step))
+        source, first = inspect.getsourcelines(inspect.unwrap(getattr(capture.Session if owner is None else owner, name)))
         start = first + next(i for i, text in enumerate(source) if text.strip() == "try:")
         lines = [line for line in lines if line > start]
     fired = 0
@@ -838,7 +840,7 @@ def test_a_cut_before_the_scalers_own_update_runs_and_the_update_made_again_writ
     """The cut at the wrapper's call of the scaler's own `update`, before it runs: the job makes the update again
     and the step's record is complete, every field as in the uncut run."""
     code = _scaler_update_code()
-    source = inspect.getsource(capture).splitlines()
+    source = inspect.getsource(capture_step).splitlines()
     line = next(n for n in range(code.co_firstlineno, code.co_firstlineno + 40) if "watch.original(" in source[n - 1])
 
     def fail(it: int, scaler) -> bool:
@@ -893,7 +895,7 @@ def _reentrant_run(tmp_path: Path, name: str, line: int | None, *, every: int, b
     return {"fired": fired[0], "records": _records(path), "path": path, "session": session, "took_back": took_back}
 
 
-REENTRANT = [("_commit", 50, 10), ("_commit", 1, 5), ("_commit", 4, 11), ("_flush_ring", 4, 11),
+REENTRANT = [("commit", 50, 10), ("commit", 1, 5), ("commit", 4, 11), ("_flush_ring", 4, 11),
              ("_hold_newest", 4, 11), ("_release_held", 4, 12)]
 
 
@@ -974,7 +976,7 @@ def test_a_handler_inside_a_step_end_with_the_replica_observation_on_writes_each
     dist.init_process_group("gloo", store=dist.FileStore(str(tmp_path / "store"), 1), rank=0, world_size=1,
                             timeout=timedelta(seconds=15))
     try:
-        _judge_reentrant(tmp_path, "_commit", every=4, before=11, more=0 if close else 4, close=close, raises=raises,
+        _judge_reentrant(tmp_path, "commit", every=4, before=11, more=0 if close else 4, close=close, raises=raises,
                          replica=dist.group.WORLD)
     finally:
         dist.destroy_process_group()
@@ -987,9 +989,9 @@ def test_a_close_cut_short_by_a_second_signal_can_be_closed_again(tmp_path, monk
     or the `atexit` close, writes every step before the cut and the end marker. Before round 4 `_closed` stayed set,
     every later close did nothing, and every unwritten step was lost (`every=50`: no step). The undone close stays
     closed to every other call and owes its end (`_close_owed`, round 5)."""
-    code, lines = _code_lines("_commit")
-    source = inspect.getsource(capture).splitlines()
-    line = next(n for n in lines if "self._ring_ts.append" in source[n - 1])
+    code, lines = _code_lines("commit")
+    source = inspect.getsource(capture_step).splitlines()
+    line = next(n for n in lines if "._ring_ts.append" in source[n - 1])
     path = tmp_path / "twice.jsonl"
     model = nn.Linear(4, 1)
     opt = torch.optim.SGD(model.parameters(), lr=0.001)
@@ -1366,7 +1368,7 @@ def test_a_cut_in_a_later_optimizers_step_leaves_the_ended_steps_record_whole_or
     try:
         kwargs = {"every": every, "before": before, "variant": variant}
         _, clean, _ = _follower_run(tmp_path, "clean", None, **kwargs)
-        hook, hook_lines = _code_lines("_after_optimizer_step")
+        hook, hook_lines = _code_lines("after_optimizer_step")
         fired, none, _ = _follower_run(tmp_path, "none", (hook, hook_lines[0]), **kwargs)
         assert fired
         clean_by = {r["scalars"]["it"]: _kept_fields(r) for r in clean}
@@ -1383,7 +1385,7 @@ def test_a_cut_in_a_later_optimizers_step_leaves_the_ended_steps_record_whole_or
         if variant == "load":
             assert len(cut_clean["checkpoint"]["optimizers"]) > len(cut_none["checkpoint"].get("optimizers") or ())
         reached = 0
-        for name in ("_after_optimizer_step", "_keep_late", "_read_late_updates", "_follow", "_observe_again"):
+        for name in ("after_optimizer_step", "keep_late", "read_late_updates", "follow", "_observe_again"):
             code, lines = _code_lines(name)
             for line in lines:
                 fired, rows, session = _follower_run(tmp_path, f"{name}-{line}", (code, line), **kwargs)
@@ -1423,12 +1425,12 @@ def test_a_handler_that_closes_or_flushes_inside_a_later_optimizers_writes_hands
         monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
     kwargs = {"every": every, "before": before, "variant": variant}
     _, clean, _ = _follower_run(tmp_path, "clean", None, **kwargs)
-    hook, hook_lines = _code_lines("_after_optimizer_step")
+    hook, hook_lines = _code_lines("after_optimizer_step")
     _, none, _ = _follower_run(tmp_path, "none", (hook, hook_lines[0]), **kwargs)
     clean_by = {r["scalars"]["it"]: _kept_fields(r) for r in clean}
     cut_none = {r["scalars"]["it"]: _kept_fields(r) for r in none}[before]
     reached = 0
-    for name in ("_read_late_updates", "_follow"):
+    for name in ("read_late_updates", "follow"):
         code, lines = _code_lines(name)
         for line in lines:
             fired, rows, session = _follower_run(tmp_path, f"{handler}-{name}-{line}", (code, line), handler=handler,
@@ -1457,7 +1459,7 @@ def _spares_made(tmp_path: Path, monkeypatch, *, weights: int, replica_every: in
     real = torch.empty_like
 
     def counted(*args, **kwargs):
-        if sys._getframe(1).f_code.co_name == "_keep_late":
+        if sys._getframe(1).f_code.co_name == "keep_late":
             made[0] += 1
         return real(*args, **kwargs)
 
@@ -1539,12 +1541,12 @@ def test_a_handler_that_flushes_or_closes_and_returns_inside_a_later_optimizers_
         monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
     kwargs = {"every": every, "before": before, "variant": variant}
     _, clean, _ = _follower_run(tmp_path, "clean", None, **kwargs)
-    hook, hook_lines = _code_lines("_after_optimizer_step")
+    hook, hook_lines = _code_lines("after_optimizer_step")
     _, none, _ = _follower_run(tmp_path, "none", (hook, hook_lines[0]), **kwargs)
     clean_by = {r["scalars"]["it"]: _kept_fields(r) for r in clean}
     cut_none = {r["scalars"]["it"]: _kept_fields(r) for r in none}[before]
     reached = 0
-    for name in ("_read_late_updates", "_follow"):
+    for name in ("read_late_updates", "follow"):
         code, lines = _code_lines(name)
         for line in lines:
             with warnings.catch_warnings(record=True) as said:
