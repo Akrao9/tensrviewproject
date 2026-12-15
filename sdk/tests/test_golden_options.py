@@ -24,9 +24,7 @@ as `test_golden.py` compares (numbers to 1e-12). `--write-golden` rewrites only 
 from __future__ import annotations
 
 import functools
-import importlib.util
 import re
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -36,10 +34,10 @@ import pytest
 import tensorquill
 
 from _cases import CASES
+from _gate_fixtures import BY_NAME
 from test_golden import brief, changes, parsed, records_hash, tagged, text
 
 OPTIONS_FOLDER = Path(__file__).resolve().parent / "golden" / "options"
-GENERATE = Path(__file__).resolve().parents[2] / "experiments" / "moe-bakeoff" / "generate.py"
 JUDGED = ("incidents", "kind_checks", "not_checked", "run_state", "samples")
 SEEDED = "gate 1 seeded"
 OPTIONS: list[dict] = (
@@ -64,13 +62,8 @@ def file_name(option: dict) -> str:
 
 @functools.lru_cache(maxsize=None)
 def seeded() -> list[dict]:
-    """Gate 1's seeded fixture, written and read back as `test_golden.records` does. Only this fixture is built:
-    the bake-off's script makes each fixture's records on request."""
-    spec = importlib.util.spec_from_file_location("moe_bakeoff_generate_options", GENERATE)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    fixture = module.BY_NAME["seeded"]
+    """Gate 1's seeded fixture, written and read back as `test_golden.records` does."""
+    fixture = BY_NAME["seeded"]
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "seeded.jsonl"
         sink = tensorquill.JsonlSink(path)

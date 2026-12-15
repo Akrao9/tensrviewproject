@@ -29,7 +29,6 @@ from __future__ import annotations
 import copy
 import functools
 import gc
-import importlib.util
 import json
 import math
 import pickle
@@ -55,22 +54,18 @@ from test_lane_ad11_costs import _record, _text
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CHUNKS = (1, 7, 64, "all")
-GENERATE = Path(__file__).resolve().parents[2] / "experiments" / "moe-bakeoff" / "generate.py"
 
 
 @functools.lru_cache(maxsize=None)
 def _golden_sets() -> dict[str, list[dict]]:
-    """The record sets of `test_golden.py`, made as it makes them (`_cases.CASES`, and the Gate 1
-    fixtures through the SDK's writer and reader) without its import of `pyarrow.flight`, so that
+    """The record sets of `test_golden.py`, made as it makes them (`_cases.CASES`, and Gate 1's practice
+    fixture through the SDK's writer and reader) without its import of `pyarrow.flight`, so that
     the plain jobs judge them too."""
     from _cases import CASES
+    from _gate_fixtures import FIXTURES
 
-    spec = importlib.util.spec_from_file_location("moe_bakeoff_generate", GENERATE)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # `dataclass` looks a class's module up while the script runs
-    spec.loader.exec_module(module)
     sets = dict(CASES)
-    for fixture in module.FIXTURES:
+    for fixture in FIXTURES:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / f"{fixture.name}.jsonl"
             sink = tensorquill.JsonlSink(path)

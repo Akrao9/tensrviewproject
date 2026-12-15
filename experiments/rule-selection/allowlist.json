@@ -6,7 +6,7 @@
     "anything experiments/moe-bakeoff/generate.py builds for unseen-1 to unseen-6",
     "experiments/moe-bakeoff/artifacts/",
     "any output of experiments/gate1/harness.py build",
-    "sdk/tests/_gate_fixtures.py, sdk/tests/test_record_sets_reach_every_kind.py, sdk/tests/test_golden.py and sdk/tests/test_golden_options.py (which imports test_golden.py) as imports: each builds the held-out records when imported"
+    "until Dec 14, 2026 also sdk/tests/_gate_fixtures.py, sdk/tests/test_record_sets_reach_every_kind.py, sdk/tests/test_golden.py and sdk/tests/test_golden_options.py as imports, each of which built the held-out records when imported; that day the held-out fixtures, their golden files, the bake-off generator and the Gate 1 harness left the repository, and sdk/tests/_gate_fixtures.py holds the practice fixture alone"
   ],
   "refused_words": [
     "unseen",
@@ -126,7 +126,7 @@
     {
       "id": "gate1-practice-seeded",
       "kind": "python",
-      "module": "experiments/moe-bakeoff/generate.py",
+      "module": "sdk/tests/_gate_fixtures.py",
       "call": "BY_NAME['seeded'].records",
       "role": "seeded",
       "note": "Gate 1's visible practice fixture, never counted; only this one name is built"

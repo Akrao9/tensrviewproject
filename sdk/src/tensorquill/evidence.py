@@ -1,7 +1,7 @@
 """Turn captured JSONL records into detector evidence and a Rerun recording.
 
-The evidence dictionary uses the same schema as `experiments/moe-bakeoff`, so the stock
-Rerun blueprint, `verify_rerun.py` and the Rune inspector can all read it directly, while
+The evidence dictionary keeps the schema of the MoE bake-off experiment it began in (out of
+the repository since Dec 14, 2026), so the stock Rerun blueprint can read it directly, while
 adding `incidents` for MoE routing imbalance, chronically starved experts, gradient
 spikes, weights left unchanged by the optimizer, repeated step numbers, activation
 spikes, drift and dead outputs, non-finite activations/gradients and cross-GPU

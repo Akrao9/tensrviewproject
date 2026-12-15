@@ -1,6 +1,6 @@
 """What the record sets the detector tests share hold, and what the Python detectors give on them.
 
-The record sets are `CASES` (`_cases.py`, the sets the golden files are made from) and Gate 1's seven fixtures
+The record sets are `CASES` (`_cases.py`, the sets the golden files are made from) and Gate 1's practice fixture
 (`_gate_fixtures.py`). Held here, through `build_evidence` alone:
 
 - the sets reach every kind a rank's report covers (`SERVER_KINDS`), and the checks that could not be made;
@@ -11,8 +11,7 @@ The record sets are `CASES` (`_cases.py`, the sets the golden files are made fro
 - thresholds asked for and thresholds applied are compared to one part in 1e12.
 
 Until Nov 30, 2026 these sat in a file that also compared the Python detectors with the Rust ones; the
-comparisons went with the Rust detectors. Importing `_gate_fixtures.py` builds Gate 1's held-out records, so
-the rule-selection allowlist keeps this module off as an import too. Needs neither pyarrow nor the server binary.
+comparisons went with the Rust detectors. Needs neither pyarrow nor the server binary.
 """
 
 from __future__ import annotations
@@ -49,7 +48,7 @@ MOE_SETS = moe_sets()
 
 
 def test_the_moe_sets_hold_every_form_a_sample_takes():
-    assert len(MOE_SETS) >= 7, sorted(MOE_SETS)
+    assert len(MOE_SETS) >= 4, sorted(MOE_SETS)
     samples = [s for records in MOE_SETS.values() for s in tensorquill.build_evidence(records)["samples"]]
     judged = [s for s in samples if not s.get("missing")]
     assert {s["overload_rule"]["rule"] for s in judged} == {"share", "diversity_drop", "collapse"}
@@ -74,7 +73,7 @@ OPTION_SETS = option_sets()
 
 
 def test_the_option_sets_hold_the_data_the_options_judge():
-    assert len(OPTION_SETS) >= 8, sorted(OPTION_SETS)
+    assert len(OPTION_SETS) >= 5, sorted(OPTION_SETS)
     recorded = {k for records in OPTION_SETS.values() for r in records for k in (r.get("moe_top_k") or {}).values()}
     # Top-1 routers for the share rule and top-k of three or more for the baseline rule.
     assert 1 in recorded and any(k >= 3 for k in recorded), recorded

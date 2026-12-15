@@ -90,8 +90,8 @@ def load(entry_id: str) -> list[tuple[str, list[dict], dict]]:
         return found
     if kind == "python":
         if entry["call"] == "BY_NAME['seeded'].records":
-            # generate.py is the bake-off's generator. Importing it builds nothing; only the visible
-            # practice fixture's records are asked for, by name.
+            # _gate_fixtures.py holds Gate 1's visible practice fixture alone (the bake-off's generator, which this
+            # entry named until Dec 14, 2026, is out of the repository); its records are asked for by name.
             module = _module(MAIN / entry["module"])
             rows = module.BY_NAME["seeded"].records()
         else:

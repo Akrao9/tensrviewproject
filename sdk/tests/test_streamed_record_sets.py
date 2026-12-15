@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import math
-import sys
 import time
 from pathlib import Path
 
@@ -227,19 +226,12 @@ def test_moe_rules_before_a_baseline_and_without_an_overloaded_expert():
     # The stretches the server was held to: `test_stretches_and_resumes_in_python.py`.
 
 
-def test_each_gate_1_fixture_has_its_one_planted_incident():
-    # The seven bake-off fixtures (four MoE shapes, a gradient spike, an activation
-    # outlier), each planted with one failure and made through the SDK's own pipeline.
-    # Their whole evidence is held by the golden files (`test_golden.py`).
-    bakeoff = Path(__file__).resolve().parents[2] / "experiments" / "moe-bakeoff"
-    if not (bakeoff / "generate.py").exists():
-        pytest.skip("the bake-off experiment is not in this checkout")
-    sys.path.insert(0, str(bakeoff))
-    try:
-        import generate
-    finally:
-        sys.path.remove(str(bakeoff))
-    for name, fixture in generate.BY_NAME.items():
+def test_the_seeded_fixture_has_its_one_planted_incident():
+    """Gate 1's practice fixture (`_gate_fixtures.py`), planted with one failure. Its whole evidence is held by
+    its golden file (`test_golden.py`)."""
+    from _gate_fixtures import BY_NAME
+
+    for name, fixture in BY_NAME.items():
         assert len(reference(fixture.records())) == 1, name
 
 

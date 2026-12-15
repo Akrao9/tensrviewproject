@@ -8,7 +8,6 @@ function of its own, and the test calls it with the records that broke it.
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import math
 import os
@@ -242,26 +241,6 @@ def test_x09_a_step_megatron_did_not_apply_is_recorded_as_such():
     (record,) = sink.records
     assert taken and record["step"] == 12 and record["clip_grad_norm"] == 7.0
     assert record["scalars"]["megatron/update_successful"] == 0
-
-
-# ---- X10: capture_rerun.py takes an explicit step 0 ---------------------------------------
-
-
-def capture_rerun():
-    spec = importlib.util.spec_from_file_location("capture_rerun", REPO / "experiments" / "moe-bakeoff" / "capture_rerun.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # needs no rerun-sdk until main() runs
-    return module
-
-
-def test_x10_an_explicit_step_zero_is_not_the_default():
-    evidence = {"samples": [{"step": s} for s in range(0, 60, 10)],
-                "incidents": [{"kind": "moe_imbalance", "step": 30}]}
-    selected = capture_rerun().selected_steps
-    assert selected(evidence, None, None) == (30, 50)
-    assert selected(evidence, 0, None) == (0, 50)
-    assert selected(evidence, None, 0) == (30, 0)
-    assert selected(evidence, 0, 0) == (0, 0)
 
 
 # ---- moe_dogfood.build_model on a transformers that cannot set Granite's experts implementation ----

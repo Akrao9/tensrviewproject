@@ -7,9 +7,8 @@ the reference the detectors are held to, so a change to a rule shows here as a f
 matches. Until Nov 30, 2026 the files also held the Rust detectors to the same output; that check
 went with the Rust detectors.
 
-The record sets are `CASES` of `_cases.py` and the seven Gate 1 fixtures, made here
-by `experiments/moe-bakeoff/generate.py` and passed through the SDK's writer and reader as
-that script does it (its `artifacts/` folder is not in the repository).
+The record sets are `CASES` of `_cases.py` and Gate 1's practice fixture, `seeded`
+(`_gate_fixtures.py`), passed through the SDK's writer and reader.
 
 A file is strict JSON with sorted keys, one incident, check or sample to a line:
 
@@ -38,11 +37,9 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import importlib.util
 import json
 import math
 import re
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -52,9 +49,9 @@ import pytest
 import tensorquill
 
 from _cases import CASES
+from _gate_fixtures import FIXTURES
 
 GOLDEN = Path(__file__).resolve().parent / "golden"
-GENERATE = Path(__file__).resolve().parents[2] / "experiments" / "moe-bakeoff" / "generate.py"
 FROZEN = ("incidents", "kind_checks", "not_checked", "run_state", "samples")
 TAG = "$float"
 TOLERANCE = 1e-12  # relative
@@ -62,16 +59,7 @@ HASH_DIGITS = 9
 REWRITE = "if the change is meant, rewrite the files with `pytest tests/test_golden.py --write-golden` and read the diff"
 
 
-def _gate_1() -> dict[str, Any]:
-    """The Gate 1 fixtures, as the script that makes them defines them."""
-    spec = importlib.util.spec_from_file_location("moe_bakeoff_generate", GENERATE)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # `dataclass` looks a class's module up while the script runs
-    spec.loader.exec_module(module)
-    return {f"gate 1 {fixture.name}": fixture for fixture in module.FIXTURES}
-
-
-GATE_1 = _gate_1()
+GATE_1 = {f"gate 1 {fixture.name}": fixture for fixture in FIXTURES}
 NAMES = [*CASES, *GATE_1]
 
 

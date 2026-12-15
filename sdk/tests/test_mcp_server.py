@@ -44,12 +44,13 @@ from tensorquill import compact
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
 
+from _gate_fixtures import BY_NAME as gate_fixtures_by_name
+
 SRC = Path(tensorquill.__file__).resolve().parents[1]
 SDK = Path(__file__).resolve().parents[1]
-BAKEOFF = SDK.parent / "experiments" / "moe-bakeoff"
 # The first four answer about the run at PATH; the last two (C4) about the runs kept beside it.
 TOOLS = ["list_incidents", "get_incident", "get_series", "get_all_ranks_status", "list_runs", "compare_runs"]
-GATE_1 = ["seeded", "unseen-1", "unseen-2", "unseen-3", "unseen-4", "unseen-5", "unseen-6"]
+GATE_1 = ["seeded"]
 RUN = "two-ranks"
 
 
@@ -186,30 +187,13 @@ def start(tmp_path):
         client.kill()
 
 
-def gate_1_fixtures() -> dict:
-    """The seven Gate 1 fixtures, from the bake-off's own generator: each has `records()` and
-    the planted `answer`, which is written out there and never read from the detectors. The
-    experiment's `artifacts` folder is not in the repository, so nothing here reads it. Empty
-    when the experiment is not in this checkout (an sdist has only the package)."""
-    if not (BAKEOFF / "generate.py").exists():
-        return {}
-    sys.path.insert(0, str(BAKEOFF))
-    try:
-        import generate
-    finally:
-        sys.path.remove(str(BAKEOFF))
-    return dict(generate.BY_NAME)
-
-
-FIXTURES = gate_1_fixtures()
+FIXTURES = dict(gate_fixtures_by_name)
 
 
 @pytest.fixture(scope="module")
 def gate1(tmp_path_factory):
     """Each fixture's capture, written as the SDK writes one, and the planted answers:
     `(folder, {name: answer})`, with the capture at `<folder>/<name>/<name>.jsonl`."""
-    if not FIXTURES:
-        pytest.skip("experiments/moe-bakeoff is not beside the SDK")
     assert sorted(FIXTURES) == GATE_1
     out = tmp_path_factory.mktemp("gate1")
     for name, fixture in FIXTURES.items():
@@ -432,14 +416,16 @@ def test_a_scripted_client_recovers_each_gate_1_answer_through_the_four_tools(na
 
 def test_an_evidence_file_answers_from_what_is_written_and_reads_series_beside_it(gate1, start, tmp_path):
     out, _ = gate1
-    for name in ("unseen-2", "seeded"):  # what `python -m tensorquill <name>.jsonl` writes beside the capture
+    (out / "spiked").mkdir(exist_ok=True)
+    write_capture(out / "spiked" / "spiked.jsonl", dense(60, spike=(40, "blocks.1.weight", 60.0)))
+    for name in ("spiked", "seeded"):  # what `python -m tensorquill <name>.jsonl` writes beside the capture
         evidence = ev.build_evidence(ev.load_records(out / name / f"{name}.jsonl", all_attempts=True))
         (out / name / f"{name}.evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
     # Beside its capture: the parameter's series is there.
-    client = start(out / "unseen-2" / "unseen-2.evidence.json")
+    client = start(out / "spiked" / "spiked.evidence.json")
     listed = client.call("list_incidents")
-    assert listed["source"]["kind"] == "evidence" and [i["id"] for i in listed["incidents"]] == ["grad_spike@310"]
-    assert client.call("get_series", name="blocks.7.mlp.fc2.weight")["over_range"]["grad_norm"]["max_step"] == 310
+    assert listed["source"]["kind"] == "evidence" and [i["id"] for i in listed["incidents"]] == ["grad_spike@40"]
+    assert client.call("get_series", name="blocks.1.weight")["over_range"]["grad_norm"]["max_step"] == 40
     # Alone: its routers' samples are a series, and a layer or parameter is said to be missing.
     alone = tmp_path / "alone.evidence.json"
     alone.write_bytes((out / "seeded" / "seeded.evidence.json").read_bytes())
