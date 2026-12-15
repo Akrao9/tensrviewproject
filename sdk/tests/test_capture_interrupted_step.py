@@ -211,10 +211,12 @@ SWEEPS = [
     ("commit", 1, 5),
     ("_flush_ring", 4, 11),
     ("_flush_ring", 1, 5),
-    ("_hold_newest", 4, 11),
-    ("_hold_newest", 1, 5),
+    ("_gather_ring", 4, 11),
+    ("_keep_newest_in_ring", 4, 11),
+    ("_keep_newest_in_ring", 1, 5),
     ("_release_held", 4, 12),
     ("_release_held", 1, 5),
+    ("_gather_held_release", 4, 12),
     ("_clear_ring_lists", 4, 12),
     ("_put", 4, 11),
     ("_put", 1, 5),
@@ -249,12 +251,14 @@ def test_a_cut_in_an_explicit_flush_writes_each_record_once(tmp_path, name, duri
 
 
 PINNED_SWEEPS = [
-    ("_flush_ring_pinned", 4, 11, "step"),
-    ("_release_held_pinned", 4, 12, "step"),
+    ("_flush_ring", 4, 11, "step"),
+    ("_gather_ring", 4, 11, "step"),
+    ("_release_held", 4, 12, "step"),
+    ("_gather_held_release", 4, 12, "step"),
     ("_enqueue_pending", 4, 11, "step"),
     ("_enqueue", 4, 11, "step"),
-    ("_flush_ring_pinned", 1, 5, "step"),
-    ("_release_held_pinned", 1, 5, "step"),
+    ("_flush_ring", 1, 5, "step"),
+    ("_release_held", 1, 5, "step"),
     ("_put_scalar_records_pinned", 50, 10, "flush_empty"),
     ("_enqueue_pending", 50, 10, "flush_empty"),
 ]
@@ -558,7 +562,8 @@ RICH_SWEEPS = [
     ("after_optimizer_step", capture_step._StepAccount, 4, 11, False, False),
     ("commit", capture_step._StepAccount, 4, 11, False, False),
     ("_flush_ring", None, 4, 11, False, False),
-    ("_hold_newest", None, 4, 11, False, False),
+    ("_gather_ring", None, 4, 11, False, False),
+    ("_keep_newest_in_ring", None, 4, 11, False, False),
     ("_move_newest_update", None, 4, 11, False, False),
     ("_release_held", None, 4, 12, False, False),
     ("_put", None, 4, 11, False, False),
@@ -566,9 +571,11 @@ RICH_SWEEPS = [
     ("offer", capture._WriterQueue, 4, 11, False, False),
     ("manual_step", capture_step._StepAccount, 4, 11, True, False),
     ("commit", capture_step._StepAccount, 4, 11, True, False),
-    ("_flush_ring_pinned", None, 4, 11, False, True),
+    ("_flush_ring", None, 4, 11, False, True),
+    ("_gather_ring", None, 4, 11, False, True),
     ("_move_newest_update", None, 4, 11, False, True),
-    ("_release_held_pinned", None, 4, 12, False, True),
+    ("_release_held", None, 4, 12, False, True),
+    ("_gather_held_release", None, 4, 12, False, True),
     ("_enqueue_pending", None, 4, 11, False, True),
 ]
 
@@ -587,8 +594,8 @@ RICH_SWEEPS = [(*row, "full") for row in RICH_SWEEPS] + [
     ("commit", capture_step._StepAccount, 4, 11, False, False, "routers"),
     ("after_optimizer_step", capture_step._StepAccount, 4, 11, False, False, "entropy"),
     ("commit", capture_step._StepAccount, 4, 11, False, False, "entropy"),
-    ("_flush_ring_pinned", None, 4, 11, False, True, "entropy"),
-    ("_release_held_pinned", None, 4, 12, False, True, "entropy"),
+    ("_flush_ring", None, 4, 11, False, True, "entropy"),
+    ("_release_held", None, 4, 12, False, True, "entropy"),
     # A cut before the scaler's own update has run leaves the scaler mid-update (its next `unscale_` raises), so the
     # job makes the update again, as it must to go on: that step's record is then complete (round 3).
     ("update", "scaler", 4, 11, False, False, "scaler-retry"),
@@ -896,7 +903,7 @@ def _reentrant_run(tmp_path: Path, name: str, line: int | None, *, every: int, b
 
 
 REENTRANT = [("commit", 50, 10), ("commit", 1, 5), ("commit", 4, 11), ("_flush_ring", 4, 11),
-             ("_hold_newest", 4, 11), ("_release_held", 4, 12)]
+             ("_keep_newest_in_ring", 4, 11), ("_release_held", 4, 12)]
 
 
 @pytest.mark.parametrize(("close", "raises"), [(True, True), (False, False), (False, True), (True, False)],
@@ -915,9 +922,6 @@ def test_a_handler_that_closes_or_flushes_inside_a_step_end_loses_no_step_before
         from test_pinned_flush import FakeCopies
 
         monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
-        name = {"_flush_ring": "_flush_ring_pinned", "_release_held": "_release_held_pinned"}.get(name, name)
-        if name == "_hold_newest":
-            pytest.skip("the pinned path keeps the newest step back inside _flush_ring_pinned")
     more = 0 if close else 4
     _judge_reentrant(tmp_path, name, every=every, before=before, more=more, close=close, raises=raises, pinned=pinned)
 

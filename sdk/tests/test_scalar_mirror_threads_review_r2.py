@@ -69,7 +69,7 @@ def test_a_handler_that_logs_right_after_the_step_end_took_the_lock_raises_nothi
 
     def hold(self):
         got = real(self)
-        if armed[0] and got and sys._getframe(2).f_code.co_name == "_commit":
+        if armed[0] and got and sys._getframe(2).f_code.co_name == "_commit_scalars":
             armed[0] = False
             session.log({"from_handler": 1.0})  # what a handler run at the check after lock.acquire returned does
         return got
@@ -104,7 +104,7 @@ def test_a_keyboard_interrupt_at_the_entry_of_give_leaves_no_lock_taken_past_the
     armed = [True]
 
     def give(self):
-        if armed[0] and sys._getframe(1).f_code.co_name == "_commit":
+        if armed[0] and sys._getframe(1).f_code.co_name == "_commit_scalars":
             armed[0] = False
             raise KeyboardInterrupt("at _give's entry, as a signal handler raises it there")
         return real(self)

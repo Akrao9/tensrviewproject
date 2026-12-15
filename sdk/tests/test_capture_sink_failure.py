@@ -687,16 +687,16 @@ def test_close_at_the_two_ring_floor_waits_for_a_slow_but_working_writer(tmp_pat
 def test_an_exception_part_way_through_a_flush_stops_capture_and_later_steps_run(monkeypatch):
     """Lane U5 saw every step after one raise inside `_flush` raise `IndexError`: the ring's lists were
     left longer than the ring. A flush that raises now stops capture, which clears the ring."""
-    real = capture._scalars_to_cpu
+    real = capture._scalars_gather
     calls = [0]
 
-    def once(rows):
+    def once(rows, moves):
         calls[0] += 1
-        if calls[0] == 3:  # in the second flush (each flush converts two lists of scalars)
+        if calls[0] == 3:  # in the second flush (each flush gathers two lists of scalars)
             raise RuntimeError("device lost for a moment")
-        return real(rows)
+        return real(rows, moves)
 
-    monkeypatch.setattr(capture, "_scalars_to_cpu", once)
+    monkeypatch.setattr(capture, "_scalars_gather", once)
     without, _ = _train_plain(None, steps=12)
     sink = tensorquill.MemorySink()
     with warnings.catch_warnings(record=True) as said:

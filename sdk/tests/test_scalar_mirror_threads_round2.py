@@ -235,11 +235,9 @@ def test_a_late_log_while_the_training_thread_is_paused_inside_a_flush(monkeypat
         from test_pinned_flush import FakeCopies
 
         monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("eager"))
-    flush_ring = capture.Session._flush_ring_pinned if pinned else capture.Session._flush_ring
-    text = {("before_the_copy", False): "scalars = _scalars_to_cpu(self._ring_scalars)",
-            ("after_the_copy", False): "probes = self._ring_probe",
-            ("before_the_copy", True): "scalars = _scalars_gather(scalar_rows, moves)",
-            ("after_the_copy", True): "checkpoints = _checkpoints_gather(checkpoint_rows, moves)"}[(where, pinned)]
+    flush_ring = capture.Session._gather_ring
+    text = {"before_the_copy": "scalars = _scalars_gather(scalar_rows, moves)",
+            "after_the_copy": "checkpoints = _checkpoints_gather(checkpoint_rows, moves)"}[where]
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         session, model, opt = _open(pinned_flush=pinned)

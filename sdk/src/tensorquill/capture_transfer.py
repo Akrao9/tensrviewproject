@@ -19,10 +19,61 @@ package: `capture.py` imports it.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, fields
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
+
+
+@dataclass(slots=True)
+class _Block:
+    """One flushed block of step records (and optional trailing scalar-only records) ready for `Session._decode`."""
+
+    steps: list[int]
+    lrs: list[list[float] | None] | None = None
+    floats: torch.Tensor | None = None
+    counts: torch.Tensor | None = None
+    spreads: torch.Tensor | None = None
+    clips: torch.Tensor | None = None
+    clip_seen: list[bool] | None = None
+    grad_seen: list[bool] | None = None
+    weight_seen: list[Any] | None = None
+    spread_seen: list[bool] | None = None
+    scalars: list[dict[str, Any]] | None = None
+    probes: list[dict[str, Any] | None] | None = None
+    stamps: list[float] | None = None
+    amps: list[dict[str, Any]] | None = None
+    data_rows: list[dict[str, Any] | None] | None = None
+    checkpoints: list[dict[str, Any] | None] | None = None
+    waits: list[tuple[float, float | None] | None] | None = None
+    system: dict[str, Any] | None = None
+    refused: Mapping[str, str] | None = None
+    announce: Mapping[str, str] | None = None
+    updates: torch.Tensor | None = None
+    update_seen: list[bool] | None = None
+    update_why: Mapping[str, str] | None = None
+    grad_why: Mapping[str, str] | None = None
+    obs: torch.Tensor | None = None
+    obs_sig: torch.Tensor | None = None
+    obs_seen: list[Any] | None = None
+    scopes: list[list[int] | None] | None = None
+    param_names: Sequence[str] | None = None
+    moe_source: Mapping[str, Mapping[str, str]] | None = None
+    layers_not_read: Mapping[str, str] | None = None
+    entropy: torch.Tensor | None = None
+    scalar_records: list[dict[str, Any]] | None = None
+
+    @classmethod
+    def empty(cls, scalar_records: list[dict[str, Any]] | None = None) -> "_Block":
+        return cls(steps=[], scalar_records=scalar_records)
+
+    def to_args(self) -> tuple[Any, ...]:
+        head = tuple(getattr(self, name) for name in _BLOCK_FIELDS)
+        return head if self.scalar_records is None else head + (self.scalar_records,)
+
+
+_BLOCK_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(_Block) if f.name != "scalar_records")
 
 
 def _cpu_copy(tensor: torch.Tensor) -> torch.Tensor:
@@ -32,12 +83,9 @@ def _cpu_copy(tensor: torch.Tensor) -> torch.Tensor:
 def _checkpoints_to_cpu(rows: list[dict[str, Any] | None]) -> list[dict[str, Any] | None]:
     """The resumed optimizer's `step` as a number. A tensor on the device is read here, once
     per load (the snapshot is taken at the step after every load), with the rest of the block."""
-    for row in rows:
-        for snapshot in [row.get("optimizer") if row else None, *((row or {}).get("optimizers") or ())]:
-            if isinstance(snapshot, dict) and isinstance(snapshot.get("step_after"), torch.Tensor):
-                value = snapshot["step_after"]
-                snapshot["step_after"] = value.item() if value.numel() == 1 else None
-    return rows
+    moves = _Moves()
+    gathered = _checkpoints_gather(rows, moves)
+    return _checkpoints_settle(gathered, [_cpu_copy(part) for part in moves.parts])
 
 
 PINNED_BUFFERS = 2
@@ -175,7 +223,7 @@ class _Pending:
 
     def __init__(self, kind: str, data: dict[str, Any], transfer: _Transfer, source: "_Pending | None" = None) -> None:
         self.kind, self.data, self.transfer, self.source = kind, data, transfer, source
-        self.held: dict[str, Any] | None = None
+        self.held: _Block | None = None
         self.queued = False
         self.settled = False
 
@@ -242,40 +290,17 @@ def _checkpoints_settle(gathered: tuple[list[dict[str, Any] | None], list[tuple[
 
 def _scalars_to_cpu(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Replace logged tensors with Python floats: one transfer per device for the block."""
-    by_device: dict[torch.device, list[tuple[int, str, torch.Tensor]]] = {}
-    for i, row in enumerate(rows):
-        for name, value in row.items():
-            if isinstance(value, torch.Tensor):
-                by_device.setdefault(value.device, []).append((i, name, value))
-    out = [dict(row) for row in rows]
-    for entries in by_device.values():
-        values = torch.stack([t.to(entries[0][2].dtype) for _, _, t in entries]).cpu().tolist()
-        for (i, name, _), value in zip(entries, values):
-            out[i][name] = value
-    return out
+    moves = _Moves()
+    gathered = _scalars_gather(rows, moves)
+    return _scalars_settle(gathered, [_cpu_copy(part) for part in moves.parts])
 
 
 def _data_to_cpu(rows: list[Any]) -> list[dict[str, Any] | None]:
     """Finalize any deferred per-step batch/loss-mask token counts: one transfer per device
     for the whole block (duck-typed via `deferred_tensors` / `finalize`)."""
-    by_device: dict[torch.device, list[tuple[int, int, str, torch.Tensor]]] = {}
-    deferred_rows: set[int] = set()
-    for i, row in enumerate(rows):
-        if row is not None and hasattr(row, "deferred_tensors") and hasattr(row, "finalize"):
-            deferred_rows.add(i)
-            for mb, field, tensor in row.deferred_tensors():
-                by_device.setdefault(tensor.device, []).append((i, mb, field, tensor))
-    if not deferred_rows:
-        return rows
-    resolved: dict[int, dict[tuple[int, str], int]] = {}
-    for entries in by_device.values():
-        values = torch.stack([t.to(torch.int64).reshape(()) for _, _, _, t in entries]).cpu().tolist()
-        for (i, mb, field, _), value in zip(entries, values):
-            resolved.setdefault(i, {})[(mb, field)] = int(value)
-    out: list[dict[str, Any] | None] = list(rows)
-    for i in deferred_rows:
-        out[i] = rows[i].finalize(resolved.get(i, {}))
-    return out
+    moves = _Moves()
+    gathered = _data_gather(rows, moves)
+    return _data_settle(gathered, [_cpu_copy(part) for part in moves.parts])
 
 
 def _data_gather(

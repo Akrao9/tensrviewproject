@@ -137,9 +137,9 @@ from .capture_routers import (
     _entropy_refusal, _router_stats, _entropy_entry,
 )
 from .capture_transfer import (
-    _cpu_copy, _checkpoints_to_cpu, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES, _record_stream, _CudaCopies,
-    _pinned_backend, _PinnedPool, _Moves, _Transfer, _Pending, _scalars_gather, _scalars_settle, _checkpoints_gather,
-    _checkpoints_settle, _scalars_to_cpu, _data_to_cpu, _data_gather, _data_settle,
+    _Block, _BLOCK_FIELDS, _cpu_copy, _checkpoints_to_cpu, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES,
+    _record_stream, _CudaCopies, _pinned_backend, _PinnedPool, _Moves, _Transfer, _Pending, _scalars_gather,
+    _scalars_settle, _checkpoints_gather, _checkpoints_settle, _scalars_to_cpu, _data_to_cpu, _data_gather, _data_settle,
 )
 from .capture_files import (
     _undo, _open_default_sink, _open_records_file, _shown, _brief_error, _restore_file,
@@ -3498,7 +3498,7 @@ class Session:
                 if self._pinned_mode:
                     self._hand_over(self._put_scalar_records_pinned)
                     return
-                self._hand_over(self._put, ([],))
+                self._hand_over(self._put, _Block.empty())
             except Exception as error:  # noqa: BLE001
                 if _from_signal_handler(error):
                     raise
@@ -3520,7 +3520,8 @@ class Session:
         Limits: a second exception raised into this thread while the ring is being set back leaves it part set
         back. On the training thread, once a block: nineteen attributes read and five small sets copied."""
         saved = [getattr(self, name) for name in _RING_STATE]
-        said = [getattr(self, name).copy() for name in _NOTES_SAID]
+        notes_said = ("_grad_why_written",) if self._pinned_mode else _NOTES_SAID
+        said = [getattr(self, name).copy() for name in notes_said]
         self._handing = self._launched = None
         self._update_moved = False
         outer, self._hand_over_saved = self._hand_over_saved, (threading.get_ident(), saved, said)
@@ -3543,7 +3544,8 @@ class Session:
         if held is None and item is not None:
             self._queue_lost()
         elif not held:
-            for name, value in zip(_RING_STATE + _NOTES_SAID, saved + said):
+            notes_said = ("_grad_why_written",) if self._pinned_mode else _NOTES_SAID
+            for name, value in zip(_RING_STATE + notes_said, saved + said):
                 setattr(self, name, value)
             try:
                 if self._update_moved and self._update_spare is not None:
@@ -3733,11 +3735,95 @@ class Session:
             stacklevel=4,
         )
 
-    def _flush_ring(self, *, hold_newest: bool) -> None:
-        if self._pinned_mode:
-            self._flush_ring_pinned(hold_newest=hold_newest)
+    def _gather_ring(
+        self, moves: _Moves, *, n: int, hold_newest: bool, include_records: bool,
+    ) -> tuple[dict[str, Any], tuple[list[Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any] | None]]]:
+        """Collect all ring buffers and host lists for a flush, adding device tensors to `moves`."""
+        has_act = self._act.numel() > 0
+        has_grads = any(self._ring_grad_seen) and self._grad.numel() > 0 and self._ring_grad is not None
+        floats: int | None = None
+        if has_act and has_grads:
+            floats = moves.add(torch.cat([self._ring_act[:n].reshape(-1), self._ring_grad[:n].reshape(-1)]))  # type: ignore[index]
+        elif has_act:
+            floats = moves.add(self._ring_act[:n].reshape(-1))
+        elif has_grads:
+            floats = moves.add(self._ring_grad[:n].reshape(-1))  # type: ignore[index]
+        counts = (moves.add(torch.cat([ring[:n].reshape(-1) for ring in self._ring_counts.values()]))
+                  if self._ring_counts else None)
+        entropy = (moves.add(torch.cat([ring[:n].reshape(-1) for ring in self._ring_entropy_list]))
+                   if self._ring_entropy_list else None)
+        spread_seen = self._ring_spread_seen
+        spreads = moves.add(self._ring_spread[:n]) if self._ring_spread is not None and any(spread_seen) else None
+        obs_seen, scopes = self._ring_obs_seen, self._ring_scope
+        observed = any(obs_seen) and self._ring_obs is not None and self._ring_obs_sig is not None
+        obs = moves.add(self._ring_obs[:n]) if observed else None  # type: ignore[index]
+        obs_sig = moves.add(self._ring_obs_sig[:n]) if observed else None  # type: ignore[index]
+        clip_seen = self._ring_clip_seen
+        clips = moves.add(self._ring_clip[:n]) if any(clip_seen) else None
+        update_seen = self._ring_update_seen
+        updates = moves.add(self._ring_update[:n]) if any(update_seen) else None
+        amp_rows, scalar_rows, checkpoint_rows, raw_data_rows = (
+            self._ring_amp, self._ring_scalars, self._ring_checkpoint, self._ring_data
+        )
+        amps = _scalars_gather(amp_rows, moves)
+        scalars = _scalars_gather(scalar_rows, moves)
+        checkpoints = _checkpoints_gather(checkpoint_rows, moves)
+        data_rows = _data_gather(raw_data_rows, moves)
+        records = self._gather_scalar_records(moves) if include_records else None
+        no_optimizer, grad_seen, weight_seen = self._ring_no_optimizer, self._ring_grad_seen, self._ring_weight_seen
+        steps, lrs, stamps, waits, probes = (self._steps, self._ring_lr, self._ring_ts,
+                                             self._ring_wait, self._ring_probe)
+        act_size = self._act.numel() if has_act else 0
+        data = {
+            "n": n, "has_act": has_act, "act_size": act_size, "hold": hold_newest, "steps": steps, "lrs": lrs,
+            "floats": floats, "counts": counts, "entropy": entropy, "spreads": spreads, "clips": clips,
+            "clip_seen": clip_seen, "grad_seen": grad_seen, "weight_seen": weight_seen, "spread_seen": spread_seen,
+            "scalars": scalars, "probes": probes, "stamps": stamps, "amps": amps, "data_rows": data_rows,
+            "checkpoints": checkpoints, "waits": waits, "updates": updates, "update_seen": update_seen, "obs": obs,
+            "obs_sig": obs_sig, "obs_seen": obs_seen, "scopes": scopes, "param_names": self.param_names,
+            "no_optimizer": no_optimizer, "records": records, "update_why": dict(self._updates_tracker.why),
+            "grad_why": self._new_grad_why(),
+            "system": self._system.flush() if self._system is not None else None,
+            "hook_refusals": ({name: found[0] for name, found in self._take_router_traced().items() if found}
+                              if self._pinned_mode else None),
+            "layer_firsts": self._layer_firsts() if self._pinned_mode else None,
+        }
+        return data, (raw_data_rows, scalar_rows, amp_rows, checkpoint_rows)
+
+    def _keep_newest_in_ring(
+        self,
+        data: dict[str, Any],
+        raw_lists: tuple[list[Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any] | None]],
+        *,
+        hold_newest: bool,
+        held_block: _Block | None = None,
+        source: _Pending | None = None,
+    ) -> None:
+        """Reset the ring lists, retaining only the newest step when `hold_newest` is True."""
+        self._clear_ring_lists()
+        if not hold_newest:
             return
-        if self._probe_owed and not hold_newest:
+        n, act_size = data["n"], data["act_size"]
+        raw_data_rows, scalar_rows, amp_rows, checkpoint_rows = raw_lists
+        held_entry: dict[str, Any] = {"block": held_block, "act_size": act_size, "dirty": set(), "row": n - 1}
+        if source is not None:
+            held_entry["source"] = source
+        self._held = held_entry
+        self._steps, self._ring_lr, self._ring_ts = data["steps"][-1:], data["lrs"][-1:], data["stamps"][-1:]
+        self._ring_data, self._ring_wait, self._ring_no_optimizer = (
+            raw_data_rows[-1:], data["waits"][-1:], data["no_optimizer"][-1:],
+        )
+        self._ring_scalars, self._ring_amp = scalar_rows[-1:], amp_rows[-1:]
+        self._ring_probe, self._ring_checkpoint = data["probes"][-1:], checkpoint_rows[-1:]
+        self._ring_grad_seen, self._ring_weight_seen = data["grad_seen"][-1:], data["weight_seen"][-1:]
+        self._ring_clip_seen, self._ring_spread_seen = data["clip_seen"][-1:], data["spread_seen"][-1:]
+        self._ring_update_seen = data["update_seen"][-1:]
+        self._ring_obs_seen, self._ring_scope = data["obs_seen"][-1:], data["scopes"][-1:]
+        if self.updates and n > 1:
+            self._move_newest_update(n)
+
+    def _flush_ring(self, *, hold_newest: bool) -> None:
+        if self._step_account.probe_owed and not hold_newest:
             self._run_owed_probe()
         if self._held is not None:
             self._release_held()
@@ -3745,87 +3831,25 @@ class Session:
         n = len(self._steps)
         if n == 0:
             return
-        has_act = self._act.numel() > 0
-        has_grads = any(self._ring_grad_seen) and self._grad.numel() > 0 and self._ring_grad is not None
-        if has_act and has_grads:
-            floats: torch.Tensor | None = torch.cat(
-                [self._ring_act[:n].reshape(-1), self._ring_grad[:n].reshape(-1)]
-            ).cpu()
-        elif has_act:
-            floats = _cpu_copy(self._ring_act[:n].reshape(-1))
-        elif has_grads:
-            floats = _cpu_copy(self._ring_grad[:n].reshape(-1))
-        else:
-            floats = None
-        counts = (
-            torch.cat([ring[:n].reshape(-1) for ring in self._ring_counts.values()]).cpu()
-            if self._ring_counts
-            else None
-        )
-        if counts is not None:
-            self._judge_index_ranges(counts, n)
-            self._say_router_problems(stacklevel=4)
-        entropy = torch.cat([ring[:n].reshape(-1) for ring in self._ring_entropy_list]).cpu() if self._ring_entropy_list else None
-        spreads = (
-            _cpu_copy(self._ring_spread[:n])
-            if self._ring_spread is not None and any(self._ring_spread_seen)
-            else None
-        )
-        if spreads is not None:
-            self._say_replica_unread(spreads, self._ring_spread_seen)
-        obs_seen, scopes = self._ring_obs_seen, self._ring_scope
-        self._ring_obs_seen, self._ring_scope = [], []
-        observed = any(obs_seen) and self._ring_obs is not None and self._ring_obs_sig is not None
-        obs = _cpu_copy(self._ring_obs[:n]) if observed else None
-        obs_sig = _cpu_copy(self._ring_obs_sig[:n]) if observed else None
-        clips = _cpu_copy(self._ring_clip[:n]) if any(self._ring_clip_seen) else None
-        clip_seen = self._ring_clip_seen
-        update_seen, self._ring_update_seen = self._ring_update_seen, []
-        updates = _cpu_copy(self._ring_update[:n]) if any(update_seen) else None
-        amps = _scalars_to_cpu(self._ring_amp)
-        self._ring_amp = []
-        no_optimizer, self._ring_no_optimizer = self._ring_no_optimizer, []
-        if any(flag and not (amp and amp.get("step_skipped")) for flag, amp in zip(no_optimizer, amps)):
-            self._updates_tracker.note_no_optimizer(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY)
-        update_why = self._updates_tracker.unwritten_why()
-        grad_why = self._new_grad_why()
-        grad_seen = self._ring_grad_seen
-        weight_seen = self._ring_weight_seen
-        spread_seen = self._ring_spread_seen
-        scalars = _scalars_to_cpu(self._ring_scalars)
-        probes = self._ring_probe
-        data_rows, checkpoints = _data_to_cpu(self._ring_data), _checkpoints_to_cpu(self._ring_checkpoint)
-        self._ring_data = []
-        self._ring_checkpoint = []
-        steps, lrs, stamps = self._steps, self._ring_lr, self._ring_ts
-        waits, self._ring_wait = self._ring_wait, []
-        system = self._system.flush() if self._system is not None else None
-        refused = self._router_refusals()
-        announce = {name: why for name, why in refused.items() if name not in self._router_refusals_written}
-        self._router_refusals_written.update(announce)
-        sources = self._moe_forms(counts, n, refused) if counts is not None else {}
-        layers_why = self._layers_not_read(floats if has_act else None, n)
-        self._ring_ts = []
-        self._steps = []
-        self._ring_lr = []
-        self._ring_scalars = []
-        self._ring_probe = []
-        self._ring_grad_seen = []
-        self._ring_weight_seen = []
-        self._ring_clip_seen = []
-        self._ring_spread_seen = []
-        block = (
-            steps, lrs, floats, counts, spreads, clips, clip_seen, grad_seen, weight_seen,
-            spread_seen, scalars, probes, stamps, amps, data_rows, checkpoints, waits, system,
-            refused, announce, updates, update_seen, update_why, grad_why, obs, obs_sig, obs_seen, scopes,
-            self.param_names, sources, layers_why, entropy,
-        )
-        if hold_newest:
-            first = self._hold_newest(dict(zip(_BLOCK_FIELDS, block)), act_size=self._act.numel() if has_act else 0,
-                                      originals=(steps, lrs, stamps, data_rows, waits, no_optimizer))
-            if first is None:
+        moves = _Moves()
+        data, raw_lists = self._gather_ring(moves, n=n, hold_newest=hold_newest,
+                                            include_records=self._pinned_mode and not (hold_newest and n == 1))
+        if self._pinned_mode:
+            transfer = self._launched = self._launch(moves)
+            item = _Pending("block", data, transfer)
+            self._keep_newest_in_ring(data, raw_lists, hold_newest=hold_newest, source=item)
+            if hold_newest and n == 1:
                 return
-            block = tuple(first[key] for key in _BLOCK_FIELDS)
+            self._enqueue_pending(item)
+            return
+        values = [_cpu_copy(part) for part in moves.parts]
+        block = self._assemble_block(data, values, on_writer=False)
+        held_block: _Block | None = None
+        if hold_newest:
+            block, held_block = self._split_newest(block, data["act_size"])
+        self._keep_newest_in_ring(data, raw_lists, hold_newest=hold_newest, held_block=held_block)
+        if hold_newest and n == 1:
+            return
         self._put(block)
 
     def _say_pinned_off(self, why: str, *, now: bool) -> None:
@@ -3926,103 +3950,10 @@ class Session:
         item.queued = True
         self._enqueue(item)
 
-    def _flush_ring_pinned(self, *, hold_newest: bool) -> None:
-        """`_flush_ring` on the pinned path, its training-thread half: the ring's lists taken and reset, what
-        the hooks and the training thread have found so far kept as it is now, and every device tensor the
-        block needs handed to `_launch`, then the item queued. What needs the values on the host (`_settle`)
-        is left to the writer. The held step (`_hold_newest`) stays in the ring as there."""
-        if self._probe_owed and not hold_newest:
-            self._run_owed_probe()
-        if self._held is not None:
-            self._release_held_pinned()
-            return
-        n = len(self._steps)
-        if n == 0:
-            return
-        moves = _Moves()
-        has_act = self._act.numel() > 0
-        has_grads = any(self._ring_grad_seen) and self._grad.numel() > 0 and self._ring_grad is not None
-        floats: int | None = None
-        if has_act and has_grads:
-            floats = moves.add(torch.cat([self._ring_act[:n].reshape(-1), self._ring_grad[:n].reshape(-1)]))  # type: ignore[index]
-        elif has_act:
-            floats = moves.add(self._ring_act[:n].reshape(-1))
-        elif has_grads:
-            floats = moves.add(self._ring_grad[:n].reshape(-1))  # type: ignore[index]
-        counts = (moves.add(torch.cat([ring[:n].reshape(-1) for ring in self._ring_counts.values()]))
-                  if self._ring_counts else None)
-        entropy = (moves.add(torch.cat([ring[:n].reshape(-1) for ring in self._ring_entropy_list]))
-                   if self._ring_entropy_list else None)
-        spread_seen = self._ring_spread_seen
-        spreads = moves.add(self._ring_spread[:n]) if self._ring_spread is not None and any(spread_seen) else None
-        obs_seen, scopes = self._ring_obs_seen, self._ring_scope
-        observed = any(obs_seen) and self._ring_obs is not None and self._ring_obs_sig is not None
-        obs = moves.add(self._ring_obs[:n]) if observed else None  # type: ignore[index]
-        obs_sig = moves.add(self._ring_obs_sig[:n]) if observed else None  # type: ignore[index]
-        clip_seen = self._ring_clip_seen
-        clips = moves.add(self._ring_clip[:n]) if any(clip_seen) else None
-        update_seen = self._ring_update_seen
-        updates = moves.add(self._ring_update[:n]) if any(update_seen) else None
-        amp_rows, scalar_rows, checkpoint_rows, raw_data_rows = (
-            self._ring_amp, self._ring_scalars, self._ring_checkpoint, self._ring_data
-        )
-        amps = _scalars_gather(amp_rows, moves)
-        scalars = _scalars_gather(scalar_rows, moves)
-        checkpoints = _checkpoints_gather(checkpoint_rows, moves)
-        data_rows = _data_gather(raw_data_rows, moves)
-        records = None if hold_newest and n == 1 else self._gather_scalar_records(moves)
-        transfer = self._launched = self._launch(moves)
-        no_optimizer, grad_seen, weight_seen = self._ring_no_optimizer, self._ring_grad_seen, self._ring_weight_seen
-        steps, lrs, stamps, waits, probes = (self._steps, self._ring_lr, self._ring_ts,
-                                             self._ring_wait, self._ring_probe)
-        act_size = self._act.numel() if has_act else 0
-        data = {
-            "n": n, "has_act": has_act, "act_size": act_size, "hold": hold_newest, "steps": steps, "lrs": lrs,
-            "floats": floats, "counts": counts, "entropy": entropy, "spreads": spreads, "clips": clips,
-            "clip_seen": clip_seen,
-            "grad_seen": grad_seen, "weight_seen": weight_seen, "spread_seen": spread_seen, "scalars": scalars,
-            "probes": probes, "stamps": stamps, "amps": amps, "data_rows": data_rows, "checkpoints": checkpoints,
-            "waits": waits, "updates": updates, "update_seen": update_seen, "obs": obs, "obs_sig": obs_sig,
-            "obs_seen": obs_seen, "scopes": scopes, "param_names": self.param_names, "no_optimizer": no_optimizer,
-            "records": records,
-            "update_why": dict(self._updates_tracker.why),
-            "grad_why": self._new_grad_why(),
-            "system": self._system.flush() if self._system is not None else None,
-            "hook_refusals": {name: found[0] for name, found in self._take_router_traced().items() if found},
-            "layer_firsts": self._layer_firsts(),
-        }
-        item = _Pending("block", data, transfer)
-        self._clear_ring_lists()
-        self._ring_no_optimizer = []
-        self._ring_update_seen = []
-        self._ring_obs_seen, self._ring_scope = [], []
-        self._ring_wait = []
-        if hold_newest:
-            self._held = {"block": None, "act_size": act_size, "dirty": set(), "source": item, "row": n - 1}
-            self._steps, self._ring_lr, self._ring_ts = steps[-1:], lrs[-1:], stamps[-1:]
-            self._ring_data, self._ring_wait, self._ring_no_optimizer = raw_data_rows[-1:], waits[-1:], no_optimizer[-1:]
-            self._ring_scalars, self._ring_amp = scalar_rows[-1:], amp_rows[-1:]
-            self._ring_probe, self._ring_checkpoint = probes[-1:], checkpoint_rows[-1:]
-            self._ring_grad_seen, self._ring_weight_seen = grad_seen[-1:], weight_seen[-1:]
-            self._ring_clip_seen, self._ring_spread_seen = clip_seen[-1:], spread_seen[-1:]
-            self._ring_update_seen = update_seen[-1:]
-            self._ring_obs_seen, self._ring_scope = obs_seen[-1:], scopes[-1:]
-            if self.updates and n > 1:
-                self._move_newest_update(n)
-            if n == 1:
-                return
-        self._enqueue_pending(item)
-
-    def _release_held_pinned(self) -> None:
-        """`_release_held` on the pinned path: what arrived for the held step since its flush (a save, a
-        probe, a follower's update, weight check or loss), its device rows handed to `_launch`, and the
-        release queued after the flush it belongs to; the writer puts the two together."""
-        held, self._held = self._held, None
-        if held is None:
-            return
+    def _gather_held_release(self, held: dict[str, Any], moves: _Moves) -> dict[str, Any]:
+        """Collect fields and modified device slices for releasing the kept-back newest step."""
         dirty = held["dirty"]
-        moves = _Moves()
-        data = {
+        return {
             "act_size": held["act_size"],
             "checkpoints": _checkpoints_gather(self._ring_checkpoint, moves),
             "probes": self._ring_probe,
@@ -4041,10 +3972,6 @@ class Session:
             "update_why": dict(self._updates_tracker.why),
             "grad_why": self._new_grad_why(),
         }
-        data["records"] = self._gather_scalar_records(moves)
-        transfer = self._launched = self._launch(moves)
-        self._clear_ring_lists()
-        self._enqueue_pending(_Pending("release", data, transfer, source=held["source"]))
 
     def _put_scalar_records_pinned(self) -> None:
         """`_put_scalar_records` on the pinned path: a block with no steps, its tensors moved as a flush's."""
@@ -4075,28 +4002,16 @@ class Session:
             offset += size
         return refused
 
-    def _with_records(self, block: tuple[Any, ...], records: Any, values: list[torch.Tensor]) -> tuple[Any, ...]:
+    def _attach_records(self, block: _Block, records: Any, values: list[torch.Tensor]) -> _Block:
         if records is None:
             return block
         pending, gathered = records
         rows = _scalars_settle(gathered, values)
-        ready = [{**record, "scalars": row} for record, row in zip(pending, rows) if row]
-        return tuple(block) + (None,) * (len(_BLOCK_FIELDS) - len(block)) + (ready,)
+        block.scalar_records = [{**record, "scalars": row} for record, row in zip(pending, rows) if row]
+        return block
 
-    def _settle(self, item: _Pending) -> list[tuple[Any, ...]]:
-        """The writer's half of a pinned flush, in queue order: wait for the copy (`_Transfer.take`), then
-        what `_flush_ring` does with the values on the host, from what was gathered and from the state this
-        half owns (`_router_first`, `_router_refusals_written`, `_moe_source_written`, `_layers_ever_read`,
-        `_update_why_written`). Returns the blocks to write, as `_decode` takes them. Warnings are queued
-        for the training thread (`_say_later`)."""
-        if item.kind == "release":
-            return self._settle_release(item)
-        item.settled = True
-        values = item.transfer.take(self._pinned_wait_failed)
-        d = item.data
-        if item.kind == "records":
-            return [self._with_records(([],), d["records"], values)]
-
+    def _assemble_block(self, d: dict[str, Any], values: list[torch.Tensor], *, on_writer: bool) -> _Block:
+        """Assemble one `_Block` from gathered metadata and CPU tensors, shared by blocking and pinned flushes."""
         def get(key: str) -> torch.Tensor | None:
             return None if d[key] is None else values[d[key]]
 
@@ -4108,33 +4023,89 @@ class Session:
         scalars = _scalars_settle(d["scalars"], values)
         checkpoints = _checkpoints_settle(d["checkpoints"], values)
         data_rows = _data_settle(d["data_rows"], values)
-        say = self._said_later.append
-        refused = self._settle_refusals(counts, n, d["steps"], d["hook_refusals"])
-        if counts is not None:
-            self._say_router_problems(0, refusals=refused, say=say)
-        if spreads is not None:
-            self._say_replica_unread(spreads, d["spread_seen"], say=say)
-        if any(flag and not (amp and amp.get("step_skipped")) for flag, amp in zip(d["no_optimizer"], amps)):
-            self._updates_tracker.note_no_optimizer(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY, late=True)
-        update_why = self._updates_tracker.new_why(d["update_why"])
+        skipped_no_opt = any(
+            flag and not (amp and amp.get("step_skipped")) for flag, amp in zip(d["no_optimizer"], amps)
+        )
+        if on_writer:
+            say = self._said_later.append
+            refused = self._settle_refusals(counts, n, d["steps"], d["hook_refusals"])
+            if counts is not None:
+                self._say_router_problems(0, refusals=refused, say=say)
+            if spreads is not None:
+                self._say_replica_unread(spreads, d["spread_seen"], say=say)
+            if skipped_no_opt:
+                self._updates_tracker.note_no_optimizer(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY, late=True)
+            update_why = self._updates_tracker.new_why(d["update_why"])
+            layers_why = self._layers_not_read(floats if d["has_act"] else None, n, firsts=d["layer_firsts"])
+        else:
+            if counts is not None:
+                self._judge_index_ranges(counts, n)
+                self._say_router_problems(stacklevel=4)
+            if spreads is not None:
+                self._say_replica_unread(spreads, d["spread_seen"])
+            if skipped_no_opt:
+                self._updates_tracker.note_no_optimizer(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY)
+            update_why = self._updates_tracker.unwritten_why()
+            refused = self._router_refusals()
+            layers_why = self._layers_not_read(floats if d["has_act"] else None, n)
         announce = {name: why for name, why in refused.items() if name not in self._router_refusals_written}
         self._router_refusals_written.update(announce)
         sources = self._moe_forms(counts, n, refused) if counts is not None else {}
-        layers_why = self._layers_not_read(floats if d["has_act"] else None, n, firsts=d["layer_firsts"])
-        block = (
-            d["steps"], d["lrs"], floats, counts, spreads, clips, d["clip_seen"], d["grad_seen"], d["weight_seen"],
-            d["spread_seen"], scalars, d["probes"], d["stamps"], amps, data_rows, checkpoints, d["waits"],
-            d["system"], refused, announce, updates, d["update_seen"], update_why, d["grad_why"], obs, obs_sig,
-            d["obs_seen"], d["scopes"], d["param_names"], sources, layers_why, entropy,
+        return _Block(
+            steps=d["steps"], lrs=d["lrs"], floats=floats, counts=counts, spreads=spreads, clips=clips,
+            clip_seen=d["clip_seen"], grad_seen=d["grad_seen"], weight_seen=d["weight_seen"],
+            spread_seen=d["spread_seen"], scalars=scalars, probes=d["probes"], stamps=d["stamps"], amps=amps,
+            data_rows=data_rows, checkpoints=checkpoints, waits=d["waits"], system=d["system"],
+            refused=refused, announce=announce, updates=updates, update_seen=d["update_seen"],
+            update_why=update_why, grad_why=d["grad_why"], obs=obs, obs_sig=obs_sig, obs_seen=d["obs_seen"],
+            scopes=d["scopes"], param_names=d["param_names"], moe_source=sources, layers_not_read=layers_why,
+            entropy=entropy,
         )
-        if d["hold"]:
-            first, item.held = self._split_newest(dict(zip(_BLOCK_FIELDS, block)), d["act_size"])
-            if n == 1:
-                return []
-            block = tuple(first[key] for key in _BLOCK_FIELDS)
-        return [self._with_records(block, d["records"], values)]
 
-    def _settle_release(self, item: _Pending) -> list[tuple[Any, ...]]:
+    def _patch_held_block(
+        self, held: _Block, d: dict[str, Any], values: list[torch.Tensor], *, on_writer: bool,
+    ) -> _Block:
+        """Apply updates that arrived after a step was held back into its kept `_Block`."""
+        held.checkpoints = _checkpoints_settle(d["checkpoints"], values)
+        held.probes = d["probes"]
+        held.weight_seen = d["weight_seen"]
+        held.update_seen = d["update_seen"]
+        if d["scalars"] is not None:
+            held.scalars = _scalars_settle(d["scalars"], values)
+        if d["updates"] is not None:
+            held.updates = values[d["updates"]]
+        if d["grad"] is not None and held.floats is not None:
+            weights = held.floats[d["act_size"] :].view(-1, 4)
+            weights[:, 2:] = values[d["grad"]]
+        if d.get("gradread") is not None and held.floats is not None:
+            rows = values[d["gradread"]]
+            held.floats[d["act_size"] :].view(rows.shape[0], -1)[:, :2] = rows
+        if d.get("obs") is not None and d.get("obs_sig") is not None:
+            held.obs, held.obs_sig, held.obs_seen = values[d["obs"]], values[d["obs_sig"]], d["obs_seen"]
+        extra_why = (self._updates_tracker.new_why(d["update_why"]) if on_writer
+                     else self._updates_tracker.unwritten_why())
+        held.update_why = {**(held.update_why or {}), **extra_why}
+        held.grad_why = {**(held.grad_why or {}), **d["grad_why"]}
+        return held
+
+    def _settle(self, item: _Pending) -> list[_Block]:
+        """The writer's half of a pinned flush, in queue order: wait for the copy, then assemble `_Block`s."""
+        if item.kind == "release":
+            return self._settle_release(item)
+        item.settled = True
+        values = item.transfer.take(self._pinned_wait_failed)
+        d = item.data
+        if item.kind == "records":
+            return [self._attach_records(_Block.empty(), d["records"], values)]
+        block = self._assemble_block(d, values, on_writer=True)
+        if d["hold"]:
+            first, item.held = self._split_newest(block, d["act_size"])
+            if d["n"] == 1:
+                return []
+            block = first
+        return [self._attach_records(block, d["records"], values)]
+
+    def _settle_release(self, item: _Pending) -> list[_Block]:
         """The held step's block: the half its flush kept (`item.source.held`), with what arrived since."""
         source = item.source
         if source is not None and not source.settled:
@@ -4145,48 +4116,8 @@ class Session:
             return []
         source.held = None  # type: ignore[union-attr]
         d = item.data
-        held["checkpoints"] = _checkpoints_settle(d["checkpoints"], values)
-        held["probes"] = d["probes"]
-        held["weight_seen"] = d["weight_seen"]
-        held["update_seen"] = d["update_seen"]
-        if d["scalars"] is not None:
-            held["scalars"] = _scalars_settle(d["scalars"], values)
-        if d["updates"] is not None:
-            held["updates"] = values[d["updates"]]
-        if d["grad"] is not None and held["floats"] is not None:
-            weights = held["floats"][d["act_size"] :].view(-1, 4)
-            weights[:, 2:] = values[d["grad"]]
-        if d.get("gradread") is not None and held["floats"] is not None:
-            rows = values[d["gradread"]]
-            held["floats"][d["act_size"] :].view(rows.shape[0], -1)[:, :2] = rows
-        if d.get("obs") is not None and d.get("obs_sig") is not None:
-            held["obs"], held["obs_sig"], held["obs_seen"] = values[d["obs"]], values[d["obs_sig"]], d["obs_seen"]
-        held["update_why"] = {**held["update_why"], **self._updates_tracker.new_why(d["update_why"])}
-        held["grad_why"] = {**held["grad_why"], **d["grad_why"]}
-        return [self._with_records(tuple(held[key] for key in _BLOCK_FIELDS), d["records"], values)]
-
-    def _hold_newest(self, block: dict[str, Any], *, act_size: int, originals: tuple[Any, ...]) -> dict[str, Any] | None:
-        """Split a full ring's block, already on the CPU in one transfer: the steps but the newest,
-        returned to be queued now, and the newest, kept as `self._held` (`_release_held`). Its
-        rows stay in the ring too, as its only row, so what arrives for it after it ended is
-        recorded there as for any step in the ring; only a device row changed since is read
-        again when it is written. None when the ring held one step (`every=1`)."""
-        n = len(block["steps"])
-        last = n == 1
-        first, held = self._split_newest(block, act_size)
-        self._held = {"block": held, "act_size": act_size, "dirty": set(), "row": n - 1}
-        steps, lrs, stamps, data_rows, waits, no_optimizer = originals
-        self._steps, self._ring_lr, self._ring_ts = steps[-1:], lrs[-1:], stamps[-1:]
-        self._ring_data, self._ring_wait, self._ring_no_optimizer = data_rows[-1:], waits[-1:], no_optimizer[-1:]
-        self._ring_scalars, self._ring_amp = block["scalars"][-1:], block["amps"][-1:]
-        self._ring_probe, self._ring_checkpoint = block["probes"][-1:], block["checkpoints"][-1:]
-        self._ring_grad_seen, self._ring_weight_seen = block["grad_seen"][-1:], block["weight_seen"][-1:]
-        self._ring_clip_seen, self._ring_spread_seen = block["clip_seen"][-1:], block["spread_seen"][-1:]
-        self._ring_update_seen = block["update_seen"][-1:]
-        self._ring_obs_seen, self._ring_scope = block["obs_seen"][-1:], block["scopes"][-1:]
-        if self.updates and n > 1:
-            self._move_newest_update(n)
-        return None if last else first
+        patched = self._patch_held_block(held, d, values, on_writer=True)
+        return [self._attach_records(patched, d["records"], values)]
 
     def _move_newest_update(self, n: int) -> None:
         """Row `n - 1` of the update ring, the step kept back, moved to row 0, its row now. Row 0 as it was is kept
@@ -4200,19 +4131,19 @@ class Session:
         self._update_moved = True
         row.copy_(self._ring_update[n - 1])
 
-    def _split_newest(self, block: dict[str, Any], act_size: int) -> tuple[dict[str, Any], dict[str, Any]]:
-        """`_hold_newest`'s split of a block already on the CPU: the steps but the newest, and the newest.
-        Host work only; on the pinned path it runs on the writer (`_settle`)."""
-        n = len(block["steps"])
+    def _split_newest(self, block: _Block, act_size: int) -> tuple[_Block, _Block]:
+        """Split a CPU `_Block` into all steps except the newest, and the newest step."""
+        n = len(block.steps)
         first: dict[str, Any] = {}
         held: dict[str, Any] = {}
         for key in ("steps", "lrs", "clip_seen", "grad_seen", "weight_seen", "spread_seen", "scalars", "probes",
                     "stamps", "amps", "data_rows", "checkpoints", "waits", "update_seen", "obs_seen", "scopes"):
-            first[key], held[key] = block[key][:-1], block[key][-1:]
+            val = getattr(block, key)
+            first[key], held[key] = val[:-1], val[-1:]
         for key in ("spreads", "clips", "updates", "obs", "obs_sig"):
-            rows = block[key]
+            rows = getattr(block, key)
             first[key], held[key] = (None, None) if rows is None else (rows[:-1], rows[-1:].clone())
-        floats = block["floats"]
+        floats = block.floats
         if floats is None:
             first["floats"] = held["floats"] = None
         else:
@@ -4220,7 +4151,7 @@ class Session:
             grad = floats[n * act_size :].view(n, (floats.numel() - n * act_size) // n)
             first["floats"] = torch.cat([act[:-1].reshape(-1), grad[:-1].reshape(-1)])
             held["floats"] = torch.cat([act[-1], grad[-1]])
-        counts = block["counts"]
+        counts = block.counts
         if counts is None:
             first["counts"] = held["counts"] = None
         else:
@@ -4231,7 +4162,7 @@ class Session:
                 offset += n * width
             first["counts"] = torch.cat([part[:-1].reshape(-1) for part in parts])
             held["counts"] = torch.cat([part[-1] for part in parts])
-        entropy = block["entropy"]
+        entropy = block.entropy
         if entropy is None:
             first["entropy"] = held["entropy"] = None
         else:
@@ -4239,62 +4170,38 @@ class Session:
             first["entropy"], held["entropy"] = rows[:, :-1].reshape(-1), rows[:, -1:].reshape(-1).clone()
         last = n == 1
         for key in ("announce", "update_why", "grad_why", "moe_source", "layers_not_read"):
-            first[key], held[key] = (None, block[key]) if last else (block[key], {})
-        first["system"], held["system"] = None, block["system"]
-        first["refused"] = held["refused"] = block["refused"]
-        first["param_names"] = held["param_names"] = block["param_names"]
-        return first, held
+            val = getattr(block, key)
+            first[key], held[key] = (None, val) if last else (val, {})
+        first["system"], held["system"] = None, block.system
+        first["refused"] = held["refused"] = block.refused
+        first["param_names"] = held["param_names"] = block.param_names
+        return _Block(**first), _Block(**held)
 
     def _release_held(self) -> None:
-        """Queue the step kept back when the ring last filled, with what arrived for it since:
-        a save, a probe, a follower's update, weight check or loss. Only what changed on the
-        device is read again (with a follower, once a block); otherwise no transfer."""
-        if self._pinned_mode:
-            self._release_held_pinned()
-            return
+        """Queue the step kept back when the ring last filled, with what arrived for it since."""
         held, self._held = self._held, None
         if held is None:
             return
-        block, dirty = held["block"], held["dirty"]
-        block["checkpoints"] = _checkpoints_to_cpu(self._ring_checkpoint)
-        block["probes"] = self._ring_probe
-        block["weight_seen"] = self._ring_weight_seen
-        block["update_seen"] = self._ring_update_seen
-        if "scalars" in dirty:
-            block["scalars"] = _scalars_to_cpu(self._ring_scalars)
-        if "update" in dirty:
-            block["updates"] = _cpu_copy(self._ring_update[:1])
-        if "grad" in dirty and block["floats"] is not None and self._ring_grad is not None:
-            weights = block["floats"][held["act_size"] :].view(-1, 4)
-            weights[:, 2:] = self._ring_grad[0, :, 2:].cpu()
-        if "gradread" in dirty and block["floats"] is not None and self._ring_grad is not None:
-            rows = self._ring_grad[held["row"], :, :2].cpu()
-            block["floats"][held["act_size"] :].view(rows.shape[0], -1)[:, :2] = rows
-        if "obs" in dirty and self._ring_obs is not None and self._ring_obs_sig is not None:
-            row = held["row"]
-            block["obs"] = _cpu_copy(self._ring_obs[row : row + 1])
-            block["obs_sig"] = _cpu_copy(self._ring_obs_sig[row : row + 1])
-            block["obs_seen"] = list(self._ring_obs_seen)
-        update_why = self._updates_tracker.unwritten_why()
-        block["update_why"] = {**block["update_why"], **update_why}
-        block["grad_why"] = {**block["grad_why"], **self._new_grad_why()}
+        moves = _Moves()
+        data = self._gather_held_release(held, moves)
+        if self._pinned_mode:
+            data["records"] = self._gather_scalar_records(moves)
+            transfer = self._launched = self._launch(moves)
+            self._clear_ring_lists()
+            self._enqueue_pending(_Pending("release", data, transfer, source=held["source"]))
+            return
+        values = [_cpu_copy(part) for part in moves.parts]
+        block = self._patch_held_block(held["block"], data, values, on_writer=False)
         self._clear_ring_lists()
-        self._put(tuple(block[key] for key in _BLOCK_FIELDS))
+        self._put(block)
 
     def _mark_held(self, part: str) -> None:
         """The held step's device row `part` changed after it was read (`_release_held`)."""
         if self._held is not None:
             self._held["dirty"].add(part)
 
-    def _put(self, block: tuple[Any, ...]) -> None:
-        """Hand a block to the writer thread, never waiting for it. A writer a full queue behind
-        stops capture for the session (`_stop`) and this block is dropped: the steps already
-        queued are still written, so the records stay one unbroken run of steps.
-
-        The scalar-only records logged since the last block (`log(..., step=N)`) go with this one,
-        written after its step records (contract section 4.2): their tensors are moved to the CPU
-        here, with the block, in one transfer per device, and only when one holds a tensor. A block
-        dropped here drops them too, as a stop drops what is pending."""
+    def _put(self, block: _Block) -> None:
+        """Hand a block to the writer thread, never waiting for it, attaching pending scalar-only records."""
         if self._stopped:
             return
         if self._scalar_records:
@@ -4311,8 +4218,7 @@ class Session:
                     rows = _scalars_to_cpu(rows)
                 except Exception:  # noqa: BLE001  never into training, `flush()` or `close()` (BUG-03)
                     rows = self._scalar_rows_one_by_one(pending)
-            ready = [{**record, "scalars": row} for record, row in zip(pending, rows) if row]
-            block = tuple(block) + (None,) * (len(_BLOCK_FIELDS) - len(block)) + (ready,)
+            block.scalar_records = [{**record, "scalars": row} for record, row in zip(pending, rows) if row]
         self._enqueue(block)
 
     def _enqueue(self, item: Any) -> None:
@@ -4814,13 +4720,13 @@ class Session:
                 for block in blocks:
                     if self._error is not None or self._reserve_short():
                         break
-                    if self._system is not None:
+                    if self._system is not None and isinstance(block.system, SystemPart):
                         try:
-                            block = tuple(self._system.write(x) if isinstance(x, SystemPart) else x for x in block)
+                            block.system = self._system.write(block.system)
                         except Exception:  # noqa: BLE001
                             pass
                     try:
-                        self._sink.write(self._decode(*block))
+                        self._sink.write(self._decode(*block.to_args()))
                     except BaseException as error:  # noqa: BLE001
                         self._error = _without_traceback(error)
                 if self._stopped and self._queue.empty():
@@ -5163,14 +5069,6 @@ class Session:
         if scalar_records:
             records.extend(scalar_records)
         return records
-
-
-_BLOCK_FIELDS = (
-    "steps", "lrs", "floats", "counts", "spreads", "clips", "clip_seen", "grad_seen", "weight_seen",
-    "spread_seen", "scalars", "probes", "stamps", "amps", "data_rows", "checkpoints", "waits", "system",
-    "refused", "announce", "updates", "update_seen", "update_why", "grad_why", "obs", "obs_sig", "obs_seen",
-    "scopes", "param_names", "moe_source", "layers_not_read", "entropy",
-)
 
 
 _MOST_INT_BITS = 14284
