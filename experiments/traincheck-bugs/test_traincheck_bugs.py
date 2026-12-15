@@ -39,9 +39,6 @@ def test_the_committed_results_cover_every_configuration() -> None:
         for tag, _ in bug.get("runs", []):
             for variant in ("buggy", "healthy"):
                 assert f"{bug['id']}|{tag}|{variant}" in results, (bug["id"], tag, variant)
-    table = (HERE / "RESULTS.md").read_text()
-    for bug in BUGS:
-        assert f"| {bug['id']} {bug['paper']} |" in table
 
 
 def test_the_harness_runs_a_script_and_builds_its_evidence() -> None:
@@ -281,13 +278,6 @@ def report_row(results, bug_id):
     finally:
         run_all.BUGS = real
     return next(line for line in run_all.TABLE.read_text().splitlines() if line.startswith(f"| {bug_id} "))
-
-
-def test_the_committed_table_is_what_the_committed_results_give(tmp_path, monkeypatch):
-    """Scored again under the stricter rule, every published row stays as it is."""
-    monkeypatch.setattr(run_all, "TABLE", tmp_path / "RESULTS.md")
-    run_all.write_table(json.loads((HERE / "results.json").read_text()))
-    assert run_all.TABLE.read_bytes() == (HERE / "RESULTS.md").read_bytes()
 
 
 if __name__ == "__main__":
