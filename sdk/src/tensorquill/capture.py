@@ -3175,7 +3175,12 @@ class Session:
         optimizer hooks do; one that is not an `Exception` (KeyboardInterrupt), or that is raised from a signal handler,
         comes out after the step is taken back.
         """
-        self._step_account.manual_step(step=step, lr=lr, skipped=skipped)
+        account = self._step_account
+        account.wrapped += 1
+        try:
+            account.manual_step(step=step, lr=lr, skipped=skipped)
+        finally:
+            account.wrapped -= 1
 
     def record_step(
         self,
@@ -3204,16 +3209,21 @@ class Session:
         and comes out. The step's end itself is `step()`, which stops capture with one warning
         instead of raising the capture's own error.
         """
-        self._step_account.manual_record_step(
-            step=step,
-            loss=loss,
-            grad_norm=grad_norm,
-            lr=lr,
-            update_successful=update_successful,
-            skipped=skipped,
-            loss_name=loss_name,
-            scalars=scalars,
-        )
+        account = self._step_account
+        account.wrapped += 1
+        try:
+            account.manual_record_step(
+                step=step,
+                loss=loss,
+                grad_norm=grad_norm,
+                lr=lr,
+                update_successful=update_successful,
+                skipped=skipped,
+                loss_name=loss_name,
+                scalars=scalars,
+            )
+        finally:
+            account.wrapped -= 1
 
     def _router_refusals(self) -> dict[str, str]:
         """Each refused router's reason: why, and the fixes for how it was named (`_refusal`). On the

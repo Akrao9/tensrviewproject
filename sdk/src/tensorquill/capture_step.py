@@ -251,6 +251,8 @@ class _StepAccount:
         self.late_spares: dict[str, torch.Tensor] = {}
 
         self._warn = warn_fn
+        # The `Session.step()` and `record_step()` calls now above this account on the stack: each adds one frame.
+        self.wrapped = 0
         self._from_signal_handler = from_signal_fn
         self._capture_ns = capture_ns
 
@@ -869,7 +871,7 @@ class _StepAccount:
                 self.record_scaler(self.scaler, manual=True)
             self.commit(step, caller_skipped=skipped)
         except BaseException as error:
-            self.take_back_step()
+            self.take_back_step(self.wrapped)
             if not isinstance(error, Exception) or self._from_signal_handler(error):
                 raise
             s._stop(error, f"session.step() raised {_short(error)}")
@@ -931,7 +933,7 @@ class _StepAccount:
                     s._write_scalars(converted)
             s.step(step=step, lr=rates, skipped=skipped_val)
         except BaseException:
-            self.take_back_step()
+            self.take_back_step(self.wrapped)
             raise
 
     @torch.no_grad()
@@ -972,7 +974,7 @@ class _StepAccount:
             if s._stopped:
                 s._count_stopped(step)
                 return
-        s._say_router_problems(stacklevel=4)
+        s._say_router_problems(stacklevel=4 + self.wrapped)
         me = threading.get_ident()
         self.commit_cut = (len(s._steps), current, s._steps_committed, s._probe_off_written, me)
         row = len(s._steps)
@@ -1025,7 +1027,7 @@ class _StepAccount:
                 self._warn(
                     f"TensorQuill did not record a total gradient norm (from clip_grad_norm_ or record_grad_norm): "
                     f"{unread}, so the step it was given in has no clip_grad_norm. Said once per session.",
-                    stacklevel=4,
+                    stacklevel=4 + self.wrapped,
                 )
         if s._clip_recorded:
             s._ring_clip[row].copy_(s._clip)
@@ -1141,8 +1143,9 @@ class _StepAccount:
         self.stepped = self.foreign_stepped = False
         self.pending_lr, self.pending_amp = None, {}
 
-    def take_back_step(self) -> None:
-        """Roll back an interrupted step end so the next step ended takes its number and holds only its own values."""
+    def take_back_step(self, frames: int = 0) -> None:
+        """Roll back an interrupted step end so the next step ended takes its number and holds only its own values.
+        `frames` is `wrapped` when a manual step calls this, so its warnings name the caller's line."""
         s = self.session
         lost = s._take_back_locked(self._reset_on_take_back)
         if s._data_step is not None:
@@ -1169,7 +1172,7 @@ class _StepAccount:
             self._warn(
                 f"TensorQuill could not clear a buffer of the step it took back ({_short(failed[0])}); the next "
                 "step's activation statistics or router counts may include that step's.",
-                stacklevel=3,
+                stacklevel=3 + frames,
             )
         if lost:
             shown = ", ".join(n if n.startswith("the checkpoint") else repr(n) for n in lost[:5]) + (
@@ -1178,7 +1181,7 @@ class _StepAccount:
                 f"TensorQuill left out {shown}, logged for step "
                 f"{s._next_step}: an exception raised during that step's end (as a signal handler's) cut it short, "
                 "so its record is not written and the next step ended takes its number.",
-                stacklevel=3,
+                stacklevel=3 + frames,
             )
 
     def entered_inside_step_end(self, what: str) -> tuple[bool, tuple[int, int] | None]:

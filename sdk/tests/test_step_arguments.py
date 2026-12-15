@@ -220,3 +220,16 @@ def test_a_learning_rate_that_is_no_number_is_still_refused_at_the_call():
     finally:
         session.close()
     assert [r["lr"] for r in sink.records] == [[0.1]]
+
+
+def test_a_manual_steps_own_warning_names_the_line_that_called_step():
+    """`session.step()` reaches the step's end through the step account, one call further down than it did, and
+    a warning given there still names the line that called `step()`: here the gradient norm that could not be read."""
+    _, session = _session(MemorySink())
+    session.record_grad_norm(torch.tensor(1.0, device="meta"))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session.step()
+    session.close()
+    said = [w for w in caught if "did not record a total gradient norm" in str(w.message)]
+    assert len(said) == 1 and said[0].filename == __file__
