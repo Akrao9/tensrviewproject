@@ -1,6 +1,6 @@
 //! Taking one batch's rows into the rank's buffer (`Ingest::accept`): its rows taken apart
 //! ([`rows`](super::rows)), each attempt placed in the rank's order (`Ingest::load_order`, `Ingest::place`), the rows
-//! above the attempt's step and `seq` watermarks kept with their proof (`Ingest::step_watermark`,
+//! above the attempt's step and `seq` watermarks kept with their proof (`Ingest::watermark`,
 //! `Ingest::accept_attempt`, `Ingest::accept_scalars`, `Ingest::take_pieces`), the watchdog told what the batch was
 //! (`Ingest::tell`), and what is owed acknowledged (`Ingest::acknowledgement`). It may use the parent's types and
 //! methods, the proof's and the store's; the stream and the folder's rows call it.
@@ -288,25 +288,63 @@ impl Ingest {
         Ok(())
     }
 
-    /// The attempt's step watermark: the highest step kept for it, read from the store the first time and kept in
-    /// the buffer after. The first read tells the watchdog the step stored (`Watchdog::stored_step`), so that a rank
-    /// watched afresh (a restart, a run let go of and brought back) shows it as its `last_step` though its stream
-    /// brings no newer step.
-    async fn step_watermark(&self, key: &Key, attempt: i64, buffer: &mut RankBuffer) -> Result<Option<i64>, Status> {
-        if let Some(watermark) = buffer.watermarks.get(&attempt) {
-            return Ok(*watermark);
+    /// Reads and caches the attempt's watermark for `family`, opening its ledger first and flooring at the last key
+    /// the ledger names (`AttemptProof::named_last`). For `Part`, the first read also tells the watchdog the step
+    /// stored (`Watchdog::stored_step`), so that a rank watched afresh (a restart, a run let go of and brought back)
+    /// shows it as its `last_step` though its stream brings no newer step.
+    async fn load_watermark(
+        &self,
+        key: &Key,
+        attempt: i64,
+        family: ObjectFamily,
+        buffer: &mut RankBuffer,
+    ) -> Result<Option<i64>, Status> {
+        let cached = match family {
+            ObjectFamily::Part => buffer.watermarks.get(&attempt).copied(),
+            ObjectFamily::Scalars => buffer.seq_watermarks.get(&attempt).copied(),
+        };
+        if let Some(watermark) = cached {
+            debug_assert!(buffer.proofs.has_attempt(attempt));
+            return Ok(watermark);
         }
-        let stored = self
-            .storage
-            .max_step(&key.0, key.1, attempt)
-            .await
-            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
-        let stored = stored.max(proving::named_last(&buffer.proofs, attempt, ObjectFamily::Part));
-        buffer.watermarks.insert(attempt, stored);
-        if let Some(step) = stored {
-            self.watchdog.stored_step(key, attempt, step);
+        let floor = self
+            .attempt_proof(key, attempt, &mut buffer.proofs)
+            .await?
+            .named_last(family);
+        let stored = match family {
+            ObjectFamily::Part => self.storage.max_step(&key.0, key.1, attempt).await,
+            ObjectFamily::Scalars => self.storage.max_seq(&key.0, key.1, attempt).await,
+        }
+        .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+        let stored = stored.max(floor);
+        match family {
+            ObjectFamily::Part => {
+                buffer.watermarks.insert(attempt, stored);
+                if let Some(step) = stored {
+                    self.watchdog.stored_step(key, attempt, step);
+                }
+            }
+            ObjectFamily::Scalars => {
+                buffer.seq_watermarks.insert(attempt, stored);
+            }
         }
         Ok(stored)
+    }
+
+    /// The attempt's watermark for `family` (step for `Part`, `seq` for `Scalars`), floored at what its ledger names.
+    /// For `Scalars`, also primes the attempt's step watermark on first use so a rank watched afresh that receives only
+    /// scalar rows still populates its stored `last_step`.
+    async fn watermark(
+        &self,
+        key: &Key,
+        attempt: i64,
+        family: ObjectFamily,
+        buffer: &mut RankBuffer,
+    ) -> Result<Option<i64>, Status> {
+        if family == ObjectFamily::Scalars && !buffer.seq_watermarks.contains_key(&attempt) {
+            self.load_watermark(key, attempt, ObjectFamily::Part, buffer).await?;
+        }
+        self.load_watermark(key, attempt, family, buffer).await
     }
 
     /// Buffers the new rows of a batch whose rows all belong to one attempt. Returns the last step
@@ -330,8 +368,7 @@ impl Ingest {
         buffer: &mut RankBuffer,
         checked: &proving::BatchProof,
     ) -> Result<(Option<(i64, usize)>, u64), Status> {
-        self.attempt_proof(key, attempt, &mut buffer.proofs).await?;
-        let watermark = self.step_watermark(key, attempt, buffer).await?;
+        let watermark = self.watermark(key, attempt, ObjectFamily::Part, buffer).await?;
         let sent = batch.clone();
         let (batch, first, last, discarded, discarded_rows) = keep_new_rows(key, batch, watermark)?;
         let open = buffer.attempt == attempt && !buffer.batches.is_empty();
@@ -436,21 +473,7 @@ impl Ingest {
         buffer: &mut RankBuffer,
         checked: &proving::BatchProof,
     ) -> Result<(u64, bool), Status> {
-        self.attempt_proof(key, attempt, &mut buffer.proofs).await?;
-        let watermark = match buffer.seq_watermarks.get(&attempt) {
-            Some(watermark) => *watermark,
-            None => {
-                self.step_watermark(key, attempt, buffer).await?;
-                let stored = self
-                    .storage
-                    .max_seq(&key.0, key.1, attempt)
-                    .await
-                    .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
-                let stored = stored.max(proving::named_last(&buffer.proofs, attempt, ObjectFamily::Scalars));
-                buffer.seq_watermarks.insert(attempt, stored);
-                stored
-            }
-        };
+        let watermark = self.watermark(key, attempt, ObjectFamily::Scalars, buffer).await?;
         let sent = batch.clone();
         let (batch, first, last, _, discarded_rows) = keep_new_seqs(key, batch, watermark)?;
         if batch.num_rows() == 0 {

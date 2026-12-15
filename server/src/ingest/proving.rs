@@ -12,7 +12,7 @@
 //!   about what is stored. A listing may leave out objects that exist (LocalFileSystem passes over what it cannot
 //!   stat; a store may shorten a listing), so a listing is used only to find what the ledger does not name (orphans,
 //!   and an attempt stored before the ledger), never alone as the ground for a gap, a late row or a low watermark:
-//!   the step and seq watermarks are floored at the last key the ledger's files name (`named_last`), the ledger is
+//!   the step and seq watermarks are floored at the last key the ledger's files name (`AttemptProof::named_last`), the ledger is
 //!   opened before a watermark is read, and a row about to be told late or gap asks for the ledger's files that cover
 //!   its key and that the listing did not show, each once for the attempt (`Ingest::ask_named`). A stated limit, not
 //!   fixed: an attempt with no ledger entry (stored before the ledger, or a crash between its first object and its
@@ -744,6 +744,11 @@ fn receive(
 }
 
 impl Proofs {
+    #[cfg(debug_assertions)]
+    pub(super) fn has_attempt(&self, attempt: i64) -> bool {
+        self.attempts.contains_key(&attempt)
+    }
+
     /// A batch of the stream `stream` begins to be taken: its number, under which it counts.
     pub(super) fn begin(&mut self, stream: u64) -> u64 {
         self.numbered += 1;
@@ -1161,25 +1166,26 @@ fn finding_of(
     })
 }
 
-/// The highest last key (step of a part, `seq` of a scalars object) the attempt's ledger names for `family`: its
-/// totals (every file listed, across its checkpoints), its adopted files and the files waiting for its next entry. No
-/// I/O. None when the attempt is not open here or its ledger names no such file (round 6 of lane S2, Dec 5, 2026: the
-/// floor of the step and seq watermarks).
-pub(super) fn named_last(proofs: &Proofs, attempt: i64, family: ObjectFamily) -> Option<i64> {
-    let held = proofs.attempts.get(&attempt)?;
-    let state = held.ledger.state();
-    let (counted, kind) = match family {
-        ObjectFamily::Part => (state.totals.part.last, FileKind::Part),
-        ObjectFamily::Scalars => (state.totals.scalars.last, FileKind::Scalars),
-    };
-    state
-        .adopt
-        .iter()
-        .chain(&held.pending.files)
-        .filter(|file| file.kind == kind)
-        .map(|file| file.last)
-        .chain(counted)
-        .max()
+impl AttemptProof {
+    /// The highest last key (step of a part, `seq` of a scalars object) this attempt's ledger names for `family`: its
+    /// totals (every file listed, across its checkpoints), its adopted files and the files waiting for its next entry.
+    /// No I/O. None when the ledger names no such file (round 6 of lane S2, Dec 5, 2026: the floor of the step and seq
+    /// watermarks).
+    pub(super) fn named_last(&self, family: ObjectFamily) -> Option<i64> {
+        let state = self.ledger.state();
+        let (counted, kind) = match family {
+            ObjectFamily::Part => (state.totals.part.last, FileKind::Part),
+            ObjectFamily::Scalars => (state.totals.scalars.last, FileKind::Scalars),
+        };
+        state
+            .adopt
+            .iter()
+            .chain(&self.pending.files)
+            .filter(|file| file.kind == kind)
+            .map(|file| file.last)
+            .chain(counted)
+            .max()
+    }
 }
 
 /// The finding of an object of the attempt that cannot be read: unproven, naming it, with no key.
@@ -2760,5 +2766,88 @@ mod tests {
         assert_eq!(reply["verdicts"]["stored"], 5);
         assert_eq!(reply["verdicts"]["replayed"], 0);
         assert_eq!(reply["verdicts"]["dropped"], 0);
+    }
+
+    #[tokio::test]
+    async fn named_last_reads_totals_adopt_and_pending_files_per_family() {
+        let store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let storage = crate::storage::Storage::new(store, "".into());
+        let writer = Writer::of_this_process("store-id").unwrap();
+        let entry = |key: &str, kind: FileKind, first: i64, last: i64, adopted: bool| FileEntry {
+            key: key.to_string(),
+            kind,
+            first,
+            last,
+            rows: 1,
+            bytes: 1,
+            hashed: true,
+            adopted,
+        };
+        let mut ledger = Ledger::open(&storage, "run-1", 0, 1, writer.clone()).await.unwrap();
+        let mut held = AttemptProof {
+            ledger,
+            listed: None,
+            pending: Additions::default(),
+            known: HashSet::new(),
+            unreadable: HashSet::new(),
+            members: HashMap::new(),
+            named: None,
+            gone: HashSet::new(),
+        };
+        assert_eq!(held.named_last(ObjectFamily::Part), None);
+        assert_eq!(held.named_last(ObjectFamily::Scalars), None);
+
+        held.pending
+            .files
+            .push(entry("part-neg.parquet", FileKind::Part, -5, -2, false));
+        assert_eq!(held.named_last(ObjectFamily::Part), Some(-2));
+        assert_eq!(held.named_last(ObjectFamily::Scalars), None);
+
+        let mut committed = Additions::default();
+        committed
+            .files
+            .push(entry("part-000.parquet", FileKind::Part, 0, 10, false));
+        committed
+            .files
+            .push(entry("scalars-000.parquet", FileKind::Scalars, 0, 4, false));
+        held.ledger.append(committed).await.unwrap();
+        assert_eq!(held.named_last(ObjectFamily::Part), Some(10));
+        assert_eq!(held.named_last(ObjectFamily::Scalars), Some(4));
+
+        held.pending
+            .files
+            .push(entry("scalars-001.parquet", FileKind::Scalars, 5, 19, false));
+        assert_eq!(held.named_last(ObjectFamily::Part), Some(10));
+        assert_eq!(held.named_last(ObjectFamily::Scalars), Some(19));
+
+        drop(held);
+        let store_adopt = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let storage_adopt = crate::storage::Storage::new(store_adopt, "".into());
+        let step_batch = arrow::record_batch::RecordBatch::try_new(
+            std::sync::Arc::new(arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
+                "step",
+                arrow::datatypes::DataType::Int64,
+                false,
+            )])),
+            vec![std::sync::Arc::new(arrow::array::Int64Array::from(vec![25]))],
+        )
+        .unwrap();
+        storage_adopt
+            .write_part("run-2", 0, 1, &[step_batch], 25, 25)
+            .await
+            .unwrap();
+        ledger = Ledger::open(&storage_adopt, "run-2", 0, 1, writer).await.unwrap();
+        let adopted_held = AttemptProof {
+            ledger,
+            listed: None,
+            pending: Additions::default(),
+            known: HashSet::new(),
+            unreadable: HashSet::new(),
+            members: HashMap::new(),
+            named: None,
+            gone: HashSet::new(),
+        };
+        assert_eq!(adopted_held.named_last(ObjectFamily::Part), Some(25));
+        assert_eq!(adopted_held.named_last(ObjectFamily::Scalars), None);
     }
 }
