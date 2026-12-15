@@ -137,9 +137,9 @@ from .capture_routers import (
     _entropy_refusal, _router_stats, _entropy_entry,
 )
 from .capture_transfer import (
-    _Block, _BLOCK_FIELDS, _cpu_copy, _checkpoints_to_cpu, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES,
+    _Block, _BLOCK_FIELDS, _cpu_copy, PINNED_BUFFERS, _PINNED_ALIGN, _PINNED_MIN_BYTES,
     _record_stream, _CudaCopies, _pinned_backend, _PinnedPool, _Moves, _Transfer, _Pending, _scalars_gather,
-    _scalars_settle, _checkpoints_gather, _checkpoints_settle, _scalars_to_cpu, _data_to_cpu, _data_gather, _data_settle,
+    _scalars_settle, _checkpoints_gather, _checkpoints_settle, _scalars_to_cpu, _data_gather, _data_settle,
 )
 from .capture_files import (
     _undo, _open_default_sink, _open_records_file, _shown, _brief_error, _restore_file,

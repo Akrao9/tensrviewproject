@@ -3,7 +3,7 @@ pinned-memory path of `init(pinned_flush=True)` (one staging tensor, one copy on
 host buffer, its values taken out on the writer thread). Moved out of `capture.py` as it stood, which
 re-exports every name here, so `tensorquill.capture.<name>` still resolves.
 
-- The blocking copies: `_cpu_copy`, `_scalars_to_cpu`, `_checkpoints_to_cpu`, `_data_to_cpu`.
+- The blocking copies: `_cpu_copy`, `_scalars_to_cpu`.
 - The pinned path: its buffers and limits (`PINNED_BUFFERS`, `_PinnedPool`), the copier of a CUDA device
   (`_CudaCopies`, `_record_stream`, `_pinned_backend`), one flush's transfer (`_Moves`, `_Transfer`,
   `_Pending`), and each kind of value's two halves, gathered on the device and settled on the host
@@ -78,14 +78,6 @@ _BLOCK_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(_Block) if f.name 
 
 def _cpu_copy(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach().clone() if tensor.device.type == "cpu" else tensor.detach().cpu()
-
-
-def _checkpoints_to_cpu(rows: list[dict[str, Any] | None]) -> list[dict[str, Any] | None]:
-    """The resumed optimizer's `step` as a number. A tensor on the device is read here, once
-    per load (the snapshot is taken at the step after every load), with the rest of the block."""
-    moves = _Moves()
-    gathered = _checkpoints_gather(rows, moves)
-    return _checkpoints_settle(gathered, [_cpu_copy(part) for part in moves.parts])
 
 
 PINNED_BUFFERS = 2
@@ -252,8 +244,8 @@ def _scalars_settle(gathered: tuple[list[dict[str, Any]], list[Any]], values: li
 
 
 def _checkpoints_gather(rows: list[dict[str, Any] | None], moves: _Moves) -> tuple[list[dict[str, Any] | None], list[tuple[int, Any, int]]]:
-    """`_checkpoints_to_cpu`'s first half: a resumed optimizer's `step` tensor added to `moves`, on a copy
-    of its row (the training thread may still change the row of a held step)."""
+    """A resumed optimizer's `step` tensor added to `moves`, on a copy of its row (the training thread
+    may still change the row of a held step)."""
     out: list[dict[str, Any] | None] = []
     plan: list[tuple[int, Any, int]] = []
     for row in rows:
@@ -295,19 +287,10 @@ def _scalars_to_cpu(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _scalars_settle(gathered, [_cpu_copy(part) for part in moves.parts])
 
 
-def _data_to_cpu(rows: list[Any]) -> list[dict[str, Any] | None]:
-    """Finalize any deferred per-step batch/loss-mask token counts: one transfer per device
-    for the whole block (duck-typed via `deferred_tensors` / `finalize`)."""
-    moves = _Moves()
-    gathered = _data_gather(rows, moves)
-    return _data_settle(gathered, [_cpu_copy(part) for part in moves.parts])
-
-
 def _data_gather(
     rows: list[Any], moves: _Moves
 ) -> tuple[list[Any], list[int], list[tuple[int, list[tuple[int, int, str]]]]]:
-    """`_data_to_cpu`'s first half, on the device: each device's deferred token-count scalars
-    stacked into one `int64` tensor and added to `moves`."""
+    """Each device's deferred token-count scalars stacked into one `int64` tensor and added to `moves`."""
     by_device: dict[torch.device, list[tuple[int, int, str, torch.Tensor]]] = {}
     deferred_rows: list[int] = []
     for i, row in enumerate(rows):
