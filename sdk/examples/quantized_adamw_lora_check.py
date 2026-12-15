@@ -14,8 +14,15 @@ checked against an installed copy: a tensor under `min_8bit_size` (4096 elements
 matrix is under 4096 elements (they hold 4096, 8192 or 16384), and the `lm_head` copy holds 131072, so the 8-bit
 variants quantize the adapter's state and the paged ones page the head's. A tiny LoRA alone (the usual test model) would pass with no quantized and
 no paged state at all, which is why `check` asserts what the state is: `state1` of dtype `uint8` for an 8-bit
-variant, `state1.is_paged` for a paged one. The dtype is required before and after the restart; paging only before it,
-since what `load_state_dict` does to a paged buffer was not checked (`paged_after_restart` reports it).
+variant, `state1.is_paged` for a paged one. The dtype is required before and after the restart.
+
+A paged variant is not restarted (`restarted` in the result is False and `paged_after_restart` None): bitsandbytes
+0.51.0 ends the process at the first step after a paged optimizer's `load_state_dict`, printing "Error invalid
+argument at line 609 in file /src/csrc/pythonInterface.cpp" and exiting 1, with no exception to catch. That is so
+with TensorQuill off and with it not imported, for both paged variants and for a checkpoint read with
+`weights_only` True or False (measured Dec 14, 2026: RTX PRO 6000, PyTorch 2.15.0 with CUDA 13.2); the same
+optimizers took three steps without a load. Its capture arm and its arm without capture each run the six steps in
+one piece.
 
 Each variant runs three times from the same seed: four steps, a checkpoint (adapter, optimizer and scheduler state)
 written with `torch.save`, a fresh model and optimizer loading it, and two steps more, once with TensorQuill off and
@@ -30,8 +37,7 @@ direction is exposed and verified.
     python examples/quantized_adamw_lora_check.py --optim adamw_torch --device cpu           runs here
     python examples/quantized_adamw_lora_check.py --optim paged_adamw_8bit --device cuda     needs CUDA and bitsandbytes
 
-Prints one JSON object and exits 0 when every check passed, 1 when one failed. Run on CPU with `adamw_torch` only;
-no bitsandbytes variant has been run.
+Prints one JSON object and exits 0 when every check passed, 1 when one failed.
 """
 from __future__ import annotations
 
@@ -170,8 +176,9 @@ def check(variant: str, device: str = "cpu", folder: str | Path | None = None) -
     with tempfile.TemporaryDirectory() as scratch:
         where = Path(folder) if folder else Path(scratch)
         where.mkdir(parents=True, exist_ok=True)
-        off = run(variant, device, where, capture=False, restart=True)
-        on = run(variant, device, where, capture=True, restart=True)
+        restart = not paged(variant)
+        off = run(variant, device, where, capture=False, restart=restart)
+        on = run(variant, device, where, capture=True, restart=restart)
         whole = run(variant, device, where, capture=False, restart=False)
     failures: list[str] = []
 
@@ -198,7 +205,7 @@ def check(variant: str, device: str = "cpu", folder: str | Path | None = None) -
                     f"{when}: a tensor over min_8bit_size kept 32-bit state: {kinds}")
         else:
             require(all(k["dtype"] == "torch.float32" for k in kinds.values()), f"{when}: unexpected state dtype: {kinds}")
-    require(len(on["kinds"]) == 2, f"state read {len(on['kinds'])} times, not twice")
+    require(len(on["kinds"]) == 1 + restart, f"state read {len(on['kinds'])} times, not {1 + restart}")
     require(any(k["paged"] for k in on["kinds"][0].values()) == paged(variant), f"after step 0: paged state is not as {variant} says")
     records = on["records"]
     require([r["step"] for r in records] == list(range(END)), f"steps {[r['step'] for r in records]}")
@@ -210,7 +217,7 @@ def check(variant: str, device: str = "cpu", folder: str | Path | None = None) -
                 f"step {i}: gradient norms differ from the clipped gradients")
         require(math.isclose(record.get("clip_grad_norm", -1.0), on["clipped"][i], rel_tol=1e-5), f"step {i}: clip_grad_norm")
     loads = [r["step"] for r in records if "load" in (r.get("checkpoint") or {})]
-    require(loads == [SAVE], f"checkpoint loads recorded at {loads}")
+    require(loads == ([SAVE] if restart else []), f"checkpoint loads recorded at {loads}")
     measured = [r for r in records if "update_rms" in r]
     reasons = {k: v for r in records for k, v in (r.get("update_not_read") or {}).items()}
     if on["optimizer"] is torch.optim.AdamW:
@@ -220,8 +227,8 @@ def check(variant: str, device: str = "cpu", folder: str | Path | None = None) -
         require(measured == [], "update_rms recorded for a bitsandbytes optimizer")
         require(on["optimizer"].__name__ in reasons, f"update_not_read {reasons}")
     return dict(variant=variant, device=device, optimizer=f"{on['optimizer'].__module__}.{on['optimizer'].__name__}",
-                failures=failures, state=on["kinds"], reloaded=on["reloaded"],
-                paged_after_restart=any(k["paged"] for k in on["kinds"][-1].values()) if on["kinds"] else None,
+                failures=failures, state=on["kinds"], reloaded=on["reloaded"], restarted=restart,
+                paged_after_restart=any(k["paged"] for k in on["kinds"][-1].values()) if restart and on["kinds"] else None,
                 update_not_read=reasons, steps=[r["step"] for r in records],
                 torch=torch.__version__)
 
