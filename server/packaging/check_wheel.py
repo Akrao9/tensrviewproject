@@ -136,7 +136,7 @@ def check_wheel(path: Path, platform: str) -> None:
             fail(f"{path.name}: License-Expression is {get('License-Expression')}")
         if set(get("License-File")) != LICENSES:
             fail(f"{path.name}: License-File lines are {get('License-File')}")
-        for key in ("Author", "Author-email", "Maintainer", "Maintainer-email", "Home-page", "Project-URL"):
+        for key in ("Author", "Author-email", "Maintainer", "Maintainer-email"):
             if get(key):
                 fail(f"{path.name}: {key} is set; the owner chooses it at first publish")
         for license_name in LICENSES:

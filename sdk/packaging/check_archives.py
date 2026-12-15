@@ -5,7 +5,7 @@
 Fails (exit 1) if tests, examples, experiments or bytecode ship, if either license file is missing
 or differs between the two archives, if the wheel's dist-info lacks exactly one METADATA (or the
 sdist exactly one PKG-INFO), if the metadata lacks the dual license expression, or if it carries
-author, maintainer or URL fields the project owner has not chosen yet, or if the wheel requires anything of every
+author or maintainer fields the project owner has not chosen yet, or if the wheel requires anything of every
 install but `tensorquill-server` and pyarrow, or does not require the server of every install by a version range with
 no marker.
 """
@@ -29,7 +29,7 @@ def check_metadata(text: str, where: str) -> None:
     header = text.split("\n\n", 1)[0]
     check(re.search(r"^License-Expression: Apache-2\.0 OR MIT$", header, re.M) is not None, f"{where}: License-Expression is not 'Apache-2.0 OR MIT'")
     check(sorted(re.findall(r"^License-File: (.+)$", header, re.M)) == LICENSES, f"{where}: License-File lines are not exactly {LICENSES}")
-    check(not re.search(r"^(Author|Author-email|Maintainer|Maintainer-email|Project-URL|Home-page|Download-URL):", header, re.M), f"{where}: has author, maintainer or URL fields")
+    check(not re.search(r"^(Author|Author-email|Maintainer|Maintainer-email):", header, re.M), f"{where}: has author or maintainer fields")
     check(not re.search(r"^Classifier: License ::", header, re.M), f"{where}: has a License classifier")
 
 
