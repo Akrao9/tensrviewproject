@@ -35,3 +35,9 @@ tensorlens-out/
 /CODEBASE_AUDIT.md
 /CORRECTNESS_AUDIT.md
 /codebase_review_findings.md
+/TECHNICAL_REVIEW.md
+/engineering-review/
+/GPU_SESSION_SHEET.md
+
+# Local agent configuration
+/.codex/
