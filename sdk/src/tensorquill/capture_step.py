@@ -858,7 +858,7 @@ class _StepAccount:
             rates = None
             s._say_lr_on_device(stacklevel=4)
         if s._restart_held is not None:
-            s._say_numbering(step, stacklevel=3)
+            s._say_numbering(step, stacklevel=4)
         try:
             if not s._grads_recorded and s._should_record_grads():
                 s.record_grads()
@@ -917,7 +917,7 @@ class _StepAccount:
             rates = None
             s._say_lr_on_device(stacklevel=4)
         if s._restart_held is not None:
-            s._say_numbering(step, stacklevel=3)
+            s._say_numbering(step, stacklevel=4)
         try:
             if grad_norm is not None:
                 s.record_grad_norm(grad_norm)
@@ -929,7 +929,7 @@ class _StepAccount:
                         s._pending_scalars.update(converted)
                 else:
                     s._write_scalars(converted)
-            self.manual_step(step=step, lr=rates, skipped=skipped_val)
+            s.step(step=step, lr=rates, skipped=skipped_val)
         except BaseException:
             self.take_back_step()
             raise
