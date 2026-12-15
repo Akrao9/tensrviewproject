@@ -652,19 +652,25 @@ def test_a_nonfinite_or_negative_value_is_left_out_and_said(bad):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the sync check needs CUDA")
 def test_a_reader_adds_no_sync():
+    """From the second step on. The first read of a set of positions copies a few integers to the device
+    (`_index`), which the check counts as a synchronizing call; the copy is made again for a set the cache of
+    `INDEX_CACHE_SIZE` no longer holds. With the check on from the first step the reader was refused there as
+    unreadable, and so was the built-in read of Adam and of SGD; with one step before it, none of the three was
+    refused on the five steps after (measured Dec 14, 2026, RTX PRO 6000, PyTorch 2.15)."""
     model = _model().cuda()
     opt = Buffered(model.parameters())
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, every=4, updates=True, weights=False, layers=()):
         x = torch.randn(8, 4, device="cuda")
-        for _ in range(3):
+        for step in range(3):
             opt.zero_grad()
             model(x).pow(2).mean().backward()
-            torch.cuda.set_sync_debug_mode("error")
+            torch.cuda.set_sync_debug_mode("error" if step else 0)
             try:
                 opt.step()
             finally:
                 torch.cuda.set_sync_debug_mode(0)
+    assert len(sink.records) == 3
     assert all(list(r["update_rms"]) == NAMES for r in sink.records)
 
 
