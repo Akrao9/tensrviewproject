@@ -65,7 +65,8 @@ With a coding agent, through the read-only MCP server over standard input and ou
 ## More
 
 - [sdk/RUN_ON_YOUR_JOB.md](sdk/RUN_ON_YOUR_JOB.md): adding TensorQuill to your own job, framework by framework, and reading what it found.
-- [sdk/README.md](sdk/README.md): the reference: what is captured, what has been verified and on what hardware, the detectors and their measurements.
+- [sdk/README.md](sdk/README.md): the reference: what is captured, the incident kinds and their thresholds, streaming, serving and the readers.
+- [sdk/VERIFICATION.md](sdk/VERIFICATION.md): what has been run, and on what hardware.
 - [server/README.md](server/README.md): the server, its store, rank states, the folder route and the read API.
 - [CHANGELOG.md](CHANGELOG.md): what 0.1.0 holds.
 
