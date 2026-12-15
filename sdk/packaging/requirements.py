@@ -3,9 +3,10 @@
     python packaging/requirements.py [extra ...]                     # from pyproject.toml
     python packaging/requirements.py --wheel <tensorquill-*.whl> [extra ...]   # from a built wheel's metadata
 
-The package requires the server program, `tensorquill-server`, and nothing else, so that one `pip install tensorquill`
-brings both (since Dec 14, 2026); torch is the `torch` extra. The output is the requirements of the extras
-named, `torch` included only when it is named.
+The package requires the server program, `tensorquill-server`, and pyarrow, which `serve` and the sender read and write
+with, so that one `pip install tensorquill` brings what the server needs (since Dec 14, 2026); torch is the `torch`
+extra. The output is the package's own requirements but the server, then those of the extras named, `torch` included
+only when it is named.
 
 A stopgap, to be deleted with its callers' two-step installs: `tensorquill-server` is not on PyPI before the first
 release, so `pip install tensorquill` (or `-e .`) cannot resolve it yet. CI and the wheel smoke

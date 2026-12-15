@@ -26,7 +26,7 @@ classifiers = [
     "Topic :: Software Development :: Debuggers",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = ["tensorquill-server>=0.1.0,<0.2"]
+dependencies = ["tensorquill-server>=0.1.0,<0.2", "pyarrow>=17"]
 
 [project.optional-dependencies]
 torch = ["torch>=2.6"]

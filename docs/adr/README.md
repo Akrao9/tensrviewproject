@@ -530,7 +530,7 @@ behaviour goes in a docstring or a test, and a known weakness in an issue.
 ## sdk-packaging
 
 - [The package requires nothing, imports torch only for the names that capture, and runs on Python 3.11 or later](sdk-packaging/lazy-torch-extras-and-python-311.md)
-- [One pip install brings the server: tensorquill-server is required by every install](sdk-packaging/server-required-by-every-install.md)
+- [One pip install brings the server: tensorquill-server and pyarrow are required by every install](sdk-packaging/server-required-by-every-install.md)
 
 ## sdk-probe
 

@@ -47,7 +47,7 @@ def _load(name: str, path: Path):
 
 SDK_METADATA = (
     "Metadata-Version: 2.4\nName: tensorquill\nVersion: 0.0.1\nLicense-Expression: Apache-2.0 OR MIT\n"
-    "License-File: LICENSE-APACHE\nLicense-File: LICENSE-MIT\nRequires-Dist: tensorquill-server<0.1,>=0.0.1\n"
+    "License-File: LICENSE-APACHE\nLicense-File: LICENSE-MIT\nRequires-Dist: tensorquill-server<0.1,>=0.0.1\nRequires-Dist: pyarrow>=17\n"
     "Provides-Extra: torch\nRequires-Dist: torch>=2.6; extra == \"torch\"\n\nThe description.\n"
 )
 SDK_INFO = "tensorquill-0.0.1.dist-info"
@@ -102,15 +102,16 @@ def test_a_wheel_without_exactly_one_metadata_record_fails(tmp_path, metadata, f
 
 @pytest.mark.parametrize("requires,said", [
     ('Requires-Dist: torch>=2.6; extra == "torch"\n', "found []"),
-    ('Requires-Dist: tensorquill-server<0.1,>=0.0.1\nRequires-Dist: torch>=2.6\n',
-     "other requirements of every install: ['torch>=2.6']"),
+    ('Requires-Dist: tensorquill-server<0.1,>=0.0.1\nRequires-Dist: pyarrow>=17\nRequires-Dist: torch>=2.6\n',
+     "other requirements of every install: ['pyarrow>=17', 'torch>=2.6']"),
+    ('Requires-Dist: tensorquill-server<0.1,>=0.0.1\n', "other requirements of every install: []"),
     ('Requires-Dist: tensorquill-server<0.1,>=0.0.1; extra == "server"\n', "found ['tensorquill-server<0.1,>=0.0.1; extra"),
     ('Requires-Dist: tensorquill-server<0.1,>=0.0.1; sys_platform == "linux"\n', "found ["),
     ('Requires-Dist: tensorquill-server\n', "found ['tensorquill-server']"),
 ])
-def test_a_wheel_that_requires_more_than_the_server_or_moves_it_into_an_extra_fails(tmp_path, requires, said):
+def test_a_wheel_that_requires_more_or_less_than_the_server_and_pyarrow_fails(tmp_path, requires, said):
     """One install brings the server (Dec 14, 2026): the SDK wheel requires `tensorquill-server` of every install, by a
-    version range with no marker, and nothing else."""
+    version range with no marker, and pyarrow, and nothing else."""
     text = SDK_METADATA.split("Requires-Dist: tensorquill-server", 1)[0] + requires + "\nThe description.\n"
     result = check_archives(sdk_archives(tmp_path / "dist", text=text))
     assert result.returncode == 1 and said in result.stdout, result.stdout

@@ -6,7 +6,8 @@ Fails (exit 1) if tests, examples, experiments or bytecode ship, if either licen
 or differs between the two archives, if the wheel's dist-info lacks exactly one METADATA (or the
 sdist exactly one PKG-INFO), if the metadata lacks the dual license expression, or if it carries
 author, maintainer or URL fields the project owner has not chosen yet, or if the wheel requires anything of every
-install but `tensorquill-server`, or does not require it of every install by a version range with no marker.
+install but `tensorquill-server` and pyarrow, or does not require the server of every install by a version range with
+no marker.
 """
 import re
 import sys
@@ -67,7 +68,8 @@ if wheels:
                   f"no marker, found {required}")
             every = [r for r in re.findall(r"^Requires-Dist: (.+)$", header, re.M)
                      if not re.search(r";\s*extra ==", r) and not r.startswith("tensorquill-server")]
-            check(not every, f"wheel METADATA: the package must require the server alone; other requirements of every install: {every}")
+            check([re.split(r"[<>=!~ ;]", r, maxsplit=1)[0] for r in every] == ["pyarrow"],
+                  f"wheel METADATA: the package must require tensorquill-server and pyarrow alone; its other requirements of every install: {every}")
         scripts = [n for n in names if n == f"{info}/entry_points.txt"]
         entry_points = z.read(scripts[0]).decode() if scripts else ""
         for script in ("tensorquill = tensorquill.evidence:main", "tensorquill-mcp = tensorquill.mcp_server:main"):

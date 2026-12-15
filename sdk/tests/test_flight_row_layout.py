@@ -6,7 +6,7 @@
 - Section 3: row `schema_version` 2 with the record's own version in `record_version`; batch metadata 2.
 - `row_to_record` reads a row of protocol 5's layout back to its record, which `load_records` does for a store.
 
-The row tests run on CI's plain jobs (no pyarrow): `record_to_row` and `row_to_record` need none. Those
+The row tests run without pyarrow: `record_to_row` and `row_to_record` need none. Those
 that build an Arrow batch or a Parquet part skip there.
 """
 

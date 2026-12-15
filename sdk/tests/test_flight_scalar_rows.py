@@ -10,7 +10,7 @@
   `load_records(..., scalars=True)`.
 - One rule of what a scalar-only record is, `identity.is_scalar_record`, which `flight` asks too.
 
-Tests that need pyarrow skip one by one without it (CI's plain jobs have none); none needs the server
+Tests that need pyarrow skip one by one without it; none needs the server
 binary or git history. A server's own store is step 2's seam test (`test_scalar_store_seams.py`)."""
 
 from __future__ import annotations

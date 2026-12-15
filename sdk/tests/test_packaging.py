@@ -173,18 +173,19 @@ def test_no_contact_metadata_the_owner_has_not_chosen():
         assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text), f"{name} contains an email address"
 
 
-# --- the server package required, torch an extra, and the two console scripts ------------------
+# --- the server package and pyarrow required, torch an extra, and the two console scripts -----
 #
 # The author's rules (v3 plan, Decisions: "Packaging and the release plan"): "Keep `tensorquill`
 # pure Python. It depends on the server package by version range, with no platform markers."
 # and "Document `uvx --from tensorquill tensorquill-mcp`."
 
-def test_sdk_requires_the_server_alone_and_offers_torch_as_an_extra():
+def test_sdk_requires_the_server_and_pyarrow_and_offers_torch_as_an_extra():
     """One `pip install tensorquill` brings the server program with it (the owner, Dec 14, 2026): the package requires
-    `tensorquill-server` by a version range with no platform marker, and nothing else. torch is the `torch` extra, and no
-    extra repeats either."""
+    `tensorquill-server` by a version range with no platform marker, and pyarrow, which `serve` and the sender need, and
+    nothing else. torch is the `torch` extra, and no other extra names torch or the server."""
     project = _project()
-    [requirement] = project["dependencies"]
+    requirement, arrow = project["dependencies"]
+    assert arrow == "pyarrow>=17"
     assert ";" not in requirement, "no platform marker: the requirement holds on every platform"
     assert re.fullmatch(r"tensorquill-server>=\d+(\.\d+)*,<\d+(\.\d+)*", requirement), requirement
     extras = project["optional-dependencies"]
@@ -198,7 +199,7 @@ def test_sdk_range_holds_the_server_version_in_this_checkout():
     """The range must take the server this checkout builds, or a release of the two would not install together."""
     if not (SERVER / "Cargo.toml").exists():
         pytest.skip("server/ not in this checkout")
-    [requirement] = _project()["dependencies"]
+    requirement = _project()["dependencies"][0]
     low, high = re.fullmatch(r"tensorquill-server>=([\d.]+),<([\d.]+)", requirement).groups()
     number = lambda text: tuple(int(part) for part in text.split("."))  # noqa: E731
     server = _toml(SERVER / "Cargo.toml")["package"]["version"]
@@ -243,11 +244,11 @@ def test_the_install_helper_lists_the_extras_named_but_the_server_package():
     extras = sorted(project["optional-dependencies"])
     done = _helper(*extras)
     assert done.returncode == 0, done.stderr
-    expected = [d for extra in extras for d in project["optional-dependencies"][extra]
-                if not d.startswith("tensorquill-server")]
+    own = [d for d in project["dependencies"] if not d.startswith("tensorquill-server")]
+    expected = own + [d for extra in extras for d in project["optional-dependencies"][extra]]
     assert done.stdout.splitlines() == expected and "torch>=2.6" in expected
-    assert _helper().stdout.splitlines() == [] and _helper("server").returncode != 0
-    assert _helper("dev", "torch").stdout.splitlines() == ["pytest", "torch>=2.6"]
+    assert _helper().stdout.splitlines() == own == ["pyarrow>=17"] and _helper("server").returncode != 0
+    assert _helper("dev", "torch").stdout.splitlines() == [*own, "pytest", "torch>=2.6"]
     assert _helper("no-such-extra").returncode != 0
 
 
