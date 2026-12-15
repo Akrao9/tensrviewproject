@@ -135,13 +135,13 @@ def test_adding_to_the_newest_step_waits_for_the_lock():
 
 
 def test_taking_a_step_back_waits_for_the_lock():
-    """A step's take-back (_take_back_step: a signal's exception cut the step's end short) resets the pending values and
+    """A step's take-back (a signal's exception cut the step's end short) resets the pending values and
     the step count under the scalars lock, as a step's end moves them: while another thread holds the lock it waits.
     Without the lock it went on at once."""
     session, model, opt = _open()
     _step(model, opt)
     holder, let_go = _held_by_another_thread(session)
-    backer, errors, done = _run(session._take_back_step, "back")
+    backer, errors, done = _run(session._step_account.take_back_step, "back")
     waited = not done.wait(0.3)
     let_go.set()
     assert done.wait(WAIT) and not errors, errors

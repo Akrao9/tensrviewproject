@@ -415,7 +415,7 @@ def test_two_optimizers_with_every_step_its_own_block_raise_nothing_and_write_ev
     records, _, session = _split_run(True, 6, every=1, weights=1, probe=lambda m: None, probe_every=1)
     assert [r["step"] for r in records] == list(range(6))
     assert all(r["probe"] == {"ran": True} for r in records)
-    assert not session._probe_owed and session._held is None
+    assert not session._step_account.probe_owed and session._held is None
     assert all({"4.weight", "4.bias"} <= set(r["update_rms"]) for r in records)
 
 

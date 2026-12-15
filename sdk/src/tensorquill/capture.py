@@ -1228,31 +1228,12 @@ class Session:
             return False
 
     @property
-    def _followers(self) -> bool:
-        return self._step_account.followers
-
-    @_followers.setter
-    def _followers(self, value: bool) -> None:
-        self._step_account.followers = value
-
-    @property
-    def _probe_owed(self) -> bool:
-        return self._step_account.probe_owed
-
-    @_probe_owed.setter
-    def _probe_owed(self, value: bool) -> None:
-        self._step_account.probe_owed = value
-
-    @property
     def _update_why_written(self) -> set[str]:
         return self._updates_tracker._why_written
 
     @_update_why_written.setter
     def _update_why_written(self, value: set[str]) -> None:
         self._updates_tracker._why_written = value
-
-    def _run_owed_probe(self) -> None:
-        self._step_account.run_owed_probe()
 
     def _follows(self, optimizer: Any) -> bool:
         return self._step_account.follows(optimizer)
@@ -1275,9 +1256,6 @@ class Session:
             finally:
                 if locked:
                     self._give()
-
-    def _unwatch_scaler(self) -> None:
-        self._step_account.unwatch_scaler()
 
     @torch.no_grad()
     def record_grads(self) -> None:
@@ -3223,7 +3201,7 @@ class Session:
         `grad_norm`, `lr`, `step`, `update_successful` or `skipped` raises without leaving a
         norm, scalar or learning rate behind and without disturbing values already logged before
         this call. An exception raised while the step is being recorded takes the step back
-        (`_take_back_step`) and comes out. The step's end itself is `step()`, which stops capture with one warning
+        and comes out. The step's end itself is `step()`, which stops capture with one warning
         instead of raising the capture's own error.
         """
         self._step_account.manual_record_step(
@@ -3413,9 +3391,6 @@ class Session:
             if locked:
                 self._give()
 
-    def _take_back_step(self) -> None:
-        self._step_account.take_back_step()
-
     def _cadence_probe(self) -> bool:
         return self._probe_fn is not None and self._cadence(self.probe_every)
 
@@ -3479,7 +3454,7 @@ class Session:
         writer thread writes them as it writes step records: `flush()` does not wait for the file."""
         if self._closed_call("flush()"):
             return
-        skip, abandon = self._entered_inside_step_end("flush()")
+        skip, abandon = self._step_account.entered_inside_step_end("flush()")
         if skip:
             return
         self._take_traced_late()
@@ -3554,12 +3529,6 @@ class Session:
                     self._launched.drop()
             except Exception:  # noqa: BLE001  the training's own exception is what goes on
                 pass
-
-    def _entered_inside_step_end(self, what: str) -> tuple[bool, tuple[int, int] | None]:
-        return self._step_account.entered_inside_step_end(what)
-
-    def _mend_abandoned(self) -> None:
-        self._step_account.mend_abandoned()
 
     def _mend_abandoned_ring(self, current: int, committed: int) -> None:
         for name in _RING_LISTS:
@@ -3824,7 +3793,7 @@ class Session:
 
     def _flush_ring(self, *, hold_newest: bool) -> None:
         if self._step_account.probe_owed and not hold_newest:
-            self._run_owed_probe()
+            self._step_account.run_owed_probe()
         if self._held is not None:
             self._release_held()
             return
@@ -4548,7 +4517,7 @@ class Session:
             if forked:
                 self._replica_group = None
                 return
-            _, abandon = self._entered_inside_step_end("close()")
+            _, abandon = self._step_account.entered_inside_step_end("close()")
             budget = CLOSE_SECONDS if _seconds is None else max(0.0, min(CLOSE_SECONDS, _seconds))
             deadline = time.monotonic() + budget
             if not self._stopped:

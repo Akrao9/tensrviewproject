@@ -640,7 +640,7 @@ def test_a_cut_leaves_every_field_of_every_record_its_own_steps(tmp_path, monkey
         code, lines = _code_lines(name, owner)
     if name in ("step", "manual_step"):
         # Its checks of the arguments come first and raise before anything of the step is read; the rule starts
-        # at the `try:` after them (`Session._take_back_step`).
+        # at the `try:` after them (the account takes the step back from the except).
         source, first = inspect.getsourcelines(inspect.unwrap(getattr(capture.Session if owner is None else owner, name)))
         start = first + next(i for i, text in enumerate(source) if text.strip() == "try:")
         lines = [line for line in lines if line > start]

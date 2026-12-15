@@ -403,7 +403,7 @@ def test_with_two_optimizers_the_probe_waits_for_both_and_its_step_is_observed(w
         second.step()
         first.zero_grad()
         second.zero_grad()
-    assert session._followers, "the second optimizer was not taken as one stepping after the lead: the test would not bite"
+    assert session._step_account.followers, "the second optimizer was not taken as one stepping after the lead: the test would not bite"
     session.close()
     written = {r["step"]: r for r in sink.records if "replica_probe" in r}
     assert sorted(written) == [2, 5], sorted(written)
