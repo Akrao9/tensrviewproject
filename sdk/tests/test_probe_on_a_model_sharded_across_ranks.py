@@ -273,6 +273,37 @@ def test_a_rank_that_closes_its_session_while_the_others_train_on_still_runs_the
     assert [step for step, _ in probes(one["records"])] == [3]
 
 
+def test_a_stop_taken_on_the_training_thread_inside_the_probe_leaves_every_rank_training(tmp_path: Path) -> None:
+    """Rank 1's probe callable stops capture with `session.stop(error)` inside its first probe, on the training thread
+    while the pass runs: the pass ends as it began, and from then on rank 1 runs the pass at each probe step and
+    records nothing, so both ranks train every step with the probe at the same steps."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-stop-in-probe", steps=STEPS)
+    _ended_together(run)
+    zero, one = run["ranks"]
+    assert "stopped in probe" in one["phases"] and "stopped capturing" in one["log"]
+    assert zero["entered"] == one["entered"] == len(SCHEDULED), where(run)
+    assert [step for step, p in probes(zero["records"]) if p.get("histograms")] == SCHEDULED
+
+
+@pytest.mark.parametrize("stop_at", [-1, 2], ids=["both-healthy", "rank-1-stopped"])
+def test_a_gradscaler_update_skipped_for_one_ranks_non_finite_batch_keeps_the_ranks_in_step(
+    stop_at: int, tmp_path: Path
+) -> None:
+    """Rank 1's batch holds an inf at step 6, a step before a probe step, under a `GradScaler`: the non-finite
+    gradient reaches each rank's slice through FSDP2's reduction, the scaler skips that update on both, and the step
+    still ends on both, the healthy session's and, with rank 1's sink failing from step 2, the stopped one's; both
+    train every step and probe at the same steps."""
+    run = harness.run("fsdp2", tmp_path / "run", "--stop-at", str(stop_at), "--stepping", "scaler",
+                      "--rank1-nonfinite-at", "6", steps=STEPS)
+    _ended_together(run)
+    zero, one = run["ranks"]
+    assert "step 6 batch holds an inf" in one["trace"]
+    assert zero["records"][6]["step_skipped_by"] == "scaler"
+    assert zero["entered"] == one["entered"] == len(SCHEDULED), where(run)
+    assert [r["step"] for r in zero["records"]] == list(range(STEPS))
+    assert [step for step, p in probes(zero["records"]) if p.get("histograms")] == SCHEDULED
+
+
 def test_capture_that_stops_on_a_rank_while_its_probe_runs_leaves_every_rank_training(tmp_path: Path) -> None:
     """Rank 1's writer fails on a write made while rank 1's first probe runs (the probe waits for one; every write is
     slow, so the writer is behind): the stop is taken at rank 1's next step end, after its probe has gathered as

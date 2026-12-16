@@ -113,6 +113,10 @@ def main() -> int:
                         help="FSDP2 with MixedPrecisionPolicy(param_dtype=bfloat16, output_dtype=float32)")
     parser.add_argument("--probe-form", choices=("callable", "tensor", "mapping"), default="callable",
                         help="probe= as the callable, the fixed batch, or a mapping of it by keyword")
+    parser.add_argument("--rank1-stop-in-probe", action="store_true",
+                        help="rank 1's probe callable stops capture with session.stop(error) in its first probe")
+    parser.add_argument("--rank1-nonfinite-at", type=int, default=None,
+                        help="rank 1's batch holds an inf at this step, so a GradScaler skips that update")
     parser.add_argument("--rank1-own-error-at", type=int, default=None,
                         help="rank 1's own code raises at this step and it stops capture with session.stop(error)")
     parser.add_argument("--rank1-close-at", type=int, default=None,
@@ -190,6 +194,9 @@ def main() -> int:
         probes[0] += 1
         phases.write(f"{time.time():.6f} probe {probes[0]} start\n")
         planted = rank == 1 and probes[0] == 2 and args.raise_where is not None
+        if rank == 1 and probes[0] == 1 and args.rank1_stop_in_probe:
+            session.stop(RuntimeError("planted: rank 1 stops capture from inside its probe"))
+            phases.write(f"{time.time():.6f} stopped in probe\n")
         if rank == 1 and probes[0] == 1 and args.rank1_sink_fails_in_probe:
             in_probe[0] = True
             waited = time.monotonic()
@@ -262,6 +269,9 @@ def main() -> int:
             say("session closed")
         batches = [(torch.randn(8, 16, generator=g), torch.randn(8, 4, generator=g)) for g in gens]
         x, y = torch.cat([b[0] for b in batches]), torch.cat([b[1] for b in batches])
+        if rank == 1 and step == args.rank1_nonfinite_at:
+            x[0, 0] = float("inf")
+            say(f"step {step} batch holds an inf")
         say(f"step {step} forward")
         loss = ((model(x) - y) ** 2).mean()
         (scaler.scale(loss) if scaler is not None else loss).backward()
