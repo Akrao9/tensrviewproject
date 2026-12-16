@@ -8,6 +8,10 @@ backward and before clipping, then after the optimizer's step `record_grad_norm(
 `close()` at a clean end, `with session:`'s exit with the exception when training raised, and `stop(error)` when
 the loop's own code around TensorQuill raised. Each value recorded is checked against the loop's own arithmetic.
 It imports no OLMo-core; the OLMo-core callback's tests compare their records' keys with this loop's.
+
+Deliberate breaks, made in `capture.py` and taken out again (Dec 16, 2026, macOS, Python 3.12, PyTorch 2.11.0):
+`Session.stop` made to do nothing fails the two tests of the loop's own error here; `stop` without its check for
+a closed or stopped session fails the last test. Run on Python 3.11.18 with PyTorch 2.6.0 in a Linux container too.
 """
 
 from __future__ import annotations

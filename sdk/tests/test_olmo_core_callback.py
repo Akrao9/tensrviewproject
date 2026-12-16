@@ -1,0 +1,475 @@
+"""TensorQuill's OLMo-core callback on a tiny OLMo-core trainer built on the CPU from a config written here.
+
+The data are token ids this file writes to a temporary folder; nothing is downloaded. The model is a two-block
+Llama-like transformer of width 16; each update covers two microbatches of two sequences of 16 tokens, and the clip
+threshold, 1e-3, is far under the total gradient norm, so clipping changes every gradient. OLMo-core compiles a model
+only when CUDA is present, so nothing here is compiled, and nothing here has run on a GPU.
+
+The deliberate breaks, each made in `olmo_core.py` and taken out again (Dec 16, 2026, macOS, CPU, Python 3.12,
+PyTorch 2.11.0, OLMo-core 2.6.0; 33 tests here):
+
+- steps numbered by the callback's own counter from 0: 9 fail (the numbering, gradient, resume, once-per-trainer
+  and skipped-step tests);
+- the gradient read moved from `pre_optim_step` to `post_train_batch`, after clipping (where OLMo-core has already
+  cleared the gradients): the two gradient tests fail;
+- capture started in `post_attach`: 6 fail, among them the fit that fails at its checkpoint load, which then
+  leaves a session open (on the CPU the records of a resume are the same from either seam);
+- `post_train_batch` letting its error through: 5 fail (`record_grad_norm`, `step` and the missing trainer
+  attribute);
+- a `.item()` of the total norm in the callback: the host-read test fails;
+- `step` outside OLMo-core's `cuda_sync_debug_mode(0)`: the sync-debug test fails;
+- `on_error` closing the session without the exception: the three error tests and the sync-debug test fail;
+- the once-per-trainer guard taken out: the two duplicate tests fail;
+- the check of OLMo-core's `Callback` methods taken out: the missing-method test fails;
+- `Session.stop` made to do nothing: 9 fail here (and 2 in the plain loop's file).
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import warnings
+
+import pytest
+
+pytest.importorskip("olmo_core", reason="needs OLMo-core (pip install ai2-olmo-core)")
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from olmo_core.data import NumpyDataLoaderConfig, NumpyFSLDatasetConfig, TokenizerConfig  # noqa: E402
+from olmo_core.nn.transformer import TransformerConfig  # noqa: E402
+from olmo_core.optim import AdamWConfig, SkipStepAdamWConfig  # noqa: E402
+from olmo_core.train import Duration, LoadStrategy, TrainerConfig  # noqa: E402
+from olmo_core.train.callbacks import Callback, CheckpointerCallback, EvaluatorCallback  # noqa: E402
+from olmo_core.train.train_module import TransformerTrainModuleConfig  # noqa: E402
+from olmo_core.utils import seed_all  # noqa: E402
+
+import tensorquill  # noqa: E402
+from tensorquill.olmo_core import TensorQuillCallback  # noqa: E402
+
+RUN = "olmo-tiny"
+SEQ, VOCAB = 16, 32
+STEPS = 24
+LR = 1e-3
+
+
+def _configs(tmp_path, *, optim="adamw", steps=STEPS, save_interval=1000, max_grad_norm=1e-3):
+    tokens = np.random.default_rng(7).integers(2, VOCAB, size=SEQ * 4 * (STEPS + 8), dtype=np.uint8)
+    data = tmp_path / "tokens.npy"
+    if not data.exists():
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        tokens.tofile(data)
+    optimizer = AdamWConfig(lr=LR) if optim == "adamw" else SkipStepAdamWConfig(lr=LR)
+    return {
+        "model": TransformerConfig.llama_like(d_model=16, vocab_size=VOCAB, n_layers=2, n_heads=2,
+                                              hidden_size_multiple_of=16),
+        "train_module": TransformerTrainModuleConfig(rank_microbatch_size=2 * SEQ, max_sequence_length=SEQ,
+                                                     optim=optimizer, max_grad_norm=max_grad_norm),
+        "dataset": NumpyFSLDatasetConfig(paths=[str(data)], sequence_length=SEQ, work_dir=str(tmp_path / "work"),
+                                         tokenizer=TokenizerConfig(vocab_size=VOCAB, eos_token_id=1, pad_token_id=0)),
+        "data_loader": NumpyDataLoaderConfig(global_batch_size=4 * SEQ, seed=0, num_workers=0),
+        "trainer": TrainerConfig(save_folder=str(tmp_path / "save"), save_overwrite=True, device="cpu",
+                                 max_duration=Duration.steps(steps), metrics_collect_interval=1,
+                                 async_bookkeeping=False,
+                                 callbacks={}),
+    }
+
+
+def _build(configs, save_interval=1000):
+    seed_all(0)
+    model = configs["model"].build(init_device="meta")
+    module = configs["train_module"].build(model, device=torch.device("cpu"))
+    loader = configs["data_loader"].build(configs["dataset"].build())
+    trainer = configs["trainer"].build(module, loader)
+    trainer.callbacks["checkpointer"].save_interval = save_interval
+    return trainer
+
+
+def _rows(folder):
+    path = folder / f"{RUN}.rank0.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _records(folder):
+    return [r for r in _rows(folder) if "step" in r and r.get("seq") is None]
+
+
+def _findings(evidence, kind="resume_incomplete"):
+    return [i for i in evidence["incidents"] if i["kind"] == kind]
+
+
+@pytest.fixture
+def out(tmp_path, monkeypatch):
+    folder = tmp_path / "records"
+    monkeypatch.setenv("TENSORQUILL_DIR", str(folder))
+    monkeypatch.setenv("TENSORQUILL_QUIET", "1")
+    return folder
+
+
+class _GradSpy(Callback):
+    """Reads every parameter's gradient norm where OLMo-core's gradients are whole and not yet clipped."""
+
+    priority = 0
+
+    def __init__(self) -> None:
+        self.norms: dict[int, dict[str, float]] = {}
+
+    def pre_optim_step(self) -> None:
+        model = self.trainer.train_module.model
+        self.norms[self.trainer.global_step] = {
+            name: torch.linalg.vector_norm(p.grad.detach().double()).item()
+            for name, p in model.named_parameters() if p.grad is not None
+        }
+
+
+def test_one_record_per_update_numbered_with_olmo_cores_steps_with_every_groups_rate(tmp_path, out):
+    trainer = _build(_configs(tmp_path))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    records = _records(out)
+    assert [r["step"] for r in records] == list(range(1, STEPS + 1))
+    assert all(r["lr"] == [LR] for r in records)
+
+
+@pytest.mark.parametrize("optim", ["adamw", "skip_step_adamw"])
+def test_each_gradient_norm_and_the_total_are_read_before_clipping_also_on_checkpoint_steps(tmp_path, out, optim):
+    """The threshold, 1e-3, is far under the total (about 0.7), so the clipped gradients differ from those read."""
+    trainer = _build(_configs(tmp_path, optim=optim), save_interval=5)
+    spy = _GradSpy()
+    trainer.add_callback("spy", spy)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    records = _records(out)
+    assert [r["step"] for r in records] == list(range(1, STEPS + 1))
+    for record in records:
+        expected = spy.norms[record["step"]]
+        assert record["grad_norms"].keys() == expected.keys() and len(expected) > 0
+        for name, norm in expected.items():
+            assert record["grad_norms"][name] == pytest.approx(norm, rel=1e-5)
+        total = sum(n * n for n in expected.values()) ** 0.5
+        assert total > 100 * 1e-3
+        assert record["clip_grad_norm"] == pytest.approx(total, rel=1e-5)
+
+
+@pytest.mark.parametrize("first, second", [(True, True), (False, True), (True, False)],
+                         ids=["both", "second-only", "first-only"])
+def test_a_resumed_attempt_continues_olmo_cores_numbering_and_records_nothing_for_the_restore(tmp_path, out,
+                                                                                              first, second):
+    """The first attempt trains 12 steps and saves at 6 and 12; the second loads step 12 from the same save folder
+    and trains to 24. OLMo-core refuses neither attempt with or without the callback, and the records start where
+    the callback was present."""
+    for attempt, steps in ((first, 12), (second, STEPS)):
+        trainer = _build(_configs(tmp_path, steps=steps), save_interval=6)
+        if attempt:
+            trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+        trainer.fit()
+        assert trainer.global_step == steps
+    expected = [*(range(1, 13) if first else ()), *(range(13, STEPS + 1) if second else ())]
+    assert [r["step"] for r in _records(out)] == expected
+    evidence = tensorquill.build_evidence(_rows(out))
+    assert _findings(evidence) == []
+    assert "resume_lr" not in [n.get("check") for n in evidence.get("not_checked", [])]
+
+
+def test_a_fit_that_fails_at_its_checkpoint_load_opens_no_session(tmp_path, out):
+    """OLMo-core loads before `pre_train` and outside the part of `fit` that calls `on_error` and `close`, so
+    capture that started earlier (at `post_attach`, say) would be left open with nothing to close it."""
+    configs = _configs(tmp_path)
+    configs["trainer"].load_strategy = LoadStrategy.always
+    trainer = _build(configs)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    with pytest.raises(FileNotFoundError):
+        trainer.fit()
+    assert not out.exists() or list(out.iterdir()) == []
+
+
+def _parameters(trainer):
+    return {name: p.detach().clone() for name, p in trainer.train_module.model.named_parameters()}
+
+
+@pytest.mark.parametrize("optim", ["adamw", "skip_step_adamw"])
+def test_the_run_is_bit_for_bit_the_same_with_and_without_the_callback(tmp_path, out, optim):
+    ends = []
+    for with_callback in (False, True):
+        trainer = _build(_configs(tmp_path / str(with_callback), optim=optim), save_interval=5)
+        if with_callback:
+            trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, every=1))
+        trainer.fit()
+        ends.append(_parameters(trainer))
+    assert ends[0].keys() == ends[1].keys()
+    for name in ends[0]:
+        assert torch.equal(ends[0][name], ends[1][name]), name
+    assert len(_records(out)) == STEPS
+
+
+def test_the_callback_is_added_to_the_built_trainer_and_leaves_its_config_as_it_was(tmp_path, out):
+    plain, added = _configs(tmp_path / "plain"), _configs(tmp_path / "added")
+    _build(plain).fit()
+    trainer = _build(added)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    assert added["trainer"].callbacks == {}
+    without_paths = [{k: v for k, v in c["trainer"].as_config_dict().items() if k not in ("save_folder",)}
+                     for c in (plain, added)]
+    assert without_paths[0] == without_paths[1]
+    assert len(_records(out)) == STEPS
+
+
+class _HooksSeen(Callback):
+    """At an evaluator's priority: whether TensorQuill's hooks are on the blocks when this callback's `pre_train`
+    runs, as an evaluator's `eval_on_startup` forward would run there."""
+
+    priority = EvaluatorCallback.priority
+
+    def pre_train(self) -> None:
+        blocks = self.trainer.train_module.model.blocks.values()
+        self.hooked = [len(block._forward_hooks) > 0 for block in blocks]
+
+
+def test_capture_starts_in_pre_train_before_any_evaluator_and_the_checkpointer(tmp_path, out):
+    trainer = _build(_configs(tmp_path, steps=2))
+    seen = _HooksSeen()
+    trainer.add_callback("seen", seen)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    names = list(trainer.callbacks)
+    assert names.index("tensorquill") < names.index("checkpointer") < names.index("seen")
+    assert TensorQuillCallback.priority > max(EvaluatorCallback.priority, CheckpointerCallback.priority)
+    trainer.fit()
+    assert seen.hooked == [True, True]
+
+
+def _end(folder):
+    path = folder / f"{RUN}.rank0.end.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+class _Planted(RuntimeError):
+    pass
+
+
+def _raise_at(trainer, call):
+    """Make the train module's `train_batch` raise at its `call`-th call; the first is OLMo-core's dry run."""
+    real, calls = trainer.train_module.train_batch, [0]
+
+    def train_batch(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == call:
+            raise _Planted("planted")
+        return real(*args, **kwargs)
+
+    trainer.train_module.train_batch = train_batch
+
+
+def test_a_clean_end_writes_the_end_file(tmp_path, out):
+    trainer = _build(_configs(tmp_path, steps=3))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    assert _end(out)["outcome"] == "closed"
+
+
+@pytest.mark.parametrize("call, recorded", [(1, 0), (2, 0), (6, 4)], ids=["dry-run", "first-step", "fifth-step"])
+def test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record(tmp_path, out, call, recorded):
+    trainer = _build(_configs(tmp_path))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    _raise_at(trainer, call)
+    with pytest.raises(_Planted):
+        trainer.fit()
+    assert len(_records(out)) == recorded
+    assert {k: _end(out)[k] for k in ("outcome", "exception")} == {"outcome": "raised", "exception": "_Planted"}
+
+
+CORE_CALLS = ["init", "record_grads", "record_grad_norm", "step", "close"]
+
+
+def _break(monkeypatch, call):
+    import tensorquill.olmo_core as adapter
+
+    def raises(*args, **kwargs):
+        raise _Planted(f"{call} planted")
+
+    if call == "init":
+        monkeypatch.setattr(adapter, "init", raises)
+    else:
+        monkeypatch.setattr(tensorquill.Session, call, raises)
+
+
+def _said(caught, records):
+    return [str(w.message) for w in caught if "TensorQuill" in str(w.message)] + [
+        r.getMessage() for r in records if r.name == "tensorquill" and r.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("as_errors", [False, True], ids=["warnings", "warnings-as-errors"])
+@pytest.mark.parametrize("call", CORE_CALLS)
+def test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes(tmp_path, out, monkeypatch,
+                                                                                       caplog, call, as_errors):
+    """Under `as_errors` TensorQuill's warnings are errors, as under `python -W error` (only TensorQuill's, since
+    PyTorch's own checkpoint warns on one process): the warning is then logged instead."""
+    reference = _build(_configs(tmp_path / "reference"))
+    reference.fit()
+    trainer = _build(_configs(tmp_path / "broken"))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    _break(monkeypatch, call)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if as_errors:
+            warnings.filterwarnings("error", message="TensorQuill")
+        trainer.fit()
+    assert trainer.global_step == STEPS
+    for name, value in _parameters(reference).items():
+        assert torch.equal(value, _parameters(trainer)[name]), name
+    said = _said(caught, caplog.records)
+    assert len(said) == 1, said
+    assert f"{call} planted" in said[0]
+    assert _end(out) is None
+
+
+def test_a_callback_method_missing_from_another_olmo_core_leaves_capture_off_with_one_warning(tmp_path, out,
+                                                                                               monkeypatch):
+    """The callback's view of OLMo-core's `Callback` is replaced by a class without `pre_optim_step`, as an OLMo-core
+    without it would have; OLMo-core's own callbacks keep theirs, so the trainer runs as before."""
+    reference = _build(_configs(tmp_path / "reference"))
+    reference.fit()
+    import tensorquill.olmo_core as adapter
+
+    older = type("Callback", (), {name: getattr(Callback, name) for name in
+                                  ("post_attach", "pre_train", "post_train_batch", "post_step", "on_error", "close")})
+    monkeypatch.setattr(adapter, "Callback", older)
+    trainer = _build(_configs(tmp_path / "older"))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trainer.fit()
+    said = _said(caught, [])
+    assert len(said) == 1 and "pre_optim_step" in said[0] and "2.6.0" in said[0], said
+    assert not out.exists()
+    for name, value in _parameters(reference).items():
+        assert torch.equal(value, _parameters(trainer)[name]), name
+
+
+def test_a_trainer_attribute_missing_from_another_olmo_core_stops_capture_with_one_warning(tmp_path, out,
+                                                                                           monkeypatch):
+    from olmo_core.train import Trainer
+
+    monkeypatch.delattr(Trainer, "get_metric")
+    trainer = _build(_configs(tmp_path))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trainer.fit()
+    said = _said(caught, [])
+    assert len(said) == 1 and "get_metric" in said[0], said
+    assert trainer.global_step == STEPS
+    assert _end(out) is None
+
+
+@pytest.mark.parametrize("twice", ["two-callbacks", "one-callback-under-two-names"])
+def test_one_session_per_trainer_however_many_times_the_callback_is_added(tmp_path, out, twice):
+    trainer = _build(_configs(tmp_path))
+    first = TensorQuillCallback(run_id=RUN)
+    trainer.add_callback("tensorquill", first)
+    trainer.add_callback("again", first if twice == "one-callback-under-two-names" else TensorQuillCallback(run_id=RUN))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trainer.fit()
+    said = _said(caught, [])
+    assert len(said) == 1 and "more than one" in said[0], said
+    assert [r["step"] for r in _records(out)] == list(range(1, STEPS + 1))
+    assert sorted(p.name for p in out.glob("*.jsonl")) == [f"{RUN}.rank0.jsonl"]
+    assert _end(out)["outcome"] == "closed"
+
+
+def test_a_step_olmo_core_skips_on_purpose_has_no_record(tmp_path, out):
+    from olmo_core.train.common import StepSkipRange
+
+    configs = _configs(tmp_path)
+    configs["trainer"].steps_to_skip = [StepSkipRange(start=5, stop=7)]
+    trainer = _build(configs)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    assert [r["step"] for r in _records(out)] == [s for s in range(1, STEPS + 1) if s not in (5, 6)]
+
+
+HOST_READS = ("item", "cpu", "tolist", "numpy", "__bool__", "__float__", "__int__", "__index__")
+
+
+def test_the_callback_makes_no_host_read_of_a_tensor_on_the_training_thread(tmp_path, out, monkeypatch):
+    """Every way a tensor's value reaches the host is watched while the run trains, and a call made by the
+    callback's own code on the training thread is kept. TensorQuill's flush, inside `Session.step`, is the core's
+    and is not counted here; on a GPU its sync is OLMo-core's sync-debug matter, held by the test below."""
+    import tensorquill.olmo_core as adapter
+
+    made = []
+    training = threading.current_thread()
+    for name in HOST_READS:
+        real = getattr(torch.Tensor, name)
+
+        def spy(self, *args, _real=real, _name=name, **kwargs):
+            caller = sys._getframe(1).f_code.co_filename
+            if caller == adapter.__file__ and threading.current_thread() is training:
+                made.append(_name)
+            return _real(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, name, spy)
+    trainer = _build(_configs(tmp_path), save_interval=5)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, every=1))
+    trainer.fit()
+    assert len(_records(out)) == STEPS and all("clip_grad_norm" in r for r in _records(out))
+    assert made == []
+
+
+def test_the_calls_that_can_flush_run_inside_olmo_cores_sync_debug_mode_0(tmp_path, out, monkeypatch):
+    """On the CPU OLMo-core's `cuda_sync_debug_mode` sets nothing, so it is watched here: every `step` and the
+    closing call run inside it with mode 0, and nothing else of the session does."""
+    import contextlib
+
+    import tensorquill.olmo_core as adapter
+
+    inside, calls = [], []
+
+    @contextlib.contextmanager
+    def watched(mode):
+        inside.append(mode)
+        try:
+            yield
+        finally:
+            inside.pop()
+
+    def seen(name):
+        real = getattr(tensorquill.Session, name)
+
+        def call(self, *args, **kwargs):
+            calls.append((name, list(inside)))
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(tensorquill.Session, name, call)
+
+    for name in ("step", "close", "__exit__", "record_grads", "record_grad_norm"):
+        seen(name)
+    monkeypatch.setattr(adapter, "cuda_sync_debug_mode", watched)
+    trainer = _build(_configs(tmp_path, steps=3))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    assert [c for c in calls if c[0] in ("step", "close")] == [("step", [0])] * 3 + [("close", [0])]
+    assert all(modes == [] for name, modes in calls if name in ("record_grads", "record_grad_norm"))
+
+    calls.clear()
+    failing = _build(_configs(tmp_path / "failing"))
+    failing.add_callback("tensorquill", TensorQuillCallback(run_id="failing"))
+    _raise_at(failing, 3)
+    with pytest.raises(_Planted):
+        failing.fit()
+    assert ("__exit__", [0]) in calls
+
+
+def test_the_records_have_the_keys_of_the_plain_loop_that_makes_the_same_calls(tmp_path, out):
+    from test_plain_loop_makes_the_olmo_core_callbacks_calls import plain_loop, records
+
+    trainer = _build(_configs(tmp_path))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    (tmp_path / "plain").mkdir()
+    plain_loop(tmp_path / "plain")
+    olmo_keys = {frozenset(r) for r in _records(out)}
+    plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
+    assert olmo_keys == plain_keys and len(olmo_keys) == 1, (olmo_keys, plain_keys)

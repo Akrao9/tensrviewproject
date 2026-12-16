@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -29,7 +30,7 @@ FORMERLY_BOUND = ["beatfile", "capture", "capture_files", "capture_options", "ca
                   "router_registry", "system"]
 READERS = ("evidence", "judge", "mcp_server", "runs", "compare")
 OPTIONAL = ("torch", "pyarrow", "numpy", "rerun", "lightning", "pytorch_lightning", "transformers", "accelerate",
-            "pynvml", "mcp", "pytest")
+            "pynvml", "mcp", "pytest", "olmo_core")
 
 
 def _run(tmp_path: Path, code: str, stdin: str | None = None) -> subprocess.CompletedProcess:
@@ -104,6 +105,15 @@ def test_a_plain_import_leaves_torch_unimported(tmp_path):
     done = _run(tmp_path, "import sys, tensorquill\nprint(sorted(m for m in sys.modules if m == 'torch' or m.startswith('torch.')))")
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "[]", done.stdout
+
+
+def test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it(tmp_path):
+    done = _run(tmp_path, "import sys, tensorquill\nprint(sorted(m for m in sys.modules if m.split('.')[0] == 'olmo_core'))")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]", done.stdout
+    importers = sorted(path.name for path in (SRC / "tensorquill").rglob("*.py")
+                       if re.search(r"^\s*(from|import)\s+olmo_core\b", path.read_text(encoding="utf-8"), re.M))
+    assert importers == ["olmo_core.py"], importers
 
 
 def test_a_name_that_needs_torch_without_it_raises_one_import_error_naming_the_extra(tmp_path):

@@ -405,6 +405,30 @@ It follows a live run: the path is read again at every call. No answer is longer
 
 Router-only capture is the default for MoE models, and full capture is an opt-in debugging mode. On Granite under Inductor, router-only capture measured +1.53% of a step on an A100 (83 paired rounds, a 95% interval of +1.29% to +1.87%; Dec 3, 2026) and +0.54% on an RTX PRO 6000 (three paired rounds), where full capture with defaults cost +4.15%; [VERIFICATION.md](VERIFICATION.md) has the later measurements on other models. A small model makes the fixed per-step cost look large, so measure at sizes close to the real job: [`examples/overhead_harness.py`](examples/overhead_harness.py) measures TensorQuill's added step time against capture off, and `examples/gpu_check.py` fails on any graph break, recompile or CUDA-graph skip.
 
+## OLMo-core
+
+Add the callback to the trainer once it is built, not to its config (a callback in the config enters the config OLMo-core saves with the run):
+
+```python
+from tensorquill.olmo_core import TensorQuillCallback
+
+trainer = config.trainer.build(train_module, data_loader)
+trainer.add_callback("tensorquill", TensorQuillCallback(run_id="my-run"))  # keyword arguments go to tensorquill.init
+trainer.fit()
+```
+
+OLMo-core is not an extra: install `ai2-olmo-core` as the training job does. `tensorquill.olmo_core` is the only module that imports it. Read and tested against OLMo-core 2.6.0 with PyTorch 2.11, on the CPU only; nothing of it has run on a GPU.
+
+What it carries now, each through a call a plain PyTorch loop makes the same way:
+
+- Capture starts in `pre_train`, after any checkpoint is loaded and before the first forward, at a priority above every OLMo-core callback's. A resumed attempt continues OLMo-core's numbering and records nothing for the restore.
+- One record per optimizer update (`auto_step=False`), numbered with OLMo-core's `global_step` (from 1), with every parameter group's learning rate.
+- Each parameter's gradient norm before clipping (read in `pre_optim_step`), and the total norm OLMo-core clipped with as `clip_grad_norm`, for any optimizer, checkpoint steps included. Without `max_grad_norm` there is no total.
+- No host read of a tensor in the callback. The calls that can flush run inside OLMo-core's `cuda_sync_debug_mode(0)`, since OLMo-core turns CUDA's sync-debug warnings on after its first metrics.
+- A clean fit writes the end file; a fit that raises closes the session with the exception. An error of the callback's own stops capture with one warning (`session.stop(error)`) and never reaches training; one callback per trainer records.
+
+Not carried yet: SkipStepAdamW's skip flag on the step record, the dry-run batch OLMo-core runs before training left out of the first step's statistics (it is in them now), the trainer's metrics as scalar rows, OLMo-core's evaluators marked as an evaluation phase, checkpoint saves and loads on the record, update sizes for SkipStepAdamW, and how many microbatches an update covered.
+
 ## Things to know
 
 - **One records file per writer, locked on POSIX only.** `init` holds an advisory `flock` on `<run_id>.rank<N>.jsonl` while its session is open, and a second process writing the same run ID and rank at once writes `<run_id>.rank<N>.<pid>.jsonl` beside it, with a warning. Where Python has no `fcntl` (Windows) the file is written unlocked and nothing is said, so two such processes there append to one file.
