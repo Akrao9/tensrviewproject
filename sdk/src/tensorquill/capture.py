@@ -166,6 +166,7 @@ from .capture_step import (
     _frame_key,
     _given_rates,
     _group_sizes,
+    _initialising_state,
     _install_scaler_watch,
     _learning_rates,
     _on_stack,
@@ -1694,6 +1695,8 @@ class Session:
         if self._closed:
             return
         try:
+            if _initialising_state(_caller_frame(1)):
+                return
             if not self._owns(optimizer):
                 self._note_shards(optimizer)
         except Exception:  # noqa: BLE001

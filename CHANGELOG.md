@@ -8,3 +8,5 @@ The first release: two packages that are installed together and speak protocol 8
 - `tensorquill-server`, the Rust server: it takes each rank's records over Arrow Flight or from the folder the SDK writes, stores them as Parquet on local disk, S3 or GCS, judges each rank's liveness, and serves a read-only HTTP API and page on loopback.
 
 The SDK needs Python 3.11 or later and PyTorch 2.6 or later. `pip install tensorquill` installs the server program and pyarrow with the SDK; PyTorch is the `torch` extra. Both packages are licensed Apache-2.0 OR MIT.
+
+Changed since the earlier builds: with automatic steps, a save or restore of an optimizer through `torch.distributed.checkpoint` (`get_optimizer_state_dict`, `get_state_dict`, `set_optimizer_state_dict`, `set_state_dict`) is no longer recorded as a step. PyTorch steps the optimizer once at learning rate 0 to initialise its state, and that call was counted, so such a run's step numbers are now one lower from that save or restore on, one for each such call, and match the trainer's; the false `resume_incomplete` finding `optimizer/empty` at a restore is gone with it.

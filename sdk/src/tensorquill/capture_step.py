@@ -28,6 +28,7 @@ _UNSET = object()
 _REAL_TIME = time
 _DYNAMO_DIR = str(Path(torch._dynamo.__file__).parent)
 _is_dynamo_compiling = torch.compiler.is_dynamo_compiling
+_CHECKPOINT_STATE = "torch.distributed.checkpoint.state_dict"
 
 
 def _caller_frame(depth: int) -> Any:
@@ -36,6 +37,22 @@ def _caller_frame(depth: int) -> Any:
     while frame is not None and frame.f_code.co_filename.startswith(_DYNAMO_DIR):
         frame = frame.f_back
     return frame
+
+
+def _initialising_state(frame: Any, limit: int = 8) -> bool:
+    """Whether the optimizer step whose wrapper runs at `frame` was called by PyTorch's distributed checkpoint to
+    initialise the optimizer's state (`_init_optim_state` in `torch.distributed.checkpoint.state_dict`, called
+    before every read and load of an optimizer's state; it steps once with zero gradients it set itself and every
+    `lr` at 0). That call is not a training step. Told by the caller's frame alone, within `limit` frames, which
+    leaves room for a scheduler's or a subclass's wrapper of `step`: no rate, gradient or sync is read, and nothing
+    is imported. A library that steps an optimizer the same way from its own function is not recognised."""
+    if _CHECKPOINT_STATE not in sys.modules:
+        return False
+    while frame is not None and limit > 0:
+        if frame.f_code.co_name == "_init_optim_state" and frame.f_globals.get("__name__") == _CHECKPOINT_STATE:
+            return True
+        frame, limit = frame.f_back, limit - 1
+    return False
 
 
 def _frame_key(frame: Any, optimizer: Any) -> tuple[int, Any, Any]:
@@ -265,13 +282,15 @@ class _StepAccount:
             s = self.session
             if s._closed:
                 return
+            wrapper = _caller_frame(1)
+            if _initialising_state(wrapper):
+                return
             if not s._owns(optimizer):
                 self.foreign_stepped = True
                 s._note_shards(optimizer)
                 if not s._stopped:
                     s._note_foreign_step(optimizer)
                 return
-            wrapper = _caller_frame(1)
             if self.step_depth and _on_stack(self.outer_frame, wrapper.f_back):
                 self.step_depth += 1
                 return
@@ -432,7 +451,7 @@ class _StepAccount:
         """After every optimizer step (`auto_step`). Handles follower merges, lead transition, and rollback."""
         try:
             s = self.session
-            if s._closed or not s._owns(optimizer):
+            if s._closed or _initialising_state(_caller_frame(1)) or not s._owns(optimizer):
                 return
             if self.step_depth > 1:
                 self.step_depth -= 1
