@@ -567,11 +567,13 @@ def _slice_entry(index: int, out: str) -> None:
 
 
 @pytest.mark.skipif(not torch.distributed.is_available(), reason="needs torch.distributed")
-def test_in_a_job_of_two_ranks_a_model_on_a_one_rank_slice_of_the_mesh_keeps_the_probe_off(tmp_path, monkeypatch):
+def test_in_a_job_of_two_ranks_a_model_on_a_one_rank_slice_of_the_mesh_runs_the_probe_as_every_rank_does(
+    tmp_path, monkeypatch
+):
     """Two Gloo ranks, each holding a model FSDP2 shards over its own one-rank slice of a two-by-one mesh: the
     model's mesh reads one rank, and the default process group's world size, read where one is initialised (no
-    collective, no import), reads two, so the probe stays off on both, with today's words. No forward is run, so this
-    runs on PyTorch 2.6 too."""
+    collective, no import), reads two, so the probe is the one every rank runs at the same steps, and with the same
+    options on both ranks nothing is said. No forward is run, so this runs on PyTorch 2.6 too."""
     import os
     import sys
 
@@ -588,7 +590,7 @@ def test_in_a_job_of_two_ranks_a_model_on_a_one_rank_slice_of_the_mesh_keeps_the
     for rank in (0, 1):
         found = json.loads((tmp_path / f"{rank}.json").read_text())
         assert found["mesh_sizes"] == [1], found
-        assert len(found["said"]) == 1 and "(FSDP2, fully_shard)" in found["said"][0], found
+        assert found["said"] == [], found
 
 
 @needs_cpu_fsdp2

@@ -79,7 +79,8 @@ def test_fsdp2_on_two_gloo_ranks_passes(tmp_path):
     for rank in ("0", "1"):
         facts = verdict["ranks"][rank]
         assert facts["activation_spike"] == {"step": verdict["act_step"], "first": verdict["act_block"]}
-        assert facts["probe"]["entered"] == 0 and "FSDP2" in facts["probe"]["not_run"]
+        due = len(range(verdict["probe_every"] - 1, verdict["steps"], verdict["probe_every"]))
+        assert facts["probe"]["entered"] == due > 0 and facts["probe"]["not_run"] is None
     assert verdict["combined"]["grad_norm"]["steps"] == verdict["steps"]
     assert verdict["combined"]["grad_norm"]["worst"] < 1e-4
 

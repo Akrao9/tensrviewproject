@@ -88,6 +88,7 @@ from .probe import (
     install_probe_hooks,
     probe_callable,
     run_probe,
+    _fsdp_units,
 )
 from .beatfile import BeatFile
 from .sink import (
@@ -111,6 +112,7 @@ from .sink import (
 )
 from .system import SystemPart, SystemReadings
 from . import manifest as _manifest
+from . import probe_ranks as _probe_ranks
 from . import resume_config as _resume_config
 from . import router_registry as _router_registry
 from . import capture_updates as _updates
@@ -654,6 +656,20 @@ class Session:
         self.probe_every = probe_every
         self._probe_fn = plan.probe_fn
         self._probe_off = plan.probe_off
+        self._probe_ranks = False
+        self._probe_ends = self._probe_passed = 0
+        if plan.probe_ranks:
+            stepping = ("manual" if not auto_step else "scaler" if plan.scaler is not None
+                        else "ends_step" if ends_step is not None else "lead")
+            options = {"probe": self._probe_fn is not None, "probe_every": int(probe_every), "stepping": stepping,
+                       "start_step": int(start_step), "units": len(_fsdp_units(model))}
+            on, why, warning = _probe_ranks.compare(options, self._probe_fn is not None)
+            if self._probe_fn is not None and on:
+                self._probe_ranks = True
+            elif self._probe_fn is not None:
+                self._probe_fn, self._probe_off = None, why
+            if warning is not None:
+                _warn(warning, stacklevel=4)
         if self._probe_off is not None:
             said = (
                 f"TensorQuill: the probe is off for this session: {self._probe_off}. A rank that skipped it or"
@@ -3409,7 +3425,51 @@ class Session:
                 self._give()
 
     def _cadence_probe(self) -> bool:
+        if self._probe_ranks:
+            return self._probe_fn is not None and self._probe_ends % self.probe_every == 0
         return self._probe_fn is not None and self._cadence(self.probe_every)
+
+    def _probe_tick(self) -> None:
+        """One step ended, on a session whose probe runs on every rank of a model sharded across ranks: counted on
+        every path a step end takes, a stopped session's too and one whose step end raised, and never taken back, so
+        every rank counts the same steps and runs the probe at the same ones (`_cadence_probe`)."""
+        if self._probe_ranks:
+            self._probe_ends += 1
+
+    def _probe_held_phase(self, run: Callable[[], Any]) -> Any:
+        """Run one probe across ranks with the heartbeat and the beat file saying `probe`, then the phase before: while
+        a slower rank is awaited inside the probe's gathers the server reads a pause, not a hang."""
+        beats = [b for b in (getattr(self._sink, "heartbeat", None), self._beat_file) if b is not None]
+        for beat in beats:
+            try:
+                beat.set_phase("probe")
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            return run()
+        finally:
+            for beat in beats:
+                try:
+                    beat.set_phase(self._phase)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _probe_when_stopped(self) -> None:
+        """On a stopped session whose probe runs on every rank: run the probe at a probe step all the same and drop
+        what it gives, so the other ranks' probe gathers meet this rank's. Its errors are dropped too."""
+        if not (self._probe_ranks and self._probe_fn is not None and self._cadence_probe()
+                and self._probe_passed != self._probe_ends):
+            return
+        self._probe_passed = self._probe_ends
+        devices = sorted({p.device for p in self._params}, key=str) or [self.device]
+
+        def run() -> None:
+            try:
+                run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices, across_ranks=True)
+            except Exception:  # noqa: BLE001  nothing is recorded any more
+                pass
+
+        self._probe_held_phase(run)
 
     def _probe(self) -> dict[str, Any]:
         devices = sorted({p.device for p in self._params}, key=str) or [self.device]
@@ -3419,7 +3479,12 @@ class Session:
         state.reshard_failed, state.left_gathered = {}, []
         try:
             given = input_signature(self._probe_input) if self._compare else None
-            result = run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices)
+            if self._probe_ranks:
+                self._probe_passed = self._probe_ends
+                result = self._probe_held_phase(lambda: run_probe(
+                    _probe_target(self._model), self._probe_fn, self._probe_state, devices, across_ranks=True))
+            else:
+                result = run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices)
             if given is not None and isinstance(result.get("replica_probe"), dict):
                 made = result["replica_probe"]
                 result["replica_probe"] = {"group": list(self._obs_group or []), **{k: made[k] for k in (
@@ -4338,7 +4403,7 @@ class Session:
                 undo()
             except Exception:  # noqa: BLE001
                 pass
-        for handle in self._optimizer_handles:
+        for handle in self._optimizer_handles if not self._probe_ranks else ():
             try:
                 hooks = handle.hooks_dict_ref()
                 if hooks is not None and handle.id in hooks:
@@ -4346,7 +4411,8 @@ class Session:
             except Exception:  # noqa: BLE001
                 pass
         try:
-            self._step_account.unwatch_scaler()
+            if not self._probe_ranks:
+                self._step_account.unwatch_scaler()
         except Exception:  # noqa: BLE001
             pass
         on_writer = cause is self._error
@@ -4375,6 +4441,7 @@ class Session:
         self._spread_recorded = 0
         self._spread_scope = None
         self._next_step = current + 1
+        self._probe_when_stopped()
 
     def _gather_and_drop(self, group: Any) -> None:
         """An explicit `record_replica_spread(group)` on a rank that records nothing (a stopped

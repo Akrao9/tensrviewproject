@@ -32,9 +32,10 @@ It fails unless, on every rank:
   their shards' element counts, combine to the script's own within `--update-tolerance`;
 - the ranks' `weight_norms` combine to the script's whole weight norms where a weight check ran;
 - no record says `grads_not_read`;
-- the probe: the author's decision of Nov 24, 2026 (after this row was written, which expected the
-  probe to run) turns the probe off on a sharded model, so every rank's first record must say
-  `probe: {"not_run": ...}` naming the sharding, and the probe callback must never be entered;
+- the probe: under FSDP2 every rank runs it at the same steps, so the probe callback is entered at
+  every `--probe-every`-th step on every rank and each of those records holds the probe's results;
+  under FSDP1 it stays off, so every rank's first record must say `probe: {"not_run": ...}` naming
+  the sharding, and the probe callback must never be entered;
 - where a rank's own total gradient norm at `--grad-step` reaches the detector's factor over its
   own median before, that rank's `grad_spike` incident is dated `--grad-step` and lists the
   planted parameter. A rank below the factor is reported, not judged: its norm is over its shard.
@@ -366,7 +367,7 @@ def judge(args: argparse.Namespace, world: int) -> int:
             records[r] = [x for x in tensorquill.load_records(capture) if x.get("record") != "scalars"]
     document: dict[str, Any] = {
         "check": "fsdp", "arm": args.arm, "world_size": world, "steps": args.steps, "act_step": args.act_step,
-        "grad_step": args.grad_step, "torch": torch.__version__, "cpu": bool(args.cpu),
+        "grad_step": args.grad_step, "probe_every": args.probe_every, "torch": torch.__version__, "cpu": bool(args.cpu),
         "captures": sorted(p.name for p in out.glob(f"{RUN_ID}.rank*.jsonl")),
         "ranks": {}, "combined": {},
     }
@@ -427,9 +428,17 @@ def judge(args: argparse.Namespace, world: int) -> int:
         probe = (records[r][0].get("probe") or {}) if records[r] else {}
         not_run = probe.get("not_run")
         probes_run = [x["probe"] for x in records[r] if "probe" in x and "not_run" not in x["probe"]]
-        check(isinstance(not_run, str) and "sharded" in not_run and facts[r]["probe_entered"] == 0 and not probes_run,
-              f"rank {r}: the probe is off on a sharded model, said once ({not_run!r}), its callback entered "
-              f"{facts[r]['probe_entered']} times, {len(probes_run)} probe passes")
+        if args.arm == "fsdp2":
+            due = len(range(args.probe_every - 1, args.steps, args.probe_every))
+            failed = [p.get("error") for p in probes_run if "error" in p]
+            check(not_run is None and facts[r]["probe_entered"] == due and len(probes_run) == due and not failed,
+                  f"rank {r}: the probe runs on every rank at every {args.probe_every}th step, its callback entered "
+                  f"{facts[r]['probe_entered']} of {due} times, {len(probes_run)} probe passes recorded, "
+                  f"{len(failed)} failed ({failed[:1]})")
+        else:
+            check(isinstance(not_run, str) and "sharded" in not_run and facts[r]["probe_entered"] == 0 and not probes_run,
+                  f"rank {r}: the probe is off on a model FSDP1 shards, said once ({not_run!r}), its callback entered "
+                  f"{facts[r]['probe_entered']} times, {len(probes_run)} probe passes")
         unread = [x["grads_not_read"] for x in records[r] if "grads_not_read" in x]
         check(not unread, f"rank {r}: no grads_not_read ({unread[:1]})")
         no_update = [x["update_not_read"] for x in records[r] if "update_not_read" in x]

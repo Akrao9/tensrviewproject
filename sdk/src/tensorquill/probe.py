@@ -1033,6 +1033,64 @@ def _sharded_units(model: nn.Module) -> list[tuple[nn.Module, set[tuple[int, str
         return []
 
 
+def _training_states() -> Any:
+    """FSDP2's `TrainingState`, from its module if it is already imported (nothing is imported here), or None."""
+    return getattr(sys.modules.get("torch.distributed.fsdp._fully_shard._fsdp_common"), "TrainingState", None)
+
+
+def _fsdp_units(model: nn.Module) -> list[nn.Module]:
+    unit = _unit_type()
+    return [] if unit is None else [module for module in model.modules() if isinstance(module, unit)]
+
+
+def held_gathered_why(model: nn.Module) -> str | None:
+    """Why this PyTorch's FSDP2 does not let `_units_held_gathered` hold `model`'s units, or None when it does:
+    asked at `init`, on every rank alike, so a probe across ranks is on or off on all of them."""
+    try:
+        kinds = _training_states()
+        if kinds is None or not hasattr(kinds, "PRE_BACKWARD"):
+            return "this PyTorch's FSDP2 has no TrainingState.PRE_BACKWARD"
+        for unit in _fsdp_units(model):
+            if not hasattr(unit._get_fsdp_state(), "_training_state") or not callable(getattr(unit, "unshard", None)):
+                return f"this PyTorch's FSDP2 unit {type(unit).__name__} has no unshard() or training state"
+    except Exception as error:  # noqa: BLE001
+        return f"reading its FSDP2 units raised {_short_error(error)}"
+    return None
+
+
+@contextlib.contextmanager
+def _units_held_gathered(model: nn.Module) -> Iterator[None]:
+    """Gather every FSDP2 unit inside `model` before the probe's own code runs, and hold them so that nothing inside
+    it gathers again, for a model sharded across ranks.
+
+    Each unit is gathered with `FSDPModule.unshard()`, in the order `model.modules()` lists them, which is the same
+    on every rank; a unit the caller gathered is left as it is. Then each unit's FSDP2 state is set to
+    `TrainingState.PRE_BACKWARD`, in which FSDP2's forward hooks return at once: the probe's forward, however often it
+    calls a unit and whatever it raises, issues no collective and leaves FSDP2's state for the next training step as
+    it was (the state each unit held is set back afterwards, before `_reshard` shards them again). So every rank
+    issues the same gathers at the same point whether its probe returns, raises before, inside or after the model's
+    forward, or records nothing. FSDP2 returns at once in that state in every PyTorch from 2.6 to 2.15 (read in
+    their sources, Dec 16, 2026); from 2.14 it also casts the inputs to the units' `param_dtype` there, and before
+    2.14 the probe's inputs are not cast. A collective of the probe's own (a `generate` that syncs ranks, say) is
+    not held. The units' gathered parameters are all held at once: the probe needs the memory of the whole model."""
+    states: list[tuple[Any, Any]] = []
+    try:
+        units = _fsdp_units(model)
+        for unit in units:
+            unit.unshard()
+        hold = _training_states().PRE_BACKWARD
+        for unit in units:
+            state = unit._get_fsdp_state()
+            if all(state is not held for held, _ in states):
+                states.append((state, state._training_state))
+        for state, _ in states:
+            state._training_state = hold
+        yield
+    finally:
+        for state, before in states:
+            state._training_state = before
+
+
 def _reshard(model: nn.Module, units: list[tuple[nn.Module, set[tuple[int, str]]]], state: ProbeState) -> None:
     """Shard again the FSDP2 units that were sharded before the probe, and note on `state` what stays gathered.
     Never raises.
@@ -1073,8 +1131,12 @@ def run_probe(
     fn: Callable[[nn.Module], Any],
     state: ProbeState,
     devices: list[torch.device],
+    across_ranks: bool = False,
 ) -> dict[str, Any]:
     """Run `fn(model)` once with probing on and return what the hooks recorded.
+
+    With `across_ranks` (a model FSDP2 shards across ranks) every FSDP2 unit is gathered first and held so for
+    `fn` (`_units_held_gathered`), so the probe's collectives are the same on every rank whatever `fn` does.
 
     The deterministic-algorithms setting is the process's and is left as it is: with it on,
     the histograms count without `histc` (`_histc_counts`) and `index_add_` takes PyTorch's
@@ -1106,6 +1168,8 @@ def run_probe(
             stack.enter_context(torch.no_grad())
             switched = stack.enter_context(_sdpa_instead_of_flash(model))
             stack.enter_context(_open_probe(state))
+            if across_ranks:
+                stack.enter_context(_units_held_gathered(model))
             state.active = True
             try:
                 fn(model)

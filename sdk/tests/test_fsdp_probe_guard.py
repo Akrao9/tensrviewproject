@@ -1,33 +1,27 @@
-"""The probe is off on a sharded model (FSDP1 and FSDP2), so one rank that skips it cannot leave
-the job mismatched.
+"""On a model sharded across ranks a probe is either run by every rank at the same step or by none, so one rank whose
+capture stopped cannot leave the job mismatched.
 
-Under sharding the model's forward is a collective (each sharded unit gathers its parameters
-from every rank), so the probe's forward is one too. A rank whose session had stopped skipped
-its probe while its peers ran theirs, and a probe that raised part-way left its forward early:
-the peers' collectives then met that rank's next training collectives. Reproduced on two Gloo
-ranks on the CPU on Nov 24, 2026 (the bug list's section 19): one rank's process aborted in
-Gloo and the other waited.
+Under sharding the model's forward is a collective (each sharded unit gathers its parameters from every rank), so the
+probe's forward is one too. A rank whose session had stopped skipped its probe while its peers ran theirs, and a probe
+that raised part-way left its forward early: the peers' collectives then met that rank's next training collectives.
+Reproduced on two Gloo ranks on the CPU on Nov 24, 2026: one rank's process aborted in Gloo and the other waited.
 
-Each case here is two real processes over Gloo on the CPU, with `probe=` set on both and a sink
-on rank 1 that fails from step 5, under a deadline that ends every process:
+Each case here is two real processes over Gloo on the CPU, with `probe=` set on both and a sink on rank 1 that fails
+from step 5, under a deadline that ends every process:
 
-- sharded, FSDP2 (`fully_shard`), FSDP1 with nested wrappers, and FSDP1 with one wrapper outside
-  the module `init` is given (Lightning's FSDP strategy with no wrap policy): the probe callback is never
-  entered (it leaves a marker and raises if it is), both ranks train all 16 steps, the healthy
-  rank's capture is whole, each rank says once that the probe is off, with `RuntimeWarning`
-  made an error, and the evidence calls the probe's kinds unavailable with the reason;
+- FSDP2 (`fully_shard`): the probe runs on both ranks at every scheduled step, the stopped rank's too (it records
+  nothing), both ranks train all 16 steps, and the healthy rank's capture is whole with every probe's results;
+- FSDP1 with nested wrappers, and FSDP1 with one wrapper outside the module `init` is given (Lightning's FSDP
+  strategy with no wrap policy): the probe stays off, the callback is never entered, both ranks train all 16 steps,
+  the healthy rank's capture is whole, each rank says once that the probe is off, with `RuntimeWarning` made an
+  error, and the evidence calls the probe's kinds unavailable with the reason;
 - not sharded: the probes still run on both ranks.
 """
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
 import socket
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -35,90 +29,15 @@ import torch
 
 from tensorquill.evidence import ATTN_KINDS, detect_attention_anomalies
 
-from _ports import TRIES, port_taken
-from _ports import free_port as _free_port
+import _probe_ranks_harness as harness
+from _probe_ranks_harness import DEADLINE, needs_cpu_fsdp2, probes, where as _where
 
-WORKER = Path(__file__).with_name("fsdp_probe_worker.py")
 STEPS, PROBE_EVERY = 16, 4
-DEADLINE = 60.0  # seconds; the cases that end take a few
 SAID = "the probe is off"
 
 
-def _port_taken(out: Path) -> bool:
-    log = out / "rank0.log"
-    return log.exists() and port_taken(log.read_text(errors="replace"))
-
-
 def _run(flavor: str, out: Path, *more: str) -> dict:
-    """One case, with the port chosen again (`_ports.TRIES` attempts in all) when another process took it between
-    `_free_port` and rank 0's listen: that is this harness's race, not what the case is about."""
-    for last in [False] * (TRIES - 1) + [True]:
-        run = _run_once(flavor, out, *more)
-        if last or not _port_taken(out):
-            break
-        shutil.rmtree(out)
-    return run
-
-
-def _run_once(flavor: str, out: Path, *more: str) -> dict:
-    """Both ranks of one case: whether each ended inside the deadline, its exit status, its trace,
-    the records its sink was handed and its output. Every process is ended before this returns."""
-    out.mkdir()
-    port = _free_port()
-    source = str(Path(__file__).resolve().parents[1] / "src")
-    procs, logs = [], []
-    for rank in range(2):
-        env = dict(
-            os.environ, RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2", MASTER_ADDR="127.0.0.1",
-            MASTER_PORT=str(port), OMP_NUM_THREADS="1",
-            PYTHONPATH=os.pathsep.join(filter(None, [source, os.environ.get("PYTHONPATH")])),
-        )
-        log = (out / f"rank{rank}.log").open("w")
-        logs.append(log)
-        procs.append(subprocess.Popen(
-            # A RuntimeWarning is an error here: what the session says must not raise out of `init`.
-            [sys.executable, "-W", "error::RuntimeWarning", str(WORKER), "--flavor", flavor, "--out", str(out), *more],
-            env=env, stdout=log, stderr=subprocess.STDOUT,
-        ))
-    start = time.monotonic()
-    try:
-        while time.monotonic() - start < DEADLINE and any(p.poll() is None for p in procs):
-            time.sleep(0.1)
-            if procs[0].poll() is not None and _port_taken(out):
-                break  # rank 1 would wait for a store that never came up: ended below, chosen again in `_run`
-        in_time = [p.poll() is not None for p in procs]
-    finally:
-        for p in procs:
-            if p.poll() is None:
-                p.kill()
-        codes = [p.wait(timeout=30) for p in procs]
-        for log in logs:
-            log.close()
-    assert all(p.poll() is not None for p in procs), "a rank's process is still running"
-    ranks = []
-    for rank in range(2):
-        trace = out / f"rank{rank}.trace"
-        lines = [line.split(" ", 1)[1] for line in trace.read_text().splitlines()] if trace.exists() else []
-        jsonl = out / f"rank{rank}.jsonl"
-        ranks.append({
-            "in_time": in_time[rank], "code": codes[rank], "trace": lines,
-            "steps": sum(line.endswith(" done") for line in lines),
-            "records": [json.loads(line) for line in jsonl.read_text().splitlines()] if jsonl.exists() else [],
-            "entered": (out / f"probe-entered.rank{rank}").exists(),
-            "log": (out / f"rank{rank}.log").read_text(),
-        })
-    if any(r["code"] == 77 for r in ranks):
-        pytest.skip(f"PyTorch {torch.__version__} cannot train this sharded model on the CPU with {flavor}: "
-                    + " | ".join(r["log"].strip().splitlines()[-1] for r in ranks if r["code"] == 77))
-    return {"ranks": ranks, "seconds": time.monotonic() - start}
-
-
-def _where(run: dict) -> str:
-    return "; ".join(
-        f"rank {i}: {'ended' if r['in_time'] else 'still running at the deadline'}, exit {r['code']}, {r['steps']} of {STEPS} steps,"
-        f" last '{r['trace'][-1] if r['trace'] else 'no trace'}', log tail: {' / '.join(r['log'].strip().splitlines()[-3:])[-400:]}"
-        for i, r in enumerate(run["ranks"])
-    )
+    return harness.run(flavor, out, *more, steps=STEPS)
 
 
 def test_a_port_taken_between_its_choice_and_the_listen_is_chosen_again(tmp_path: Path, monkeypatch) -> None:
@@ -138,15 +57,46 @@ def test_a_port_taken_between_its_choice_and_the_listen_is_chosen_again(tmp_path
     with taken:
         taken.listen(1)
         choices = iter([taken.getsockname()[1]])
-        free = _free_port
-        monkeypatch.setattr(sys.modules[__name__], "_free_port", lambda: next(choices, None) or free())
-        run = _run("fsdp2", tmp_path / "fsdp2")
+        free = harness._free_port
+        monkeypatch.setattr(harness, "_free_port", lambda: next(choices, None) or free())
+        run = _run("none", tmp_path / "none")
     assert [(r["in_time"], r["code"]) for r in run["ranks"]] == [(True, 0), (True, 0)], _where(run)
     assert run["seconds"] < DEADLINE, "the taken port was waited out to the deadline"
 
 
-@pytest.mark.parametrize("flavor", ["fsdp2", "fsdp1", "fsdp1-inner"])
-def test_a_sharded_model_trains_to_the_end_with_the_probe_off_when_one_rank_stops(flavor: str, tmp_path: Path) -> None:
+@needs_cpu_fsdp2
+def test_on_fsdp2_every_rank_runs_the_probe_and_both_train_to_the_end_when_one_rank_stops(tmp_path: Path) -> None:
+    run = _run("fsdp2", tmp_path / "fsdp2")
+    healthy, stopped = run["ranks"]
+    assert all(r["in_time"] for r in run["ranks"]), f"a rank did not finish in {DEADLINE:.0f} s: {_where(run)}"
+    assert [r["code"] for r in run["ranks"]] == [0, 0], _where(run)
+    assert [r["steps"] for r in run["ranks"]] == [STEPS, STEPS], _where(run)
+
+    # Both ranks entered the probe at each scheduled step, the stopped one too.
+    scheduled = list(range(PROBE_EVERY - 1, STEPS, PROBE_EVERY))
+    assert [healthy["entered"], stopped["entered"]] == [len(scheduled)] * 2, _where(run)
+
+    # The healthy rank wrote every step, with its gradient norms and every probe's results.
+    assert [r["step"] for r in healthy["records"]] == list(range(STEPS))
+    assert all(r.get("grad_norm") is not None for r in healthy["records"])
+    found = probes(healthy["records"])
+    assert [step for step, _ in found] == scheduled, found
+    assert all("error" not in p and "not_run" not in p and p["histograms"] for _, p in found), found
+
+    # The rank whose sink failed stopped capturing, said so once, trained on and recorded no probe after the stop.
+    assert "stopped capturing" in stopped["log"] and len(stopped["records"]) < STEPS
+    assert stopped["log"].count("stopped capturing") == 1, stopped["log"]
+    assert all(step < 5 for step, _ in probes(stopped["records"]))
+    for r in run["ranks"]:
+        assert SAID not in r["log"], r["log"]
+
+    not_checked: list[dict] = []
+    detect_attention_anomalies(healthy["records"], not_checked=not_checked)
+    assert not_checked == [], not_checked
+
+
+@pytest.mark.parametrize("flavor", ["fsdp1", "fsdp1-inner"])
+def test_under_fsdp1_the_probe_stays_off_and_both_train_to_the_end_when_one_rank_stops(flavor: str, tmp_path: Path) -> None:
     run = _run(flavor, tmp_path / flavor)
     healthy, stopped = run["ranks"]
 
@@ -243,7 +193,7 @@ def test_a_model_that_is_not_sharded_keeps_its_probe_and_detection_never_raises(
     assert len(probes) == 2 and all("not_run" not in p and "error" not in p for p in probes)
 
 
-@pytest.mark.parametrize("flavor", ["fsdp2", "fsdp1", "fsdp1-inner"])
+@pytest.mark.parametrize("flavor", ["fsdp1", "fsdp1-inner"])
 def test_the_activation_compare_is_refused_by_name_on_a_sharded_model(flavor: str, tmp_path: Path) -> None:
     """`replica_probe=True` on a sharded model: its probe forward is never run, both ranks train to the end when one
     stops, and the first record of the healthy rank says why under `replica_probe`; the compare then reads the kind

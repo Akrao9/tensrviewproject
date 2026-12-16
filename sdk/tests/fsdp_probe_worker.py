@@ -1,15 +1,20 @@
-"""One rank of `test_fsdp_probe_guard.py`: a small model, sharded or not, trained 16 steps over
-Gloo on the CPU with `probe=` set, and on rank 1 a sink that fails from step 5.
+"""One rank of the two-rank probe tests (`test_fsdp_probe_guard.py`, `test_probe_on_a_model_sharded_across_ranks.py`):
+a small model, sharded or not, trained over Gloo on the CPU with `probe=` set, and by default on rank 1 a sink that fails
+from step 5.
 
     RANK=0 WORLD_SIZE=2 MASTER_ADDR=127.0.0.1 MASTER_PORT=... \
-        python fsdp_probe_worker.py --flavor fsdp2|fsdp1|fsdp1-inner|none --out DIR
+        python fsdp_probe_worker.py --flavor fsdp2|fsdp1|fsdp1-inner|none|global --out DIR [options]
 
-It leaves, in DIR: `rank<r>.trace` (one line per stage, so the test can say where a rank was),
-`rank<r>.jsonl` (the records its sink was handed) and `probe-entered.rank<r>` (written by the
-probe callback before anything else, each time it is entered). Under sharding the callback then
-raises: a probe entered there is the failure the test is about, whatever the SDK does with it.
-Exit status 77 with one line on stderr when this PyTorch cannot shard the model, or run one
-forward and backward of it, on the CPU (tried before TensorQuill is started).
+It leaves, in DIR: `rank<r>.trace` (one line per stage, so the test can say where a rank was), `rank<r>.jsonl` (the
+records its sink was handed), `probe-entered.rank<r>` (a line each time the probe callback is entered),
+`rank<r>.phases` (each phase the session gave its heartbeat, with the time, and each probe's start and end),
+`rank<r>.params.pt` (the whole parameters at the end, with `--save`) and `rank<r>.rng.pt` (a draw from each random
+stream at the end). Under FSDP1 the callback raises: the probe stays off there, and a probe entered there is the
+failure the test is about. `--flavor global` is one process (WORLD_SIZE 1) training the unsharded model on both ranks'
+batches at once, the one-rank run the sharded probes are compared with.
+
+Exit status 77 with one line on stderr when this PyTorch cannot shard the model, or run one forward and backward of
+it, on the CPU (tried before TensorQuill is started).
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -27,7 +33,7 @@ from torch import nn
 
 import tensorquill
 
-STEPS, PROBE_EVERY, STOP_AT, EVERY = 16, 4, 5, 2
+EVERY = 2
 
 
 def shard(model: nn.Module, flavor: str) -> nn.Module:
@@ -54,27 +60,58 @@ def shard(model: nn.Module, flavor: str) -> nn.Module:
     return FSDP(model, device_id=torch.device("cpu"), use_orig_params=True, auto_wrap_policy=ModuleWrapPolicy({nn.Linear}))
 
 
+class FailingStore:
+    """The process group's store as a rank that cannot reach it sees it: every call raises, or only the reads."""
+
+    def __init__(self, inner, reads_only: bool) -> None:
+        self.inner, self.reads_only = inner, reads_only
+
+    def __getattr__(self, name):
+        if name in ("get", "wait", "check", "compare_set", "add", "multi_get") or not self.reads_only:
+            def refuse(*args, **kwargs):
+                raise RuntimeError(f"planted: the store cannot be {'read' if self.reads_only else 'reached'}")
+            return refuse
+        return getattr(self.inner, name)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--flavor", choices=["fsdp2", "fsdp1", "fsdp1-inner", "none"], required=True)
+    parser.add_argument("--flavor", choices=["fsdp2", "fsdp1", "fsdp1-inner", "none", "global"], required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--steps", type=int, default=16)
+    parser.add_argument("--probe-every", type=int, default=4)
+    parser.add_argument("--stop-at", type=int, default=5, help="rank 1's sink fails from this step; -1: never")
     parser.add_argument("--replica-probe", action="store_true", help="also replica_probe=True, the world as the replica group")
+    parser.add_argument("--no-probe", action="store_true", help="run without probe= on every rank")
+    parser.add_argument("--rank1-probe-every", type=int, default=None, help="another probe_every on rank 1")
+    parser.add_argument("--rank1-no-probe", action="store_true", help="no probe= on rank 1")
+    parser.add_argument("--rank1-no-init", action="store_true", help="rank 1 never calls tensorquill.init")
+    parser.add_argument("--rank1-store", choices=["fails", "reads-fail"], default=None)
+    parser.add_argument("--raise", dest="raise_where", choices=["before", "inside", "after"], default=None,
+                        help="rank 1's probe raises at its second probe step, before, inside or after the model's forward")
+    parser.add_argument("--rank1-slow", type=float, default=0.0, help="rank 1 sleeps this long before each probe step's optimizer step")
+    parser.add_argument("--eval-and-save", action="store_true", help="an evaluation forward and a state_dict() right after each probe step")
+    parser.add_argument("--start-step", type=int, default=0)
+    parser.add_argument("--wait", type=float, default=None, help="the probe options' wait at init, in seconds")
+    parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     trace = (args.out / f"rank{rank}.trace").open("a", buffering=1)
+    phases = (args.out / f"rank{rank}.phases").open("a", buffering=1)
 
     def say(text: str) -> None:
         trace.write(f"{time.time():.3f} {text}\n")
 
     dist.init_process_group("gloo")
     torch.manual_seed(0)
+    random.seed(0)
     model: nn.Module = nn.Sequential(nn.Linear(16, 32), nn.ReLU(), nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 4))
-    if args.flavor != "none":
+    if args.flavor not in ("none", "global"):
         try:
             model = shard(model, args.flavor)
             # One training forward and backward before TensorQuill is there, the same on every rank:
             # PyTorch 2.6's FSDP2 raises in its first forward on the CPU (its CPU stream has no
-            # `record_event`), which is PyTorch's and not what this test is about.
+            # `record_event`), which is PyTorch's and not what this test is about. Its gradients are dropped.
             model(torch.zeros(2, 16)).sum().backward()
             model.zero_grad()
         except Exception as error:  # noqa: BLE001
@@ -83,14 +120,25 @@ def main() -> int:
     say(f"model ready ({args.flavor})")
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
 
+    class Heartbeat:
+        def set_phase(self, phase: str) -> None:
+            phases.write(f"{time.time():.6f} phase {phase}\n")
+
+        def stop_capture(self, reason: str, step=None) -> None:
+            phases.write(f"{time.time():.6f} stopped {reason}\n")
+
+        def close(self) -> None:
+            pass
+
     class Sink:
-        """Writes what it is handed; on rank 1 it raises once a record of step STOP_AT or later comes."""
+        """Writes what it is handed; on rank 1 it raises once a record of step `--stop-at` or later comes."""
 
         def __init__(self) -> None:
             self.file = (args.out / f"rank{rank}.jsonl").open("w", buffering=1)
+            self.heartbeat = Heartbeat()
 
         def write(self, records: list[dict]) -> None:
-            if rank == 1 and any(r.get("step", -1) >= STOP_AT for r in records):
+            if rank == 1 and args.stop_at >= 0 and any(r.get("step", -1) >= args.stop_at for r in records):
                 raise OSError("planted: the sink fails on rank 1")
             for record in records:
                 self.file.write(json.dumps(record, default=str) + "\n")
@@ -99,32 +147,80 @@ def main() -> int:
             self.file.close()
 
     fixed = torch.randn(4, 16, generator=torch.Generator().manual_seed(1))
+    probes = [0]
 
     def probe(m: nn.Module) -> torch.Tensor:
         with (args.out / f"probe-entered.rank{rank}").open("a") as marker:
             marker.write("entered\n")
-        if args.flavor != "none":
-            raise AssertionError("the probe callback was entered on a sharded model")
-        return m(fixed)
+        if args.flavor in ("fsdp1", "fsdp1-inner"):
+            raise AssertionError("the probe callback was entered on a model FSDP1 shards")
+        probes[0] += 1
+        phases.write(f"{time.time():.6f} probe {probes[0]} start\n")
+        planted = rank == 1 and probes[0] == 2 and args.raise_where is not None
+        try:
+            if planted and args.raise_where == "before":
+                raise RuntimeError("planted: the probe raises before the forward")
+            if planted and args.raise_where == "inside":
+                def boom(_module, _inputs):
+                    raise RuntimeError("planted: the probe raises inside the forward")
+                handle = m[2].register_forward_pre_hook(boom)
+                try:
+                    return m(fixed)
+                finally:
+                    handle.remove()
+            out = m(fixed)
+            if planted and args.raise_where == "after":
+                raise RuntimeError("planted: the probe raises after the forward")
+            return out
+        finally:
+            phases.write(f"{time.time():.6f} probe {probes[0]} end\n")
 
-    session = tensorquill.init(
-        model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY, run_id=f"fsdp-probe-guard-{args.flavor}", probe=probe, probe_every=PROBE_EVERY,
-        heartbeat_seconds=None, stack_seconds=None,
-        **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
-    )
+    has_probe = not args.no_probe and not (rank == 1 and args.rank1_no_probe)
+    probe_every = args.rank1_probe_every if rank == 1 and args.rank1_probe_every is not None else args.probe_every
+    if args.wait is not None:
+        from tensorquill import probe_ranks
+        probe_ranks.WAIT_SECONDS = args.wait
+    if rank == 1 and args.rank1_store is not None:
+        from torch.distributed import distributed_c10d
+        inner = distributed_c10d._get_default_store()
+        distributed_c10d._get_default_store = lambda: FailingStore(inner, args.rank1_store == "reads-fail")
+    session = None
+    if not (rank == 1 and args.rank1_no_init):
+        session = tensorquill.init(
+            model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY,
+            run_id=f"fsdp-probe-{args.flavor}", probe=probe if has_probe else None, probe_every=probe_every,
+            start_step=args.start_step, heartbeat_seconds=None, stack_seconds=None,
+            **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
+        )
     say("session started")
-    data = torch.Generator().manual_seed(100 + rank)
-    for step in range(STEPS):
-        x, y = torch.randn(8, 16, generator=data), torch.randn(8, 4, generator=data)
+    gens = [torch.Generator().manual_seed(100 + r) for r in (range(2) if args.flavor == "global" else [rank])]
+    for step in range(args.steps):
+        batches = [(torch.randn(8, 16, generator=g), torch.randn(8, 4, generator=g)) for g in gens]
+        x, y = torch.cat([b[0] for b in batches]), torch.cat([b[1] for b in batches])
         say(f"step {step} forward")
         loss = ((model(x) - y) ** 2).mean()
         loss.backward()
+        due = (step + 1) % args.probe_every == 0
+        if rank == 1 and due and args.rank1_slow:
+            time.sleep(args.rank1_slow)
         say(f"step {step} optimizer")
         optimizer.step()
         optimizer.zero_grad()
+        if due and args.eval_and_save:
+            model.eval()
+            with torch.no_grad():
+                model(torch.zeros(2, 16))
+            model.train()
+            model.state_dict()
         say(f"step {step} done")
     say("training finished")
-    session.close()
+    if session is not None:
+        session.close()
+    rng = {"torch": torch.rand(4), "python": random.random()}
+    torch.save(rng, args.out / f"rank{rank}.rng.pt")
+    if args.save:
+        whole = {n: (p.full_tensor() if hasattr(p, "full_tensor") else p).detach().clone() for n, p in model.named_parameters()}
+        torch.save(whole, args.out / f"rank{rank}.params.pt")
     dist.destroy_process_group()
     say("exit")
     return 0

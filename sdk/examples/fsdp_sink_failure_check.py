@@ -1,5 +1,6 @@
-"""What happens on FSDP when one rank's sink fails part way, with `probe=` set: the probe is off on a sharded model, so
-its callback is never entered on any rank, and the rank whose capture stopped cannot leave a collective unmatched.
+"""What happens on FSDP when one rank's sink fails part way, with `probe=` set: under FSDP2 every rank runs the probe at
+the same steps, the rank whose capture stopped too (it records nothing), and under FSDP1 the probe is off, so its
+callback is never entered on any rank; either way the rank whose capture stopped cannot leave a collective unmatched.
 
 Every rank trains `fsdp_check.py`'s residual model, sharded the way `fsdp_check.py` shards it (`--arm fsdp2`:
 `fully_shard` per block; `--arm fsdp1`: `FullyShardedDataParallel(use_orig_params=True)`, one unit per block), under a
@@ -7,20 +8,23 @@ session with `probe=` a callable and `tensorquill.JsonlSink`'s own file. On `--f
 `OSError` once it is handed a record of step `--fail-step` or later. Python's RuntimeWarnings are errors on every
 rank, so a warning of the capture that raised into training would stop that rank. It fails unless:
 
-- the probe callback was never entered, on any rank (it leaves a marker file and raises if it is);
+- under FSDP2, the probe callback was entered at every `--probe-every`-th step on every rank, the failed one too;
+  otherwise it was never entered, on any rank (it leaves a marker file and raises if it is);
 - the launcher (`torch.distributed.run`, which ends nonzero when any rank does) ended with status 0 inside
   `--timeout`, and every rank reached the last thing it does (it writes `ended.rank<r>.json`);
 - every rank trained all `--steps` steps and closed its session;
 - each healthy rank's file holds steps 0 to `--steps` - 1, with its end marker (`<file>.end.json`, outcome
-  `closed`, the file's size), and its first record says the probe is off because the model is sharded;
+  `closed`, the file's size), and, under FSDP2, the probe's results at each of those steps; under FSDP1 its first
+  record says the probe is off because the model is sharded;
 - the failed rank's file holds no record of `--fail-step` or later and has no end marker but its stop notice
   (`<file>.stop.json`), and its own stderr says `TensorQuill stopped capturing` exactly once.
 
 `tests/test_fsdp_probe_guard.py` holds the same rule on two Gloo ranks of the CPU with a sink of its own that has no
 file; this adds the end markers (`JsonlSink`), a rank count, failure step and failed rank to choose, and NCCL ranks on
 GPUs, which no run has tried. `--arm ddp` is the control: the same model under `DistributedDataParallel`, where the
-probe runs on the module inside the wrapper, so the first check must fail (exit 1). The probe's off-switch on a
-sharded model is the thing this shows on GPUs; what a CPU run shows is the script and the rule over Gloo.
+probe runs on the module inside the wrapper, so the first check must fail (exit 1). The probe on every rank of a model
+FSDP2 shards, and its off-switch under FSDP1, are the things this shows on GPUs; what a CPU run shows is the script and
+the rule over Gloo.
 
     python examples/fsdp_sink_failure_check.py --nproc 2 --arm fsdp2 --out runs/fsdp-sink-2
     python examples/fsdp_sink_failure_check.py --nproc 8 --arm fsdp1 --fail-rank 5 --out runs/fsdp-sink-8
@@ -97,8 +101,8 @@ def worker(args: argparse.Namespace) -> int:
             entered["n"] += 1
             with marker.open("a") as f:
                 f.write("entered\n")
-            if args.arm != "ddp":
-                raise AssertionError("the probe callback was entered on a sharded model")
+            if args.arm == "fsdp1":
+                raise AssertionError("the probe callback was entered on a model FSDP1 shards")
             return m(fixed)
 
         class FailingSink(tensorquill.JsonlSink):
@@ -162,7 +166,9 @@ def judge(args: argparse.Namespace, world: int, status: int | None, left: list[i
             facts[r] = json.loads((out / f"facts.rank{r}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
-    entered = {r: (out / f"probe-entered.rank{r}").exists() for r in range(world)}
+    entered = {r: len((out / f"probe-entered.rank{r}").read_text().splitlines())
+               if (out / f"probe-entered.rank{r}").exists() else 0 for r in range(world)}
+    due = len(range(args.probe_every - 1, args.steps, args.probe_every))
     logs = {r: (out / f"rank{r}.log").read_text(errors="replace") if (out / f"rank{r}.log").exists() else ""
             for r in range(world)}
     document: dict = {"check": "fsdp_sink_failure", "arm": args.arm, "world_size": world, "steps": args.steps,
@@ -174,8 +180,12 @@ def judge(args: argparse.Namespace, world: int, status: int | None, left: list[i
           f"the launcher and every rank ended with status 0 inside {args.timeout:g} s (launcher: "
           f"{'timed out' if status is None else f'status {status}'}{f', left running: {left}' if left else ''}; "
           f"ranks that reached their end: {ended})")
-    check(not any(entered.values()) and all(f.get("probe_entered") == 0 for f in facts.values()),
-          f"the probe callback was never entered (entered on ranks {[r for r, e in entered.items() if e] or 'none'})")
+    if args.arm == "fsdp2":
+        check(all(n == due for n in entered.values()),
+              f"the probe callback was entered at each of the {due} probe steps on every rank (times by rank: {entered})")
+    else:
+        check(not any(entered.values()) and all(f.get("probe_entered") == 0 for f in facts.values()),
+              f"the probe callback was never entered (entered on ranks {[r for r, e in entered.items() if e] or 'none'})")
     taken = {r: facts[r]["steps_taken"] if r in facts else None for r in range(world)}
     check(all(t == args.steps for t in taken.values()),
           f"every rank trained all {args.steps} steps and closed its session (steps by rank: {taken})")
@@ -190,7 +200,9 @@ def judge(args: argparse.Namespace, world: int, status: int | None, left: list[i
             marker = None
         said = logs[r].count(STOPPED)
         document["ranks"][str(r)] = {"steps": steps, "end_marker": marker, "stopped_said": said,
-                                     "first_probe_note": (records[0].get("probe") if records else None)}
+                                     "first_probe_note": (records[0].get("probe") if records else None),
+                                     "probe_steps": [x.get("step") for x in records if "probe" in x],
+                                     "probe_entered": entered[r]}
         if r == args.fail_rank:
             late = [s for s in steps if isinstance(s, int) and s >= args.fail_step]
             stopped = stop_notice_path(path).exists()
@@ -202,10 +214,14 @@ def judge(args: argparse.Namespace, world: int, status: int | None, left: list[i
             note = (records[0].get("probe") or {}).get("not_run", "") if records else ""
             whole = (marker is not None and marker.get("marker") == END_MARKER and marker.get("outcome") == "closed"
                      and marker.get("records_bytes") == path.stat().st_size)
+            ran = [x.get("step") for x in records if "probe" in x and not {"not_run", "error"} & set(x["probe"])]
+            probed = ran == list(range(args.probe_every - 1, args.steps, args.probe_every))
             sharded = "shard" in note
             asked = ("" if args.arm == "ddp" else
+                     f", and the probe's results at steps {ran}" if args.arm == "fsdp2" else
                      f", and its first record says the probe is off on a sharded model ({note!r})")
-            check(steps == list(range(args.steps)) and whole and said == 0 and (sharded or args.arm == "ddp"),
+            probe_ok = args.arm == "ddp" or (probed if args.arm == "fsdp2" else sharded)
+            check(steps == list(range(args.steps)) and whole and said == 0 and probe_ok,
                   f"rank {r}: steps 0..{args.steps - 1} written ({len(steps)} records), its end marker closed and "
                   f"of the file's size ({'yes' if whole else marker}), nothing said of a stop ({said}){asked}")
     if failures:

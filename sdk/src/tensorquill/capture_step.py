@@ -477,6 +477,7 @@ class _StepAccount:
                 self.mark_lead_grad(optimizer)
             if s._stopped:
                 if self.leading and not self.commit_on_update:
+                    s._probe_tick()
                     s._count_stopped(None)
                 return
             follows = not self.leading and not self.commit_on_update and bool(s._steps) and self.ends_step is None
@@ -694,7 +695,7 @@ class _StepAccount:
             s._grad[:, 2:].zero_()
             s._mark_held("grad")
             s._ring_weight_seen[-1] = s._weight_seen_now()
-        if first and s._probe_fn is not None and s._ring_probe[-1] is not None:
+        if first and s._probe_fn is not None and not s._probe_ranks and s._ring_probe[-1] is not None:
             self.probe_owed = True
 
     def follows(self, optimizer: Any) -> bool:
@@ -773,6 +774,7 @@ class _StepAccount:
         self.given_back.clear()
         try:
             if ends and self.commit_on_update and not s._closed and s._stopped:
+                s._probe_tick()
                 s._count_stopped(None)
                 return
             if ends and self.commit_on_update and not s._closed:
@@ -872,6 +874,7 @@ class _StepAccount:
         s = self.session
         if s._closed_call("step()"):
             if s._stopped and not s._closed and not s.auto_step:
+                s._probe_tick()
                 s._count_stopped(_counted_step(step))
             return
         if s.auto_step:
@@ -917,6 +920,7 @@ class _StepAccount:
         s = self.session
         if s._closed_call("record_step()"):
             if s._stopped and not s._closed and not s.auto_step:
+                s._probe_tick()
                 s._count_stopped(_counted_step(step))
             return
         if s.auto_step:
@@ -965,6 +969,7 @@ class _StepAccount:
     def commit(self, step: int | None, caller_skipped: bool | None = None) -> None:
         """Append the completed step into the on-device ring and update commit counters."""
         s = self.session
+        s._probe_tick()
         if s._said_later:
             s._say_later()
         if s._error is not None and not s._stopped:
@@ -1149,7 +1154,7 @@ class _StepAccount:
         if s._phase != "train":
             s.set_phase("train")
         if probe_due:
-            if self.followers:
+            if self.followers and not s._probe_ranks:
                 self.probe_owed = True
             else:
                 s._ring_probe[-1] = s._probe()

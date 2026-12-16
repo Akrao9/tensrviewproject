@@ -32,7 +32,7 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 from torch import nn
 
-from .probe import find_head, probe_callable
+from .probe import find_head, held_gathered_why, probe_callable
 from .sink import COMPRESS_ENV, COMPRESS_FORMS
 from . import manifest as _manifest
 from . import router_registry as _router_registry
@@ -144,6 +144,16 @@ def _group_is_one_rank() -> bool:
         return False
 
 
+def _group_across_ranks() -> bool:
+    """Whether a default process group of more than one rank is initialised, read as `_group_is_one_rank` reads it:
+    its store is where the ranks compare their probe options."""
+    dist = sys.modules.get("torch.distributed")
+    try:
+        return dist is not None and dist.is_available() and dist.is_initialized() and int(dist.get_world_size()) > 1
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _explicit_step(step: Any, what: str = "session.log(..., step=...): step", least: int = 0) -> int:
     """`Session.log`'s `step=` as an `int`, or the refusal of contract section 4.2: a bool, a float and
     anything not an integer raise `TypeError`, a negative integer `ValueError`. Any `numbers.Integral`
@@ -201,6 +211,7 @@ class _Plan:
     entropy_routers: tuple[str, ...] = ()
     entropy_refused: Any = None
     update_table: Any = None
+    probe_ranks: bool = False
 
 
 def _auto_routers(found: Any) -> dict[str, Router]:
@@ -290,15 +301,20 @@ def _plan_session(
         raise ValueError(f"replica_probe must be True or False, not {type(replica_probe).__name__}")
     probe_fn = probe_callable(probe) if probe is not None else None
     probe_off = None
-    if probe_fn is not None:
-        how = _sharded(model)  # on only for FSDP2 alone, on a mesh of one rank, in a job of one rank
-        if how is not None and not (
-            set(_sharding(model)) == {"fsdp2"} and _sharded_ranks(model) == 1 and _group_is_one_rank()
-        ):
+    probe_ranks = False
+    how = _sharded(model)
+    if how is not None and not (
+        set(_sharding(model)) == {"fsdp2"} and _sharded_ranks(model) == 1 and _group_is_one_rank()
+    ):
+        held_why = held_gathered_why(model) if set(_sharding(model)) == {"fsdp2"} else None
+        if set(_sharding(model)) == {"fsdp2"} and _group_across_ranks() and held_why is None:
+            probe_ranks = True  # every rank runs it at the same steps, once `init` finds their options the same
+        elif probe_fn is not None:
             probe_fn = None
             probe_off = (
                 f"the model is sharded across ranks ({how}), so a probe's forward would be a collective"
                 " that every rank must enter"
+                + (f", and {held_why}" if held_why is not None else "")
             )
     if ends_step is not None:
         if not isinstance(ends_step, torch.optim.Optimizer):
@@ -353,7 +369,7 @@ def _plan_session(
         scaler=scaler if scaler is not None and scaler.is_enabled() else None,
         mirror_scalars=mirror_scalars, auto=auto,
         entropy_routers=tuple(name for name in planned_routers if token_entropy and name not in entropy_refused),
-        entropy_refused=entropy_refused, update_table=update_table,
+        entropy_refused=entropy_refused, update_table=update_table, probe_ranks=probe_ranks,
     )
 
 

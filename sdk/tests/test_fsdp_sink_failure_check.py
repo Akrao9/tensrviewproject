@@ -1,6 +1,7 @@
 """`examples/fsdp_sink_failure_check.py`: one rank's sink fails part way under FSDP with `probe=` set, run here on Gloo
-ranks of the CPU. The probe callback is never entered on a sharded model, every rank trains to the end, the healthy
-rank's file is whole with its end marker, and the failed rank's has none and says the stop once.
+ranks of the CPU. Under FSDP2 the probe callback is entered at every probe step on every rank, the failed one too, and
+under FSDP1 never; every rank trains to the end, the healthy rank's file is whole with its end marker, and the failed
+rank's has none and says the stop once.
 
 The `ddp` arm is the control: there the probe runs on the module inside the wrapper, so the script's first check
 must fail. NCCL ranks on GPUs are the GPU run's.
@@ -66,7 +67,10 @@ def test_a_failed_sink_on_one_sharded_rank_leaves_both_training_and_only_the_hea
     assert [line.split(":", 1)[0] for line in verdict["lines"]] == ["PASS"] * 5
     healthy, failed = verdict["ranks"]["0"], verdict["ranks"]["1"]
     assert healthy["steps"] == list(range(16)) and healthy["end_marker"]["outcome"] == "closed"
-    assert "shard" in healthy["first_probe_note"]["not_run"]
+    if arm == "fsdp2":
+        assert healthy["probe_steps"] == [3, 7, 11, 15] and healthy["probe_entered"] == failed["probe_entered"] == 4
+    else:
+        assert "shard" in healthy["first_probe_note"]["not_run"] and healthy["probe_entered"] == 0
     assert failed["end_marker"] is None and max(failed["steps"]) < 5 and failed["stopped_said"] == 1
     assert (out / "fsdp-sink-failure.rank0.end.json").exists() and not (out / "fsdp-sink-failure.rank1.end.json").exists()
 
