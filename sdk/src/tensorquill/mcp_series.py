@@ -497,9 +497,9 @@ def _whole_series(source: Source, name: str, kind: str | None, stat: str | None,
                                    for c in columns},
                         "by_rank": _by_rank(rows["rows"][::stride], columns[0])}
                        for ranks, rows in sorted(groups.items())],
-            "not_checked": not_checked[:_ev_whole.LISTED * 8],
-            **({"not_checked_omitted": len(not_checked) - _ev_whole.LISTED * 8}
-               if len(not_checked) > _ev_whole.LISTED * 8 else {}),
+            "not_checked": not_checked[:_ev_whole.PARAMETERS_LISTED * 8],
+            **({"not_checked_omitted": len(not_checked) - _ev_whole.PARAMETERS_LISTED * 8}
+               if len(not_checked) > _ev_whole.PARAMETERS_LISTED * 8 else {}),
             **({"not_combined": found["not_combined"][name]} if name in found["not_combined"] else {}),
             "words": f"each rank's own value is {_ev_whole.SLICE_WORDS}; the whole is the root of the sum of the"
                      " squares of one replica group's slices, never summed over replicas",

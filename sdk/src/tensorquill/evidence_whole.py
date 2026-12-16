@@ -7,7 +7,7 @@ recorded: the root of the sum of the slices' squares.
 Pure functions over records: `combine_step` (one step), `whole_series` (every step of every rank's records, for the
 readers of records: `whole_norms` over a store's run folder, MCP's `get_series` with `whole`), `RankSlices` and
 `newest_whole` (what the judge keeps of a rank between looks, and the block it puts under `replica.whole_norms` in
-the run's cross-rank object), `fold_whole` and `whole_line` (the all-ranks view, which opens no part). Nothing is
+the run's cross-rank object), `fold_whole` and `whole_lines` (the all-ranks view, which opens no part). Nothing is
 combined from fewer ranks than the label names: a rank missing, behind, stopped, of another start, or whose
 gradient was not read leaves the value under the block's `not_checked` with the ranks named, never a value made of
 the ranks that are there.
@@ -31,13 +31,14 @@ from . import evidence_status as _ev_status
 WHOLE_CHECK = "whole_norms"
 LABEL_KEY = "slices"
 WHOLE_VERSION = 1
-WINDOW = 128
+STEPS_HELD = 128
 """Steps of each rank the judge holds to pair with the other ranks' (`RankSlices`)."""
 BY_RANK_MOST = 65_536
 """The most slice values (parameters times ranks) the status's block lists beside the whole values."""
 PARAMS_MOST = 16_384
 """The most parameters the status's block lists; past it only the total and the count."""
-LISTED = 8
+PARAMETERS_LISTED = 8
+"""The most parameter names an entry of `not_checked`, or a phrase of `not_combined_said`, lists."""
 
 UNLABELLED_WORDS = ("no rank's records label a slice of a parameter: no parameter is sharded, or the records were"
                     " written before TensorQuill labelled slices, so each rank's values are its own and none is"
@@ -101,9 +102,9 @@ def _entry(why: str, ranks: Iterable[int], reason: str, *, step: Any = None, par
     if step is not None:
         out["step"] = step
     if names:
-        out["parameters"] = names[:LISTED]
-        if len(names) > LISTED:
-            out["parameters_omitted"] = len(names) - LISTED
+        out["parameters"] = names[:PARAMETERS_LISTED]
+        if len(names) > PARAMETERS_LISTED:
+            out["parameters_omitted"] = len(names) - PARAMETERS_LISTED
     out.update(more)
     out["reason"] = reason
     return out
@@ -195,6 +196,7 @@ def combine_step(
         unread: dict[int, set[str]] = {}
         no_gradient: set[str] = set()
         combined: dict[str, float] = {}
+        weighed = [rank for rank in group if isinstance(rows[rank].get("weight_norms"), Mapping)]
         for name, counts in locals_.items():
             item: dict[str, Any] = {}
             if any_grads:
@@ -208,14 +210,12 @@ def combine_step(
                 else:
                     item["grad_norm"] = {"whole": value, "by_rank": by_rank, "slice": True}
                     combined[name] = value
-            weighed = [rank for rank in group if isinstance(rows[rank].get("weight_norms"), Mapping)]
             if weighed and len(weighed) == len(group):
                 value, by_rank, missed, _ = _combine({rank: rows[rank]["weight_norms"].get(name) for rank in group}, counts)
                 if not missed:
                     item["weight_norm"] = {"whole": value, "by_rank": by_rank, "slice": True}
             if item:
                 made["params"][name] = item
-        weighed = [rank for rank in group if isinstance(rows[rank].get("weight_norms"), Mapping)]
         if weighed and len(weighed) != len(group):
             entries.append(_entry("weight_check_partial", [r for r in group if r not in weighed],
                                   f"no weight check on {_ranks_said(r for r in group if r not in weighed)} at this step,"
@@ -270,9 +270,22 @@ MISSING_WHYS = ("no_records", "capture_stopped", "not_yet", "no_record", "other_
 """The entries that say a rank of a group has no record of the step: the group has no whole value then."""
 
 
+def _is_step(record: Any) -> bool:
+    """A training step's record: a mapping, not a scalar row, with an integer step."""
+    return (isinstance(record, Mapping) and not is_scalar_record(record) and isinstance(record.get("step"), int)
+            and not isinstance(record.get("step"), bool))
+
+
 def _training(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    return [dict(r) for r in records if isinstance(r, Mapping) and not is_scalar_record(r)
-            and isinstance(r.get("step"), int) and not isinstance(r.get("step"), bool)]
+    return [dict(r) for r in records if _is_step(r)]
+
+
+def _keep_label(labels: dict[Any, dict[str, Any] | None], record: Mapping[str, Any]) -> None:
+    """Keep in `labels` the newest label the record's attempt wrote, None for an attempt that wrote none yet."""
+    found = label_of(record)
+    attempt = record.get("attempt", 0)
+    if found is not None or attempt not in labels:
+        labels[attempt] = found if found is not None else labels.get(attempt)
 
 
 def _rank_data(records: list[dict[str, Any]]) -> tuple[dict[Any, dict[str, Any] | None], list[dict[str, Any]]]:
@@ -280,10 +293,7 @@ def _rank_data(records: list[dict[str, Any]]) -> tuple[dict[Any, dict[str, Any] 
     records as the detectors resolve them, slim."""
     labels: dict[Any, dict[str, Any] | None] = {}
     for record in records:
-        found = label_of(record)
-        attempt = record.get("attempt", 0)
-        if found is not None or attempt not in labels:
-            labels[attempt] = found if found is not None else labels.get(attempt)
+        _keep_label(labels, record)
     return labels, [_slim(r) for r in _ev_records.resolve_attempts(records)]
 
 
@@ -397,7 +407,7 @@ def whole_series(records: Mapping[int, Iterable[Mapping[str, Any]]] | Iterable[M
 
 class RankSlices:
     """What the judge keeps of one rank for the whole values between looks: the label each attempt wrote, and the
-    newest `WINDOW` step records, slim (`_slim`, its own copies, never the caller's maps), which `newest_whole`
+    newest `STEPS_HELD` step records, slim (`_slim`, its own copies, never the caller's maps), which `newest_whole`
     resolves across attempts as the readers do, so a step a later attempt rolled back is never the newest. Ranks further apart than
     the window read `not_yet` until the one behind catches up."""
 
@@ -406,17 +416,13 @@ class RankSlices:
     def __init__(self, rank: int) -> None:
         self.rank = rank
         self.labels: dict[Any, dict[str, Any] | None] = {}
-        self.rows: deque[dict[str, Any]] = deque(maxlen=WINDOW)
+        self.rows: deque[dict[str, Any]] = deque(maxlen=STEPS_HELD)
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> None:
         for record in records:
-            if (is_scalar_record(record) or record.get("rank", 0) != self.rank or not isinstance(record.get("step"), int)
-                    or isinstance(record.get("step"), bool)):
+            if not _is_step(record) or record.get("rank", 0) != self.rank:
                 continue
-            attempt = record.get("attempt", 0)
-            found = label_of(record)
-            if found is not None or attempt not in self.labels:
-                self.labels[attempt] = found if found is not None else self.labels.get(attempt)
+            _keep_label(self.labels, record)
             self.rows.append(_slim(record))
 
 
@@ -572,13 +578,15 @@ def whole_lines(evidence: Mapping[str, Any]) -> list[str]:
 
 
 def not_combined_said(not_combined: Mapping[str, Any]) -> list[str]:
-    """One phrase a reason: "not combined for <how many> sharded parameters (<the first LISTED names>): <reason>"."""
+    """One phrase a reason: "not combined for <how many> sharded parameters (<the first PARAMETERS_LISTED names>):
+    <reason>"."""
     by_reason: dict[str, list[str]] = {}
     for name, reason in not_combined.items():
         by_reason.setdefault(str(reason), []).append(str(name))
     out = []
     for reason, names in by_reason.items():
-        shown = ", ".join(names[:LISTED]) + (f" and {len(names) - LISTED} more" if len(names) > LISTED else "")
+        more = len(names) - PARAMETERS_LISTED
+        shown = ", ".join(names[:PARAMETERS_LISTED]) + (f" and {more} more" if more > 0 else "")
         out.append(f"not combined for {len(names)} sharded parameter{'s' if len(names) != 1 else ''} ({shown}): {reason}")
     return out
 

@@ -263,9 +263,9 @@ def test_the_judges_block_has_no_whole_value_while_a_rank_the_label_names_has_no
 
 
 def test_the_judge_holds_a_bounded_window_of_each_rank_and_its_block_of_the_newest_start():
-    records = two_ranks(steps=range(evidence_whole.WINDOW + 50))
+    records = two_ranks(steps=range(evidence_whole.STEPS_HELD + 50))
     slices = held(records)
-    assert all(len(s.rows) == evidence_whole.WINDOW for s in slices.values())
+    assert all(len(s.rows) == evidence_whole.STEPS_HELD for s in slices.values())
     later = two_ranks(steps=range(500, 503), launch=LATER)
     for rank, rows in later.items():
         for row in rows:

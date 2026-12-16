@@ -6,9 +6,8 @@ Split from `evidence.py` on Dec 6, 2026, its code moved unchanged; `evidence.py`
 `tensorquill.evidence.<name>` still finds it. Of the evidence modules it imports `evidence_common`,
 `evidence_kinds`, `evidence_records`, `evidence_moe`, `evidence_steps`, `evidence_gradients`,
 `evidence_activations`, `evidence_trends`, `evidence_weights`, `evidence_liveness`, `evidence_thresholds`,
-`evidence_checks`, `evidence_status`, `evidence_replica`, `evidence_whole`. It must not import `evidence`, nor a module
-after it in
-the order `evidence.py`'s docstring gives.
+`evidence_checks`, `evidence_status`, `evidence_replica`, `evidence_whole`. It must not import `evidence`, nor
+a module after it in the order `evidence.py`'s docstring gives.
 """
 
 from __future__ import annotations
