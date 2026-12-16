@@ -113,6 +113,8 @@ def main() -> int:
                         help="FSDP2 with MixedPrecisionPolicy(param_dtype=bfloat16, output_dtype=float32)")
     parser.add_argument("--probe-form", choices=("callable", "tensor", "mapping"), default="callable",
                         help="probe= as the callable, the fixed batch, or a mapping of it by keyword")
+    parser.add_argument("--rank1-close-at", type=int, default=None,
+                        help="rank 1 closes its session at the start of this step and trains on")
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
@@ -248,6 +250,9 @@ def main() -> int:
     say("session started")
     gens = [torch.Generator().manual_seed(100 + r) for r in (range(2) if args.flavor == "global" else [rank])]
     for step in range(args.steps):
+        if rank == 1 and step == args.rank1_close_at and session is not None:
+            session.close()
+            say("session closed")
         batches = [(torch.randn(8, 16, generator=g), torch.randn(8, 4, generator=g)) for g in gens]
         x, y = torch.cat([b[0] for b in batches]), torch.cat([b[1] for b in batches])
         say(f"step {step} forward")

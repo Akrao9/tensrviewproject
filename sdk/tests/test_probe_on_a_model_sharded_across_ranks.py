@@ -241,6 +241,22 @@ def test_under_a_bf16_policy_every_rank_probes_with_fsdp2s_casts(form: str, tmp_
             assert [p for p in r["phases"] if " output " in p] == ["probe 1 output float32", "probe 2 output float32"]
 
 
+@pytest.mark.parametrize("stepping", ["auto", "manual", "scaler", "two"])
+def test_a_rank_that_closes_its_session_while_the_others_train_on_still_runs_the_probe_with_them(
+    stepping: str, tmp_path: Path
+) -> None:
+    """Rank 1 closes its session at step 5 and trains on: its session keeps counting its step ends and runs the probe's
+    pass at each probe step, recording nothing, so rank 0's probes after the close meet it and both train every step."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-close-at", "5", "--stepping", stepping,
+                      steps=STEPS)
+    _ended_together(run)
+    zero, one = run["ranks"]
+    assert "session closed" in one["trace"]
+    assert zero["entered"] == one["entered"] == len(SCHEDULED), where(run)
+    assert [step for step, p in probes(zero["records"]) if p.get("histograms")] == SCHEDULED
+    assert [step for step, _ in probes(one["records"])] == [3]
+
+
 def test_capture_that_stops_on_a_rank_while_its_probe_runs_leaves_every_rank_training(tmp_path: Path) -> None:
     """Rank 1's writer fails on a write made while rank 1's first probe runs (the probe waits for one; every write is
     slow, so the writer is behind): the stop is taken at rank 1's next step end, after its probe has gathered as

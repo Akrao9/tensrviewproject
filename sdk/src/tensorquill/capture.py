@@ -1002,6 +1002,7 @@ class Session:
         if _frozen_enabled(frozen_check):
             self._frozen_watch = _frozen_start(model, frozen_check, frozen_samples, weight_every or WEIGHT_EVERY, _warn)
         _close_at_exit(self)
+        _retire_counting_sessions(model)
 
     def _install(
         self, undo: list[Callable[[], Any]], *, plan: _Plan, modules: Mapping[str, nn.Module], clip_norm: bool,
@@ -4372,8 +4373,8 @@ class Session:
         become no-ops (taking them out now could be inside PyTorch's loop over them, which would
         raise) and `close()` removes them; with a `replica_group` too, since the scheduled check
         issues no collective a stopped rank would have to keep entering. On a session whose probe
-        runs on every rank of a model sharded across ranks they stay, with the scaler's watch, so
-        the steps go on being counted and the probe run at its steps (`_probe_unrecorded`). `close()` then writes no
+        runs on every rank of a model sharded across ranks they stay, with the scaler's watch, also
+        after `close()`, so the steps go on being counted and the probe run at its steps (`_probe_unrecorded`). `close()` then writes no
         end marker but a stop notice (`sink.write_stop_notice`, `WAVE_AS_CONTRACT.md` section 5.1), so
         the file reads as `capture_stopped`, never as closed; a file whose notice could not be written,
         or that grew past it, reads as cut off.
@@ -4609,18 +4610,32 @@ class Session:
         A scalar still pending here with no step in memory to take it is said to be left out once
         the writer has ended, and not at all when capture has stopped by then (`_no_step_for`): the
         stop's warning is then the one thing `close()` says, whether the sink's failure came before
-        `close()` or during it."""
+        `close()` or during it.
+
+        On a model sharded across ranks whose probe runs on every rank, a rank that closes its session
+        while the others train on keeps what a stopped session keeps: its optimizer hooks and its
+        scaler's watch stay, its step ends (automatic, or its own `step()` and `record_step()`) are
+        still counted, and at each probe step it runs the probe's pass with the others and records
+        nothing, so their probes do not wait for it. A new session on the same model takes those
+        hooks off (`_retire_counting_sessions`). A forked child's close takes them off at once."""
         if self._closed and not self._close_owed:
             return
         try:
             self._closed, self._close_owed = True, False
             self._step_account.clear_on_close()
             _open_sessions.discard(self)
+            try:
+                forked = os.getpid() != self._pid
+            except Exception:  # noqa: BLE001
+                forked = False
+            counting = self._probe_ranks and not forked
+            if counting:
+                _counting_after_close.append(self)
             for undo in (
                 lambda: datawait.unwatch(self),
-                lambda: [handle.remove() for handle in self._optimizer_handles],
+                lambda: [handle.remove() for handle in self._optimizer_handles] if not counting else None,
                 lambda: _unwatch_clipping(self),
-                self._step_account.unwatch_scaler,
+                self._step_account.unwatch_scaler if not counting else (lambda: None),
                 self._unwatch_mirror,
                 self._updates_tracker.on_close_cleanup,
             ):
@@ -4628,10 +4643,6 @@ class Session:
                     undo()
                 except Exception:  # noqa: BLE001
                     pass
-            try:
-                forked = os.getpid() != self._pid
-            except Exception:  # noqa: BLE001
-                forked = False
             if forked:
                 self._replica_group = None
                 return
@@ -5349,6 +5360,11 @@ def _bounded(work: Callable[[], Any], seconds: float) -> None:
 
 
 _open_sessions: "weakref.WeakSet[Session]" = weakref.WeakSet()
+# Closed sessions whose probe runs on every rank of a model sharded across ranks: their optimizer hooks and scaler
+# watch stay after close so that they go on counting step ends and running the probe's pass (`Session.close`), and
+# they are held here so that those hooks never outlive them; a new session on the same model takes them off
+# (`_retire_counting_sessions`).
+_counting_after_close: "list[Session]" = []
 _exit_registered = False
 _exit_lock = threading.Lock()
 
@@ -5372,6 +5388,19 @@ def _uncaught_exception() -> BaseException | None:
     if found is None:
         found = getattr(sys, "last_value", None)
     return found if isinstance(found, BaseException) else None
+
+
+def _retire_counting_sessions(model: nn.Module) -> None:
+    """Take off the optimizer hooks and scaler watch a closed session on `model` kept to go on counting its step ends:
+    a new session on the model counts them from now on. Never raises."""
+    for session in [s for s in _counting_after_close if s._model is model]:
+        _counting_after_close.remove(session)
+        for undo in (lambda: [handle.remove() for handle in session._optimizer_handles],
+                     session._step_account.unwatch_scaler):
+            try:
+                undo()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _close_open_sessions() -> None:

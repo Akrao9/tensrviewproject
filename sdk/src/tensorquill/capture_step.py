@@ -286,7 +286,7 @@ class _StepAccount:
     def before_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> tuple[Any, Any] | None:
         try:
             s = self.session
-            if s._closed:
+            if s._closed and not s._probe_ranks:
                 return
             wrapper = _caller_frame(1)
             if _initialising_state(wrapper):
@@ -294,7 +294,7 @@ class _StepAccount:
             if not s._owns(optimizer):
                 self.foreign_stepped = True
                 s._note_shards(optimizer)
-                if not s._stopped:
+                if not s._stopped and not s._closed:
                     s._note_foreign_step(optimizer)
                 return
             if self.step_depth and _on_stack(self.outer_frame, wrapper.f_back):
@@ -311,7 +311,7 @@ class _StepAccount:
                 if ender is not None and optimizer is ender:
                     if lead is not ender:
                         self.lead, lead = weakref.ref(ender), ender
-                elif lead is None and self.ends_step_waiting >= 0 and not s._stopped:
+                elif lead is None and self.ends_step_waiting >= 0 and not s._stopped and not s._closed:
                     self.ends_step_waiting += 1
                     if self.ends_step_waiting == FOREIGN_STEPS_WARNING:
                         self.ends_step_waiting = -1
@@ -342,7 +342,7 @@ class _StepAccount:
                     self.since_lead.add(optimizer)
                 except TypeError:
                     pass
-            if s._stopped:
+            if s._stopped or s._closed:
                 return
             if self.leading and s._frozen and (s.updates or s._grads_wanted()):
                 s._take_unfrozen()
@@ -458,7 +458,7 @@ class _StepAccount:
         s = self.session
         ticks = s._step_ends
         try:
-            if s._closed or _initialising_state(_caller_frame(1)) or not s._owns(optimizer):
+            if (s._closed and not s._probe_ranks) or _initialising_state(_caller_frame(1)) or not s._owns(optimizer):
                 return
             if self.step_depth > 1:
                 self.step_depth -= 1
@@ -476,7 +476,7 @@ class _StepAccount:
                     self.since_lead.clear()
             if self.leading:
                 self.mark_lead_grad(optimizer)
-            if s._stopped:
+            if s._stopped or s._closed:
                 if self.leading and not self.commit_on_update:
                     self.end_unrecorded(ticks, None)
                 return
@@ -754,9 +754,9 @@ class _StepAccount:
     def scaler_before_update(self, scaler: Any) -> bool:
         """Before `scaler.update()`: whether this update ends a step for the session."""
         s = self.session
-        if s._closed:
+        if s._closed and not s._probe_ranks:
             return False
-        if not s._stopped:
+        if not s._stopped and not s._closed:
             try:
                 ends = self.record_scaler(scaler) or self.stepped
                 if ends and self.commit_on_update and (s._grads_wanted() or s._grads_partial):
@@ -776,7 +776,7 @@ class _StepAccount:
         self.consumed_verdicts.clear()
         self.given_back.clear()
         try:
-            if ends and self.commit_on_update and not s._closed and s._stopped:
+            if ends and self.commit_on_update and (s._stopped or s._closed):
                 self.end_unrecorded(ticks, None)
                 return
             if ends and self.commit_on_update and not s._closed:
@@ -877,7 +877,7 @@ class _StepAccount:
         """End one optimizer step manually (`auto_step=False`)."""
         s = self.session
         if s._closed_call("step()"):
-            if s._stopped and not s._closed and not s.auto_step:
+            if not s.auto_step and (s._probe_ranks or not s._closed):
                 self.end_unrecorded(s._step_ends, _counted_step(step))
             return
         if s.auto_step:
@@ -924,7 +924,7 @@ class _StepAccount:
         """Record norm, scalars, learning rate, and step boundary in one call (`auto_step=False`)."""
         s = self.session
         if s._closed_call("record_step()"):
-            if s._stopped and not s._closed and not s.auto_step:
+            if not s.auto_step and (s._probe_ranks or not s._closed):
                 self.end_unrecorded(s._step_ends, _counted_step(step))
             return
         if s.auto_step:
@@ -1020,6 +1020,7 @@ class _StepAccount:
                 if self._from_signal_handler(error):
                     raise
                 if s._queue_ended:
+                    self.end_unrecorded(ticks)
                     return
                 s._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
             if s._stopped:
@@ -1175,6 +1176,7 @@ class _StepAccount:
         self.commit_cut, self.consumed_now = None, set()
         if self.commit_abandoned is not None:
             self.mend_abandoned()
+            self.end_unrecorded(ticks)
             return
         if s._phase != "train":
             s.set_phase("train")

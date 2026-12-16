@@ -18,7 +18,7 @@ import torch
 from torch import nn
 
 import tensorquill
-from tensorquill import capture_step
+from tensorquill import capture, capture_step
 from tensorquill.sink import MemorySink
 
 STEPS, PROBE_EVERY, STOP_AT = 8, 4, 3
@@ -62,6 +62,8 @@ def _train(way: str, state: str, monkeypatch: pytest.MonkeyPatch) -> tuple[int, 
         for step in range(STEPS):
             if step == STOP_AT and state == "stopped":
                 session.stop(RuntimeError("planted: the loop's own code raised"))
+            if step == STOP_AT and state == "closed":
+                session.close()
             x, y = torch.randn(8, 4), torch.randn(8, 2)
 
             def closure() -> torch.Tensor:
@@ -87,13 +89,41 @@ def _train(way: str, state: str, monkeypatch: pytest.MonkeyPatch) -> tuple[int, 
                 session.record_step(loss=loss.detach())
         ends = session._step_ends
         session.close()
+        capture._retire_counting_sessions(model)
     return ends, len(passes)
 
 
-@pytest.mark.parametrize("state", ["healthy", "stopped", "raised"])
+@pytest.mark.parametrize("state", ["healthy", "stopped", "raised", "closed"])
 @pytest.mark.parametrize("way", WAYS)
 def test_every_step_end_is_counted_once_and_the_probe_passes_at_the_same_steps(
     way: str, state: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ends, passes = _train(way, state, monkeypatch)
     assert (ends, passes) == (STEPS, STEPS // PROBE_EVERY)
+
+
+def test_a_new_session_on_the_same_model_takes_over_a_closed_sessions_count() -> None:
+    """A closed session whose probe runs on every rank keeps its optimizer hooks to go on counting; a new session on
+    the same model takes them off, so only the new one counts from then on."""
+    model = nn.Linear(4, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    options = dict(sink=MemorySink(), every=2, heartbeat_seconds=None, stack_seconds=None)
+
+    def step() -> None:
+        model(torch.randn(3, 4)).sum().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        first = tensorquill.init(model, **options)
+        first._probe_ranks = True
+        step()
+        first.close()
+        step()
+        assert first._step_ends == 2
+        second = tensorquill.init(model, **{**options, "sink": MemorySink()})
+        step()
+        second.close()
+    assert (first._step_ends, second._step_ends) == (2, 1)
+    assert first not in capture._counting_after_close
