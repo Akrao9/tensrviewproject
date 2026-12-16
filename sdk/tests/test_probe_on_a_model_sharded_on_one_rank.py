@@ -14,12 +14,16 @@ Held here, each in a process group of one over Gloo on the CPU:
   a relative 1e-6 (the histograms' counts exactly), and the probe's kinds are checked; the head is read whole,
   whether it sits in the root unit or is a unit of its own, because FSDP2 has gathered its weight before the probe's
   hook reads it;
-- after a probe every unit sharded before it is sharded again, so the model holds its own sharded parameters, and
-  the steps after it are bit for bit those of a run without the probe;
+- after a probe that returned every unit sharded before it is sharded again, so the model holds its own sharded
+  parameters, and the steps after it are bit for bit those of a run without the probe;
 - a probe that raises inside a block is reported and training goes on as without the probe; the root unit keeps its
   gathered parameters until the next backward, as FSDP2 leaves any forward that raised (no call of FSDP2's public
   interface on PyTorch 2.7 shards it again without changing its settings or running the model's `state_dict`
-  hooks), so a session closed right then says, wrongly, that the root's parameters were added after `init`;
+  hooks), or until a `state_dict()`, whose FSDP2 hook shards it first; the scan of new parameters holds its
+  judgement of them until then, so nothing is said of them, neither by the scan due on that step nor at a close
+  right after it, while a parameter truly added is still named;
+- a unit whose `reshard()` raises is named under the record's `reshard_failed` and said once, beside the probe's
+  results or its own error, which it never replaces, and every unit after it is still tried;
 - the mesh decides: a process whose environment and process group say one rank, holding parameters on a mesh of two,
   keeps the probe off; a model on a mesh of one whose process group was destroyed before `init` keeps it on, and
   `init` starts no group; a model sharded after `init` is not seen;
@@ -250,8 +254,9 @@ def _raising_probe(model: nn.Module) -> torch.Tensor:
 def test_a_probe_that_raises_inside_a_sharded_model_is_reported_and_training_goes_on(one_rank):
     """The probe's error is on its step's record and said once a probe, training goes on, the model is in training
     mode again, and the steps after it are bit for bit those of a run without the probe. The unit the forward raised
-    in is sharded again; the root unit keeps its gathered parameters until the next backward, as FSDP2 leaves any
-    forward that raised (its own state still reads as inside a forward, and its `reshard()` then keeps them)."""
+    in is sharded again; the root unit keeps its gathered parameters until the next backward (or a `state_dict()`),
+    as FSDP2 leaves any forward that raised (its own state still reads as inside a forward, and its `reshard()`
+    then keeps them)."""
     without = _train(_shard(_model(), "one"), probe=None, steps=STEPS + 1)
     failed = _train(_shard(_model(), "one"), probe=_raising_probe, steps=STEPS + 1)
     probes = [(r["step"], r["probe"]) for r in failed["records"] if "probe" in r]
@@ -282,11 +287,144 @@ def test_right_after_a_probe_that_raised_the_unit_it_raised_in_is_sharded_again(
         with warnings.catch_warnings(record=True) as said:
             warnings.simplefilter("always")
             session.close()
-    # Closed right after the raised probe, with no backward between: the session reads the root's gathered
-    # parameters as parameters added after `init` and says so, wrongly. A step between them leaves nothing to say
-    # (the test above).
-    assert [str(w.message)[:80] for w in said] == [
-        "TensorQuill is not recording the parameters 'embed.weight', 'lm_head.weight', 'l"]
+    # Closed right after the raised probe, with no backward between: the root's gathered parameters are held from the
+    # scan of new parameters, and nothing is said of them.
+    assert [str(w.message) for w in said] == []
+
+
+NEW = "TensorQuill is not recording the parameter"
+
+
+@needs_cpu_fsdp2
+def test_the_scan_due_on_the_step_a_probe_raised_holds_the_gathered_root_and_still_names_what_is_new(one_rank):
+    """With `every=50` and `probe_every=50` the probe at step 49 raises and the scan of new parameters runs in the
+    flush right after it, while the root unit still holds its gathered parameters and backwards are still to come.
+    The scan holds its judgement of those until they read sharded again, so nothing is said of them, then or at
+    close; a parameter added under another unit before the probe is still named at that scan, and one added under the
+    root after it is named at close, when the root reads sharded again."""
+    model = _shard(_model(), "one")
+    gathered: list[str] = []
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=50, heartbeat_seconds=None,
+                                   stack_seconds=None, probe=_raising_probe, probe_every=50, probe_head="lm_head")
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        data = torch.Generator().manual_seed(2)
+        for step in range(52):
+            if step == 10:
+                model.blocks[0].extra = nn.Parameter(torch.zeros(3))
+            if step == 50:
+                model.extra = nn.Parameter(torch.zeros(3))
+            optimizer.zero_grad()
+            ids = torch.randint(0, VOCAB, (2, 8), generator=data)
+            F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+            optimizer.step()
+            if step == 49:
+                gathered = sorted(n for n, p in model.named_parameters() if type(p).__name__ != "DTensor")
+                at_the_scan = [str(w.message) for w in said]
+        records = session._sink.records
+        session.close()
+    assert [(r["step"], r["probe"]) for r in records if "probe" in r] == [
+        (49, {"error": "RuntimeError: planted inside the block"})]
+    assert gathered == ["blocks.0.extra", "embed.weight", "lm_head.bias", "lm_head.weight"]
+    named = [line for line in (str(w.message) for w in said) if line.startswith(NEW)]
+    assert [line for line in at_the_scan if line.startswith(NEW)] == named[:1]
+    assert [line.split(":")[0] for line in named] == [f"{NEW} 'blocks.0.extra'", f"{NEW} 'extra'"]
+
+
+def _reshard_raises(unit: nn.Module) -> None:
+    def reshard() -> None:
+        raise RuntimeError("planted in reshard")
+
+    unit.reshard = reshard
+
+
+def _tried(unit: nn.Module, calls: list[str], name: str) -> None:
+    reshard = unit.reshard
+
+    def tried() -> None:
+        calls.append(name)
+        reshard()
+
+    unit.reshard = tried
+
+
+@needs_cpu_fsdp2
+def test_a_reshard_that_raises_after_a_probe_that_returned_keeps_its_results_and_is_on_the_record(one_rank):
+    """The root unit's `reshard()` raises after a probe that returned: the probe's results stay on the record, the
+    failure is beside them under `reshard_failed` (the unit's module name, the root as `(root)`, with the error) and
+    said once, every unit after it is still tried, and the root's gathered parameters are held from the scan of new
+    parameters, so closing then says nothing of them."""
+    model = _shard(_model(), "one")
+    calls: list[str] = []
+    _reshard_raises(model)
+    _tried(model.blocks[1], calls, "blocks.1")
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                               stack_seconds=None, probe=PROBE, probe_every=1, probe_head="lm_head")
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        try:
+            result = session._probe()
+        finally:
+            session.close()
+    assert set(result["histograms"]) == {"blocks.0", "blocks.1"} and "error" not in result, result
+    assert result["reshard_failed"] == {"(root)": "RuntimeError: planted in reshard"}
+    assert calls == ["blocks.1"]
+    assert [str(w.message) for w in said] == [
+        "TensorQuill could not shard again after the probe the FSDP2 unit (root) (RuntimeError: planted in reshard):"
+        " it holds its gathered parameters until FSDP2 shards it again."]
+
+
+@needs_cpu_fsdp2
+def test_a_reshard_that_raises_after_a_probe_that_raised_leaves_the_probes_error_on_the_record(one_rank):
+    model = _shard(_model(), "one")
+    _reshard_raises(model.blocks[1])
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                               stack_seconds=None, probe=_raising_probe, probe_every=1)
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        try:
+            result = session._probe()
+        finally:
+            session.close()
+    assert result == {"error": "RuntimeError: planted inside the block",
+                      "reshard_failed": {"blocks.1": "RuntimeError: planted in reshard"}}
+
+
+@needs_cpu_fsdp2
+def test_a_checkpoint_or_a_state_dict_on_the_step_a_probe_raised(one_rank):
+    """What a TensorQuill checkpoint call and a `state_dict()` see on the step a probe raised, with the root unit
+    still gathered. `session.checkpoint` reads only the dict it is given, and at a load compares it by name and shape
+    with the modules' own parameter tables, where the root's gathered parameters have the names and the shapes of the
+    sharded ones on a mesh of one: all 11 match. A `state_dict()` runs FSDP2's state-dict hook, which shards the root
+    again first, so the dict holds the sharded parameters (a save made from it records what a save on any other step
+    records) and the model reads sharded from then on, with nothing left for the scan of new parameters to hold."""
+    model = _shard(_model(), "one")
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                                   stack_seconds=None, probe=_raising_probe, probe_every=2)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        data = torch.Generator().manual_seed(2)
+        saved = {"model": model.state_dict()}
+        for step in range(3):
+            optimizer.zero_grad()
+            ids = torch.randint(0, VOCAB, (2, 8), generator=data)
+            F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+            optimizer.step()
+            if step == 1:
+                gathered = sorted(n for n, p in model.named_parameters() if type(p).__name__ != "DTensor")
+                session.checkpoint(saved, event="load", model_state=saved["model"])
+                state = model.state_dict()
+                kinds = {name: type(p).__name__ for name, p in model.named_parameters()}
+        records = session._sink.records
+        session.close()
+    assert gathered == ["embed.weight", "lm_head.bias", "lm_head.weight"]
+    loaded = [r["checkpoint"]["load"]["tensors"] for r in records if "load" in r.get("checkpoint", {})]
+    assert [(t["state"], t["model"], t["matched"]) for t in loaded] == [("compared", 11, 11)]
+    assert {type(value).__name__ for value in state.values()} == {"DTensor"}
+    assert set(kinds.values()) == {"DTensor"}
+    assert not any(str(w.message).startswith(NEW) for w in said)
 
 def _probe_said(model: nn.Module, **init) -> tuple[list[str], list[dict]]:
     """What `init` says and the probes recorded over `STEPS` steps of `model` with `probe=` set."""

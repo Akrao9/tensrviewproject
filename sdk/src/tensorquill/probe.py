@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .distributed import SIGNATURE_NAME, _dtype_word, _mix, _signed, dtype_name, fold64_finish, fold64_sum
+from .distributed import DTensor, SIGNATURE_NAME, _dtype_word, _mix, _signed, dtype_name, fold64_finish, fold64_sum
 from .sink import _finite
 
 HIST_BINS = 64
@@ -64,6 +64,8 @@ class ProbeState:
         self.device_names: dict[int, str | None] = {}
         self.compare_buffers: list[tuple[str, torch.Tensor, list[int], str]] = []
         self.compare_buffers_unread: str | None = None
+        self.reshard_failed: dict[str, str] = {}
+        self.left_gathered: list[torch.Tensor] = []
 
 
 def install_probe_hooks(blocks: list[tuple[str, nn.Module]], state: ProbeState) -> list[Any]:
@@ -994,41 +996,67 @@ def _eager_stance() -> contextlib.AbstractContextManager[Any]:
     return set_stance("force_eager") if set_stance is not None else contextlib.nullcontext()
 
 
+def _unit_type() -> type | None:
+    """FSDP2's unit type, from `torch.distributed.fsdp` if it is already imported (nothing is imported here)."""
+    unit = getattr(sys.modules.get("torch.distributed.fsdp"), "FSDPModule", None)
+    return unit if isinstance(unit, type) and DTensor is not None else None
+
+
+def _held(module: nn.Module, unit: type) -> Iterator[torch.Tensor]:
+    """The parameters registered on `module` and below it, not below a unit inside it."""
+    yield from module.parameters(recurse=False)
+    for child in module.children():
+        if not isinstance(child, unit):
+            yield from _held(child, unit)
+
+
 def _sharded_units(model: nn.Module) -> list[nn.Module]:
     """The FSDP2 units inside `model` (modules `fully_shard` was applied to) whose parameters, those below the
     unit and not below a unit inside it, are all registered sharded, as DTensors, before the probe. Found by the
-    type FSDP2 gives such a module, from `torch.distributed.fsdp` if it is already imported (nothing is imported
-    here); none on a model FSDP2 never touched. Anything that cannot be read gives none."""
+    type FSDP2 gives such a module (`_unit_type`); none on a model FSDP2 never touched. Anything that cannot be
+    read gives none."""
     try:
-        unit = getattr(sys.modules.get("torch.distributed.fsdp"), "FSDPModule", None)
-        if not isinstance(unit, type):
+        unit = _unit_type()
+        if unit is None:
             return []
-
-        def held(module: nn.Module) -> Iterator[torch.Tensor]:
-            yield from module.parameters(recurse=False)
-            for child in module.children():
-                if not isinstance(child, unit):
-                    yield from held(child)
-
-        return [
-            module for module in model.modules()
-            if isinstance(module, unit) and all(type(p).__name__ == "DTensor" for p in held(module))
-        ]
+        return [module for module in model.modules()
+                if isinstance(module, unit) and all(isinstance(p, DTensor) for p in _held(module, unit))]
     except Exception:  # noqa: BLE001
         return []
 
 
-def _reshard(units: list[nn.Module]) -> None:
-    """Shard again the FSDP2 units that were sharded before the probe. The probe's forward gathers each unit's
-    parameters, and FSDP2 keeps the root unit's gathered after a forward, expecting the backward that a training
-    forward has; after a probe none comes, so the root would hold its gathered parameters, not the sharded ones the
-    optimizer and the session hold, until the next backward. `FSDPModule.reshard()` frees the gathered copy and
-    registers the sharded parameters again; it sends nothing to another rank (PyTorch 2.6.0 and 2.15.0). After a
-    probe that raised, the unit it raised in is sharded again, but the root's own state still reads as inside a
-    forward, where its `reshard()` keeps the gathered parameters: the root holds them until the next backward, as
-    FSDP2 leaves any forward that raised."""
+def _reshard(model: nn.Module, units: list[nn.Module], state: ProbeState) -> None:
+    """Shard again the FSDP2 units that were sharded before the probe, and note on `state` what stays gathered.
+    Never raises.
+
+    The probe's forward gathers each unit's parameters, and FSDP2 keeps the root unit's gathered after a forward,
+    expecting the backward that a training forward has; after a probe none comes, so the root would hold its gathered
+    parameters, not the sharded ones the optimizer and the session hold. `FSDPModule.reshard()` frees the gathered
+    copy and registers the sharded parameters again; it sends nothing to another rank (PyTorch 2.6.0 and 2.15.0).
+    Each unit is tried on its own: one whose `reshard()` raises is named in `state.reshard_failed` (its module name,
+    the root as `(root)`, with the error) and the units after it are still tried.
+
+    After a probe that raised, the unit it raised in is sharded again, but the root's own state still reads as inside
+    a forward, where its `reshard()` keeps the gathered parameters. The root then holds them until FSDP2 shards it
+    again, at the next backward, or at a `state_dict()` or `load_state_dict()`, whose FSDP2 hook shards it first
+    (measured on the CPU, PyTorch 2.15.0, Dec 16, 2026). The parameters still gathered after this, of any unit sharded
+    before the probe, are in `state.left_gathered`: the session's scan of new parameters holds its judgement of them
+    until they read sharded again (`Session._say_new_trainable`)."""
+    failed: dict[nn.Module, str] = {}
     for unit in units:
-        unit.reshard()
+        try:
+            unit.reshard()
+        except Exception as error:  # noqa: BLE001  the probe's own error and results are kept
+            failed[unit] = _short_error(error)
+    try:
+        if failed:
+            names = {id(m): name or "(root)" for name, m in model.named_modules()}
+            state.reshard_failed = {names.get(id(unit), type(unit).__name__): why for unit, why in failed.items()}
+        kind = _unit_type()
+        state.left_gathered = [p for unit in units for p in _held(unit, kind) if not isinstance(p, DTensor)] if (
+            kind is not None) else []
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def run_probe(
@@ -1041,8 +1069,10 @@ def run_probe(
 
     The deterministic-algorithms setting is the process's and is left as it is: with it on,
     the histograms count without `histc` (`_histc_counts`) and `index_add_` takes PyTorch's
-    deterministic path on CUDA, so the probe's own work runs either way. On a model sharded by FSDP2 the
-    units sharded before the probe are sharded again after it, whether it returned or raised (`_reshard`)."""
+    deterministic path on CUDA, so the probe's own work runs either way. On a model sharded by FSDP2 each unit
+    sharded before the probe is asked to shard again after it, whether it returned or raised (`_reshard`); a unit
+    that could not be is under `reshard_failed` beside the results, and after a probe that raised the root unit
+    stays gathered until FSDP2 shards it again."""
     training = {module: module.training for module in model.modules()}
     units = _sharded_units(model)
     held = {t.device for t in (*model.parameters(), *model.buffers())} | set(devices)
@@ -1075,8 +1105,10 @@ def run_probe(
     finally:
         for module, flag in training.items():
             module.training = flag
-        _reshard(units)
+        _reshard(model, units, state)
     result: dict[str, Any] = {"histograms": state.histograms, "attention": state.attention}
+    if state.reshard_failed:
+        result["reshard_failed"] = dict(state.reshard_failed)
     if switched:
         result["attention_note"] = "FlashAttention switched to SDPA for the probe"
     elif not state.attention:

@@ -899,6 +899,7 @@ class Session:
         self._owned: weakref.WeakKeyDictionary[Any, tuple[bool, tuple[int, ...]]] = weakref.WeakKeyDictionary()
         self._new_trainable_said: set[str] = set()
         self._trainable_scan_at = 0
+        self._probe_gathered: dict[int, torch.Tensor] = {}
         self._ring_no_optimizer: list[bool] = []
         self._weights_before: torch.Tensor | None = None
         self._not_exact_before: Any = None
@@ -3414,6 +3415,8 @@ class Session:
         devices = sorted({p.device for p in self._params}, key=str) or [self.device]
         hooked = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
         versions = [b._version for b in hooked]
+        state = self._probe_state
+        state.reshard_failed, state.left_gathered = {}, []
         try:
             given = input_signature(self._probe_input) if self._compare else None
             result = run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices)
@@ -3433,11 +3436,20 @@ class Session:
             failed: dict[str, Any] = {"error": f"{type(error).__name__}: {error}"}
             if self._compare:
                 failed["replica_probe"] = {"group": list(self._obs_group or []), "error": failed["error"]}
+            if state.reshard_failed:
+                failed["reshard_failed"] = dict(state.reshard_failed)
             return failed
         finally:
             if hooked:
                 torch._foreach_zero_(hooked)
                 _restore_versions(hooked, versions)
+            self._probe_gathered.update((id(p), p) for p in state.left_gathered)
+            if state.reshard_failed:
+                many = len(state.reshard_failed) != 1
+                shown = ", ".join(f"{name} ({why})" for name, why in state.reshard_failed.items())
+                _warn(f"TensorQuill could not shard again after the probe the FSDP2 unit{'s' if many else ''} {shown}:"
+                      f" {'they hold their' if many else 'it holds its'} gathered parameters until FSDP2 shards"
+                      f" {'them' if many else 'it'} again.", stacklevel=3)
 
     def rebaseline_frozen(self, reason: str = "rebaselined") -> None:
         """Declare that the frozen parameters were changed on purpose (`frozen_check=`): each watched tensor takes a
@@ -3682,17 +3694,26 @@ class Session:
         per `WEIGHT_EVERY` steps, and at close; on the host:
         one pass over the model's parameters, no read of a tensor (about 0.45 ms for 600 parameter
         tensors on a CPU, so under 10 µs a step). Not in the router-only mode, which records
-        parameters only by a hand `record_grads()`, and those trainable at `init` only (SDK-01)."""
+        parameters only by a hand `record_grads()`, and those trainable at `init` only (SDK-01).
+
+        The gathered parameters a probe left registered on a model sharded by FSDP2 (`probe._reshard`: the root
+        unit's after a probe that raised, or a unit's whose `reshard()` raised) are not new: the scan holds its
+        judgement of them while they are registered and judges the model's parameters as usual once they read
+        sharded again. The pass after that is the next one due; a session closed before then says nothing of them."""
         if not (self.grad_every or self.weight_every):
             return
         if not self._closed and self._steps_committed < self._trainable_scan_at:
             return
         self._trainable_scan_at = self._steps_committed + WEIGHT_EVERY
         try:
+            named = list(self._model.named_parameters())
+            if self._probe_gathered:
+                registered = {id(p) for _, p in named}
+                self._probe_gathered = {key: p for key, p in self._probe_gathered.items() if key in registered}
             new = [
-                name for name, p in self._model.named_parameters()
+                name for name, p in named
                 if p.requires_grad and id(p) not in self._param_ids and id(p) not in self._frozen_ids
-                and name not in self._new_trainable_said
+                and id(p) not in self._probe_gathered and name not in self._new_trainable_said
             ]
         except Exception:  # noqa: BLE001
             return
@@ -5558,7 +5579,10 @@ def init(
             training flag and the random number generator state afterwards. On a model
             sharded across more than one rank, or by FSDP1, it is off and said once; on a
             model FSDP2 shards over a mesh of one rank it runs, and every unit sharded before
-            it is sharded again after it.
+            it is sharded again after it, except after a probe that raised: the root unit then
+            keeps its gathered parameters until FSDP2 shards it again, at the next backward or
+            a `state_dict()`, and nothing is said of them meanwhile. A unit that could not be
+            sharded again is named under the probe record's `reshard_failed`.
         probe_every: steps between probe passes (default 1000).
         probe_head: the language-model head the probe reads output-logit numbers from
             (`head` in the probe record: norm, signed mean, log Z, and the gap between
