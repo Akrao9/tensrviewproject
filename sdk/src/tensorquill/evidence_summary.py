@@ -5,7 +5,7 @@ lines for stopped ranks' stacks and the run's end.
 Split from `evidence.py` on Dec 6, 2026, its code moved unchanged; `evidence.py` imports every name here again, so
 `tensorquill.evidence.<name>` still finds it. Of the evidence modules it imports `evidence_common`,
 `evidence_kinds`, `evidence_records`, `evidence_moe`, `evidence_steps`, `evidence_weights`, `evidence_liveness`,
-`evidence_thresholds`, `evidence_checks`, `evidence_status`, `evidence_replica`, `evidence_all_ranks`. It must not
+`evidence_thresholds`, `evidence_checks`, `evidence_status`, `evidence_replica`, `evidence_whole`, `evidence_all_ranks`. It must not
 import `evidence`, nor a module after it in the order `evidence.py`'s docstring gives.
 """
 
@@ -32,6 +32,7 @@ from . import evidence_thresholds as _ev_thresholds
 from . import evidence_checks as _ev_checks
 from . import evidence_status as _ev_status
 from . import evidence_replica as _ev_replica
+from . import evidence_whole as _ev_whole
 from . import evidence_all_ranks as _ev_all_ranks
 
 
@@ -1110,6 +1111,8 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
         if item["check"] != "resume_lr"
     ]
     notes += partial_reason_lines(evidence)
+    if isinstance(evidence.get("slices"), Mapping) and evidence["slices"].get("words"):
+        notes.append(f"Slices: {evidence['slices']['words']}.")
     notes += _source_lines(evidence)
     applied = _ev_thresholds.thresholds_line(evidence)
     if applied:
@@ -1319,6 +1322,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     activation = _ev_all_ranks._activation_line(evidence)
     if activation:
         lines.append(activation)
+    lines += _ev_whole.whole_lines(evidence)
     checked = _ev_all_ranks.all_ranks_checked_line(evidence)
     if checked:
         lines.append(checked)

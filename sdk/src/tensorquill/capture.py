@@ -76,6 +76,7 @@ from .distributed import (
     fold64_finish,
     group_ranks,
     name_v1_seed,
+    slice_table,
     unwrap_local,
 )
 from .flight_errors import _without_traceback
@@ -671,6 +672,8 @@ class Session:
         self._param_ids = {id(p) for p in self._params}
         self._param_index = {id(p): index for index, p in enumerate(self._params)}
         self.param_names = [name for name, _ in params]
+        self._slice_table = slice_table(params)
+        self._slices_written: str | None = None
         everything = list(model.named_parameters())
         self._model_param_ids = {id(p) for _, p in everything}
         recorded = {id(p) for p in self._params}
@@ -3668,6 +3671,8 @@ class Session:
             self._weights_before = torch.cat([self._weights_before, self._weights_before.new_full((k,), math.nan)])
         self._updates_tracker.set_params(self._params, self._param_index, self.param_names)
         self._owned = weakref.WeakKeyDictionary()
+        self._slice_table = slice_table(list(zip(self.param_names, self._params)))
+        self._slices_written = None
 
     def _say_new_trainable(self) -> None:
         """Name once, in a warning, each parameter of the model that is trainable now and was not part
@@ -5017,6 +5022,12 @@ class Session:
         if records and self._layers_named and not self._layers_named_written:
             self._layers_named_written = True
             records[0]["layers_named"] = list(self._layers_named)
+        if records and self._slice_table is not None and self._slices_written != "confirmed":
+            launch = self._launch_for_records()
+            state = "confirmed" if self._launch_confirmed else "pending"
+            if self._slices_written is None or state == "confirmed":
+                self._slices_written = state
+                records[0]["slices"] = {"v": 1, "launch": launch, **self._slice_table}
         self._updates_tracker.finish_block(
             records,
             updates=updates,

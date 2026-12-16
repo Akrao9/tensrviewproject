@@ -119,6 +119,65 @@ def _rows(items: list[tuple[int, torch.Tensor]], projection: bool) -> torch.Tens
     return torch.stack(columns, dim=1)
 
 
+FSDP1_WORDS = ("FSDP1 flattens the parameters it shards into one; the pieces of an original parameter are not"
+               " combined")
+PARTIAL_WORDS = "its placement holds a Partial (or another that is not Shard or Replicate): a slice of it is no slice"
+
+
+def slice_table(named: Iterable[tuple[str, Any]]) -> dict[str, Any] | None:
+    """The slice label of this rank's parameters (the record's `slices`, without its launch): for each parameter
+    whose value here is a slice of a sharded parameter (a DTensor whose placements are all Shard or Replicate, with
+    at least one Shard; FSDP2's `fully_shard`, a hybrid mesh, `_StridedShard` too), its slice's element count
+    (`local`), the whole parameter's (`whole`) and the global ranks whose slices make the whole (`ranks`: those
+    that share this rank's coordinate on every Replicate axis of its device mesh, so the replicas of a hybrid mesh are
+    never among them). Under `not_combined`, by name with why, the parameters that are sharded but whose slices
+    cannot be combined: FSDP1's flattened ones, a Partial placement, a rank outside the parameter's mesh, a layout
+    that cannot be read. None when no parameter is either, so a model that shards nothing writes no label.
+
+    Read from types, placements and the mesh on the host (`DeviceMesh.mesh` is a CPU tensor; a mesh that is not is
+    not read), at `init` on the training thread: no value of a parameter is read and nothing waits for the device.
+    Never raises: a parameter whose layout cannot be read goes under `not_combined`."""
+    params: dict[str, dict[str, Any]] = {}
+    not_combined: dict[str, str] = {}
+    for name, p in named:
+        try:
+            if getattr(p, "_fsdp_flattened", False) is True or getattr(p, "_is_flat_param", False) is True:
+                not_combined[name] = FSDP1_WORDS
+                continue
+            if DTensor is None or not isinstance(p, DTensor):
+                continue
+            placements = tuple(p.placements)
+            if not any(placement.is_shard() for placement in placements):
+                if not all(placement.is_replicate() for placement in placements):
+                    not_combined[name] = PARTIAL_WORDS
+                continue
+            mesh = p.device_mesh
+            coord, grid = mesh.get_coordinate(), mesh.mesh
+            if coord is None:
+                not_combined[name] = "this rank is not in the parameter's device mesh"
+                continue
+            if grid.device.type != "cpu" or len(placements) != grid.ndim:
+                not_combined[name] = "its device mesh could not be read on the host"
+                continue
+            axes: list[int | slice] = []
+            for axis, placement in enumerate(placements):
+                if placement.is_shard():
+                    axes.append(slice(None))
+                elif placement.is_replicate():
+                    axes.append(coord[axis])
+                else:
+                    not_combined[name] = PARTIAL_WORDS
+                    break
+            else:
+                params[name] = {"local": int(p.to_local().numel()), "whole": int(p.numel()),
+                                "ranks": [int(r) for r in grid[tuple(axes)].reshape(-1).tolist()]}
+        except Exception:  # noqa: BLE001  init must not fail on a layout it cannot read
+            not_combined[name] = "its layout could not be read"
+    if not params and not not_combined:
+        return None
+    return {"params": params, **({"not_combined": not_combined} if not_combined else {})}
+
+
 @torch.no_grad()
 def parameter_fingerprints(params: Iterable[torch.Tensor], *, projection: bool = True) -> torch.Tensor:
     """Compute float64 fingerprints for `params`: `[n_params, 3]` `(norm, sum, projection)`,

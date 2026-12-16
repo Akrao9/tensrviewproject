@@ -11,7 +11,7 @@ Since Dec 6, 2026 most of the code lives in modules split from this one, each of
 modules before it in this order: `evidence_common`, `evidence_frozen`, `evidence_kinds`, `evidence_records`,
 `evidence_moe`, `evidence_steps`, `evidence_gradients`, `evidence_activations`, `evidence_trends`,
 `evidence_weights`, `evidence_liveness`, `evidence_thresholds`, `evidence_checks`,
-`evidence_status`, `evidence_replica`, `evidence_rank`, `evidence_all_ranks`, `evidence_watch`,
+`evidence_status`, `evidence_replica`, `evidence_whole`, `evidence_rank`, `evidence_all_ranks`, `evidence_watch`,
 `evidence_summary`, `evidence_rerun`. This module keeps the command line (`main`) and imports every
 name of theirs again, so `tensorquill.evidence.<name>` finds each as before. Cross-module names are
 read through the defining module (`from . import evidence_<mod> as _ev_<mod>`), so a test that
@@ -195,6 +195,10 @@ from .evidence_replica import (
     _replica_reason, _replica_step_compared, _same_leaves, _settings_compared, _settings_of, _settings_said,
     _settings_table, _spread_scope, _status_says_no_judge, compare_replicas, detect_replica_drift, replica_across_ranks,
     replica_kind_check, replica_line, replica_not_checked,
+)
+from .evidence_whole import (
+    WHOLE_CHECK, RankSlices, combine_step, ended_from_status, fold_whole, label_of, newest_whole, stops_from_status,
+    whole_lines, whole_norms, whole_series,
 )
 from .evidence_rank import (
     RankJudge, START_OVER, _AFTER_CAPTURE_STOPPED, _BUILD_OPTIONS, _arrival_mark, _build_evidence, _records_file,

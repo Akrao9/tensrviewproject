@@ -69,6 +69,8 @@ def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[s
     _kinds(opened, answer)
     if isinstance(evidence.get("watchdog"), dict):
         answer["watchdog"] = evidence["watchdog"]
+    if isinstance(evidence.get("whole_norms"), dict):
+        answer["whole_norms"] = evidence["whole_norms"]
     if isinstance(evidence.get("stopped_stacks"), dict):
         answer["stopped_stacks"] = evidence["stopped_stacks"]
     dropped = _dropped(opened)

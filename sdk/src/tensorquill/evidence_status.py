@@ -339,6 +339,7 @@ def _report_evidence(
         **({"resume_config": dict(config)} if isinstance(config := report.get("resume_config"), Mapping) else {}),
         **({"head_trends": dict(heads)} if isinstance(heads := report.get("head_trends"), Mapping) and heads else {}),
         **({"moe_source": dict(source)} if isinstance(source := report.get("moe_source"), Mapping) and source else {}),
+        **({"slices": dict(sliced)} if isinstance(sliced := report.get("slices"), Mapping) and sliced else {}),
         **{name: dict(block) for name in _ev_trends.MEASUREMENT_BLOCKS if isinstance(block := report.get(name), Mapping) and block},
         **({"flight_recorder": recorder_summary} if recorder_summary else {}),
         **({"traincheck": traincheck_summary} if traincheck_summary else {}),

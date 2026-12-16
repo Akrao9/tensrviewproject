@@ -701,3 +701,49 @@ def test_a_stop_notice_with_a_null_step_over_a_file_with_no_step_still_says_befo
     assert ev.capture_stopped_words({0: ev.capture_stopped_in(None, None, {0: end})[0]}) == (
         "rank 0's capture stopped while training went on (sink_error, before committing any step): nothing is judged "
         "there since")
+
+
+def _whole_block(status: dict) -> dict:
+    """The judge's `replica.whole_norms` for this store's ranks: `w` sharded over ranks 0 and 1 (3 and 4, whole 5),
+    rank 0 through step 9 and rank 1 through step 7, made with the stops the status gives."""
+    label = {"v": 1, "launch": "e" * 32}
+    held = {}
+    for rank, last, local, value in ((0, 9, 8, 3.0), (1, 7, 4, 4.0)):
+        held[rank] = ev.RankSlices(rank)
+        held[rank].feed([{"run_id": "stopped", "rank": rank, "attempt": 1, "step": step, "grad_norms": {"w": value},
+                          "grad_norm": value, **({"slices": {**label, "params": {"w": {"local": local, "whole": 12,
+                                                                                         "ranks": [0, 1]}}}}
+                                                 if step == 0 else {})} for step in range(last + 1)])
+    return ev.newest_whole(held, stops=ev.stops_from_status(status), ended=ev.ended_from_status(status))
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_every_reader_of_the_whole_norms_names_the_stopped_rank_and_shows_no_value_made_without_it(
+        tmp_path, monkeypatch, capsys, state):
+    """The whole values are the judge's (`replica.whole_norms` in the status) and the view opens no part: through rank 1's
+    stop (after step 7) the newest step both ranks wrote is combined, and from step 8 on the value is not checked with
+    rank 1 named and why, in the view's file, its printed lines and MCP's all-ranks status. No reader adds the entry
+    to the run's not_checked: the run state reads as it does without the block."""
+    store = tmp_path / "store"
+    run = _run(store, "stopped", "Y", state)
+    before = json.loads(json.dumps(ev.all_ranks_evidence(run)["run_state"]))
+    status_path = run / "watchdog.json"
+    status = json.loads(status_path.read_text())
+    status["replica"] = {"v": 1, "tolerance": 1e-6, "steps": [], "replica_drift": [], "whole_norms": _whole_block(status)}
+    status_path.write_text(json.dumps(status))
+
+    out = tmp_path / "all.json"
+    text = _command(monkeypatch, capsys, str(run), "--rank", "all", "-o", str(out))
+    view = json.loads(out.read_text())
+    block = view["whole_norms"]
+    assert block["groups"][0]["step"] == 7 and block["groups"][0]["params"]["w"]["grad_norm"]["whole"] == 5.0
+    gaps = [(e["why"], e["ranks"], e["from_step"]) for e in block["not_checked"]]
+    assert gaps == [("capture_stopped", [1], 8)], block["not_checked"]
+    assert "whole_norms" not in {item.get("check") for item in view.get("not_checked") or ()}
+    assert view["run_state"]["state"] == before["state"]
+    assert [r["code"] for r in view["run_state"]["reasons"]] == [r["code"] for r in before["reasons"]]
+    assert "Whole norms (ranks 0, 1, slices combined): step 7, whole gradient norm 5" in text, text
+    assert ("Whole norms not checked at step 9 (rank 1): rank 1's capture stopped before step 8, so from that step on"
+            " the slices it holds are missing") in text, text
+    answer = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})
+    assert answer["whole_norms"] == block

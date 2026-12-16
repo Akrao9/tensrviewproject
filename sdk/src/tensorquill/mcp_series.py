@@ -8,7 +8,7 @@ defined here. Since Dec 11, 2026 a series read once is kept in the index the sou
 (`mcp_source.SeriesIndex`, `_kept_series`), and a window of it is found by halving: the last ten points of a loss at
 50,000 records took 122 ms on the first query and 0.04 ms on the next (Apple M1 Pro, Python 3.12.3).
 
-Imports: the standard library and, of the package, `compact`, `evidence_common`, `evidence_trends`,
+Imports: the standard library and, of the package, `compact`, `evidence_whole`, `evidence_common`, `evidence_trends`,
 `evidence_activations`, `evidence_moe`, `evidence_records`, `sink`, `mcp_source` and `mcp_render`. It must not import
 `mcp_server`, `mcp_tools` or `mcp_protocol`, which import it.
 """
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from . import compact as _compact
+from . import evidence_whole as _ev_whole
 from .sink import is_records_path
 from .evidence_common import ALL_RANKS_VIEW, _router_total
 from .evidence_trends import HEAD_NUMBERS
@@ -448,6 +449,73 @@ def _over_range(rows: list[tuple[int, dict[str, Any]]], column: str) -> dict[str
     return out
 
 
+WHOLE_COLUMNS = ("grad_norm", "weight_norm")
+
+
+def _whole_series(source: Source, name: str, kind: str | None, stat: str | None, start: int | None, end: int | None,
+                  max_points: int, fits: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+    """A sharded parameter's whole values (or, for `grad_norm`, the whole model's total) per step, combined from the
+    stored records of every rank of a run folder by `evidence_whole.whole_series`: per replica group its ranks, the
+    steps, the whole values and each rank's slice's value; the steps of the range at which a value was not made,
+    each with its ranks and why (`not_checked`); the parameter's reason when it is sharded and never combined. Read
+    on each call, with no index kept; thinned to `max_points` steps as any series is."""
+    if kind not in (None, "parameter"):
+        raise ToolError("`whole` is for a parameter, or for the total grad_norm: drop `kind` or pass kind='parameter'.")
+    if stat is not None and stat not in WHOLE_COLUMNS:
+        raise ToolError(f"`stat` with `whole` must be one of {', '.join(WHOLE_COLUMNS)}, not {stat!r}.")
+    shape, folder, _ = source.locate()
+    if shape != "store":
+        raise ToolError("whole values are combined from every rank's records of a run folder in a tensorquill-server"
+                        " store: start the server on the run folder (runs/<run_id>) to read them.")
+    found = _ev_whole.whole_norms(folder)
+    total = name == "grad_norm"
+    columns = ("grad_norm",) if total else tuple(c for c in WHOLE_COLUMNS if stat in (None, c))
+    groups: dict[tuple[int, ...], dict[str, Any]] = {}
+    not_checked: list[dict[str, Any]] = []
+    for entry in found["steps"]:
+        step = entry["step"]
+        if (start is not None and step < start) or (end is not None and step > end):
+            continue
+        for item in entry["not_checked"]:
+            if total or not item.get("parameters") or name in item["parameters"] or item.get("parameters_omitted"):
+                not_checked.append(item)
+        for group in entry["groups"]:
+            held = group if total else group["params"].get(name)
+            point = {c: held[c] for c in columns if isinstance(held, Mapping) and isinstance(held.get(c), Mapping)}
+            if point:
+                groups.setdefault(tuple(group["ranks"]), {"rows": []})["rows"].append((step, point))
+    if not groups and not not_checked and name not in found["not_combined"]:
+        raise ToolError(f"no rank of this run labels {name!r} as a slice of a sharded parameter, so it has no whole"
+                        " values: ask without `whole` for its own values." if not total else
+                        "no rank of this run labels a slice, so there is no whole total: ask without `whole`.")
+    stride = 1
+    while True:
+        answer: dict[str, Any] = {
+            "name": name, "whole": True, "stride": stride,
+            "groups": [{"ranks": list(ranks), "steps": [s for s, _ in rows["rows"][::stride]],
+                        "values": {c: [_strict_number((p.get(c) or {}).get("whole")) for _, p in rows["rows"][::stride]]
+                                   for c in columns},
+                        "by_rank": _by_rank(rows["rows"][::stride], columns[0])}
+                       for ranks, rows in sorted(groups.items())],
+            "not_checked": not_checked[:_ev_whole.LISTED * 8],
+            **({"not_checked_omitted": len(not_checked) - _ev_whole.LISTED * 8}
+               if len(not_checked) > _ev_whole.LISTED * 8 else {}),
+            **({"not_combined": found["not_combined"][name]} if name in found["not_combined"] else {}),
+            "words": f"each rank's own value is {_ev_whole.SLICE_WORDS}; the whole is the root of the sum of the"
+                     " squares of one replica group's slices, never summed over replicas",
+        }
+        longest = max((len(g["steps"]) for g in answer["groups"]), default=0)
+        if (longest <= max_points and fits(answer)) or longest <= 1:
+            return answer
+        stride *= 2
+
+
+def _by_rank(rows: list[tuple[int, Mapping[str, Any]]], column: str) -> dict[str, list[Any]]:
+    ranks = sorted({rank for _, point in rows for rank in ((point.get(column) or {}).get("by_rank") or {})}, key=int)
+    return {rank: [_strict_number(((point.get(column) or {}).get("by_rank") or {}).get(rank)) for _, point in rows]
+            for rank in ranks}
+
+
 def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dict[str, Any]], bool] = lambda _: True) -> dict[str, Any]:
     """One series over a step range, as the tool answers it. A reply that `fits` refuses is shown again with
     twice the stride until it fits or holds one point; what does not depend on the stride (the range's summary
@@ -474,6 +542,11 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
     if start is not None and end is not None and start > end:
         raise ToolError(f"`start` ({start}) is after `end` ({end}).")
     max_points = _integer(arguments, "max_points", minimum=1, maximum=MAX_POINTS) or DEFAULT_POINTS
+    whole = arguments.get("whole", False)
+    if not isinstance(whole, bool):
+        raise ToolError("`whole` must be true or false.")
+    if whole:
+        return _whole_series(source, name, kind, stat, start, end, max_points, fits)
 
     held = source.rank_records(rank)
     index = _index_of(source, held)

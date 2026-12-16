@@ -6,7 +6,7 @@ Split from `evidence.py` on Dec 6, 2026, its code moved unchanged; `evidence.py`
 `tensorquill.evidence.<name>` still finds it. Of the evidence modules it imports `evidence_common`,
 `evidence_kinds`, `evidence_records`, `evidence_gradients`, `evidence_activations`, `evidence_trends`,
 `evidence_weights`, `evidence_liveness`, `evidence_thresholds`, `evidence_checks`, `evidence_status`,
-`evidence_replica`. It must not import `evidence`, nor a module after it in the order `evidence.py`'s docstring
+`evidence_replica`, `evidence_whole`. It must not import `evidence`, nor a module after it in the order `evidence.py`'s docstring
 gives.
 """
 
@@ -35,6 +35,7 @@ from . import evidence_thresholds as _ev_thresholds
 from . import evidence_checks as _ev_checks
 from . import evidence_status as _ev_status
 from . import evidence_replica as _ev_replica
+from . import evidence_whole as _ev_whole
 
 
 ALL_RANKS_VIEW_VERSION = 1
@@ -1245,6 +1246,7 @@ def _all_ranks_evidence(
     found = status.get("replica") if isinstance(status, Mapping) else None
     _fold_activation(evidence, found.get("probe") if isinstance(found, Mapping) else None, run_incidents, not_checked,
                      replica=found)
+    _ev_whole.fold_whole(evidence, status)
     _ev_kinds.with_classes(run_incidents)
     if not_checked:
         evidence["not_checked"] = not_checked

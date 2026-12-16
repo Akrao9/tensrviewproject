@@ -58,6 +58,7 @@ from . import evidence_steps as _ev_steps
 from . import evidence_summary as _ev_summary
 from . import evidence_thresholds as _ev_thresholds
 from . import evidence_trends as _ev_trends
+from . import evidence_whole as _ev_whole
 from . import identity as _identity
 from . import kind_support as _kind_support
 from .jsontext import loads as _json_loads
@@ -319,7 +320,8 @@ def report_from_evidence(
         "head_trends": dict(evidence["head_trends"]) if evidence.get("head_trends") else None,
         "incidents": incidents,
     }
-    for key in ("moe_source", *_ev_trends.MEASUREMENT_BLOCKS, "skipped_updates", "checkpoint_tensors", "resume_config"):
+    for key in ("moe_source", "slices", *_ev_trends.MEASUREMENT_BLOCKS, "skipped_updates", "checkpoint_tensors",
+                "resume_config"):
         if isinstance(evidence.get(key), Mapping) and evidence[key]:
             report[key] = dict(evidence[key])
     return report
@@ -518,6 +520,7 @@ class RankCross:
         self.unread_low: dict[Any, int] = {}
         self.unread_steps: set[int] = set()
         self.probe_pending: list[dict[str, Any]] = []
+        self.slices = _ev_whole.RankSlices(rank)
 
     def reached(self, record: Mapping[str, Any]) -> None:
         step = record["step"]
@@ -558,6 +561,7 @@ class RankCross:
         self.note_unread(resolved, "data_json")
         self.pending.extend(_replica_part(r) for r in training if _observed(r))
         self.probe_pending.extend(_ac.probe_part(r) for r in training if _ac.wanted(r))
+        self.slices.feed(training)
         if name is not None:
             self.names.add(name)
 
@@ -847,6 +851,17 @@ def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: floa
     return {"duplicate_batches": duplicates, "ranks_compared": compared, "replica": replica_object}
 
 
+def _with_whole(made: dict[str, Any], ranks: Mapping[int, RankCross], *, stops: Mapping[int, int] | None = None,
+                ended: Iterable[int] = ()) -> dict[str, Any]:
+    """`made` with the newest whole values of the ranks' slices under `replica.whole_norms`
+    (`evidence_whole.newest_whole`, given the steps at which ranks' captures stopped and the ranks that ended), or as
+    it is when no rank labels a slice."""
+    whole = _ev_whole.newest_whole({rank: cross.slices for rank, cross in ranks.items()}, stops=stops, ended=ended)
+    if whole is not None:
+        made["replica"][_ev_whole.WHOLE_CHECK] = whole
+    return made
+
+
 def _probe_object(probes: _ac.ProbeCompare, replica: RunReplica, ranks: Mapping[int, RankCross]) -> dict[str, Any]:
     """The activation compare's result for the cross-rank object. The steps that are final now (as the replica
     comparison tells a rank past a step, `RunReplica._past`; for a record that names no launch, any attempt of the
@@ -962,18 +977,23 @@ def cross_rank_object(ranks: Mapping[int, RankCross], tolerance: float) -> dict[
         replica.take(rank, cross.pending)
         replica.probes.take(rank, cross.probe_pending)
         cross.pending, cross.probe_pending = [], []
-    return _object(ranks, replica, tolerance)
+    return _with_whole(_object(ranks, replica, tolerance), ranks)
 
 
 def _within_cap(made: dict[str, Any]) -> tuple[dict[str, Any], bytes, bool]:
-    """The object and its body, and whether it is within the intake's cap. Over it, the activation compare is cut to
-    a stub first (`PROBE_STUB` bytes: its counts, spans and first incident); where the stub does not fit either, to
+    """The object and its body, and whether it is within the intake's cap. Over it, the whole values are cut first to the
+    line that says they were not sent (`evidence_whole.not_sent`), then the activation compare is cut to
+    a stub (`PROBE_STUB` bytes: its counts, spans and first incident); where the stub does not fit either, to
     the line that says it was not sent (`activation_compare.not_sent`, at most about 170 bytes: the kind unavailable,
     the run degraded, and the first incident's kind and step if one was raised); and where not even that fits, it is
     left out (the judge says so in its log; a reader then reads the kind as not configured). So it is never what costs
     the run its replica comparison. Only if the object is over the cap without it is the comparison left out
     (`Judge._not_made`), and the object returned then is the one with the stub, which fits beside what is kept."""
     body = _object_body(made)
+    whole = made["replica"].get(_ev_whole.WHOLE_CHECK)
+    if len(body) > INTAKE_CAP and isinstance(whole, dict):
+        made = {**made, "replica": {**made["replica"], _ev_whole.WHOLE_CHECK: _ev_whole.not_sent(whole)}}
+        body = _object_body(made)
     probe = made["replica"].get("probe")
     if len(body) <= INTAKE_CAP or not isinstance(probe, dict):
         return made, body, len(body) <= INTAKE_CAP
@@ -1629,7 +1649,7 @@ class Judge:
         """What the cross-rank functions read besides the records (`compare_replicas`'s `tolerance`, the judge's
         `drift_tolerance`; `detect_duplicate_batches`'s window, a constant): part of the object's mark."""
         return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 8,
-                "numerical_settings": 2, "activation_compare": 1}
+                "numerical_settings": 2, "activation_compare": 1, "whole_norms": _ev_whole.WHOLE_VERSION}
 
     def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
         """At the first look: whether the run's status holds a cross-rank object whose mark is what this judge would
@@ -1689,8 +1709,11 @@ class Judge:
             held.last_made = last_made
             self._give(held, self._remade(run, run_folder, crosses))
         self.remake.discard(run)
-        held.replica.look_at({rank: cross.progress() for rank, cross in crosses.items()}, self._ended(run_folder))
-        made = _object(crosses, held.replica, self.tolerance)
+        ended = self._ended(run_folder)
+        held.replica.look_at({rank: cross.progress() for rank, cross in crosses.items()}, ended)
+        status = _ev_status.read_watchdog(run_folder / "watchdog.json") if self.statuses else None
+        made = _with_whole(_object(crosses, held.replica, self.tolerance), crosses,
+                           stops=_ev_whole.stops_from_status(status), ended=ended)
         made["replica"]["covers"] = covers
         made["replica"]["made_with"] = self.made_with()
         if waiting:
@@ -1775,6 +1798,7 @@ class Judge:
                 "covers": replica.get("covers"), "made_with": replica.get("made_with"), "not_made": why,
                 **({"waiting": replica["waiting"]} if "waiting" in replica else {}),
                 **({"columns_not_read": replica["columns_not_read"]} if "columns_not_read" in replica else {}),
+                **({_ev_whole.WHOLE_CHECK: replica[_ev_whole.WHOLE_CHECK]} if _ev_whole.WHOLE_CHECK in replica else {}),
                 **({"probe": _ac.bounded(replica["probe"], PROBE_STUB)} if isinstance(replica.get("probe"), dict) else {})}
         return report_body({**made, "replica": kept})
 
@@ -1869,6 +1893,7 @@ class _Whole:
                 self.cross.pending.append(_replica_part(record))
             if _ac.wanted(record):
                 self.cross.probe_pending.append(_ac.probe_part(record))
+            self.cross.slices.feed((record,))
             self.cross.reached(record)
         self.cross.names.add(name)
 

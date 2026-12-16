@@ -6,7 +6,8 @@ Split from `evidence.py` on Dec 6, 2026, its code moved unchanged; `evidence.py`
 `tensorquill.evidence.<name>` still finds it. Of the evidence modules it imports `evidence_common`,
 `evidence_kinds`, `evidence_records`, `evidence_moe`, `evidence_steps`, `evidence_gradients`,
 `evidence_activations`, `evidence_trends`, `evidence_weights`, `evidence_liveness`, `evidence_thresholds`,
-`evidence_checks`, `evidence_status`, `evidence_replica`. It must not import `evidence`, nor a module after it in
+`evidence_checks`, `evidence_status`, `evidence_replica`, `evidence_whole`. It must not import `evidence`, nor a module
+after it in
 the order `evidence.py`'s docstring gives.
 """
 
@@ -42,6 +43,7 @@ from . import evidence_thresholds as _ev_thresholds
 from . import evidence_checks as _ev_checks
 from . import evidence_status as _ev_status
 from . import evidence_replica as _ev_replica
+from . import evidence_whole as _ev_whole
 
 
 START_OVER = "start_over"
@@ -417,6 +419,7 @@ class RankJudge:
         self.routers_read = _ev_moe._RoutersRead()
         self.negative = _ev_moe._NegativeCounts()
         self.moe_source = _ev_moe._MoeSource()
+        self.slice_words = _ev_whole.SliceWords()
         self.skipped = _ev_steps._SkippedUpdates()
         self.memory = _ev_system._LatestMemory()
         self.top_k = _ev_moe._LastTopK()
@@ -679,6 +682,7 @@ class RankJudge:
         self.routers_read.feed(records)
         self.entropy.feed(records)
         self.moe_source.feed(records)
+        self.slice_words.feed(records)
         self.skipped.feed(records)
         self.memory.feed(records)
         self.top_k.feed(records)
@@ -876,6 +880,7 @@ class RankJudge:
             "head_trends": self.measurements.head_trends(),
             "memory": self.memory.result(),
             "moe_source": self.moe_source.result(),
+            "slices": self.slice_words.result(),
             "skipped_updates": self.skipped.result(),
             "superseded": self.superseded.late,
             "resume_config": self.resume_config.block(),
@@ -1101,6 +1106,7 @@ def _build_evidence(
         "expert_count": expert_count,
         "router_names": routers,
         **({"moe_source": sourced} if (sourced := parts["moe_source"]) else {}),
+        **({"slices": sliced} if (sliced := parts.get("slices")) else {}),
         "overload_threshold": overload_threshold,
         "top_k": router_top_k,
         "starve_window": starve_window,
