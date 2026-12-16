@@ -4484,6 +4484,23 @@ class Session:
         if mirror is not None:
             mirror.unwatch(self)
 
+    def stop(self, error: BaseException) -> None:
+        """Stop capture for the rest of this session because `error` was raised by the caller's own code around
+        TensorQuill (a framework adapter's callback, say), and say so once in a warning that names it.
+
+        Capture stops as it does when its sink fails: training goes on and does not wait, every public call then
+        returns at once, the steps already handed to the writer are still written, and `close()` leaves a stop
+        notice beside the records file instead of the end marker, so the file reads as `capture_stopped`, never
+        as closed. On a session that is closed or whose capture has already stopped it does nothing and says
+        nothing. Never raises; under `python -W error` the warning is logged on the `tensorquill` logger instead.
+        """
+        if self._closed or self._stopped:
+            return
+        try:
+            self._stop(error, f"the code around it raised {_short(error)}")
+        except Exception:  # noqa: BLE001  stopping never fails the training it serves
+            pass
+
     def close(self, *, _exception: BaseException | None = None, _seconds: float | None = None) -> None:
         """Flush what is left and stop the writer. Forward hooks stay on the model, because
         removing a hook from a compiled module triggers a recompile. Once the records file is

@@ -179,6 +179,9 @@ class DisabledSession:
     def phase(self, name: str) -> Iterator[None]:
         yield
 
+    def stop(self, error: BaseException) -> None:
+        return None
+
     def close(self, *, _exception: BaseException | None = None, _seconds: float | None = None) -> None:
         return None
 
