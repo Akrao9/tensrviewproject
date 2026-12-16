@@ -744,7 +744,6 @@ fn receive(
 }
 
 impl Proofs {
-    #[cfg(debug_assertions)]
     pub(super) fn has_attempt(&self, attempt: i64) -> bool {
         self.attempts.contains_key(&attempt)
     }
