@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, "gate/**"]
+    # Not main, since Dec 16, 2026: main takes only a commit that passed here on its gate/ branch (the required check,
+    # enforced for admins too), so a run on that push tested the same commit a second time.
+    branches: ["gate/**"]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -22,8 +24,8 @@ on:
     - cron: "17 3 * * *"
 
 concurrency:
-  # The nightly run has a group of its own: a scheduled run's ref is main's, so in one group with the pushes to main
-  # a push would cancel the nightly full run, or the nightly run the push's.
+  # The nightly run has a group of its own: a scheduled run's ref is main's, so in one group with a run started by
+  # hand on main either would cancel the other.
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'change' }}
   cancel-in-progress: true
 
@@ -37,8 +39,8 @@ defaults:
 # What runs when (Dec 3, 2026). The changes job decides, for every trigger alike: a push, a pull request, a run
 # started by hand (`gh workflow run ci.yml --ref <branch>`, where a `paths:` filter would not apply) and the nightly
 # schedule.
-# - A push to main or to a gate/ branch always counts as code: on main the commit before it may never have been
-#   tested, and a gate/ branch is pushed so that the required check is made by a push, not a run started by hand.
+# - A push to a gate/ branch always counts as code: it is pushed so that the required check is made by a push, not
+#   a run started by hand. A push to main starts no run (see `on:`).
 # - A change of documents only, in a pull request or a run started by hand (every file the tip changes ends in .md,
 #   and none is under experiments/, which other jobs' tests read): only the docs job runs, the tests that read
 #   the pages, on one Python. The tip is compared with the pull request's base or, for a run started by hand, with
@@ -224,9 +226,8 @@ jobs:
               if event == "pull_request":
                   base = os.environ.get("PR_BASE", "")
               elif event == "push":
-                  # A push to main counts as code whatever it holds. The commit before it may never have been tested:
-                  # its run is cancelled by this one (the concurrency group), or failed. Judged by its own commits
-                  # alone, a README fix pushed after a code commit would leave main's tip green and the code untested.
+                  # A push (to a gate/ branch) counts as code whatever it holds. Judged by its own commits alone, a
+                  # README fix pushed after a code commit would pass the gate with the code untested.
                   return None
               elif event == "workflow_dispatch":
                   found = git("merge-base", "origin/main", "HEAD")
@@ -614,7 +615,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The downloaded crates and the compiled dependencies, restored from the cache the last run on main saved
-      # (pinned to its commit). Saved on main only: a gate run is on a branch of its own, whose cache no later run
+      # (pinned to its commit; the nightly run, since a push to main starts none). Saved on main only: a gate run is on a branch of its own, whose cache no later run
       # could read. The crate's own code is compiled every run. The cache's key holds the job's id, so this job and
       # server-rust each keep their own.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
