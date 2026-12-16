@@ -164,8 +164,8 @@ def test_on_ddp_a_rank_that_stops_or_whose_probe_raises_leaves_its_peer_running_
     """Under DDP the compare's probe runs on the module inside the wrapper and issues no collective, so a rank whose
     session stopped (its sink fails from step 3, and it skips the probes after) or whose probe raises part-way (rank 1,
     at every probe, in its first layer) cannot leave its peer's collectives unmatched: both ranks train every step,
-    under a deadline that ends every process. Under sharding the same faults aborted one process (the probe is off
-    there, `test_fsdp_probe_guard.py`)."""
+    under a deadline that ends every process. Under sharding the same faults aborted one process, until every rank ran
+    the probe at the same steps (`test_fsdp_probe_guard.py`)."""
     more = ["--stop-sink-at", "3"] if fault == "stopped" else ["--raise-probe"]
     off = run_ranks(tmp_path / "off", "--arm", "off")
     run = run_ranks(tmp_path / fault, "--arm", "compare", *more)

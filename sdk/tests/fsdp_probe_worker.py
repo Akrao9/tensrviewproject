@@ -94,6 +94,8 @@ def main() -> int:
     parser.add_argument("--start-step", type=int, default=0)
     parser.add_argument("--rank1-start-step", type=int, default=None, help="another start_step on rank 1")
     parser.add_argument("--slow-sink", type=float, default=0.0, help="each sink write sleeps this long first")
+    parser.add_argument("--rank1-sink-fails-in-probe", action="store_true",
+                        help="rank 1's sink fails on a write made while its first probe runs, which waits 1 s for one")
     parser.add_argument("--rank1-commit-raises-at", type=int, default=None,
                         help="on rank 1 the session's step end raises at this step, before it counts it")
     parser.add_argument("--wait", type=float, default=None, help="the probe options' wait at init, in seconds")
@@ -124,6 +126,8 @@ def main() -> int:
     say(f"model ready ({args.flavor})")
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
 
+    in_probe, written_in_probe = [False], [False]
+
     class Heartbeat:
         def set_phase(self, phase: str) -> None:
             phases.write(f"{time.time():.6f} phase {phase}\n")
@@ -143,6 +147,9 @@ def main() -> int:
 
         def write(self, records: list[dict]) -> None:
             time.sleep(args.slow_sink)
+            if rank == 1 and in_probe[0]:
+                written_in_probe[0] = True
+                raise OSError("planted: the sink fails on rank 1 while its probe runs")
             if rank == 1 and args.stop_at >= 0 and any(r.get("step", -1) >= args.stop_at for r in records):
                 raise OSError("planted: the sink fails on rank 1")
             for record in records:
@@ -162,6 +169,13 @@ def main() -> int:
         probes[0] += 1
         phases.write(f"{time.time():.6f} probe {probes[0]} start\n")
         planted = rank == 1 and probes[0] == 2 and args.raise_where is not None
+        if rank == 1 and probes[0] == 1 and args.rank1_sink_fails_in_probe:
+            in_probe[0] = True
+            waited = time.monotonic()
+            while not written_in_probe[0] and time.monotonic() - waited < 1.0:
+                time.sleep(0.01)
+            in_probe[0] = False
+            phases.write(f"{time.time():.6f} sink failed in probe {written_in_probe[0]}\n")
         try:
             if planted and args.raise_where == "before":
                 raise RuntimeError("planted: the probe raises before the forward")

@@ -118,8 +118,8 @@ def _sharded_ranks(model: nn.Module) -> int | None:
     sharded (a mesh is made only with one: `DeviceMesh` asks the default group for this process's rank, and
     `init_device_mesh` starts the group itself when there is none). No group is started or asked here. A
     parameter on a one-rank slice of a larger mesh reads one, as its forward gathers over that slice alone; the
-    probe's decision then also asks the default group (`_group_is_one_rank`), so in a job of several ranks it stays
-    off. FSDP1 holds no DTensor and keeps no mesh, so a model it wraps reads None, as does one with no DTensor
+    probe's decision then also asks the default group (`_group_is_one_rank`), so in a job of several ranks it runs
+    as every rank of a model sharded across ranks runs it. FSDP1 holds no DTensor and keeps no mesh, so a model it wraps reads None, as does one with no DTensor
     parameter or one whose mesh cannot be read: the probe's decision takes None as more than one rank."""
     if _DTensor is None:
         return None

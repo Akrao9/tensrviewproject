@@ -28,7 +28,7 @@ Held here, each in a process group of one over Gloo on the CPU unless said:
   results or its own error, which it never replaces, and every unit after it is still tried;
 - the mesh and the group decide: a process whose environment and process group say one rank, holding parameters on a
   mesh of two, keeps the probe off; in a job of two Gloo ranks, each rank's model sharded over its own one-rank slice of
-  a two-by-one mesh keeps it off, as the group reads two; a model on a mesh of one whose process group was destroyed
+  a two-by-one mesh runs it as every rank of a model sharded across ranks does, as the group reads two; a model on a mesh of one whose process group was destroyed
   before `init` keeps it on, and `init` starts no group; a model sharded after `init` is not seen;
 - an FSDP1 part under an FSDP2 unit on a mesh of one keeps the probe off, with today's words, which name FSDP1;
 - a unit the caller gathered before the probe is left gathered;

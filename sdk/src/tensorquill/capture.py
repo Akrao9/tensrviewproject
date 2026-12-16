@@ -4379,7 +4379,9 @@ class Session:
         buffers are never read again. The clipping and loader hooks come off. The optimizer hooks
         become no-ops (taking them out now could be inside PyTorch's loop over them, which would
         raise) and `close()` removes them; with a `replica_group` too, since the scheduled check
-        issues no collective a stopped rank would have to keep entering. `close()` then writes no
+        issues no collective a stopped rank would have to keep entering. On a session whose probe
+        runs on every rank of a model sharded across ranks they stay, with the scaler's watch, so
+        the steps go on being counted and the probe run at its steps (`_probe_when_stopped`). `close()` then writes no
         end marker but a stop notice (`sink.write_stop_notice`, `WAVE_AS_CONTRACT.md` section 5.1), so
         the file reads as `capture_stopped`, never as closed; a file whose notice could not be written,
         or that grew past it, reads as cut off.
@@ -5677,8 +5679,17 @@ def init(
             `fn(model)`. It runs without the compiler, in eval mode and without gradients,
             right after the step's statistics are recorded, and restores each module's
             training flag and the random number generator state afterwards. On a model
-            sharded across more than one rank, or by FSDP1 in any part, it is off and said
-            once; on a model FSDP2 alone shards over a mesh of one rank, in a job whose
+            sharded by FSDP1 in any part it is off and said once. On a model FSDP2 alone shards
+            across ranks every rank runs it at the same steps (every `probe_every`-th step
+            this session ends), a rank whose capture stopped too, which records nothing: every
+            FSDP2 unit is gathered before the probe's own code runs and held so for it, so the
+            probe adds no collective whatever it does or raises, and the memory of the whole
+            model is needed while it runs; `init` compares the ranks' probe options through
+            the default process group's store, waiting at most `probe_ranks.WAIT_SECONDS`
+            for every rank, and the probe is off on every rank, said once with the reason,
+            when they differ or a rank's do not come. There the probe does not wait for
+            optimizers that step after the lead, and the heartbeat says `probe` while it
+            runs. On a model FSDP2 alone shards over a mesh of one rank, in a job whose
             default process group (where one is initialised) holds one rank, it runs, and every unit sharded before
             it is sharded again after it, except after a probe that raised: the root unit then
             keeps its gathered parameters until FSDP2 shards it again, at the next backward or
@@ -5697,7 +5708,9 @@ def init(
             observation made whether or not it is due; the judge compares the ranks' records afterwards, so
             no collective is added. Needs `probe=` (the same batch on every rank) and `replica_group=`;
             without either it is said once and nothing is written. Where the probe is off (a model sharded
-            across more than one rank, or by FSDP1) it is not run, and the first record says why. An incident
+            by FSDP1, or whose ranks' probe options differ) it is not run, and the first record says why; on a
+            model FSDP2 shards across ranks the ranks run one forward with the same gathered parameters, so it
+            is not run there either, and each probe record says why under `replica_probe`. An incident
             is raised only where every compared rank ran its probe on the CPU: on a GPU the differences are kept as evidence and the check reads unavailable (bitwise equality
             across GPU ranks has not been measured), so such a run reads degraded. Under DDP a model with
             BatchNorm running statistics (or any buffer a training forward updates that DDP synchronises only at

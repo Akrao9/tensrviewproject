@@ -247,8 +247,8 @@ def detect_attention_anomalies(
     modules whose run started there (in the probe's order, at most ATTN_MODULES), how many,
     and how many probes were part of a confirmed run in all. `not_checked` gets a `probe`
     entry when any probe failed (`{"error": ...}` in place of its results), or, when none did,
-    when the capture said the probe was given and not run (`{"not_run": why}`, once: a model sharded
-    across ranks). Too few probes for
+    when the capture said the probe was given and not run (`{"not_run": why}`, once: a model FSDP1
+    shards, or whose ranks' probe options differ). Too few probes for
     a module to be judged and confirmed is not an entry: the kinds are then `checked` without
     enough history yet (`kind_checks`, `RECORDS_NEEDED`), and the run is not degraded for it.
     """

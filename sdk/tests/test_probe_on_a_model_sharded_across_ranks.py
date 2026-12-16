@@ -209,3 +209,16 @@ def test_each_ranks_probe_equals_a_one_rank_run_on_the_same_global_batch(tmp_pat
                 assert a["lo"] == pytest.approx(b["lo"], rel=1e-5) and a["hi"] == pytest.approx(b["hi"], rel=1e-5)
                 assert sum(a["counts"]) == sum(b["counts"]) and a["nonfinite"] == b["nonfinite"]
                 assert sum(abs(x - y) for x, y in zip(a["counts"], b["counts"])) <= 2, (rank, step, block)
+
+
+def test_capture_that_stops_on_a_rank_while_its_probe_runs_leaves_every_rank_training(tmp_path: Path) -> None:
+    """Rank 1's writer fails on a write made while rank 1's first probe runs (the probe waits for one; every write is
+    slow, so the writer is behind): the stop is taken at rank 1's next step end, after its probe has gathered as
+    rank 0's did, and from then on rank 1 runs the probe and records nothing. Both ranks train every step."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-sink-fails-in-probe", "--slow-sink", "0.2",
+                      steps=STEPS)
+    _ended_together(run)
+    zero, one = run["ranks"]
+    assert "sink failed in probe True" in one["phases"], one["phases"]
+    assert "stopped capturing" in one["log"] and zero["entered"] == one["entered"] == len(SCHEDULED), where(run)
+    assert [step for step, p in probes(zero["records"]) if p.get("histograms")] == SCHEDULED
