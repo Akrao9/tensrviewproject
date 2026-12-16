@@ -682,6 +682,11 @@ jobs:
         run: |
           cargo clippy --locked --manifest-path ../server/Cargo.toml --all-targets --no-default-features -- -D warnings
           cargo test --locked --manifest-path ../server/Cargo.toml --no-default-features --lib
+      - name: The release profile compiles, as the wheels build it
+        # Every step above compiles the dev profile, and server-wheels.yml, the one release build, does not run on a
+        # gate/ push: on Dec 15, 2026 a debug_assert! on a method compiled only in debug passed here and failed there.
+        if: ${{ !cancelled() }}
+        run: cargo check --locked --release --manifest-path ../server/Cargo.toml
       - name: Formatting, as server/rustfmt.toml sets it
         # rustfmt comes with the toolchain rust-toolchain.toml pins (its components list names it). Run from sdk/,
         # cargo finds that file in the parent folder and rustfmt finds server/rustfmt.toml beside the code.
