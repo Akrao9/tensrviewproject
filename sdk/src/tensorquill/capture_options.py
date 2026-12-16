@@ -155,20 +155,21 @@ def _auto_routers(found: Any) -> dict[str, Router]:
     (`examples/moe_dogfood.py`'s `granite_routers`, `examples/overhead_harness.py`'s `registry_routers`), so a
     router's layout is told apart in one place.
 
-    Routers of one expert count share one `_AutoIndices` and one `_AutoLogits`: PyTorch 2.6 guards a compiled
-    hook on which object these are, so one each per router gave every router of blocks compiled one by one a
-    compiled entry of its own, up to PyTorch's limit of 8 (2.15 does not guard them; both measured on the CPU on
-    Dec 16, 2026)."""
+    The routers of the `INDICES` form share one `_AutoIndices`, and those of one expert count one `_AutoLogits`:
+    PyTorch 2.6 guards a compiled hook on which object these are, so one each per router gave every router of
+    blocks compiled one by one a compiled entry of its own, up to PyTorch's limit of 8 (2.15 does not guard them;
+    both measured on the CPU on Dec 16, 2026)."""
     family = found.entry.family if found.entry is not None else found.model_class
     scoring = found.entry.scoring if found.entry is not None else "softmax"
-    indices = _AutoIndices(family)
-    logits: dict[int, _AutoLogits] = {}
+    by_ids = [n for n, _, form in found.routers.values() if form == _router_registry.INDICES]
+    indices = _AutoIndices(family) if by_ids else None
+    logits = {n: _AutoLogits(family, n) for n in set(by_ids)}
     return {
         name: Router(
             n,
             k,
             indices=indices if form == _router_registry.INDICES else None,
-            logits=logits.setdefault(n, _AutoLogits(family, n)) if form == _router_registry.INDICES else None,
+            logits=logits[n] if form == _router_registry.INDICES else None,
             scoring=scoring,
         )
         for name, (n, k, form) in found.routers.items()

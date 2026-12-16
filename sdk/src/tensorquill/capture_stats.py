@@ -138,9 +138,9 @@ def _stats_hook(
 
     Under `torch.compile` the row is `index`, a one-element tensor of the hook's own; the integer is held only by
     `kept_eager` and `write_eager`, which are never traced. PyTorch treats an integer a compiled hook reads as a
-    constant, and 2.6 guards every value a function it traces inline closes over, read or not, so blocks compiled one by one
-    (`Module.compile` on each) got a compiled entry each, for the hook on the block or for the block's forward
-    with hooks on its layers, until PyTorch stopped at its limit of 8 and ran the rest uncompiled. A tensor is
+    constant, and 2.6 guards every value a function it traces inline closes over, read or not, so blocks compiled
+    one by one (`Module.compile` on each) got a compiled entry each, for the hook on the block or for the block's
+    forward with hooks on its layers, until PyTorch stopped at its limit of 8 and ran the rest uncompiled. A tensor is
     matched by its dtype, shape and device, so every block's hook shares one entry (measured on the CPU on Dec 16,
     2026 with PyTorch 2.6.0 and 2.15.0, `tests/test_per_block_compile.py`)."""
     phase = phase or _Evaluating()
@@ -351,22 +351,22 @@ def _entropy_update_compiled(entropy: torch.Tensor, added: torch.Tensor, max_abs
 
 
 @torch.compiler.allow_in_graph
-def _row_max_compiled(buf: torch.Tensor, row: torch.Tensor) -> torch.Tensor:
+def _row_max_compiled(buf: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
     """The largest magnitude a layer's row holds so far: the hook's one read of its buffer."""
     if not _real(buf):
         with _NotRecomputed():
-            return buf.index_select(0, row)[0, 2]
-    return buf.index_select(0, row)[0, 2]
+            return buf.index_select(0, index)[0, 2]
+    return buf.index_select(0, index)[0, 2]
 
 
 @torch.compiler.allow_in_graph
-def _set_row_compiled(buf: torch.Tensor, row: torch.Tensor, stats: torch.Tensor) -> None:
+def _set_row_compiled(buf: torch.Tensor, index: torch.Tensor, stats: torch.Tensor) -> None:
     if not _real(buf):
         with _NotRecomputed():
-            buf.index_put_((row,), stats.unsqueeze(0))
+            buf.index_put_((index,), stats.unsqueeze(0))
     elif torch._C._current_graph_task_id() == -1:
         version = buf._version
-        buf.index_put_((row,), stats.unsqueeze(0))
+        buf.index_put_((index,), stats.unsqueeze(0))
         _restore_versions((buf,), (version,))
 
 

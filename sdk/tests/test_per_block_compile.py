@@ -33,7 +33,8 @@ What each hook closes over (`INVENTORY`), and what PyTorch guards of it, read fr
                       held (own)                  its type on 2.6 where the hook is traced inside a forward
                       problems, traced (own)      nothing where an output is read; where it is refused,
                                                   `refuse` is traced too and the blocks still share
-                                                  (`test_blocks_whose_output_is_refused_share_entries_and_are_each_named`)
+                                                  (`test_blocks_whose_output_is_refused_share_entries_`
+                                                  `and_are_each_named`)
     router hook       counts, entropy (own)       metadata on both (marked static, not guarded by identity)
                       the seven small constant    metadata on 2.6; on 2.15 the one the path taken reads
                       tensors (own)
@@ -53,15 +54,18 @@ Not equal to the run without capture: with every layer watched, a model called w
 as well as in evaluation mode gets one entry more, for any number of blocks
 (`test_every_layer_watched_adds_one_entry_for_forwards_without_gradients_in_both_training_modes`).
 
-Each test was broken on purpose and the break taken out again, on both versions unless said (56 tests):
-- the row a closed-over integer again (the previous statistics hook): 39 fail on 2.6 and 36 on 2.15, among them the
+Each test was broken on purpose and the break taken out again, on both versions unless said (53 tests):
+- the row a closed-over integer again (the previous statistics hook): 36 fail on 2.6 and 33 on 2.15, among them the
   hook's fixed count on default capture and the forward's count with every layer watched; the refused-output tests
   fail on 2.6 alone;
-- the integer read in `read` again in eager mode, the compiled path unchanged: on 2.6 12 fail (the hook's fixed
+- the integer read in `read` again in eager mode, the compiled path unchanged: on 2.6 9 fail (the hook's fixed
   count, two kinds of block with every layer watched, forwards between steps, refused outputs, the inventory), on
   2.15 the inventory alone;
 - two blocks' rows swapped: the 4 per-block statistics tests fail, both positions, eager and aot_eager backends;
+- two routers' counts buffers swapped: all 24 router tests fail; their entropy buffers swapped: the 12 router tests
+  with token entropy fail;
 - the buffers marked with a guard on which tensor they are: 25 fail (the 24 router tests and the inventory);
+- the buffers not marked at all (the mark raising inside `_mark_static`): the inventory fails;
 - one `_AutoIndices` and `_AutoLogits` for each router in `routers="auto"`: on 2.6 the 12 router tests of that
   form and the inventory fail, on 2.15 the inventory alone;
 - PyTorch's limit raised at `init`: the 3 settings tests fail.
@@ -153,6 +157,23 @@ class _DynamoLog:
         return [line for line in self.stream.getvalue().splitlines() if "hit config." in line]
 
 
+def _version() -> tuple[int, int]:
+    return tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])  # type: ignore[return-value]
+
+
+MEASURED = _version() in {(2, 6), (2, 15)}
+"""Whether this PyTorch is one the stated numbers below were measured on. On another version the tests hold what
+holds on any (the same count for every number of blocks, below the limit, as without capture) and not the
+numbers themselves."""
+
+FORWARD_ENTRIES = 2
+"""Compiled entries of this file's block's forward without capture, for any number of blocks: one for the first
+block, whose input needs no gradient, and one for the rest."""
+
+EXTRA_EVERY_LAYER = 1
+"""Entries of the block's forward added with every layer watched when the model is called without gradients in
+both training modes (the every-layer test of forwards without gradients below)."""
+
 HOOK_ENTRIES = {"steps": 1, "_evaluate": 2, "_every_mode": 3}
 """Compiled entries of the statistics hook on a block compiled on its own, which PyTorch compiles as a function of
 its own beside the block's forward, for any number of blocks: 1 for training steps alone, 2 with an evaluation
@@ -168,10 +189,11 @@ def _hook_function(module: nn.Module):
 
 
 def _run(n: int, capture: str | None, *, steps: int = 3, blocks=None, backend: str | None = "aot_eager", between=None,
-         stack=Stack, **init):
+         stack=Stack, tokens: int = 4, **init):
     """Train a stack of `n` blocks, each compiled on its own before its first call, for `steps` steps from one
-    seed, calling `between` with the model after each step; with `capture` a session started before the first call, watching the blocks (`"blocks"`), every layer
-    (`"all"`) or the routers alone (`"routers"`). Returns what was counted."""
+    seed on batches of `tokens` rows, calling `between` with the model after each step; with `capture` a session
+    started before the first call, watching the blocks (`"blocks"`), every layer (`"all"`) or the routers alone
+    (`"routers"`). Returns what was counted."""
     torch._dynamo.reset()
     torch._dynamo.utils.counters.clear()
     torch.manual_seed(0)
@@ -189,7 +211,7 @@ def _run(n: int, capture: str | None, *, steps: int = 3, blocks=None, backend: s
     with _DynamoLog() as log:
         for step in range(steps):
             opt.zero_grad()
-            model(torch.randn(4, WIDTH)).sum().backward()
+            model(torch.randn(tokens, WIDTH)).sum().backward()
             opt.step()
             if step == 0:
                 after_first = [_entries(f) for f in forwards]
@@ -216,7 +238,8 @@ def _run(n: int, capture: str | None, *, steps: int = 3, blocks=None, backend: s
 def test_the_block_forward_compiles_as_often_under_capture_as_without(n, position):
     plain = _run(n, None)
     watched = _run(n, position)
-    assert plain["forward"] == [2]
+    if MEASURED:
+        assert plain["forward"] == [FORWARD_ENTRIES]
     assert watched["forward"] == plain["forward"]
     assert watched["forward_after_first_step"] == plain["forward_after_first_step"]
     assert watched["limit_hits"] == [] and plain["limit_hits"] == []
@@ -224,12 +247,16 @@ def test_the_block_forward_compiles_as_often_under_capture_as_without(n, positio
     assert len(watched["records"]) == 3
 
 
-@pytest.mark.parametrize("n", SIZES)
-def test_the_hook_on_a_compiled_block_has_a_fixed_number_of_entries(n):
-    watched = _run(n, "blocks")
-    assert watched["hook"] == HOOK_ENTRIES["steps"]
-    assert watched["hook"] < _limit()[1]
-    assert watched["limit_hits"] == []
+def test_the_hook_on_a_compiled_block_has_a_fixed_number_of_entries():
+    hooks = set()
+    for n in SIZES:
+        watched = _run(n, "blocks")
+        assert watched["limit_hits"] == [], n
+        hooks.add(watched["hook"])
+    assert len(hooks) == 1
+    assert 1 <= min(hooks) and max(hooks) < _limit()[1]
+    if MEASURED:
+        assert hooks == {HOOK_ENTRIES["steps"]}
 
 
 def _reference(n: int, names, *, steps: int = 3):
@@ -275,16 +302,18 @@ def test_each_compiled_block_writes_its_own_row(position, backend):
             assert record["layers"][name] == pytest.approx(want[name], rel=1e-5, abs=1e-6), (record["step"], name)
 
 
-EXPERTS = 4
+EXPERTS = 8
 
 
 class Gate(nn.Module):
+    """A router's gate, on its input normalised, so that a router deep in the stack still spreads its tokens."""
+
     def __init__(self) -> None:
         super().__init__()
         self.w = nn.Linear(WIDTH, EXPERTS, bias=False)
 
     def forward(self, x):
-        return self.w(x)
+        return self.w(nn.functional.layer_norm(x, x.shape[-1:]))
 
 
 class RoutedBlock(nn.Module):
@@ -308,7 +337,7 @@ class IdsGate(nn.Module):
         self.w = nn.Linear(WIDTH, EXPERTS, bias=False)
 
     def forward(self, x):
-        logits = self.w(x)
+        logits = self.w(nn.functional.layer_norm(x, x.shape[-1:]))
         return logits, logits.topk(1, dim=-1).indices, logits.softmax(-1)
 
 
@@ -321,6 +350,19 @@ class IdsBlock(RoutedBlock):
         return x + self.a(x) * self.router(x)[2][..., :1]
 
 
+ROUTED_TOKENS = 64
+"""Rows in each batch the router tests train on: enough that no two of the routers count alike."""
+
+
+class RoutedStack(Stack):
+    """The blocks with routers called on their inputs as they are: a growing scale would make every token alike deep
+    in the stack, and the routers there would route them all to one expert."""
+
+    def __init__(self, blocks) -> None:
+        super().__init__(blocks)
+        self.scales = [1.0] * len(self.blocks)
+
+
 def _routers(n: int, form: str = "logits") -> dict[str, Router]:
     """The routers of `n` blocks: a gate read by its logits, or (`"ids"`) the `Router`s `routers="auto"` makes for
     routers of the Transformers 5.x form, which it reads through functions of the router's output."""
@@ -331,25 +373,65 @@ def _routers(n: int, form: str = "logits") -> dict[str, Router]:
     return _auto_routers(found)
 
 
+def _router_reference(n: int, kind, *, steps: int = 3):
+    """Each router's expert counts and token entropy at each step of the same training, uncompiled and without
+    TensorQuill, computed here from the routers' logits: the source of truth the records are held to."""
+    torch.manual_seed(0)
+    model = RoutedStack([kind() for _ in range(n)])
+    seen: dict[str, tuple[list[int], dict[str, float]]] = {}
+
+    def keep(name):
+        def hook(module, args, output):
+            logits = (output[0] if isinstance(output, tuple) else output).detach().double().reshape(-1, EXPERTS)
+            counts = torch.bincount(logits.argmax(-1), minlength=EXPERTS).tolist()
+            p = logits.softmax(-1)
+            entropy = -(p * p.clamp_min(1e-300).log()).sum(-1)
+            seen[name] = (counts, {"mean": entropy.mean().item(), "tokens": logits.shape[0],
+                                   "max_abs_logit": logits.abs().max().item()})
+        return hook
+
+    for i, block in enumerate(model.blocks):
+        block.router.register_forward_hook(keep(f"blocks.{i}.router"))
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    steps_seen = []
+    for _ in range(steps):
+        opt.zero_grad()
+        model(torch.randn(ROUTED_TOKENS, WIDTH)).sum().backward()
+        opt.step()
+        steps_seen.append(dict(seen))
+    return steps_seen
+
+
 @pytest.mark.parametrize("form", ["logits", "ids"])
 @pytest.mark.parametrize("token_entropy", [False, True])
 @pytest.mark.parametrize("capture", ["routers", "blocks", "all"])
 @pytest.mark.parametrize("n", (12, 30))
 def test_routers_inside_compiled_blocks_share_entries(n, capture, token_entropy, form):
+    """Routers in blocks compiled one by one share the blocks' entries, and each router's counts and token entropy
+    land in its own record entry: no two routers count alike at any step, and each router's counts and entropy equal
+    those computed from its logits in the same training run uncompiled and without TensorQuill."""
     kind = RoutedBlock if form == "logits" else IdsBlock
     blocks = lambda: [kind() for _ in range(n)]  # noqa: E731
-    plain = _run(n, None, blocks=blocks)
-    watched = _run(n, capture, blocks=blocks, routers=_routers(n, form), token_entropy=token_entropy)
-    assert plain["forward"] == [2]
+    plain = _run(n, None, blocks=blocks, tokens=ROUTED_TOKENS, stack=RoutedStack)
+    watched = _run(n, capture, blocks=blocks, routers=_routers(n, form), token_entropy=token_entropy,
+                   tokens=ROUTED_TOKENS, stack=RoutedStack)
+    if MEASURED:
+        assert plain["forward"] == [FORWARD_ENTRIES]
     assert watched["forward"] == plain["forward"]
     assert watched["forward_after_first_step"] == plain["forward_after_first_step"]
     assert watched["limit_hits"] == [] and watched["graph_breaks"] == {}
-    eager = _run(n, capture, blocks=blocks, backend=None, routers=_routers(n, form), token_entropy=token_entropy)
-    assert [r["moe"] for r in watched["records"]] == [r["moe"] for r in eager["records"]]
-    assert all(sum(r["moe"][name]) == 4 for r in watched["records"] for name in _routers(n))
-    if token_entropy:
-        assert [r.get("moe_stats") for r in watched["records"]] == [r.get("moe_stats") for r in eager["records"]]
-        assert all(r.get("moe_stats") for r in watched["records"])
+    names = list(_routers(n))
+    expected = _router_reference(n, kind)
+    for record, want in zip(watched["records"], expected, strict=True):
+        assert len({tuple(want[name][0]) for name in names}) == n, record["step"]
+        assert record["moe"] == {name: want[name][0] for name in names}, record["step"]
+        if token_entropy:
+            assert set(record["token_entropy"]) == set(names)
+            for name in names:
+                got = {key: record["token_entropy"][name][key] for key in want[name][1]}
+                assert got == pytest.approx(want[name][1], rel=1e-5), (record["step"], name)
+    if not token_entropy:
+        assert all("token_entropy" not in r for r in watched["records"])
 
 
 class Recurrent(nn.Module):
@@ -400,7 +482,6 @@ def test_forwards_between_steps_add_no_entries_under_capture(position, between):
     """An evaluation forward (evaluation mode, no gradients) between steps adds no entry of the block's forward under
     capture, nor does calling the model under both gradient modes and both training modes with the hook on the
     block; the hook's own function keeps a fixed count (`HOOK_ENTRIES`), the same for any number of blocks."""
-    stated = HOOK_ENTRIES[between.__name__] if position == "blocks" else 0
     hooks = set()
     for n in SIZES:
         plain = _run(n, None, between=between)
@@ -410,8 +491,13 @@ def test_forwards_between_steps_add_no_entries_under_capture(position, between):
         assert watched["limit_hits"] == [] and watched["graph_breaks"] == {}, n
         assert len(watched["records"]) == 3
         hooks.add(watched["hook"])
-    assert hooks == {stated}
-    assert stated < _limit()[1]
+    if position == "all":
+        assert hooks == {0}
+        return
+    assert len(hooks) == 1
+    assert max(hooks) < _limit()[1]
+    if MEASURED:
+        assert hooks == {HOOK_ENTRIES[between.__name__]}
 
 
 def test_every_layer_watched_adds_one_entry_for_forwards_without_gradients_in_both_training_modes():
@@ -422,12 +508,17 @@ def test_every_layer_watched_adds_one_entry_for_forwards_without_gradients_in_bo
     (`self._modules['a'].training`, by value on 2.15.0 and by identity on 2.6.0); this block's own forward reads
     nothing that depends on it. It was so before blocks shared their entries: at 2 blocks the forward had 5 entries
     under capture against 3 without."""
+    extra = set()
     for n in SIZES:
         plain = _run(n, None, between=_every_mode)
         watched = _run(n, "all", between=_every_mode)
-        assert watched["forward"] == [plain["forward"][0] + 1], n
+        assert len(watched["forward"]) == len(plain["forward"]) == 1, n
+        extra.add(watched["forward"][0] - plain["forward"][0])
         assert watched["forward_after_first_step"] == plain["forward_after_first_step"], n
         assert watched["limit_hits"] == [] and watched["graph_breaks"] == {}, n
+    assert len(extra) == 1 and extra <= {0, 1}
+    if MEASURED:
+        assert extra == {EXTRA_EVERY_LAYER}
 
 
 def _compiler_settings() -> dict[str, dict]:
@@ -478,6 +569,7 @@ def test_compiler_settings_are_left_as_they_were(capture):
                           cwd=os.path.dirname(__file__))
     assert done.returncode == 0, done.stderr[-2000:]
     assert json.loads(done.stdout.strip().splitlines()[-1]) == [[], [], []]
+
 
 def _rank_worker(rank, store_path, out_dir):
     import torch.distributed as dist
@@ -537,6 +629,11 @@ whether the hooks of different blocks hold one object or each its own. What PyTo
 module docstring."""
 
 
+BUFFERS = {"buf", "stat_idx", "counts", "entropy"}
+"""The buffers the hooks write or read, marked as held at a fixed address for CUDA graphs, with no guard on which
+tensor they are."""
+
+
 def _closed_over(fn, seen=None, holders=None) -> dict[str, object]:
     """Every value `fn` closes over, by name, following the functions it closes over; `holders` gathers the names
     of the functions that hold each."""
@@ -587,6 +684,9 @@ def test_every_value_a_hook_closes_over_is_inventoried_and_splits_no_block():
                 theirs = _closed_over(other)
                 assert set(theirs) == set(mine)
                 for name, value in mine.items():
+                    if name in BUFFERS:
+                        assert getattr(value, "_dynamo_static_input_type", None) == "unguarded", (kind, name)
+                        assert getattr(theirs[name], "_dynamo_static_input_type", None) == "unguarded", (kind, name)
                     if isinstance(value, torch.Tensor):
                         assert getattr(theirs[name], "_dynamo_static_input_type", None) != "guarded", (kind, name)
                         assert (value.dtype, value.shape, value.device) == (
@@ -625,7 +725,9 @@ def test_blocks_whose_output_is_refused_share_entries_and_are_each_named(n):
     plain = _run(n, None, blocks=blocks, stack=NestedStack)
     watched = _run(n, "blocks", blocks=blocks, stack=NestedStack)
     assert watched["forward"] == plain["forward"]
-    assert watched["hook"] == HOOK_ENTRIES["steps"]
+    assert watched["hook"] < _limit()[1]
+    if MEASURED:
+        assert watched["hook"] == HOOK_ENTRIES["steps"]
     assert watched["limit_hits"] == [] and watched["graph_breaks"] == {}
     assert [len(r.get("layers", {})) for r in watched["records"]] == [0, 0, 0]
     assert sorted(watched["records"][0]["layers_not_read"]) == sorted(f"blocks.{i}" for i in range(n))
