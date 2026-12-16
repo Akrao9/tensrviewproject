@@ -408,8 +408,12 @@ def _block_layers(model: nn.Module) -> list[tuple[str, nn.Module]]:
     (`blocks.0`, `layers.zeta`) and taken in the order they were registered, which is not always
     the order the forward calls them in. A list and a dict side by side are both taken, in the
     model's order; nested, the outermost is taken, whichever form it has. A dict of single layers
-    (heads by name) is not taken for blocks, and neither is a dict of one entry or none. The blocks
-    are chosen once, at `init`: a list or dict changed afterwards is not seen.
+    (heads by name) is not taken for blocks, and neither is a dict of one entry or none. A dict
+    holding a `ModuleList` or `ModuleDict` is not taken either, since a bare container is never
+    called and a hook on it would never run; the containers inside it are judged instead, so a
+    dict of lists of blocks gives the blocks, as before dicts were taken. (A list of bare lists is
+    still taken as it was.) The blocks are chosen once, at `init`: a list or dict changed
+    afterwards is not seen.
 
     This is the unit PyTorch's FSDP `transformer_auto_wrap_policy` wraps. One hook per
     block locates a problem to a block at a fraction of the cost of one per leaf module.
@@ -421,6 +425,8 @@ def _block_layers(model: nn.Module) -> list[tuple[str, nn.Module]]:
             continue
         keyed = list(module.items()) if isinstance(module, nn.ModuleDict) else list(enumerate(module))
         children = [child for _, child in keyed]
+        if isinstance(module, nn.ModuleDict) and any(isinstance(c, (nn.ModuleList, nn.ModuleDict)) for c in children):
+            continue
         if len({type(c) for c in children}) == 1:
             if not any(children[0].children()):
                 continue

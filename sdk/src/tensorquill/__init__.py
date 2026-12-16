@@ -1,7 +1,7 @@
 """TensorQuill capture SDK.
 
     import tensorquill
-    session = tensorquill.init(model)   # after model.to(device), before torch.compile
+    session = tensorquill.init(model)   # after model.to(device), before the first compiled call
     model = torch.compile(model)
     ...train as usual...
     session.close()

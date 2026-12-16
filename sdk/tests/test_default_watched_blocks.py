@@ -454,3 +454,50 @@ def test_a_gpt2_shaped_dict_of_parts_still_gives_the_list_of_blocks_inside_it():
             self.lm_head = nn.Linear(8, 16)
 
     assert _names(GPT()) == ["transformer.h.0", "transformer.h.1", "transformer.h.2"]
+
+
+def test_a_dict_whose_values_are_bare_containers_is_looked_into():
+    """A `ModuleList` or `ModuleDict` is never called, so a hook on one never runs: a dict holding containers is
+    not taken, and the containers inside it are judged instead, as they were before dicts were taken."""
+    lists = Holder(nn.ModuleDict({"enc": nn.ModuleList([EncoderLayer() for _ in range(2)]),
+                                  "dec": nn.ModuleList([EncoderLayer() for _ in range(2)])}))
+    assert _names(lists) == ["layers.enc.0", "layers.enc.1", "layers.dec.0", "layers.dec.1"]
+    dicts = Holder(nn.ModuleDict({f"layer{i}": nn.ModuleDict({"a": EncoderLayer(), "b": EncoderLayer()})
+                                  for i in range(2)}))
+    assert _names(dicts) == ["layers.layer0.a", "layers.layer0.b", "layers.layer1.a", "layers.layer1.b"]
+    mixed = Holder(nn.ModuleDict({"h": nn.ModuleList([EncoderLayer() for _ in range(2)]), "last": EncoderLayer()}))
+    assert _names(mixed) == ["layers.h.0", "layers.h.1"]
+    # a dict of dicts of single layers: no blocks, so every leaf module, as before
+    heads = nn.Module()
+    heads.model = nn.ModuleDict({f"layer{i}": nn.ModuleDict({k: nn.Linear(8, 8) for k in ("q", "k")}) for i in range(2)})
+    assert _names(heads) == []
+    session = tensorquill.init(heads, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None)
+    session.close()
+    assert session.layer_names == [f"model.layer{i}.{k}" for i in range(2) for k in ("q", "k")]
+
+
+def test_blocks_found_inside_a_dict_of_lists_are_recorded():
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stacks = nn.ModuleDict({"enc": nn.ModuleList([EncoderLayer() for _ in range(2)]),
+                                         "dec": nn.ModuleList([EncoderLayer() for _ in range(2)])})
+
+        def forward(self, x):
+            for stack in self.stacks.values():
+                for layer in stack:
+                    x = layer(x)
+            return x.pow(2).mean()
+
+    torch.manual_seed(0)
+    model, sink = Model(), tensorquill.MemorySink()
+    names = ["stacks.enc.0", "stacks.enc.1", "stacks.dec.0", "stacks.dec.1"]
+    session = tensorquill.init(model, sink=sink, every=1, heartbeat_seconds=None)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    for _ in range(2):
+        optimizer.zero_grad()
+        model(torch.randn(4, 8)).backward()
+        optimizer.step()
+    session.close()
+    assert session.layer_names == names
+    assert [list(r["layers"]) for r in _steps(sink.records)] == [names, names]

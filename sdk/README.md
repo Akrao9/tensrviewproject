@@ -31,7 +31,7 @@ The `flight` extra still names `pyarrow` and adds nothing.
 import tensorquill
 
 model.to(device)
-session = tensorquill.init(model, routers={"blocks.3.router": 128})  # before torch.compile
+session = tensorquill.init(model, routers={"blocks.3.router": 128})  # before the first compiled call
 # Router load only, cheap enough to leave on. For debugging, add capture="full".
 model = torch.compile(model)
 

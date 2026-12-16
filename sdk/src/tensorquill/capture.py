@@ -5360,8 +5360,9 @@ def init(
     That is before `torch.compile(model)`, whose wrapper is refused, or, for a model or blocks compiled in
     place with `Module.compile()`, after that call and before the model is first called: PyTorch traces a
     module compiled in place at its first call, with the hooks it has then. Started after that call, a model
-    compiled in place as a whole recorded no block at all (measured on the CPU on Dec 16, 2026, with PyTorch
-    2.6.0 and 2.15.0).
+    compiled in place as a whole recorded no layer at all, and blocks compiled one by one recorded none of the
+    layers inside them; only a hook on a block itself still ran (measured on the CPU on Dec 16, 2026, with
+    PyTorch 2.6.0 and 2.15.0).
 
     Called inside a function that `torch.compile` traces, it runs eagerly
     (`torch.compiler.disable`), and the model's calls after it are traced with its hooks.
@@ -5442,7 +5443,8 @@ def init(
             attempt past Int64 (`flight.attach`). See `flight.py`.
         layers: which modules' outputs to summarize. In full capture, `"blocks"`: each repeated
             block, such as each transformer layer (the items of an outermost `ModuleList` or the
-            values of an outermost `ModuleDict`), or every leaf module with parameters if
+            values of an outermost `ModuleDict`, in the order they were registered, chosen at `init`:
+            a container changed later is not seen), or every leaf module with parameters if
             the model has no repeated blocks. `"all"`: every leaf module with parameters,
             which costs several times more. Under both, a model that is itself one leaf module
             (an `nn.Linear` alone) is summarized under its class name (`"Linear"`). Or module

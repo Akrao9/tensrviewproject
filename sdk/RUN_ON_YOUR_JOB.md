@@ -137,7 +137,7 @@ Call `init` after `model.to(device)` and before the model's first compiled call 
 import tensorquill
 
 model.to(device)
-session = tensorquill.init(model, routers=routers)  # before torch.compile
+session = tensorquill.init(model, routers=routers)  # before the first compiled call
 model = torch.compile(model)
 
 for batch in loader:
