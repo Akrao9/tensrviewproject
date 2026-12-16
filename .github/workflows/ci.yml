@@ -616,7 +616,7 @@ jobs:
           cache: pip
           cache-dependency-path: sdk/pyproject.toml
       - name: Install
-        # PyTorch 2.11 is the OLMo-core experiment's pin; the constraint keeps OLMo-core's own requirement from moving it.
+        # PyTorch 2.11 is the version these cases were read against; the constraint keeps OLMo-core's requirement from moving it.
         run: |
           pip install "torch==2.11.*" --index-url https://download.pytorch.org/whl/cpu
           echo "torch==2.11.*" > "$RUNNER_TEMP/torch-pin.txt"
@@ -661,6 +661,7 @@ jobs:
             tests/test_olmo_core_callback.py::test_the_callback_makes_no_host_read_of_a_tensor_on_the_training_thread
             tests/test_olmo_core_callback.py::test_the_calls_that_can_flush_run_inside_olmo_cores_sync_debug_mode_0
             tests/test_olmo_core_callback.py::test_the_records_have_the_keys_of_the_plain_loop_that_makes_the_same_calls
+            tests/test_olmo_core_callback.py::test_without_clipping_there_is_no_total_and_each_gradient_is_still_read
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_each_update_is_recorded_with_the_loops_numbers_norms_before_clipping_and_rates
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_resumed_loop_continues_its_numbering
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_training_that_raises_closes_the_session_with_the_outcome

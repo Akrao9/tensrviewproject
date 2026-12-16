@@ -9,7 +9,11 @@ from __future__ import annotations
 from typing import Any, Callable, ClassVar
 
 from olmo_core.train.callbacks import Callback
-from olmo_core.utils import cuda_sync_debug_mode
+
+try:
+    from olmo_core.utils import cuda_sync_debug_mode
+except ImportError:  # an OLMo-core without it: CUDA's sync-debug mode is left as it is
+    from contextlib import nullcontext as cuda_sync_debug_mode  # type: ignore[assignment]
 
 from .capture import init
 from .tracker import _brief, _say
@@ -56,7 +60,8 @@ class TensorQuillCallback(Callback):
     - **Never raises.** Every method keeps its own errors from training, also under `python -W error`: an error
       before capture starts (or a method this callback needs that OLMo-core's `Callback` lacks, in a version other
       than the one read) leaves capture off with one warning; one after stops capture (`Session.stop`) with one
-      warning, and the records file is left without its end file. Training goes on unchanged either way.
+      warning, and the session is still closed at the end of the fit, which leaves a stop notice beside the
+      records file in place of the end file. Training goes on unchanged either way.
     - **Once per trainer.** The first TensorQuill callback in the trainer's order records; another one, or the
       same one added under a second name, records nothing, said once.
 
@@ -126,7 +131,7 @@ class TensorQuillCallback(Callback):
             self.session.step(step=step, lr=rates)
 
     def on_error(self, exc: BaseException) -> None:
-        if self.session is not None and not self._off:
+        if self.session is not None:
             def close() -> None:
                 with cuda_sync_debug_mode(0):
                     self.session.__exit__(type(exc), exc, exc.__traceback__)
@@ -134,7 +139,7 @@ class TensorQuillCallback(Callback):
             self._guarded("on_error", close)
 
     def close(self) -> None:
-        if self.session is not None and not self._off:
+        if self.session is not None:
             def close() -> None:
                 with cuda_sync_debug_mode(0):
                     self.session.close()

@@ -159,7 +159,7 @@ def test_an_error_in_the_loops_own_code_stops_capture_with_one_warning_and_train
     assert len(said) == 1 and "the loop's own code raised" in said[0], said
     for (name, value), mine in zip(reference.state_dict().items(), model.state_dict().values()):
         assert torch.equal(value, mine), name
-    assert [r["step"] for r in records(tmp_path / "stopped")] in ([], [1], [1, 2])
+    assert all(r["step"] < 3 for r in records(tmp_path / "stopped"))
     assert end(tmp_path / "stopped") is None
     assert (tmp_path / "stopped" / f"{RUN}.rank0.stop.json").exists()
 

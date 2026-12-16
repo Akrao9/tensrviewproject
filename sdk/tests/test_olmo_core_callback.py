@@ -6,7 +6,7 @@ threshold, 1e-3, is far under the total gradient norm, so clipping changes every
 only when CUDA is present, so nothing here is compiled, and nothing here has run on a GPU.
 
 The deliberate breaks, each made in `olmo_core.py` and taken out again (Dec 16, 2026, macOS, CPU, Python 3.12,
-PyTorch 2.11.0, OLMo-core 2.6.0; 33 tests here):
+PyTorch 2.11.0, OLMo-core 2.6.0; 33 tests here, 34 with the last row added after them):
 
 - steps numbered by the callback's own counter from 0: 9 fail (the numbering, gradient, resume, once-per-trainer
   and skipped-step tests);
@@ -21,6 +21,8 @@ PyTorch 2.11.0, OLMo-core 2.6.0; 33 tests here):
 - `on_error` closing the session without the exception: the three error tests and the sync-debug test fail;
 - the once-per-trainer guard taken out: the two duplicate tests fail;
 - the check of OLMo-core's `Callback` methods taken out: the missing-method test fails;
+- `close` skipped once capture has stopped: 7 fail, the session then left for the interpreter's exit to close, with
+  no stop notice beside the records when `fit` returns;
 - `Session.stop` made to do nothing: 9 fail here (and 2 in the plain loop's file).
 """
 
@@ -322,6 +324,8 @@ def test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_fin
     assert len(said) == 1, said
     assert f"{call} planted" in said[0]
     assert _end(out) is None
+    if call in ("record_grads", "record_grad_norm", "step"):
+        assert (out / f"{RUN}.rank0.stop.json").exists()
 
 
 def test_a_callback_method_missing_from_another_olmo_core_leaves_capture_off_with_one_warning(tmp_path, out,
@@ -361,6 +365,7 @@ def test_a_trainer_attribute_missing_from_another_olmo_core_stops_capture_with_o
     assert len(said) == 1 and "get_metric" in said[0], said
     assert trainer.global_step == STEPS
     assert _end(out) is None
+    assert (out / f"{RUN}.rank0.stop.json").exists()
 
 
 @pytest.mark.parametrize("twice", ["two-callbacks", "one-callback-under-two-names"])
@@ -473,3 +478,17 @@ def test_the_records_have_the_keys_of_the_plain_loop_that_makes_the_same_calls(t
     olmo_keys = {frozenset(r) for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1, (olmo_keys, plain_keys)
+
+
+def test_without_clipping_there_is_no_total_and_each_gradient_is_still_read(tmp_path, out):
+    trainer = _build(_configs(tmp_path, max_grad_norm=None))
+    spy = _GradSpy()
+    trainer.add_callback("spy", spy)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    records = _records(out)
+    assert [r["step"] for r in records] == list(range(1, STEPS + 1))
+    assert all("clip_grad_norm" not in r for r in records)
+    for record in records:
+        for name, norm in spy.norms[record["step"]].items():
+            assert record["grad_norms"][name] == pytest.approx(norm, rel=1e-5)
