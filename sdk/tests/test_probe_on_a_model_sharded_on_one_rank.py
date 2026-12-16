@@ -34,7 +34,8 @@ Held here, each in a process group of one over Gloo on the CPU unless said:
 - a unit the caller gathered before the probe is left gathered;
 - the probe's streams, as on an unsharded model, and the writer and the heartbeat while a probe runs.
 
-FSDP2 on the CPU needs PyTorch 2.7 or later, so those rows skip on 2.6; the FSDP1 and mesh-of-two rows run there.
+FSDP2 on the CPU needs PyTorch 2.7 or later, so those rows skip on 2.6; the FSDP1, FSDP1-part, mesh-of-two and two-rank
+slice rows run no forward and run there (Python 3.11.18 and PyTorch 2.6.0 in a Linux container, Dec 16, 2026).
 The probe on blocks compiled one by one is in `test_per_block_compile.py`, and both cases have their rows in
 `test_capture_leaves_the_run_unchanged.py`.
 
