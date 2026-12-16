@@ -296,7 +296,7 @@ def test_a_model_with_children_does_not_add_its_root():
     assert session.layer_names == ["0", "1"]
 
 
-# ==== Step 2, ticket 01: blocks held in a ModuleDict ================================================
+# ==== Blocks held in a ModuleDict ================================================
 # A model that keeps its blocks as the values of an `nn.ModuleDict` (OLMo-core's `Transformer.blocks` and
 # torchtitan's `layers`, keyed "0", "1", ...) fell back to every leaf module with parameters, the set
 # `layers="all"` takes. The list rules now hold for the dict form, each held below for both forms.
