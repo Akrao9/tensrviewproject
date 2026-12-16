@@ -219,7 +219,7 @@ def _probe_target(model: nn.Module) -> nn.Module:
     broadcast (two Gloo ranks on an Apple M1 Pro, macOS, PyTorch 2.15.0, Dec 1, 2026: the probe's step made one
     collective more and the next step one fewer). The module inside runs no collective and leaves the wrapper's flags as they were. A
     callable `probe=` therefore receives the module inside. Read by type, so an FSDP1 wrapper, which has a
-    `module` too, is never unwrapped (the probe is off on a sharded model, `_sharded`)."""
+    `module` too, is never unwrapped (the probe is off under FSDP1, `_sharded`)."""
     if isinstance(model, nn.parallel.DistributedDataParallel):
         return model.module
     return model

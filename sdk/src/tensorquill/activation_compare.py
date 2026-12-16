@@ -636,9 +636,9 @@ def kind_check(found: Any, needs: str = NEEDS) -> tuple[dict[str, Any], dict[str
     `not_configured`: no rank wrote a `replica_probe` (the option is off, or it lacked `probe=` or a replica group),
     or every step is a group of one rank (`NO_PEER_WORDS`). `checked`: some step was compared on ranks whose
     differences can raise (the CPU, every input read). `unavailable`, with `check` `replica_probe` and the reason,
-    when it was asked for and: some rank did not run it (a sharded model, `not_run`); or the steps compared could not
-    raise (another device than the CPU, or a probe batch whose signature was not read); or no step was compared (the
-    latest step's reason, in words for differing buffers). `coverage` counts the steps and compared ones and lists the
+    when it was asked for and: some rank did not run it (a model sharded across ranks, `not_run`); or the steps
+    compared could not raise (another device than the CPU, or a probe batch whose signature was not read); or no step
+    was compared (the latest step's reason, in words for differing buffers). `coverage` counts the steps and compared ones and lists the
     latest `LISTED` steps not compared."""
     if not isinstance(found, Mapping):
         return {"value": "not_configured", "enough_history": False, "needs": needs}, None

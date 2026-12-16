@@ -17,9 +17,12 @@ Held here, each in a process group of one over Gloo on the CPU:
 - after a probe every unit sharded before it is sharded again, so the model holds its own sharded parameters, and
   the steps after it are bit for bit those of a run without the probe;
 - a probe that raises inside a block is reported and training goes on as without the probe; the root unit keeps its
-  gathered parameters until the next backward, as FSDP2 leaves any forward that raised;
+  gathered parameters until the next backward, as FSDP2 leaves any forward that raised (no call of FSDP2's public
+  interface on PyTorch 2.7 shards it again without changing its settings or running the model's `state_dict`
+  hooks), so a session closed right then says, wrongly, that the root's parameters were added after `init`;
 - the mesh decides: a process whose environment and process group say one rank, holding parameters on a mesh of two,
-  keeps the probe off; a model sharded after `init` is not seen;
+  keeps the probe off; a model on a mesh of one whose process group was destroyed before `init` keeps it on, and
+  `init` starts no group; a model sharded after `init` is not seen;
 - a unit the caller gathered before the probe is left gathered;
 - the probe's streams, as on an unsharded model, and the writer and the heartbeat while a probe runs.
 
@@ -71,13 +74,14 @@ needs_cpu_fsdp2 = pytest.mark.skipif(_version() < (2, 7), reason="FSDP2 on the C
 def one_rank():
     import torch.distributed as dist
 
-    if not dist.is_available():
-        pytest.skip("this PyTorch has no torch.distributed")
+    if not dist.is_available() or dist.is_initialized():
+        pytest.skip("needs torch.distributed and no process group yet")
     dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
     try:
         yield
     finally:
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 class Attention(nn.Module):
@@ -275,10 +279,14 @@ def test_right_after_a_probe_that_raised_the_unit_it_raised_in_is_sharded_again(
             "embed.weight", "lm_head.weight", "lm_head.bias"}
         assert all(module.training for module in model.modules())
     finally:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # the session's own reading of the root's gathered parameters at close
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
             session.close()
-
+    # Closed right after the raised probe, with no backward between: the session reads the root's gathered
+    # parameters as parameters added after `init` and says so, wrongly. A step between them leaves nothing to say
+    # (the test above).
+    assert [str(w.message)[:80] for w in said] == [
+        "TensorQuill is not recording the parameters 'embed.weight', 'lm_head.weight', 'l"]
 
 def _probe_said(model: nn.Module, **init) -> tuple[list[str], list[dict]]:
     """What `init` says and the probes recorded over `STEPS` steps of `model` with `probe=` set."""
@@ -482,3 +490,27 @@ def test_a_unit_gathered_before_the_probe_is_left_gathered(one_rank):
         model.reshard()
     finally:
         session.close()
+
+
+@needs_cpu_fsdp2
+def test_with_no_process_group_left_the_mesh_still_decides(one_rank):
+    """A model sharded on a mesh of one whose process group was destroyed before `init`: the mesh still reads one
+    rank, the probe runs (FSDP2 on a mesh of one gathers nothing from another rank), and `init` starts no group."""
+    import torch.distributed as dist
+
+    model = _shard(_model(), "one")
+    ids = torch.randint(0, VOCAB, (2, 8), generator=torch.Generator().manual_seed(3))
+    F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+    dist.destroy_process_group()
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                                   stack_seconds=None, probe=PROBE, probe_every=1)
+        try:
+            assert not dist.is_initialized()
+            result = session._probe()
+        finally:
+            session.close()
+    assert not dist.is_initialized()
+    assert not any(SAID in str(w.message) for w in said)
+    assert set(result["histograms"]) == {"blocks.0", "blocks.1"} and "error" not in result, result

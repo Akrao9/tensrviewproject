@@ -97,10 +97,13 @@ def _sharded_ranks(model: nn.Module) -> int | None:
     imports nothing: `_DTensor` is the class `capture_stats` tried to import at its own import.
 
     Not the process group or `WORLD_SIZE`: a process whose environment says one rank while the model's mesh
-    lists several is judged by the mesh. A sharded model with no process group cannot be made (a `DeviceMesh`
-    starts the default group itself), so none is consulted here. FSDP1 holds no DTensor and keeps no mesh, so a
-    model it wraps reads None, as does one with no DTensor parameter or one whose mesh cannot be read: the
-    probe's decision takes None as more than one rank."""
+    lists several is judged by the mesh, and so is a model whose process group was destroyed after it was sharded
+    (a mesh is made only with one: `DeviceMesh` asks the default group for this process's rank, and
+    `init_device_mesh` starts the group itself when there is none). No group is started or asked here. A
+    parameter on a one-rank slice of a larger mesh reads one, as its forward gathers over that slice alone (read in
+    PyTorch's source, not run). FSDP1 holds no DTensor and keeps no mesh, so a model it wraps reads None, as does
+    one with no DTensor parameter or one whose mesh cannot be read: the probe's decision takes None as more than
+    one rank."""
     if _DTensor is None:
         return None
     try:

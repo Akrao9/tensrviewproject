@@ -313,8 +313,8 @@ def _probe_options(calls: list) -> dict:
 def one_rank():
     import torch.distributed as dist
 
-    if not dist.is_available():
-        pytest.skip("this PyTorch has no torch.distributed")
+    if not dist.is_available() or dist.is_initialized():
+        pytest.skip("needs torch.distributed and no process group yet")
     dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
     try:
         yield

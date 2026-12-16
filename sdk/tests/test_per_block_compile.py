@@ -54,8 +54,9 @@ The probe's hooks (`probe=`), a pre-hook and a hook on each block, close over th
 hold the block's name as a default argument; while no probe runs they return before reading anything, and the probe
 runs each block's forward without the compiler (`torch.compiler.set_stance("force_eager")`, which PyTorch 2.6.0
 has too). With a probe every second step, on 12 and 30 blocks in both positions, the block's forward keeps the
-entries it has without the probe (2), none is added after the first step, no graph is compiled and no compiled call
-is made while the probe runs, every step's statistics equal the run's without the probe, and no hook is added to or
+entries it has without the probe (2), none is added after the first step, the statistics hook's own entries and the
+graphs compiled in all are those of the run without the probe, no graph is compiled and no compiled call is made
+while the probe runs, every step's statistics equal the run's without the probe, and no hook is added to or
 removed from any module after `init`, at a probe or at `close()`. Measured on PyTorch 2.15.0 (macOS) and 2.6.0
 (Linux container), Dec 16, 2026.
 
@@ -196,7 +197,8 @@ measured on the CPU on Dec 16, 2026."""
 
 
 def _hook_function(module: nn.Module):
-    hooks = list(module._forward_hooks.values())
+    """The statistics hook on `module`, the one forward hook capture puts there besides the probe's (`post`)."""
+    hooks = [hook for hook in module._forward_hooks.values() if hook.__name__ != "post"]
     assert len(hooks) == 1
     return hooks[0]
 
@@ -903,10 +905,12 @@ def _probe_run(n: int, position: str, *, probe: bool, steps: int = 4, backend: s
             if probe and step % probe_every == probe_every - 1:
                 hooks[f"probe at step {step}"] = _hooks(model)
     records = session._sink.records
+    hook = _hook_function(model.blocks[0]) if position == "blocks" else None
     session.close()
     hooks["close"] = _hooks(model)
     return {
         "forward": _entries(Block.forward), "forward_after_first_step": after_first, "during_probes": during,
+        "hook": _entries(hook) if hook is not None else None, "graphs": count["graphs"] if count else None,
         "limit_hits": log.limit_hits(), "graph_breaks": dict(torch._dynamo.utils.counters["graph_break"]),
         "records": records, "hooks": hooks,
     }
@@ -930,6 +934,7 @@ def test_a_probe_on_blocks_compiled_one_by_one_adds_no_entry_and_does_not_enter_
     assert probed["forward"] == probed["forward_after_first_step"] == plain["forward"]
     if MEASURED:
         assert probed["forward"] == FORWARD_ENTRIES
+    assert probed["hook"] == plain["hook"] and probed["graphs"] == plain["graphs"]
     assert probed["during_probes"] == [(0, 0), (0, 0)]
     assert probed["limit_hits"] == [] and probed["graph_breaks"] == {}
     assert _statistics(probed["records"]) == _statistics(plain["records"])
@@ -973,8 +978,8 @@ class NoisyBlock(Block):
 def one_rank():
     import torch.distributed as dist
 
-    if not dist.is_available():
-        pytest.skip("this PyTorch has no torch.distributed")
+    if not dist.is_available() or dist.is_initialized():
+        pytest.skip("needs torch.distributed and no process group yet")
     dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
     try:
         yield dist.group.WORLD
