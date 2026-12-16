@@ -5,7 +5,8 @@ needed. FSDP2 trains on the CPU from PyTorch 2.7 on, so these rows skip on the 2
 by `test_whole_norms.py`'s built records.
 
 Equality is within a relative tolerance of 1e-5, not bit for bit: the ranks sum in another order. Measured on macOS,
-Python 3.12, PyTorch 2.15.0 (Dec 16, 2026): see the module's report in the commit.
+Python 3.12, PyTorch 2.15.0 (Dec 16, 2026): the largest relative difference from the one-process run was 7.3e-8 on two
+ranks and 1.3e-7 on the hybrid mesh.
 """
 
 from __future__ import annotations

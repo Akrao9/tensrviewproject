@@ -12,7 +12,7 @@ import json
 import pytest
 
 from tensorquill import evidence as ev
-from tensorquill import evidence_whole
+from tensorquill import evidence_status, evidence_whole
 from tensorquill import mcp_server
 
 from _judge_harness import HAS_BINARY, HAS_PYARROW
@@ -66,14 +66,32 @@ def test_the_whole_values_go_through_the_intake_and_reach_every_reader_of_the_ru
     assert "Whole norms not checked at step 9 (rank 1):" in text
     assert mcp_server.get_all_ranks_status(mcp_server.Source(run), {})["whole_norms"] == block
 
+    # Each rank's stored report says its own norms are slices, and its evidence read from the store says so.
+    look = ev.read_server_report(run / "rank=0")
+    assert look["report"]["slices"]["ranks"] == [0, 1] and look["report"]["slices"]["parameters"] == 1
+    rank_evidence = evidence_status._report_evidence(run / "rank=0", look, server.status())
+    assert "Slices: the gradient and weight norms of the 1 sharded parameter here are each over this rank's slice" in \
+        ev.incident_summary(rank_evidence)
+
+    # A judge started again reads each rank from its first part, so the label (on the first record only) is still
+    # read, and the block follows the steps written since.
+    _write(server.records, RUN, 0, _records(0, range(10, 13)), mode="a")
+    _write(server.records, RUN, 1, _records(1, range(7, 13)), mode="a")
+    _wait(lambda: server.stored_through(0, 12) and server.stored_through(1, 12), "the new steps stored")
+    again = server.judge()
+    _looks(again, lambda: ((server.status().get("replica") or {}).get("whole_norms") or {"groups": [{}]})[
+        "groups"][0].get("step") == 12, "the block at step 12")
+    newer = server.status()["replica"]["whole_norms"]
+    assert newer["not_checked"] == [] and newer["groups"][0]["params"]["w"]["grad_norm"]["whole"] == 65.0
+
     series = mcp_server.get_series(mcp_server.Source(run), {"name": "w", "whole": True})
     (one,) = series["groups"]
-    assert one["ranks"] == [0, 1] and one["steps"] == list(range(7))
-    assert one["values"]["grad_norm"] == [5.0 * (s + 1) for s in range(7)]
-    assert one["by_rank"] == {"0": [3.0 * (s + 1) for s in range(7)], "1": [4.0 * (s + 1) for s in range(7)]}
-    assert [(e["why"], e["ranks"], e["step"]) for e in series["not_checked"]] == [("not_yet", [1], s) for s in (7, 8, 9)]
+    assert one["ranks"] == [0, 1] and one["steps"] == list(range(13))
+    assert one["values"]["grad_norm"] == [5.0 * (s + 1) for s in range(13)]
+    assert one["by_rank"] == {"0": [3.0 * (s + 1) for s in range(13)], "1": [4.0 * (s + 1) for s in range(13)]}
+    assert series["not_checked"] == []
     total = mcp_server.get_series(mcp_server.Source(run / "rank=1"), {"name": "grad_norm", "whole": True})
-    assert total["groups"][0]["values"]["grad_norm"][-1] == pytest.approx((35.0 ** 2 + 4.0) ** 0.5)
+    assert total["groups"][0]["values"]["grad_norm"][-1] == pytest.approx((65.0 ** 2 + 4.0) ** 0.5)
     assert json.dumps(series)
 
 

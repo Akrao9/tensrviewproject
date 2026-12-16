@@ -82,3 +82,54 @@ def test_the_object_made_without_the_comparison_keeps_the_whole_values():
 
 def test_the_mark_of_the_object_names_the_whole_values_version():
     assert jd.Judge("/nonexistent", "127.0.0.1:1", "t", log=lambda line: None).made_with()["whole_norms"] == 1
+
+
+def test_after_a_resume_below_the_last_step_the_judges_block_is_the_readers_newest_step():
+    """Both ranks restart under a new launch at step 4 after writing through step 7: the steps 4 to 7 of the first
+    start are rolled back. The judge's block and the reader's series agree on the newest step and its values, and
+    neither shows a rolled-back step."""
+    records = {}
+    for rank, value in ((0, 3.0), (1, 4.0)):
+        first = _records(rank, 7, value, (8, 4)[rank])
+        second = _records(rank, 9, 2 * value, (8, 4)[rank])[4:]
+        for row in second:
+            row["attempt"] = 50 + rank
+        second[0]["slices"] = {**first[0]["slices"], "launch": "f" * 32}
+        records[rank] = first + second
+    crosses = {}
+    for rank in (0, 1):
+        crosses[rank] = jd.RankCross(rank)
+        crosses[rank].feed(records[rank][:6], "part-a")
+        crosses[rank].feed(records[rank][6:], "part-b")
+    block = jd.cross_rank_object(crosses, 1e-6)["replica"]["whole_norms"]
+    series = evidence_whole.whole_series(records)
+    newest = series["steps"][-1]
+    (group,) = block["groups"]
+    assert block["launch"] == newest["launch"] == "f" * 32
+    assert group["step"] == newest["step"] == 9
+    assert group["params"]["w"]["grad_norm"] == newest["groups"][0]["params"]["w"]["grad_norm"]
+    assert group["params"]["w"]["grad_norm"]["whole"] == 10.0
+    assert [e["step"] for e in series["steps"]] == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert [e["launch"] for e in series["steps"]].count("d" * 32) == 4
+
+
+def test_a_restart_under_the_same_launch_that_has_not_reached_the_old_last_step_shows_no_rolled_back_step():
+    """A second session in the same processes (the same launch) restarts at step 4 after the first wrote through
+    step 7 and has reached step 5: steps 6 and 7 were rolled back, so the newest step is 5, in the block as in the
+    series."""
+    records = {}
+    for rank, value in ((0, 3.0), (1, 4.0)):
+        first = _records(rank, 7, value, (8, 4)[rank])
+        second = _records(rank, 5, 2 * value, (8, 4)[rank])[4:]
+        for row in second:
+            row["attempt"] = 50 + rank
+        second[0]["slices"] = dict(first[0]["slices"])
+        records[rank] = first + second
+    crosses = {}
+    for rank in (0, 1):
+        crosses[rank] = jd.RankCross(rank)
+        crosses[rank].feed(records[rank], "part-a")
+    block = jd.cross_rank_object(crosses, 1e-6)["replica"]["whole_norms"]
+    series = evidence_whole.whole_series(records)
+    assert series["steps"][-1]["step"] == 5
+    assert block["groups"][0]["step"] == 5 and block["groups"][0]["params"]["w"]["grad_norm"]["whole"] == 10.0

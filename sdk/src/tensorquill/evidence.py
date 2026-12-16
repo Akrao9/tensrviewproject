@@ -197,8 +197,9 @@ from .evidence_replica import (
     replica_kind_check, replica_line, replica_not_checked,
 )
 from .evidence_whole import (
-    WHOLE_CHECK, RankSlices, combine_step, ended_from_status, fold_whole, label_of, newest_whole, stops_from_status,
-    whole_lines, whole_norms, whole_series,
+    BY_RANK_MOST, LABEL_KEY, LISTED, MISSING_WHYS, NOT_SENT_WORDS, PARAMS_MOST, SLICE_WORDS, UNLABELLED_WORDS,
+    WHOLE_CHECK, WHOLE_VERSION, WINDOW, RankSlices, SliceWords, combine_step, ended_from_status, fold_whole, label_of,
+    newest_whole, not_combined_said, not_sent, stops_from_status, whole_lines, whole_norms, whole_series,
 )
 from .evidence_rank import (
     RankJudge, START_OVER, _AFTER_CAPTURE_STOPPED, _BUILD_OPTIONS, _arrival_mark, _build_evidence, _records_file,

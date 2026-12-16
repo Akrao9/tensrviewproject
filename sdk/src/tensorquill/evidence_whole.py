@@ -397,7 +397,8 @@ def whole_series(records: Mapping[int, Iterable[Mapping[str, Any]]] | Iterable[M
 
 class RankSlices:
     """What the judge keeps of one rank for the whole values between looks: the label each attempt wrote, and the
-    newest `WINDOW` step records, slim (`_slim`, its own copies, never the caller's maps). Ranks further apart than
+    newest `WINDOW` step records, slim (`_slim`, its own copies, never the caller's maps), which `newest_whole`
+    resolves across attempts as the readers do, so a step a later attempt rolled back is never the newest. Ranks further apart than
     the window read `not_yet` until the one behind catches up."""
 
     __slots__ = ("rank", "labels", "rows")
@@ -433,7 +434,7 @@ def newest_whole(ranks: Mapping[int, RankSlices], *, stops: Mapping[int, Any] | 
     newest step any rank of the group wrote. None when no rank's records label a slice. Bounded for the status:
     past `BY_RANK_MOST` slice values the ranks' values are left out, past `PARAMS_MOST` parameters the
     parameters too (the total stays), each said."""
-    data = {rank: (held.labels, list(held.rows)) for rank, held in ranks.items()}
+    data = {rank: (held.labels, _ev_records.resolve_attempts(list(held.rows))) for rank, held in ranks.items()}
     if not any(label is not None for labels, _ in data.values() for label in labels.values()):
         return None
     series = _series(data, stops=dict(stops or {}), ended=ended)

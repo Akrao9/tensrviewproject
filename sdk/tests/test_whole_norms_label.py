@@ -90,7 +90,7 @@ def _worker(out: Path, arm: str) -> None:
         rank = dist.get_rank()
         torch.manual_seed(0)
         model = nn.Sequential(nn.Linear(4, 3), nn.Linear(3, 1))
-        if arm == "fsdp2":
+        if arm.startswith("fsdp2"):
             from torch.distributed.device_mesh import init_device_mesh
             from torch.distributed.fsdp import fully_shard
 
@@ -99,12 +99,20 @@ def _worker(out: Path, arm: str) -> None:
             from torch.distributed.fsdp import FullyShardedDataParallel
 
             model = FullyShardedDataParallel(model, device_id=torch.device("cpu"), use_orig_params=arm == "fsdp1")
+        unfreeze = arm == "fsdp2-unfreeze"
+        if unfreeze:
+            model[1].weight.requires_grad_(False)
         session = tensorquill.init(model, run_id="label", sink=tensorquill.JsonlSink(out / f"{arm}.{rank}.jsonl"),
-                                   every=1, auto_step=False, heartbeat_seconds=None, stack_seconds=None)
+                                   every=1, auto_step=False, heartbeat_seconds=None, stack_seconds=None,
+                                   **({"grads": True} if unfreeze else {}))
         with session:
             for step in range(3):
-                if arm != "fsdp2":  # FSDP1 trains on the CPU on every floor
+                if not arm.startswith("fsdp2"):  # FSDP1 trains on the CPU on every floor
                     model(torch.ones(2, 4)).sum().backward()
+                if unfreeze and step == 1:
+                    model[1].weight.requires_grad_(True)
+                if unfreeze:
+                    session.record_grads()
                 session.step()
         dist.barrier()
     finally:
@@ -178,3 +186,14 @@ def test_a_model_that_shards_nothing_writes_its_records_as_before(tmp_path):
         session.step()
     records = [json.loads(line) for line in (tmp_path / "plain.jsonl").read_text().splitlines()]
     assert records and all("slices" not in r for r in records)
+
+
+@needs_distributed
+def test_a_parameter_unfrozen_after_init_is_labelled_from_the_step_it_is_recorded(tmp_path, monkeypatch):
+    """Linear(3, 1)'s weight, frozen at init and unfrozen after step 1, is recorded from then on (`_add_params`),
+    and the label each rank writes last names its slice, so its whole values are made from the step it is recorded."""
+    records = _two_ranks(tmp_path, "fsdp2-unfreeze", monkeypatch)
+    for rank in (0, 1):
+        labels = [r["slices"] for r in records[rank] if "slices" in r]
+        assert labels[-1]["params"]["1.weight"] == {"local": (3, 0)[rank], "whole": 3, "ranks": [0, 1]}
+        assert labels[-1]["launch"] is not None
