@@ -134,10 +134,25 @@ def _stats_hook(
     with no real floating-point tensor is refused; an empty one is not (an expert given no tokens has
     no values on that forward and is read when it has some). A block refused on every step of the
     first block of steps written after its refusal stays named when it is read later: the note is
-    written with those steps, and a later read cannot take it back (a stated limit)."""
+    written with those steps, and a later read cannot take it back (a stated limit).
+
+    Under `torch.compile` the row is `index`, a one-element tensor of the hook's own; the integer is held only by
+    `kept_eager` and `write_eager`, which are never traced. PyTorch treats an integer a compiled hook reads as a
+    constant, and 2.6 guards every value a function it traces inline closes over, read or not, so blocks compiled one by one
+    (`Module.compile` on each) got a compiled entry each, for the hook on the block or for the block's forward
+    with hooks on its layers, until PyTorch stopped at its limit of 8 and ran the rest uncompiled. A tensor is
+    matched by its dtype, shape and device, so every block's hook shares one entry (measured on the CPU on Dec 16,
+    2026 with PyTorch 2.6.0 and 2.15.0, `tests/test_per_block_compile.py`)."""
     phase = phase or _Evaluating()
     problems = [] if problems is None else problems
     traced = _Traced() if traced is None else traced
+    index = torch.tensor([row], dtype=torch.int64, device=buf.device)
+
+    def kept_eager() -> torch.Tensor:
+        return buf[row, 2]
+
+    def write_eager(stats: torch.Tensor) -> None:
+        buf[row] = stats
 
     def refuse(why: Callable[[], str]) -> None:
         if torch.compiler.is_compiling():
@@ -185,7 +200,7 @@ def _stats_hook(
         zfrac = ((xf if x.dtype.itemsize == 1 else x) == 0).float().mean()
         if x.device != buf.device:
             mean, std, peak, zfrac = torch.stack((mean, std, peak, zfrac)).to(buf.device).unbind()
-        kept = _row_max_compiled(buf, row) if torch.compiler.is_compiling() else buf[row, 2]
+        kept = _row_max_compiled(buf, index) if torch.compiler.is_compiling() else kept_eager()
         amax = torch.maximum(peak, kept)
         stats = torch.where(
             stat_idx == 0,
@@ -201,9 +216,9 @@ def _stats_hook(
             ),
         )
         if torch.compiler.is_compiling():
-            _set_row_compiled(buf, row, stats)
+            _set_row_compiled(buf, index, stats)
         else:
-            buf[row] = stats
+            write_eager(stats)
 
     def hook(module: nn.Module, args: Any, output: Any) -> None:
         if torch.compiler.is_compiling():
@@ -336,28 +351,32 @@ def _entropy_update_compiled(entropy: torch.Tensor, added: torch.Tensor, max_abs
 
 
 @torch.compiler.allow_in_graph
-def _row_max_compiled(buf: torch.Tensor, row: int) -> torch.Tensor:
+def _row_max_compiled(buf: torch.Tensor, row: torch.Tensor) -> torch.Tensor:
     """The largest magnitude a layer's row holds so far: the hook's one read of its buffer."""
     if not _real(buf):
         with _NotRecomputed():
-            return buf[row, 2]
-    return buf[row, 2]
+            return buf.index_select(0, row)[0, 2]
+    return buf.index_select(0, row)[0, 2]
 
 
 @torch.compiler.allow_in_graph
-def _set_row_compiled(buf: torch.Tensor, row: int, stats: torch.Tensor) -> None:
+def _set_row_compiled(buf: torch.Tensor, row: torch.Tensor, stats: torch.Tensor) -> None:
     if not _real(buf):
         with _NotRecomputed():
-            buf[row] = stats
+            buf.index_put_((row,), stats.unsqueeze(0))
     elif torch._C._current_graph_task_id() == -1:
         version = buf._version
-        buf[row] = stats
+        buf.index_put_((row,), stats.unsqueeze(0))
         _restore_versions((buf,), (version,))
 
 
 def _mark_static(buf: torch.Tensor) -> None:
+    """Mark a hook's buffer as held at a fixed address, for CUDA graphs, without a guard on which tensor it is
+    (`guard=False`, the default in PyTorch 2.15.0; 2.6.0 guards by default). With the guard, a router's own counts
+    and entropy buffers gave each router a compiled entry of its own in blocks compiled one by one, and PyTorch
+    stopped compiling at its limit of 8 (measured on Dec 16, 2026 with PyTorch 2.6.0 on the CPU)."""
     try:
-        torch._dynamo.mark_static_address(buf)
+        torch._dynamo.mark_static_address(buf, guard=False)
     except Exception:  # noqa: BLE001
         pass
 

@@ -153,15 +153,22 @@ def _auto_routers(found: Any) -> dict[str, Router]:
     where the registry's 5.x layouts put them (`_AutoLogits`); one of the `LOGITS` form is a gate whose output is its
     logits, read with no function. `scoring` is the entry's. Also what the examples build their Granite routers from
     (`examples/moe_dogfood.py`'s `granite_routers`, `examples/overhead_harness.py`'s `registry_routers`), so a
-    router's layout is told apart in one place."""
+    router's layout is told apart in one place.
+
+    Routers of one expert count share one `_AutoIndices` and one `_AutoLogits`: PyTorch 2.6 guards a compiled
+    hook on which object these are, so one each per router gave every router of blocks compiled one by one a
+    compiled entry of its own, up to PyTorch's limit of 8 (2.15 does not guard them; both measured on the CPU on
+    Dec 16, 2026)."""
     family = found.entry.family if found.entry is not None else found.model_class
     scoring = found.entry.scoring if found.entry is not None else "softmax"
+    indices = _AutoIndices(family)
+    logits: dict[int, _AutoLogits] = {}
     return {
         name: Router(
             n,
             k,
-            indices=_AutoIndices(family) if form == _router_registry.INDICES else None,
-            logits=_AutoLogits(family, n) if form == _router_registry.INDICES else None,
+            indices=indices if form == _router_registry.INDICES else None,
+            logits=logits.setdefault(n, _AutoLogits(family, n)) if form == _router_registry.INDICES else None,
             scoring=scoring,
         )
         for name, (n, k, form) in found.routers.items()
