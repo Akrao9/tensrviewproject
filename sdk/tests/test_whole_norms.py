@@ -306,3 +306,21 @@ def test_one_ranks_evidence_says_its_norms_are_slices_and_its_report_carries_it(
     plain = two_ranks()[1]
     plain[0].pop("slices")
     assert "slices" not in ev.build_evidence(plain)
+
+
+def test_a_label_the_stores_reader_could_not_read_is_said_as_that_and_not_as_records_written_before_it():
+    """The label travels in extra_json; where the store's reader could not read that column on a record of an
+    attempt that has no label, the attempt is not combined, and the reason is the column, not the age of the records."""
+    from tensorquill.flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
+
+    records = two_ranks()
+    records[1][0].pop("slices")
+    records[1][0][COLUMNS_NOT_READ] = ColumnsNotRead(extra_json="the text is not JSON")
+    found = ev.whole_series(records)
+    (entry,) = found["not_checked"]
+    assert (entry["why"], entry["ranks"]) == ("label_not_read", [1]) and "extra_json" in entry["reason"]
+    held = {}
+    for rank in (0, 1):
+        held[rank] = evidence_whole.RankSlices(rank)
+        held[rank].feed(records[rank])
+    assert [e["why"] for e in evidence_whole.newest_whole(held)["not_checked"] if e["ranks"] == [1]][-1] == "label_not_read"

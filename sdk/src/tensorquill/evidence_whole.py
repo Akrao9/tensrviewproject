@@ -23,6 +23,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from .flight_rows import COLUMNS_NOT_READ, ColumnsNotRead
 from .identity import is_scalar_record
 from . import evidence_records as _ev_records
 from . import evidence_status as _ev_status
@@ -87,6 +88,9 @@ def _slim(record: Mapping[str, Any]) -> dict[str, Any]:
     why = record.get("grads_not_read")
     if isinstance(why, Mapping):
         out["grads_not_read"] = frozenset(str(k) for k in why)
+    mark = record.get(COLUMNS_NOT_READ)
+    if isinstance(mark, ColumnsNotRead) and "extra_json" in mark:
+        out["label_unread"] = True
     return out
 
 
@@ -302,12 +306,15 @@ def _series(data: Mapping[int, tuple[Mapping[Any, Any], list[dict[str, Any]]]], 
         labels, rows = data[rank]
         unlabelled: dict[Any, list[int]] = {}
         unknown: dict[Any, list[int]] = {}
+        unread_label: set[Any] = set()
         for row in rows:
             attempt = row["attempt"]
             found = labels.get(attempt)
             if found is None:
                 held = unlabelled.setdefault(attempt, [row["step"], row["step"]])
                 held[0], held[1] = min(held[0], row["step"]), max(held[1], row["step"])
+                if row.get("label_unread"):
+                    unread_label.add(attempt)
                 continue
             launch = found["launch"]
             if launch is None:
@@ -321,6 +328,12 @@ def _series(data: Mapping[int, tuple[Mapping[Any, Any], list[dict[str, Any]]]], 
             if whole is not None:
                 starts[launch] = min(starts.get(launch, whole), whole)
         for attempt, (first, last) in unlabelled.items():
+            if attempt in unread_label:
+                run_entries.append(_entry("label_not_read", [rank], f"the store's reader could not read extra_json, where"
+                                          f" the slice label travels, on some of rank {rank}'s records of attempt"
+                                          f" {attempt} (steps {first} to {last}) and found no label on the others, so"
+                                          " they are not combined", first_step=first, last_step=last, attempt=attempt))
+                continue
             run_entries.append(_entry("not_labelled", [rank], f"rank {rank}'s records of attempt {attempt} (steps {first}"
                                       f" to {last}) carry no slice label: written before TensorQuill labelled slices,"
                                       " or nothing was sharded in that attempt, so they are not combined",

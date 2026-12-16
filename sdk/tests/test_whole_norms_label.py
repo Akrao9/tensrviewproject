@@ -57,6 +57,7 @@ def test_the_table_names_each_sharded_parameter_with_its_slice_and_whole_counts_
         ("outside", _param((Shard(0),), _Mesh([0, 1], None), 12, 0)),
         ("flat", flat),
         ("plain", nn.Parameter(torch.ones(3))),
+        ("alone", _param((Shard(0),), _Mesh([2], (0,)), 12, 12)),  # a mesh of one rank: its value is the whole one
     ])
     assert table["params"] == {"sharded": {"local": 6, "whole": 12, "ranks": [2, 3]}}
     assert set(table["not_combined"]) == {"partial", "outside", "flat"}
@@ -111,8 +112,8 @@ def _worker(out: Path, arm: str) -> None:
 
 
 @needs_distributed
-def test_two_ranks_of_a_real_fully_shard_label_their_slices_and_share_one_launch(tmp_path):
-    every = _two_ranks(tmp_path, "fsdp2")
+def test_two_ranks_of_a_real_fully_shard_label_their_slices_and_share_one_launch(tmp_path, monkeypatch):
+    every = _two_ranks(tmp_path, "fsdp2", monkeypatch)
     labels = {}
     for rank in (0, 1):
         records = every[rank]
@@ -131,11 +132,16 @@ def _entry(index: int, out: Path, arm: str) -> None:
     _worker(out, arm)
 
 
-def _two_ranks(out: Path, arm: str) -> dict[int, list[dict]]:
+def _two_ranks(out: Path, arm: str, monkeypatch) -> dict[int, list[dict]]:
+    """Two spawned ranks of `_worker`, with the variables they read set in this process only for the test."""
     import torch.multiprocessing as mp
 
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(29700 + (os.getpid() + len(arm)) % 200), WORLD_SIZE="2")
+    if "GLOO_SOCKET_IFNAME" not in os.environ:
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
+    for name, value in (("MASTER_ADDR", "127.0.0.1"), ("MASTER_PORT", str(29700 + (os.getpid() + len(arm)) % 200)),
+                        ("WORLD_SIZE", "2")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("RANK", raising=False)
     mp.start_processes(_entry, args=(out, arm), nprocs=2, start_method="spawn")
     return {rank: [json.loads(line) for line in (out / f"{arm}.{rank}.jsonl").read_text().splitlines()]
             for rank in (0, 1)}
@@ -143,11 +149,11 @@ def _two_ranks(out: Path, arm: str) -> dict[int, list[dict]]:
 
 @needs_distributed
 @pytest.mark.parametrize("arm", ["fsdp1", "fsdp1-flat"])
-def test_fsdp1_is_labelled_not_combined_and_the_view_says_so(tmp_path, arm):
+def test_fsdp1_is_labelled_not_combined_and_the_view_says_so(tmp_path, arm, monkeypatch):
     from tensorquill import evidence as ev
     from tensorquill import evidence_whole
 
-    records = _two_ranks(tmp_path, arm)
+    records = _two_ranks(tmp_path, arm, monkeypatch)
     labels = [r["slices"] for rank in (0, 1) for r in records[rank] if "slices" in r]
     assert labels and all(label["params"] == {} and label["not_combined"] for label in labels)
     assert all("FSDP1" in reason for label in labels for reason in label["not_combined"].values())

@@ -130,7 +130,8 @@ def slice_table(named: Iterable[tuple[str, Any]]) -> dict[str, Any] | None:
     at least one Shard; FSDP2's `fully_shard`, a hybrid mesh, `_StridedShard` too), its slice's element count
     (`local`), the whole parameter's (`whole`) and the global ranks whose slices make the whole (`ranks`: those
     that share this rank's coordinate on every Replicate axis of its device mesh, so the replicas of a hybrid mesh are
-    never among them). Under `not_combined`, by name with why, the parameters that are sharded but whose slices
+    never among them; a parameter sharded over this rank alone, as on a mesh of one, is the whole one and is left
+    out). Under `not_combined`, by name with why, the parameters that are sharded but whose slices
     cannot be combined: FSDP1's flattened ones, a Partial placement, a rank outside the parameter's mesh, a layout
     that cannot be read. None when no parameter is either, so a model that shards nothing writes no label.
 
@@ -169,8 +170,9 @@ def slice_table(named: Iterable[tuple[str, Any]]) -> dict[str, Any] | None:
                     not_combined[name] = PARTIAL_WORDS
                     break
             else:
-                params[name] = {"local": int(p.to_local().numel()), "whole": int(p.numel()),
-                                "ranks": [int(r) for r in grid[tuple(axes)].reshape(-1).tolist()]}
+                ranks = [int(r) for r in grid[tuple(axes)].reshape(-1).tolist()]
+                if len(ranks) > 1:
+                    params[name] = {"local": int(p.to_local().numel()), "whole": int(p.numel()), "ranks": ranks}
         except Exception:  # noqa: BLE001  init must not fail on a layout it cannot read
             not_combined[name] = "its layout could not be read"
     if not params and not not_combined:
