@@ -113,6 +113,8 @@ def main() -> int:
                         help="FSDP2 with MixedPrecisionPolicy(param_dtype=bfloat16, output_dtype=float32)")
     parser.add_argument("--probe-form", choices=("callable", "tensor", "mapping"), default="callable",
                         help="probe= as the callable, the fixed batch, or a mapping of it by keyword")
+    parser.add_argument("--rank1-own-error-at", type=int, default=None,
+                        help="rank 1's own code raises at this step and it stops capture with session.stop(error)")
     parser.add_argument("--rank1-close-at", type=int, default=None,
                         help="rank 1 closes its session at the start of this step and trains on")
     parser.add_argument("--save", action="store_true")
@@ -250,6 +252,11 @@ def main() -> int:
     say("session started")
     gens = [torch.Generator().manual_seed(100 + r) for r in (range(2) if args.flavor == "global" else [rank])]
     for step in range(args.steps):
+        if rank == 1 and step == args.rank1_own_error_at and session is not None:
+            try:
+                raise RuntimeError("planted: rank 1's own code around TensorQuill raised")
+            except RuntimeError as error:
+                session.stop(error)
         if rank == 1 and step == args.rank1_close_at and session is not None:
             session.close()
             say("session closed")

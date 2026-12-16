@@ -23,7 +23,9 @@ PyTorch 2.11.0, OLMo-core 2.6.0; 33 tests here, 34 with the last row added after
 - the check of OLMo-core's `Callback` methods taken out: the missing-method test fails;
 - `close` skipped once capture has stopped: 7 fail, the session then left for the interpreter's exit to close, with
   no stop notice beside the records when `fit` returns;
-- `Session.stop` made to do nothing: 9 fail here (and 2 in the plain loop's file).
+- `Session.stop` made to do nothing: 9 fail here (and 2 in the plain loop's file);
+- `post_train_batch` returning at once once the callback has stopped capture, so no later update is ended on the
+  stopped session: the three rows of the test that each update is still ended fail.
 """
 
 from __future__ import annotations
@@ -326,6 +328,44 @@ def test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_fin
     assert _end(out) is None
     if call in ("record_grads", "record_grad_norm", "step"):
         assert (out / f"{RUN}.rank0.stop.json").exists()
+
+
+@pytest.mark.parametrize("call", ["record_grads", "record_grad_norm", "get_metric"])
+def test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session(tmp_path, out,
+                                                                                               monkeypatch, call):
+    """Each core call the callback makes before ending an update, or the trainer's metric it reads, raises from the
+    third update on: capture stops there, and the update it happened in and every one after are still ended with
+    `session.step`, as a plain loop goes on calling it after `stop`. A stopped session's step ends are what keep a
+    rank's probe at the same steps as its peers' on a model sharded across ranks."""
+    from olmo_core.train import Trainer
+
+    ended = []
+    step = tensorquill.Session.step
+
+    def counted(self, *args, **kwargs):
+        ended.append(kwargs.get("step"))
+        return step(self, *args, **kwargs)
+
+    monkeypatch.setattr(tensorquill.Session, "step", counted)
+    owner = Trainer if call == "get_metric" else tensorquill.Session
+    original = getattr(owner, call)
+    trainer = _build(_configs(tmp_path))
+
+    def raises(self, *args, **kwargs):
+        if trainer.global_step >= 3:
+            raise _Planted(f"{call} planted")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, call, raises)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trainer.fit()
+    assert trainer.global_step == STEPS
+    assert ended == list(range(1, STEPS + 1))
+    said = _said(caught, [])
+    assert len(said) == 1 and f"{call} planted" in said[0], said
+    assert (out / f"{RUN}.rank0.stop.json").exists()
 
 
 def test_a_callback_method_missing_from_another_olmo_core_leaves_capture_off_with_one_warning(tmp_path, out,

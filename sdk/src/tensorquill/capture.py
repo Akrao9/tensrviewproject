@@ -4570,6 +4570,11 @@ class Session:
         notice beside the records file instead of the end marker, so the file reads as `capture_stopped`, never
         as closed. On a session that is closed or whose capture has already stopped it does nothing and says
         nothing. Never raises; under `python -W error` the warning is logged on the `tensorquill` logger instead.
+
+        A loop that ends its steps by hand (`auto_step=False`) goes on calling `step()` or `record_step()` after a
+        stop, once per step as before: they record nothing, and the stopped session counts its steps. On a model
+        sharded across ranks whose probe runs on every rank that count decides the probe's steps, and a rank that
+        stopped calling `step()` would leave the other ranks waiting in their next probe.
         """
         if self._closed or self._stopped:
             return

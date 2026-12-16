@@ -1,7 +1,8 @@
 """OLMo-core callback: `trainer.add_callback("tensorquill", TensorQuillCallback(...))` on a built trainer.
 
 OLMo-core is imported only by this module, so the core SDK keeps no dependency on it. It was read and tested
-against OLMo-core 2.6.0 (`READ_AGAINST`), with PyTorch 2.11 on the CPU.
+against OLMo-core 2.6.0 (`READ_AGAINST`) on Dec 16, 2026, on the CPU of an arm64 Mac (macOS) with Python 3.12 and
+PyTorch 2.11.0; not on a GPU.
 """
 
 from __future__ import annotations
@@ -61,7 +62,9 @@ class TensorQuillCallback(Callback):
       before capture starts (or a method this callback needs that OLMo-core's `Callback` lacks, in a version other
       than the one read) leaves capture off with one warning; one after stops capture (`Session.stop`) with one
       warning, and the session is still closed at the end of the fit, which leaves a stop notice beside the
-      records file in place of the end file. Training goes on unchanged either way.
+      records file in place of the end file. After a stop each update is still ended with `session.step`, the
+      one in which the error came too, so the stopped session goes on counting its steps, as a plain loop that
+      goes on calling `step()` after `stop()` does. Training goes on unchanged either way.
     - **Once per trainer.** The first TensorQuill callback in the trainer's order records; another one, or the
       same one added under a second name, records nothing, said once.
 
@@ -107,15 +110,16 @@ class TensorQuillCallback(Callback):
         self.session = init(self.trainer.train_module.model, auto_step=False, **kwargs)
 
     def pre_optim_step(self) -> None:
-        if self.session is None or self._off:
+        if self.session is None:
             return
         step = self.trainer.global_step
         if self._grads_at != step:
             self._grads_at = step
-            self._guarded("pre_optim_step", self.session.record_grads)
+            if not self._off:
+                self._guarded("pre_optim_step", self.session.record_grads)
 
     def post_train_batch(self) -> None:
-        if self.session is None or self._off:
+        if self.session is None:
             return
         step = self.trainer.global_step
         if self._grads_at == step and self._stepped_at != step:
@@ -123,45 +127,56 @@ class TensorQuillCallback(Callback):
             self._guarded("post_train_batch", lambda: self._step(step))
 
     def _step(self, step: int) -> None:
-        norm = self.trainer.get_metric(_TOTAL_NORM)
-        if norm is not None:
-            self.session.record_grad_norm(norm)
-        rates = [group["lr"] for group in self.trainer.train_module.optim.param_groups]
+        """End the update `step` on the session, with its total norm and rates while capture is on. After capture
+        stopped, or when reading them raises (which stops it), the update is still ended: a stopped session goes on
+        counting its step ends, which keep its probe at its peers' steps on a model sharded across ranks."""
+        rates = None
+        if not self._off:
+            try:
+                norm = self.trainer.get_metric(_TOTAL_NORM)
+                if norm is not None:
+                    self.session.record_grad_norm(norm)
+                rates = [group["lr"] for group in self.trainer.train_module.optim.param_groups]
+            except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
+                self._stop(error)
         with cuda_sync_debug_mode(0):
             self.session.step(step=step, lr=rates)
 
     def on_error(self, exc: BaseException) -> None:
-        if self.session is not None:
-            def close() -> None:
-                with cuda_sync_debug_mode(0):
-                    self.session.__exit__(type(exc), exc, exc.__traceback__)
-
-            self._guarded("on_error", close)
+        self._close("on_error", lambda: self.session.__exit__(type(exc), exc, exc.__traceback__))
 
     def close(self) -> None:
-        if self.session is not None:
-            def close() -> None:
-                with cuda_sync_debug_mode(0):
-                    self.session.close()
+        self._close("close", lambda: self.session.close())
 
-            self._guarded("close", close)
+    def _close(self, where: str, call: Callable[[], Any]) -> None:
+        if self.session is not None:
+            def run() -> None:
+                with cuda_sync_debug_mode(0):
+                    call()
+
+            self._guarded(where, run)
 
     def _guarded(self, where: str, call: Callable[[], Any]) -> None:
         """Run `call`; an `Exception` it raises never reaches training. Before capture starts it leaves capture off
-        with one warning; after, it stops capture (`Session.stop`), which says so once."""
+        with one warning; after, it stops capture (`_stop`)."""
         try:
             call()
         except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
-            self._off = True
             if self.session is None:
+                self._off = True
                 _say(f"TensorQuill's OLMo-core callback could not start capture in {where} ({_brief(error)}; read "
                      f"against OLMo-core {READ_AGAINST}, running {_version()}), so capture is off for this run; "
                      "training goes on unchanged.", stacklevel=4)
                 return
-            try:
-                self.session.stop(error)
-            except Exception:  # noqa: BLE001
-                pass
+            self._stop(error)
+
+    def _stop(self, error: BaseException) -> None:
+        """Stop capture (`Session.stop`, which says so once); the session stays, to be stepped and closed."""
+        self._off = True
+        try:
+            self.session.stop(error)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _version() -> str:

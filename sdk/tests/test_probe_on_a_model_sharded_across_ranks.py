@@ -241,6 +241,22 @@ def test_under_a_bf16_policy_every_rank_probes_with_fsdp2s_casts(form: str, tmp_
             assert [p for p in r["phases"] if " output " in p] == ["probe 1 output float32", "probe 2 output float32"]
 
 
+@pytest.mark.parametrize("stepping", ["manual", "record"])
+def test_a_plain_loop_that_stops_capture_on_one_rank_and_goes_on_ending_its_steps_stays_in_step(
+    stepping: str, tmp_path: Path
+) -> None:
+    """The plain loop of a framework callback: rank 1's own code raises at step 5, it stops capture with
+    `session.stop(error)` and goes on calling `session.step()` or `session.record_step()` each step, so its stopped
+    session counts its steps and runs the probe's pass with rank 0, and both train every step."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-own-error-at", "5", "--stepping", stepping,
+                      steps=STEPS)
+    _ended_together(run)
+    zero, one = run["ranks"]
+    assert "stopped capturing" in one["log"] and "own code around TensorQuill" in one["log"]
+    assert zero["entered"] == one["entered"] == len(SCHEDULED), where(run)
+    assert [step for step, p in probes(zero["records"]) if p.get("histograms")] == SCHEDULED
+
+
 @pytest.mark.parametrize("stepping", ["auto", "manual", "scaler", "two"])
 def test_a_rank_that_closes_its_session_while_the_others_train_on_still_runs_the_probe_with_them(
     stepping: str, tmp_path: Path
