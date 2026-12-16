@@ -88,7 +88,7 @@ from .probe import (
     install_probe_hooks,
     probe_callable,
     run_probe,
-    _fsdp_units,
+    fsdp_units,
 )
 from .beatfile import BeatFile
 from .sink import (
@@ -663,7 +663,7 @@ class Session:
             stepping = ("manual" if not auto_step else "scaler" if plan.scaler is not None
                         else "ends_step" if ends_step is not None else "lead")
             options = {"probe": self._probe_fn is not None, "probe_every": int(probe_every), "stepping": stepping,
-                       "start_step": int(start_step), "units": len(_fsdp_units(model))}
+                       "start_step": int(start_step), "units": len(fsdp_units(model))}
             on, why, warning = _probe_ranks.compare(options, self._probe_fn is not None)
             if self._probe_fn is not None and on:
                 self._probe_ranks = True

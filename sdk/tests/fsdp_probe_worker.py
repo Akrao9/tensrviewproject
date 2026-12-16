@@ -36,16 +36,19 @@ import tensorquill
 EVERY = 2
 
 
-def shard(model: nn.Module, flavor: str) -> nn.Module:
+def shard(model: nn.Module, flavor: str, mixed: bool = False) -> nn.Module:
     if flavor == "fsdp2":
         from torch.distributed.device_mesh import init_device_mesh
-        from torch.distributed.fsdp import fully_shard
+        from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
         mesh = init_device_mesh("cpu", (dist.get_world_size(),))  # the default mesh picks MPS on a Mac
+        options = {"mesh": mesh}
+        if mixed:
+            options["mp_policy"] = MixedPrecisionPolicy(param_dtype=torch.bfloat16, output_dtype=torch.float32)
         for layer in model:
             if isinstance(layer, nn.Linear):
-                fully_shard(layer, mesh=mesh)
-        fully_shard(model, mesh=mesh)
+                fully_shard(layer, **options)
+        fully_shard(model, **options)
         return model
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
     from torch.distributed.fsdp.wrap import ModuleWrapPolicy
@@ -106,6 +109,10 @@ def main() -> int:
     parser.add_argument("--rank1-commit-raises-at", type=int, default=None,
                         help="on rank 1 the session's step end raises at this step, before it counts it")
     parser.add_argument("--wait", type=float, default=None, help="the probe options' wait at init, in seconds")
+    parser.add_argument("--bf16", action="store_true",
+                        help="FSDP2 with MixedPrecisionPolicy(param_dtype=bfloat16, output_dtype=float32)")
+    parser.add_argument("--probe-form", choices=("callable", "tensor", "mapping"), default="callable",
+                        help="probe= as the callable, the fixed batch, or a mapping of it by keyword")
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
@@ -121,7 +128,7 @@ def main() -> int:
     model: nn.Module = nn.Sequential(nn.Linear(16, 32), nn.ReLU(), nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 4))
     if args.flavor not in ("none", "global"):
         try:
-            model = shard(model, args.flavor)
+            model = shard(model, args.flavor, mixed=args.bf16)
             # One training forward and backward before TensorQuill is there, the same on every rank:
             # PyTorch 2.6's FSDP2 raises in its first forward on the CPU (its CPU stream has no
             # `record_event`), which is PyTorch's and not what this test is about. Its gradients are dropped.
@@ -198,6 +205,8 @@ def main() -> int:
                 finally:
                     handle.remove()
             out = m(fixed)
+            if args.bf16:
+                phases.write(f"{time.time():.6f} probe {probes[0]} output {str(out.dtype).removeprefix('torch.')}\n")
             if planted and args.raise_where == "after":
                 raise RuntimeError("planted: the probe raises after the forward")
             return out
@@ -230,7 +239,8 @@ def main() -> int:
     if not (rank == 1 and args.rank1_no_init):
         session = tensorquill.init(
             model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY,
-            run_id=f"fsdp-probe-{args.flavor}", probe=probe if has_probe else None, probe_every=probe_every,
+            run_id=f"fsdp-probe-{args.flavor}", probe_every=probe_every,
+            probe=None if not has_probe else {"callable": probe, "tensor": fixed, "mapping": {"input": fixed}}[args.probe_form],
             start_step=start_step, heartbeat_seconds=None, stack_seconds=None,
             auto_step=args.stepping not in ("manual", "record"), **({"scaler": scaler} if scaler is not None else {}),
             **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),

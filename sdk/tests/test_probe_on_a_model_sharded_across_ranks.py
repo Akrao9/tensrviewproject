@@ -226,6 +226,21 @@ def test_each_ranks_probe_equals_a_one_rank_run_on_the_same_global_batch(tmp_pat
                 assert sum(abs(x - y) for x, y in zip(a["counts"], b["counts"])) <= 2, (rank, step, block)
 
 
+@pytest.mark.parametrize("form", ["callable", "tensor", "mapping"])
+def test_under_a_bf16_policy_every_rank_probes_with_fsdp2s_casts(form: str, tmp_path: Path) -> None:
+    """FSDP2 with `MixedPrecisionPolicy(param_dtype=torch.bfloat16, output_dtype=torch.float32)` and a float probe batch
+    given as a callable, a tensor or a mapping: the probe's inputs are cast to BF16 at each unit and its output to
+    float32, as in FSDP2's own forward, so every probe on both ranks has its results and no error."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--bf16", "--probe-form", form, steps=8)
+    _ended_together(run, steps=8)
+    for r in run["ranks"]:
+        found = probes(r["records"])
+        assert [step for step, _ in found] == [3, 7], where(run)
+        assert all("error" not in p and p["histograms"] for _, p in found), found
+        if form == "callable":
+            assert [p for p in r["phases"] if " output " in p] == ["probe 1 output float32", "probe 2 output float32"]
+
+
 def test_capture_that_stops_on_a_rank_while_its_probe_runs_leaves_every_rank_training(tmp_path: Path) -> None:
     """Rank 1's writer fails on a write made while rank 1's first probe runs (the probe waits for one; every write is
     slow, so the writer is behind): the stop is taken at rank 1's next step end, after its probe has gathered as

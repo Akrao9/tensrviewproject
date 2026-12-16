@@ -1038,9 +1038,17 @@ def _training_states() -> Any:
     return getattr(sys.modules.get("torch.distributed.fsdp._fully_shard._fsdp_common"), "TrainingState", None)
 
 
-def _fsdp_units(model: nn.Module) -> list[nn.Module]:
+def fsdp_units(model: nn.Module) -> list[nn.Module]:
+    """The FSDP2 units inside `model`, in `model.modules()` order; none when FSDP2 is not imported."""
     unit = _unit_type()
     return [] if unit is None else [module for module in model.modules() if isinstance(module, unit)]
+
+
+def _casts_when_held(state: Any) -> bool:
+    """Whether FSDP2 casts a unit's inputs and outputs under its mixed-precision policy in `TrainingState.PRE_BACKWARD`
+    (PyTorch 2.13 and later, read in their sources: `_pre_forward` returns `_cast_forward_inputs` there and
+    `_post_forward` `_cast_output_dtype`), told by those two methods of its state."""
+    return callable(getattr(state, "_cast_forward_inputs", None)) and callable(getattr(state, "_cast_output_dtype", None))
 
 
 def held_gathered_why(model: nn.Module) -> str | None:
@@ -1048,47 +1056,109 @@ def held_gathered_why(model: nn.Module) -> str | None:
     asked at `init`, on every rank alike, so a probe across ranks is on or off on all of them."""
     try:
         kinds = _training_states()
-        if kinds is None or not hasattr(kinds, "PRE_BACKWARD"):
-            return "this PyTorch's FSDP2 has no TrainingState.PRE_BACKWARD"
-        for unit in _fsdp_units(model):
-            if not hasattr(unit._get_fsdp_state(), "_training_state") or not callable(getattr(unit, "unshard", None)):
+        if kinds is None or not hasattr(kinds, "PRE_BACKWARD") or not hasattr(kinds, "IDLE"):
+            return "this PyTorch's FSDP2 has no TrainingState.PRE_BACKWARD or IDLE"
+        for unit in fsdp_units(model):
+            state = unit._get_fsdp_state()
+            if not hasattr(state, "_training_state") or not callable(getattr(unit, "unshard", None)):
                 return f"this PyTorch's FSDP2 unit {type(unit).__name__} has no unshard() or training state"
+            if not _casts_when_held(state) and not (
+                (hasattr(state, "_fsdp_param_group") or hasattr(state, "_fsdp_param_groups"))
+                and hasattr(getattr(state, "_state_ctx", None), "iter_forward_root")
+            ):
+                return (f"this PyTorch's FSDP2 unit {type(unit).__name__} can neither cast the probe's inputs while it "
+                        "is held nor be held with its parameter group set aside")
     except Exception as error:  # noqa: BLE001
         return f"reading its FSDP2 units raised {_short_error(error)}"
     return None
 
 
+def _hold(units: list[nn.Module], undo: list[Callable[[], None]]) -> None:
+    """Set every unit's FSDP2 state so that its forward hooks gather nothing, each change registered in `undo` as it is
+    made. Where FSDP2 casts in `TrainingState.PRE_BACKWARD` (`_casts_when_held`) the state is set to it, and its
+    hooks return at once but for the casts. Elsewhere (PyTorch 2.6 to 2.12) that state would skip the casts, so the
+    state is left `IDLE` and its parameter group set aside instead: its hooks then run as in a training forward, the
+    root's setup and the casts of the inputs to `param_dtype` and of the outputs to `output_dtype` among them, with
+    no group to gather, reshard or prefetch (read in the sources of 2.6 to 2.12; under `no_grad` no backward hook is
+    registered). The forward-root mark those hooks set is set back too, so a probe that raised inside leaves the next
+    training forward to do the root's setup as before."""
+    kinds = _training_states()
+    seen: list[Any] = []
+    for unit in units:
+        state = unit._get_fsdp_state()
+        if any(state is other for other in seen):
+            continue
+        seen.append(state)
+        before = state._training_state
+        undo.append(lambda state=state, before=before: setattr(state, "_training_state", before))
+        if _casts_when_held(state):
+            state._training_state = kinds.PRE_BACKWARD
+            continue
+        name = "_fsdp_param_groups" if hasattr(state, "_fsdp_param_groups") else "_fsdp_param_group"
+        group = getattr(state, name)
+        undo.append(lambda state=state, name=name, group=group: setattr(state, name, group))
+        setattr(state, name, [] if name == "_fsdp_param_groups" else None)
+        state._training_state = kinds.IDLE
+        context = state._state_ctx
+        if all(context is not getattr(s, "_state_ctx", None) for s in seen[:-1]):
+            root = context.iter_forward_root
+            undo.append(lambda context=context, root=root: setattr(context, "iter_forward_root", root))
+            context.iter_forward_root = None
+
+
 @contextlib.contextmanager
-def _units_held_gathered(model: nn.Module) -> Iterator[None]:
-    """Gather every FSDP2 unit inside `model` before the probe's own code runs, and hold them so that nothing inside
-    it gathers again, for a model sharded across ranks.
+def _units_held_gathered(model: nn.Module) -> Iterator[str | None]:
+    """Gather every FSDP2 unit inside `model` before anything else of the probe's pass, and hold them so that nothing
+    inside the probe's own code gathers again, for a model sharded across ranks. Yields None when every unit is
+    gathered and held, else why the probe's own code must not run on this rank.
 
     Each unit is gathered with `FSDPModule.unshard()`, in the order `model.modules()` lists them, which is the same
-    on every rank; a unit the caller gathered is left as it is. Then each unit's FSDP2 state is set to
-    `TrainingState.PRE_BACKWARD`, in which FSDP2's forward hooks return at once: the probe's forward, however often it
-    calls a unit and whatever it raises, issues no collective and leaves FSDP2's state for the next training step as
-    it was (the state each unit held is set back afterwards, before `_reshard` shards them again). So every rank
-    issues the same gathers at the same point whether its probe returns, raises before, inside or after the model's
-    forward, or records nothing. FSDP2 returns at once in that state in every PyTorch from 2.6 to 2.15 (read in
-    their sources, Dec 16, 2026); from 2.14 it also casts the inputs to the units' `param_dtype` there, and before
-    2.14 the probe's inputs are not cast. A collective of the probe's own (a `generate` that syncs ranks, say) is
-    not held. The units' gathered parameters are all held at once: the probe needs the memory of the whole model."""
-    states: list[tuple[Any, Any]] = []
+    on every rank, and each on its own: one whose gather raises is named and the units after it are still gathered,
+    so this rank still makes every gather its peers make but that unit's own, whose collective may have been left
+    part-way inside FSDP2 and cannot be held here. A unit the caller gathered is left as it is. Then every unit is
+    held (`_hold`): the probe's forward, however often it calls a unit and whatever it raises, issues no collective,
+    keeps FSDP2's casts of each unit's inputs and outputs under its mixed-precision policy, and leaves FSDP2's state
+    for the next training step as it was (all set back afterwards, before `_reshard` shards the units again). So
+    every rank issues the same gathers at the same point whether its probe returns, raises before, inside or after
+    the model's forward, or is not run. When a gather or the hold failed the probe's own code is not run on this
+    rank: a unit left sharded would gather inside it on this rank alone. A collective of the probe's own (a
+    `generate` that syncs ranks, say) is not held. The units' gathered parameters are all held at once: during the
+    pass every rank holds the whole model's parameters."""
+    undo: list[Callable[[], None]] = []
+    failed: dict[str, str] = {}
     try:
-        units = _fsdp_units(model)
-        for unit in units:
+        units = fsdp_units(model)
+    except Exception as error:  # noqa: BLE001
+        units, failed["(the model's units)"] = [], _short_error(error)
+    for unit in units:
+        try:
             unit.unshard()
-        hold = _training_states().PRE_BACKWARD
-        for unit in units:
-            state = unit._get_fsdp_state()
-            if all(state is not held for held, _ in states):
-                states.append((state, state._training_state))
-        for state, _ in states:
-            state._training_state = hold
-        yield
+        except Exception as error:  # noqa: BLE001  the other units' gathers are still made, as on every peer
+            failed[_unit_name(model, unit)] = _short_error(error)
+    why = None
+    if failed:
+        why = "gathering the FSDP2 unit" + ("s " if len(failed) > 1 else " ") + ", ".join(
+            f"{name} raised {error}" for name, error in failed.items())
+    else:
+        try:
+            _hold(units, undo)
+        except Exception as error:  # noqa: BLE001
+            why = f"holding the gathered FSDP2 units raised {_short_error(error)}"
+    try:
+        yield why
     finally:
-        for state, before in states:
-            state._training_state = before
+        for step in reversed(undo):
+            try:
+                step()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _unit_name(model: nn.Module, unit: nn.Module) -> str:
+    try:
+        return next((name or "(root)" for name, m in model.named_modules() if m is unit), type(unit).__name__)
+    except Exception:  # noqa: BLE001
+        return type(unit).__name__
 
 
 def _reshard(model: nn.Module, units: list[tuple[nn.Module, set[tuple[int, str]]]], state: ProbeState) -> None:
@@ -1135,8 +1205,9 @@ def run_probe(
 ) -> dict[str, Any]:
     """Run `fn(model)` once with probing on and return what the hooks recorded.
 
-    With `across_ranks` (a model FSDP2 shards across ranks) every FSDP2 unit is gathered first and held so for
-    `fn` (`_units_held_gathered`), so the probe's collectives are the same on every rank whatever `fn` does.
+    With `across_ranks` (a model FSDP2 shards across ranks) every FSDP2 unit is gathered before anything else and held
+    so for `fn` (`_units_held_gathered`), so the probe's collectives are the same on every rank whatever `fn` does;
+    when a unit could not be gathered or held, `fn` is not run and the pass raises with why.
 
     The deterministic-algorithms setting is the process's and is left as it is: with it on,
     the histograms count without `histc` (`_histc_counts`) and `index_add_` takes PyTorch's
@@ -1144,8 +1215,38 @@ def run_probe(
     sharded before the probe is asked to shard again after it, whether it returned or raised (`_reshard`); a unit
     that could not be is under `reshard_failed` beside the results, and after a probe that raised the root unit
     stays gathered until FSDP2 shards it again."""
-    training = {module: module.training for module in model.modules()}
     units = _sharded_units(model)
+    try:
+        with _units_held_gathered(model) if across_ranks else contextlib.nullcontext() as unheld:
+            switched = _run_held(model, fn, state, devices, unheld)
+    finally:
+        _reshard(model, units, state)
+    result: dict[str, Any] = {"histograms": state.histograms, "attention": state.attention}
+    if state.reshard_failed:
+        result["reshard_failed"] = dict(state.reshard_failed)
+    if switched:
+        result["attention_note"] = "FlashAttention switched to SDPA for the probe"
+    elif not state.attention:
+        result["attention_note"] = "no scaled_dot_product_attention call seen"
+    if not state.head_off:
+        result["head"] = _head_result(state)
+    if state.compare:
+        try:
+            result["replica_probe"] = _replica_probe_result(state, devices)
+        except Exception as error:  # noqa: BLE001  the rank reads as missing from the compare, never as equal
+            result["replica_probe_error"] = _short_error(error)
+    state.histograms, state.attention, state.block = {}, {}, None
+    state.head_calls, state.head_problem = [], None
+    state.compare_blocks, state.compare_unread, state.compare_buffers = {}, {}, []
+    return result
+
+
+def _run_held(model: nn.Module, fn: Callable[[nn.Module], Any], state: ProbeState, devices: list[torch.device],
+              unheld: str | None) -> bool:
+    """`run_probe`'s pass once the units are gathered: `fn(model)` in eval mode, without gradients, with the random
+    streams forked and probing on; whether FlashAttention was switched to SDPA. `unheld`, why the units could not be
+    gathered and held, raises before `fn` is called."""
+    training = {module: module.training for module in model.modules()}
     held = {t.device for t in (*model.parameters(), *model.buffers())} | set(devices)
     cuda = sorted((d for d in held if d.type == "cuda"), key=str)
     state.histograms, state.attention, state.block = {}, {}, None
@@ -1168,8 +1269,8 @@ def run_probe(
             stack.enter_context(torch.no_grad())
             switched = stack.enter_context(_sdpa_instead_of_flash(model))
             stack.enter_context(_open_probe(state))
-            if across_ranks:
-                stack.enter_context(_units_held_gathered(model))
+            if unheld is not None:
+                raise RuntimeError(f"the probe was not run on this rank: {unheld}")
             state.active = True
             try:
                 fn(model)
@@ -1178,25 +1279,7 @@ def run_probe(
     finally:
         for module, flag in training.items():
             module.training = flag
-        _reshard(model, units, state)
-    result: dict[str, Any] = {"histograms": state.histograms, "attention": state.attention}
-    if state.reshard_failed:
-        result["reshard_failed"] = dict(state.reshard_failed)
-    if switched:
-        result["attention_note"] = "FlashAttention switched to SDPA for the probe"
-    elif not state.attention:
-        result["attention_note"] = "no scaled_dot_product_attention call seen"
-    if not state.head_off:
-        result["head"] = _head_result(state)
-    if state.compare:
-        try:
-            result["replica_probe"] = _replica_probe_result(state, devices)
-        except Exception as error:  # noqa: BLE001  the rank reads as missing from the compare, never as equal
-            result["replica_probe_error"] = _short_error(error)
-    state.histograms, state.attention, state.block = {}, {}, None
-    state.head_calls, state.head_problem = [], None
-    state.compare_blocks, state.compare_unread, state.compare_buffers = {}, {}, []
-    return result
+    return switched
 
 
 def _head_result(state: ProbeState) -> dict[str, Any]:
