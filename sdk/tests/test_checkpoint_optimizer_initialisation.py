@@ -1,4 +1,4 @@
-"""PyTorch's distributed checkpoint steps an optimizer to initialise its state; that call is not a training step.
+"""PyTorch steps an optimizer in two places only to initialise its state; neither call is a training step.
 
 Before it reads or loads an optimizer's state, `torch.distributed.checkpoint.state_dict` calls
 `_init_optim_state`: when the optimizer holds no state and no parameter has a gradient, it gives every trainable
@@ -7,37 +7,41 @@ parameter a zero gradient, sets each group's `lr` (where a group has one; a tens
 source, the same text, called from `_get_optim_state_dict` and `_load_optim_state_dict`. With automatic steps
 that call was recorded as a step: a row at learning rate 0, the real steps numbered one higher, and at a restore
 a false `resume_incomplete` (`optimizer/empty`), since the step after the load saw the optimizer before PyTorch
-loaded it.
+loaded it. `_NamedOptimizer.init_state` in `torch.distributed.optim.named_optimizer` (the same body in 2.6.0 and
+2.15.0) does the same with the rates left as they are, and was recorded as a step with gradient norm 0.
 
-TensorQuill now tells the call by where it comes from: a frame of `_init_optim_state` in that module within a few
-frames of the optimizer's step wrapper (room for a scheduler's wrapper and a subclass's own `step`). Its three
+TensorQuill now recognises these two functions of PyTorch's by name: a frame whose module and function are one of
+them within a few frames of the optimizer's step wrapper (room for a scheduler's wrapper and a subclass's own
+`step`; `init_state` is two frames above the inner optimizer's wrapper, three under a scheduler's). Its three
 optimizer hooks then return before doing anything: no step, no read, no lead, no snapshot, no ownership. Nothing
 else separates the call from a real step whose zero gradients were assigned by hand with no backward pass (the
 pair in `test_the_checkpoints_initialising_call_is_not_a_step_and_a_step_with_gradients_set_by_hand_is`): no rate
 (the caller's own optimizer may have none) and no gradient value may be read on the training thread. So a library
-that initialises an optimizer the same way from a function of its own is not recognised and is counted as a step,
-as `_initialise_by_hand` here is.
+that initialises an optimizer the same way from a function of its own is not recognised and its call is still
+counted as a step, as `_initialise_by_hand` here is.
 
-A plain PyTorch loop and `torch.distributed.checkpoint` make every call here. The references: for a restore,
-the same run restored with `load_state_dict`; for a save, the same script under manual steps, because PyTorch's
+A plain PyTorch loop and `torch.distributed.checkpoint` (and `_NamedOptimizer`) make every call here. The
+references: for a restore, the same run restored with `load_state_dict`; for a save, the same script under manual steps, because PyTorch's
 initialisation leaves Adam a step count, so a run that saves before its first step trains differently from one
 that does not, with or without TensorQuill; for a stateless optimizer, which PyTorch's initialisation does not
 change, the run with no save at all. Records are compared field for field, `ts` and `attempt` left out.
 
-Both deliberate breaks were made in `capture_step.py` and taken out again (Dec 16, 2026, macOS, CPU, PyTorch
-2.15.0, Python 3.12; 69 tests here):
+The deliberate breaks were made in `capture_step.py` and taken out again (Dec 16, 2026, macOS, CPU, PyTorch
+2.15.0, Python 3.12; 74 tests here):
 
-- the fix taken out (`_initialising_state` always False): 53 fail, every test here but the 16 that must hold
-  either way: manual steps (9), a save where PyTorch returns early (2, and the `accumulating` row), the scaler
-  row with the save in the middle, PyTorch's own effect, the warm-up at 0, and the incomplete checkpoint restored
-  with `load_state_dict`;
+- the fix taken out (`_initialising_state` always False): 57 fail, every test here but the 17 that must hold
+  either way: manual steps (9, and the named optimizer's manual row), a save where PyTorch returns early (2, and
+  the `accumulating` row), the scaler row with the save in the middle, PyTorch's own effect, the warm-up at 0,
+  and the incomplete checkpoint restored with `load_state_dict`;
+- `init_state` left out of the functions recognised: the three rows of
+  `test_the_named_optimizers_init_state_is_not_a_step` fail;
 - the rule widened to drop every step whose groups all have learning rate 0: one fails,
   `test_a_real_step_at_learning_rate_zero_is_still_recorded`;
 - the frame walk cut to the step wrapper's caller alone: the scheduler and subclass rows fail.
 
 The manual rows compare against a stand-in, so the same manual runs (every optimizer here, a save before the
-first step and in the middle, both save functions, full capture with a weight check at every step: 28 runs)
-were also written once with TensorQuill before this change and once after, the same day: the records are the
+first step and in the middle, both save functions, full capture with a weight check at every step: 28 runs; and
+the three named-optimizer runs) were also written once with TensorQuill before this change and once after, the same day: the records are the
 same, `ts` and `attempt` left out. The one manual difference is held by
 `test_an_optimizer_only_initialised_by_the_checkpoint_is_not_one_seen_stepping`.
 
@@ -277,6 +281,53 @@ def test_a_save_is_recognised_through_a_schedulers_wrapper_and_a_subclasss_own_s
     assert _rows(_run(save="get_optimizer_state_dict", **kind)) == _rows(reference)
 
 
+def _named_run(steps_by="auto", *, init_state="init_state", scheduler=None, steps=3) -> list[dict]:
+    """`steps` steps through PyTorch's `_NamedOptimizer` around SGD with momentum, its state initialised first
+    by `init_state` (zero gradients it sets itself, then `step`, rates left as they are), or by the same body
+    from a function of the caller's own (`init_state="by_hand"`), which is not recognised. `scheduler` puts a
+    scheduler's wrapper on the named optimizer's `step` ("named") or on the inner optimizer's ("inner")."""
+    from torch.distributed.optim.named_optimizer import _NamedOptimizer
+
+    model = _model()
+    named = _NamedOptimizer(model.named_parameters(), torch.optim.SGD, lr=0.01, momentum=0.9)
+    if scheduler is not None:
+        torch.optim.lr_scheduler.LambdaLR(named if scheduler == "named" else named._optimizer, lambda s: 1.0)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, run_id=RUN, sink=sink, every=1, heartbeat_seconds=None,
+                               auto_step=steps_by == "auto")
+    torch.manual_seed(100)
+    if init_state == "init_state":
+        named.init_state()
+    else:
+        for p in model.parameters():
+            p.grad = torch.zeros_like(p)
+        named.step(closure=None)
+    for _ in range(steps):
+        model.zero_grad()
+        model(torch.randn(BATCH, DIM)).pow(2).mean().backward()
+        named.step()
+        if not session.auto_step:
+            session.step(lr=[g["lr"] for g in named.param_groups])
+    session.close()
+    return sink.records
+
+
+@pytest.mark.parametrize("scheduler", [None, "named", "inner"])
+def test_the_named_optimizers_init_state_is_not_a_step(scheduler):
+    """PyTorch's other function that steps an optimizer only to initialise it: `_NamedOptimizer.init_state` in
+    `torch.distributed.optim.named_optimizer`, two frames above the inner optimizer's step wrapper, three under a
+    scheduler's wrapper on either optimizer."""
+    reference = _named_run("manual", scheduler=scheduler)
+    assert [r["step"] for r in reference] == [0, 1, 2]
+    assert _rows(_named_run(scheduler=scheduler)) == _rows(reference)
+
+
+def test_the_named_optimizers_init_state_changes_nothing_under_manual_steps():
+    reference = _named_run("manual", init_state="by_hand")
+    assert [r["step"] for r in reference] == [0, 1, 2]
+    assert _rows(_named_run("manual")) == _rows(reference)
+
+
 def _attempt(sink, start, steps, *, complete, state=None, restore=None, save_at=None):
     """One attempt of a run in two: a save after step `save_at`, or a restore at the start, recorded with
     `session.checkpoint`. A complete checkpoint holds the model, the optimizer, the RNG state and the data
@@ -292,6 +343,8 @@ def _attempt(sink, start, steps, *, complete, state=None, restore=None, save_at=
         model.load_state_dict(state["model"])
         if restore == "set_optimizer_state_dict":
             checkpoint_state.set_optimizer_state_dict(model, opt, optim_state_dict=state["dcp"])
+        elif restore == "set_state_dict":
+            checkpoint_state.set_state_dict(model, opt, model_state_dict=state["model"], optim_state_dict=state["dcp"])
         else:
             opt.load_state_dict(state["optimizer"])
         if complete:
@@ -329,13 +382,14 @@ def _findings(evidence, kind="resume_incomplete"):
     ]
 
 
-def test_a_resume_from_a_complete_checkpoint_through_the_distributed_checkpoint_is_judged_as_load_state_dicts():
+@pytest.mark.parametrize("restore", ["set_optimizer_state_dict", "set_state_dict"])
+def test_a_resume_from_a_complete_checkpoint_through_the_distributed_checkpoint_is_judged_as_load_state_dicts(restore):
     records, evidence = _two_attempts("load_state_dict", complete=True)
     assert [r["step"] for r in records] == list(range(16))
     assert _findings(evidence) == []
     assert "resume_lr" not in [n.get("check") for n in evidence.get("not_checked", [])]
 
-    dcp_records, dcp_evidence = _two_attempts("set_optimizer_state_dict", complete=True)
+    dcp_records, dcp_evidence = _two_attempts(restore, complete=True)
     assert _rows(dcp_records) == _rows(records)
     assert dcp_records[10]["step"] == 10 and dcp_records[10]["lr"] == [1e-3]
     assert [i["kind"] for i in dcp_evidence["incidents"]] == [i["kind"] for i in evidence["incidents"]]
@@ -441,10 +495,10 @@ def _pair(model):
     return torch.optim.AdamW(model[0].parameters(), lr=0.01), torch.optim.SGD(model[2].parameters(), lr=0.01)
 
 
-def _pair_run(save=None, *, where="after_zero_grad", ends_step=None, scaler=False, sink=None, steps=4,
+def _pair_run(save=False, *, where="after_zero_grad", ends_step=None, scaler=False, sink=None, steps=4,
               keep=None, **init) -> list[dict]:
     """`steps` steps of a loop that steps both optimizers, the first one first. After the second step the
-    distributed checkpoint saves the second optimizer's state (`save`) where `where` says: after the
+    distributed checkpoint saves the second optimizer's state (if `save`) where `where` says: after the
     gradients were cleared, from another thread at that point, or between a backward pass and the steps; or
     before the first step."""
     model = _model()
@@ -460,7 +514,7 @@ def _pair_run(save=None, *, where="after_zero_grad", ends_step=None, scaler=Fals
 
     def saving():
         try:
-            if save is not None:
+            if save:
                 checkpoint_state.get_optimizer_state_dict(model, second)
         except BaseException as error:  # noqa: BLE001
             raised.append(error)
@@ -566,7 +620,7 @@ def test_one_optimizer_initialised_while_the_other_has_stepped_or_is_about_to_ch
     gradients exist. Before the first step the follower is initialised while the lead is about to step."""
     reference = _pair_run(**kind)
     assert [r["step"] for r in reference] == [0, 1, 2, 3]
-    assert _rows(_pair_run("get_optimizer_state_dict", where=where, **kind)) == _rows(reference)
+    assert _rows(_pair_run(True, where=where, **kind)) == _rows(reference)
 
 
 class FailingSink(tensorquill.MemorySink):
@@ -584,10 +638,10 @@ class FailingSink(tensorquill.MemorySink):
 
 def test_after_capture_stopped_the_count_of_steps_not_written_leaves_the_initialising_call_out():
     """The sink's first write fails, let go by the test while no step runs; the writer keeps the error and the next
-    step that ends on the training thread turns it into the stop, from where steps are only counted (the hooks then do nothing). A save between that write and the next
-    step ends no step, so it does not take the stop on itself: the stop comes at the next real step, and the
-    step it names and the count are those of the run with no save. (Once stopped, the optimizer hooks do nothing,
-    so with automatic steps no later call is counted at all.)"""
+    step that ends on the training thread turns it into the stop, from where steps are only counted (the hooks
+    then do nothing). A save between that write and the next step ends no step, so it does not take the stop on
+    itself: the stop comes at the next real step, and the step it names and the count are those of the run with no
+    save. (Once stopped, the optimizer hooks do nothing, so with automatic steps no later call is counted at all.)"""
 
     def stopped(save):
         model = _model()
@@ -641,8 +695,7 @@ def _rank_worker(rank, store_path, out_dir):
 def test_each_rank_records_the_trainers_step_numbers(tmp_path):
     """Two ranks in one process group, each saving through the distributed checkpoint before its first step and
     after its second: every rank's file holds the trainer's steps, the same on both."""
-    dist = pytest.importorskip("torch.distributed")
-    if not dist.is_available():
+    if not torch.distributed.is_available():
         pytest.skip("needs torch.distributed")
     import torch.multiprocessing as mp
 

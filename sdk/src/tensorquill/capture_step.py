@@ -29,6 +29,8 @@ _REAL_TIME = time
 _DYNAMO_DIR = str(Path(torch._dynamo.__file__).parent)
 _is_dynamo_compiling = torch.compiler.is_dynamo_compiling
 _CHECKPOINT_STATE = "torch.distributed.checkpoint.state_dict"
+_NAMED_OPTIMIZER = "torch.distributed.optim.named_optimizer"
+_INITIALISERS = {(_CHECKPOINT_STATE, "_init_optim_state"), (_NAMED_OPTIMIZER, "init_state")}
 
 
 def _caller_frame(depth: int) -> Any:
@@ -40,16 +42,20 @@ def _caller_frame(depth: int) -> Any:
 
 
 def _initialising_state(frame: Any, limit: int = 8) -> bool:
-    """Whether the optimizer step whose wrapper runs at `frame` was called by PyTorch's distributed checkpoint to
-    initialise the optimizer's state (`_init_optim_state` in `torch.distributed.checkpoint.state_dict`, called
-    before every read and load of an optimizer's state; it steps once with zero gradients it set itself and every
-    `lr` at 0). That call is not a training step. Told by the caller's frame alone, within `limit` frames, which
-    leaves room for a scheduler's or a subclass's wrapper of `step`: no rate, gradient or sync is read, and nothing
-    is imported. A library that steps an optimizer the same way from its own function is not recognised."""
-    if _CHECKPOINT_STATE not in sys.modules:
+    """Whether the optimizer step whose wrapper runs at `frame` was called by one of PyTorch's two functions that
+    step an optimizer only to initialise its state. That call is not a training step. They are
+    `_init_optim_state` in `torch.distributed.checkpoint.state_dict`, called before every read and load of an
+    optimizer's state, which steps once with zero gradients it set itself and every `lr` at 0, and
+    `_NamedOptimizer.init_state` in `torch.distributed.optim.named_optimizer`, which steps once with zero gradients
+    it set itself and the rates as they are (the same text in PyTorch 2.6.0 and 2.15.0). Each is recognised by the
+    module and function name of a caller's frame, within `limit` frames, which leaves room for a scheduler's or a
+    subclass's wrapper of `step` (`init_state` is two frames above the inner optimizer's step wrapper, three under
+    a scheduler's): no rate, gradient or sync is read, and nothing is imported. A library that steps an optimizer
+    the same way from a function of its own is not recognised, and its call is counted as a step."""
+    if _CHECKPOINT_STATE not in sys.modules and _NAMED_OPTIMIZER not in sys.modules:
         return False
     while frame is not None and limit > 0:
-        if frame.f_code.co_name == "_init_optim_state" and frame.f_globals.get("__name__") == _CHECKPOINT_STATE:
+        if (frame.f_globals.get("__name__"), frame.f_code.co_name) in _INITIALISERS:
             return True
         frame, limit = frame.f_back, limit - 1
     return False
