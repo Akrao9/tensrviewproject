@@ -303,11 +303,10 @@ def _plan_session(
     probe_off = None
     probe_ranks = False
     how = _sharded(model)
-    if how is not None and not (
-        set(_sharding(model)) == {"fsdp2"} and _sharded_ranks(model) == 1 and _group_is_one_rank()
-    ):
-        held_why = held_gathered_why(model) if set(_sharding(model)) == {"fsdp2"} else None
-        if set(_sharding(model)) == {"fsdp2"} and _group_across_ranks() and held_why is None:
+    fsdp2_alone = how is not None and set(_sharding(model)) == {"fsdp2"}
+    if how is not None and not (fsdp2_alone and _sharded_ranks(model) == 1 and _group_is_one_rank()):
+        held_why = held_gathered_why(model) if fsdp2_alone else None
+        if fsdp2_alone and _group_across_ranks() and held_why is None:
             probe_ranks = True  # every rank runs it at the same steps, once `init` finds their options the same
         elif probe_fn is not None:
             probe_fn = None

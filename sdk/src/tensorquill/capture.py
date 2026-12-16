@@ -657,7 +657,8 @@ class Session:
         self._probe_fn = plan.probe_fn
         self._probe_off = plan.probe_off
         self._probe_ranks = False
-        self._probe_ends = self._probe_passed = 0
+        self._step_ends = 0
+        self._probe_passed_at = -1
         if plan.probe_ranks:
             stepping = ("manual" if not auto_step else "scaler" if plan.scaler is not None
                         else "ends_step" if ends_step is not None else "lead")
@@ -3431,15 +3432,8 @@ class Session:
 
     def _cadence_probe(self) -> bool:
         if self._probe_ranks:
-            return self._probe_fn is not None and self._probe_ends % self.probe_every == 0
+            return self._probe_fn is not None and self._step_ends % self.probe_every == 0
         return self._probe_fn is not None and self._cadence(self.probe_every)
-
-    def _probe_tick(self) -> None:
-        """One step ended, on a session whose probe runs on every rank of a model sharded across ranks: counted on
-        every path a step end takes, a stopped session's too and one whose step end raised, and never taken back, so
-        every rank counts the same steps and runs the probe at the same ones (`_cadence_probe`)."""
-        if self._probe_ranks:
-            self._probe_ends += 1
 
     def _probe_held_phase(self, run: Callable[[], Any]) -> Any:
         """Run one probe across ranks with the heartbeat and the beat file saying `probe`, then the phase before: while
@@ -3459,51 +3453,49 @@ class Session:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _probe_after_raise(self, ticks: int) -> None:
-        """A step end that raised and stopped capture: counted if it was not before it raised (`ticks` is the count
-        before it began), and its probe run as a stopped session runs it, if it is due and was not run."""
-        if self._probe_ranks and self._probe_ends == ticks:
-            self._probe_tick()
-        self._probe_when_stopped()
-
-    def _probe_when_stopped(self) -> None:
-        """On a stopped session whose probe runs on every rank: run the probe at a probe step all the same and drop
-        what it gives, so the other ranks' probe gathers meet this rank's. Its errors are dropped too."""
-        if not (self._probe_ranks and self._probe_fn is not None and self._cadence_probe()
-                and self._probe_passed != self._probe_ends):
-            return
-        self._probe_passed = self._probe_ends
-        devices = sorted({p.device for p in self._params}, key=str) or [self.device]
-
-        def run() -> None:
+    def _probe_unrecorded(self) -> None:
+        """At a step end whose record is not written (a stopped or closed session's, or one that raised), on a
+        session whose probe runs on every rank: run the probe's pass all the same if it is due and was not run at this
+        count, and drop what it gives, so the other ranks' probe gathers meet this rank's. Its errors are dropped too."""
+        if self._probe_ranks and self._cadence_probe() and self._probe_passed_at != self._step_ends:
             try:
-                run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices, across_ranks=True)
+                self._run_probe()
             except Exception:  # noqa: BLE001  nothing is recorded any more
                 pass
 
-        self._probe_held_phase(run)
+    def _run_probe(self) -> dict[str, Any]:
+        """One run of the probe, with the devices the parameters are on; on a session whose probe runs on every rank,
+        the coordinated pass, noted as run at this count of step ends and announced to the heartbeat."""
+        devices = sorted({p.device for p in self._params}, key=str) or [self.device]
+
+        def run() -> dict[str, Any]:
+            return run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices,
+                             across_ranks=self._probe_ranks)
+
+        if not self._probe_ranks:
+            return run()
+        self._probe_passed_at = self._step_ends
+        return self._probe_held_phase(run)
+
+    def _compare_not_run(self) -> dict[str, Any]:
+        """The record's `replica_probe` when the activation compare is not made, with why."""
+        return {"group": list(self._obs_group or []), "not_run": self._compare_off}
 
     def _probe(self) -> dict[str, Any]:
-        devices = sorted({p.device for p in self._params}, key=str) or [self.device]
         hooked = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
         versions = [b._version for b in hooked]
         state = self._probe_state
         state.reshard_failed, state.left_gathered = {}, []
         try:
             given = input_signature(self._probe_input) if self._compare else None
-            if self._probe_ranks:
-                self._probe_passed = self._probe_ends
-                result = self._probe_held_phase(lambda: run_probe(
-                    _probe_target(self._model), self._probe_fn, self._probe_state, devices, across_ranks=True))
-            else:
-                result = run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices)
+            result = self._run_probe()
             if given is not None and isinstance(result.get("replica_probe"), dict):
                 made = result["replica_probe"]
                 result["replica_probe"] = {"group": list(self._obs_group or []), **{k: made[k] for k in (
                     "device", "device_name", "threads", "signature", "seed")}, "input": given,
                     "parameters": dict(self._compare_coverage), **{k: made[k] for k in ("buffers", "blocks", "unread")}}
             if self._probe_ranks and self._compare_off is not None:
-                result["replica_probe"] = {"group": list(self._obs_group or []), "not_run": self._compare_off}
+                result["replica_probe"] = self._compare_not_run()
             for name, why in self._probe_state.histograms_unread.items():
                 if name not in self._probe_unread_said:
                     self._probe_unread_said.add(name)
@@ -3516,7 +3508,7 @@ class Session:
             if self._compare:
                 failed["replica_probe"] = {"group": list(self._obs_group or []), "error": failed["error"]}
             elif self._probe_ranks and self._compare_off is not None:
-                failed["replica_probe"] = {"group": list(self._obs_group or []), "not_run": self._compare_off}
+                failed["replica_probe"] = self._compare_not_run()
             if state.reshard_failed:
                 failed["reshard_failed"] = dict(state.reshard_failed)
             return failed
@@ -4381,7 +4373,7 @@ class Session:
         raise) and `close()` removes them; with a `replica_group` too, since the scheduled check
         issues no collective a stopped rank would have to keep entering. On a session whose probe
         runs on every rank of a model sharded across ranks they stay, with the scaler's watch, so
-        the steps go on being counted and the probe run at its steps (`_probe_when_stopped`). `close()` then writes no
+        the steps go on being counted and the probe run at its steps (`_probe_unrecorded`). `close()` then writes no
         end marker but a stop notice (`sink.write_stop_notice`, `WAVE_AS_CONTRACT.md` section 5.1), so
         the file reads as `capture_stopped`, never as closed; a file whose notice could not be written,
         or that grew past it, reads as cut off.
@@ -4459,7 +4451,6 @@ class Session:
         self._spread_recorded = 0
         self._spread_scope = None
         self._next_step = current + 1
-        self._probe_when_stopped()
 
     def _gather_and_drop(self, group: Any) -> None:
         """An explicit `record_replica_spread(group)` on a rank that records nothing (a stopped

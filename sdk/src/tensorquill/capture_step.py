@@ -456,7 +456,7 @@ class _StepAccount:
     def after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """After every optimizer step (`auto_step`). Handles follower merges, lead transition, and rollback."""
         s = self.session
-        ticks = getattr(s, "_probe_ends", 0)
+        ticks = s._step_ends
         try:
             if s._closed or _initialising_state(_caller_frame(1)) or not s._owns(optimizer):
                 return
@@ -478,8 +478,7 @@ class _StepAccount:
                 self.mark_lead_grad(optimizer)
             if s._stopped:
                 if self.leading and not self.commit_on_update:
-                    s._probe_tick()
-                    s._count_stopped(None)
+                    self.end_unrecorded(ticks, None)
                 return
             follows = not self.leading and not self.commit_on_update and bool(s._steps) and self.ends_step is None
             if follows:
@@ -530,7 +529,7 @@ class _StepAccount:
                 raise
             s._stop(error, f"its hook after an optimizer's step raised {_short(error)}")
             if self.leading and not self.commit_on_update:
-                s._probe_after_raise(ticks)
+                self.end_unrecorded(ticks)
 
     def keep_late(self, optimizer: Any, closure: bool) -> dict[str, Any]:
         """Snapshot the device rows and host state a follower may modify on the already-ended step."""
@@ -773,13 +772,12 @@ class _StepAccount:
 
     def scaler_after_update(self, ends: bool) -> None:
         s = self.session
-        ticks = getattr(s, "_probe_ends", 0)
+        ticks = s._step_ends
         self.consumed_verdicts.clear()
         self.given_back.clear()
         try:
             if ends and self.commit_on_update and not s._closed and s._stopped:
-                s._probe_tick()
-                s._count_stopped(None)
+                self.end_unrecorded(ticks, None)
                 return
             if ends and self.commit_on_update and not s._closed:
                 if self.pending_lr is None and self.lead is not None and self.lead() is not None:
@@ -791,7 +789,7 @@ class _StepAccount:
                 raise
             s._stop(error, f"its hook after the scaler's update raised {_short(error)}")
             if ends and self.commit_on_update:
-                s._probe_after_raise(ticks)
+                self.end_unrecorded(ticks)
 
     def record_scaler(self, scaler: Any, *, manual: bool = False) -> bool:
         """Read device verdicts once per optimizer, at the first boundary following `scaler.step()`."""
@@ -880,8 +878,7 @@ class _StepAccount:
         s = self.session
         if s._closed_call("step()"):
             if s._stopped and not s._closed and not s.auto_step:
-                s._probe_tick()
-                s._count_stopped(_counted_step(step))
+                self.end_unrecorded(s._step_ends, _counted_step(step))
             return
         if s.auto_step:
             raise RuntimeError("step() is called automatically; pass auto_step=False to call it yourself")
@@ -895,7 +892,7 @@ class _StepAccount:
             s._say_lr_on_device(stacklevel=4)
         if s._restart_held is not None:
             s._say_numbering(step, stacklevel=4)
-        ticks = s._probe_ends
+        ticks = s._step_ends
         try:
             if not s._grads_recorded and s._should_record_grads():
                 s.record_grads()
@@ -910,7 +907,7 @@ class _StepAccount:
             if not isinstance(error, Exception) or self._from_signal_handler(error):
                 raise
             s._stop(error, f"session.step() raised {_short(error)}")
-            s._probe_after_raise(ticks)
+            self.end_unrecorded(ticks)
 
     def manual_record_step(
         self,
@@ -928,8 +925,7 @@ class _StepAccount:
         s = self.session
         if s._closed_call("record_step()"):
             if s._stopped and not s._closed and not s.auto_step:
-                s._probe_tick()
-                s._count_stopped(_counted_step(step))
+                self.end_unrecorded(s._step_ends, _counted_step(step))
             return
         if s.auto_step:
             raise RuntimeError("record_step() is for auto_step=False; pass auto_step=False to call it yourself")
@@ -973,11 +969,33 @@ class _StepAccount:
             self.take_back_step(self.wrapped)
             raise
 
+    def count_end(self) -> int:
+        """Count one step end and give the count before it. The one place a session's step ends are counted, whatever
+        ended the step: a committed step (`commit`), and every step end whose record is not written
+        (`end_unrecorded`). On a model sharded across ranks the probe's steps follow from this count alone
+        (`Session._cadence_probe`), so a way of ending a step that does not come here puts this rank's probe out of
+        step with its peers'. Never taken back."""
+        s = self.session
+        s._step_ends += 1
+        return s._step_ends - 1
+
+    def end_unrecorded(self, ticks: int, step: Any = _UNSET) -> None:
+        """A step end whose record is not written: a stopped or closed session's, or one that raised. Counted unless
+        it was since the count read `ticks`; given `step` (None for the next), the session's count of steps moves on
+        as a stopped session's does (`Session._count_stopped`); and the probe's pass is run if it is due and was not
+        (`Session._probe_unrecorded`)."""
+        s = self.session
+        if s._step_ends == ticks:
+            self.count_end()
+        if step is not _UNSET:
+            s._count_stopped(step)
+        s._probe_unrecorded()
+
     @torch.no_grad()
     def commit(self, step: int | None, caller_skipped: bool | None = None) -> None:
         """Append the completed step into the on-device ring and update commit counters."""
         s = self.session
-        s._probe_tick()
+        ticks = self.count_end()
         if s._said_later:
             s._say_later()
         if s._error is not None and not s._stopped:
@@ -985,7 +1003,7 @@ class _StepAccount:
         for held in s._held_forwards:
             held.n = 0
         if s._stopped:
-            s._count_stopped(step)
+            self.end_unrecorded(ticks, step)
             return
         if self.commit_abandoned is not None:
             self.mend_abandoned()
@@ -1005,12 +1023,12 @@ class _StepAccount:
                     return
                 s._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
             if s._stopped:
-                s._count_stopped(step)
+                self.end_unrecorded(ticks, step)
                 return
         if len(s._steps) >= s.every:
             s._flush(hold_newest=False)
             if s._stopped:
-                s._count_stopped(step)
+                self.end_unrecorded(ticks, step)
                 return
         s._say_router_problems(stacklevel=4 + self.wrapped)
         me = threading.get_ident()
@@ -1125,8 +1143,7 @@ class _StepAccount:
             s._probe_off_written = True
             s._ring_probe[-1] = {
                 "not_run": s._probe_off,
-                **({"replica_probe": {"group": list(s._obs_group or []), "not_run": s._compare_off}}
-                   if s._compare_off is not None else {}),
+                **({"replica_probe": s._compare_not_run()} if s._compare_off is not None else {}),
             }
         s._ring_lr.append(self.pending_lr)
         clock = time if (time is not _REAL_TIME or self._capture_ns is None) else self._capture_ns["time"]
