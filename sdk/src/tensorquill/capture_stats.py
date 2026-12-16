@@ -14,7 +14,7 @@ name here, so `tensorquill.capture.<name>` still resolves.
 - The norm-of-squares sums that do not overflow (`_add_square`, `_norm_of_squares`, `_foreach_norm`).
 
 The two rules stated at the top of `capture.py` hold for every hook here. A hook is made by its factory
-(`_stats_hook` returns it) when `Session` registers it, before `torch.compile`, so the function registered
+(`_stats_hook` returns it) when `Session` registers it, before the model's first compiled call, so the function registered
 is the one made there, as before the move; nothing in the package keys on a hook's `__module__` or
 `__qualname__`.
 
@@ -390,8 +390,9 @@ def _leaf_layers(named: list[tuple[str, nn.Module]]) -> list[tuple[str, nn.Modul
 
 
 def _block_layers(model: nn.Module) -> list[tuple[str, nn.Module]]:
-    """The model's repeated blocks, such as a transformer's decoder layers: the children of every
-    outermost `ModuleList` of two or more composite modules, in the model's order.
+    """The model's repeated blocks, such as a transformer's decoder layers: the items of every
+    outermost `ModuleList`, or values of every outermost `ModuleDict`, of two or more composite
+    modules, in the model's order.
 
     A list counts when its children share one class and the first is composite (as before), or,
     for a list that mixes classes, when every child is composite: a hybrid stack of attention and
@@ -402,24 +403,33 @@ def _block_layers(model: nn.Module) -> list[tuple[str, nn.Module]]:
     another's. A list whose items are whole sub-models (`ModuleList([encoder, decoder])`) is taken
     as two blocks, not their layers.
 
+    A `ModuleDict` follows the same rules as a list (OLMo-core's `Transformer.blocks` and
+    torchtitan's `layers` are dicts keyed "0", "1", ...): its values are named by their keys
+    (`blocks.0`, `layers.zeta`) and taken in the order they were registered, which is not always
+    the order the forward calls them in. A list and a dict side by side are both taken, in the
+    model's order; nested, the outermost is taken, whichever form it has. A dict of single layers
+    (heads by name) is not taken for blocks, and neither is a dict of one entry or none. The blocks
+    are chosen once, at `init`: a list or dict changed afterwards is not seen.
+
     This is the unit PyTorch's FSDP `transformer_auto_wrap_policy` wraps. One hook per
     block locates a problem to a block at a fraction of the cost of one per leaf module.
     """
     blocks: list[tuple[str, nn.Module]] = []
     inside: set[int] = set()
     for name, module in model.named_modules():
-        if not isinstance(module, nn.ModuleList) or len(module) < 2 or id(module) in inside:
+        if not isinstance(module, (nn.ModuleList, nn.ModuleDict)) or len(module) < 2 or id(module) in inside:
             continue
-        children = list(module)
+        keyed = list(module.items()) if isinstance(module, nn.ModuleDict) else list(enumerate(module))
+        children = [child for _, child in keyed]
         if len({type(c) for c in children}) == 1:
             if not any(children[0].children()):
                 continue
         elif not all(any(c.children()) for c in children):
             continue
-        for i, child in enumerate(children):
+        for key, child in keyed:
             if id(child) in inside:
                 continue
-            blocks.append((f"{name}.{i}" if name else str(i), child))
+            blocks.append((f"{name}.{key}" if name else str(key), child))
             inside.update(id(m) for m in child.modules())
     return blocks
 

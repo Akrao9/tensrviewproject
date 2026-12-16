@@ -34,7 +34,7 @@ export TENSORQUILL_SERVER_BIN=$PWD/server/target/release/tensorquill-server
 import torch
 import tensorquill
 
-session = tensorquill.init(model)          # after model.to(device), before torch.compile; routers={...} for MoE
+session = tensorquill.init(model)          # after model.to(device), before the first compiled call; routers={...} for MoE
 model = torch.compile(model)
 for batch in loader:
     loss = model(batch)

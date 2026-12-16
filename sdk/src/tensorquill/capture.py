@@ -3,7 +3,7 @@ learning rates and MoE load.
 
 Rules this module follows (see the Capture SDK section of the v3 plan):
 
-- Forward hooks are registered once, before `torch.compile`, and never changed.
+- Forward hooks are registered once, before the model's first compiled call, and never changed.
 - A hook only computes fixed-size statistics and writes them in place into a buffer that
   was allocated once on the model's device. No `.cpu()`, no I/O, no Python-side state.
 - After each optimizer step the buffers are copied into one row of an on-device ring.
@@ -5355,7 +5355,13 @@ def init(
     role: str | None = None,
     update_adapters: Any = None,
 ) -> Session | DisabledSession:
-    """Start capturing `model`. Call after `model.to(device)` and before `torch.compile`.
+    """Start capturing `model`. Call after `model.to(device)` and before the model's first compiled call.
+
+    That is before `torch.compile(model)`, whose wrapper is refused, or, for a model or blocks compiled in
+    place with `Module.compile()`, after that call and before the model is first called: PyTorch traces a
+    module compiled in place at its first call, with the hooks it has then. Started after that call, a model
+    compiled in place as a whole recorded no block at all (measured on the CPU on Dec 16, 2026, with PyTorch
+    2.6.0 and 2.15.0).
 
     Called inside a function that `torch.compile` traces, it runs eagerly
     (`torch.compiler.disable`), and the model's calls after it are traced with its hooks.
@@ -5435,7 +5441,8 @@ def init(
             server would refuse: a rank of 100,000 or more, a world size over 100,000, or an
             attempt past Int64 (`flight.attach`). See `flight.py`.
         layers: which modules' outputs to summarize. In full capture, `"blocks"`: each repeated
-            block, such as each transformer layer, or every leaf module with parameters if
+            block, such as each transformer layer (the items of an outermost `ModuleList` or the
+            values of an outermost `ModuleDict`), or every leaf module with parameters if
             the model has no repeated blocks. `"all"`: every leaf module with parameters,
             which costs several times more. Under both, a model that is itself one leaf module
             (an `nn.Linear` alone) is summarized under its class name (`"Linear"`). Or module

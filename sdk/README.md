@@ -50,7 +50,7 @@ When resuming, keep the same `run_id` and set `start_step` to the next optimizer
 
 Rules the capture keeps:
 
-- Hooks are registered before `torch.compile` and stay on the model after `close()`, because removing a hook from a compiled module triggers a recompile. No graph breaks and no recompiles.
+- Hooks are registered before the model's first compiled call (before `torch.compile(model)`, or after `Module.compile()` and before the first call, since a module compiled in place is traced at its first call) and stay on the model after `close()`, because removing a hook from a compiled module triggers a recompile. No graph breaks and no recompiles.
 - Training never waits for the writer, and capture raises nothing into the training loop. When the sink fails or the writer's bounded queue fills, capture stops with one warning and training goes on.
 - Nothing adds a GPU sync to the training thread: statistics stay on the device until the flush, every `every` steps (50 by default).
 - A router or module that cannot be read is refused by name with a reason and reported as not checked. It is never written as zeros.
@@ -69,7 +69,7 @@ A record holds the training forwards of its step only. Evaluation statistics are
 
 What a record can hold:
 
-- **`layers`**: mean, standard deviation, absolute maximum and zero fraction of each watched module's output. By default the watched modules are the model's repeated blocks, such as each transformer decoder layer; `layers="all"` selects every leaf module with parameters.
+- **`layers`**: mean, standard deviation, absolute maximum and zero fraction of each watched module's output. By default the watched modules are the model's repeated blocks, such as each transformer decoder layer (the items of an outermost `ModuleList` or the values of an outermost `ModuleDict`); `layers="all"` selects every leaf module with parameters.
 - **`grad_norms`** and **`grad_norm`**: the L2 norm of each parameter's gradient and their total. A gradient that cannot be read is left out on its own and named once under `grads_not_read`.
 - **`weight_norms`** and **`weights_unchanged`**: each parameter's L2 norm after the optimizer step, and which parameters' norms are exactly unchanged since the previous check. Checked every 50 steps by default (`weights=N` for every N steps, `weights=False` to turn it off).
 - **`lr`**: each parameter group's learning rate after the step.

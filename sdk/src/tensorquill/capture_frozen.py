@@ -25,7 +25,7 @@ stays visible at every later check until a new baseline is taken. A new baseline
 is not judged, for a tensor that became trainable since the last check (it is left out while it is trainable, and
 baselined again once frozen), one whose parameter object, storage, dtype, device or shape changed (`model.to`, a
 `.data` swap, a replaced attribute), one whose module had `load_state_dict` called on it or on a module above it
-(a post hook registered at `init`, before `torch.compile`), and every tensor after `Session.rebaseline_frozen` or a
+(a post hook registered at `init`, before the model's first compiled call), and every tensor after `Session.rebaseline_frozen` or a
 `Session.frozen_change` block (a declared adapter merge or unmerge, a restore done another way). Inside a
 `frozen_change` block no tensor is compared. A new process (a resume) starts with new baselines.
 
@@ -317,7 +317,7 @@ class FrozenWatch:
 
     def hook_modules(self, model: nn.Module) -> None:
         """A `load_state_dict` post hook on each module that directly holds a watched tensor (registered once, at
-        `init`, before `torch.compile`, and never removed): a load marks that module's tensors for a new baseline."""
+        `init`, before the model's first compiled call, and never removed): a load marks that module's tensors for a new baseline."""
         if self.off is not None:
             return
         owners: dict[int, tuple[nn.Module, list[_Entry]]] = {}

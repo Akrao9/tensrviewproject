@@ -302,6 +302,80 @@ def test_each_compiled_block_writes_its_own_row(position, backend):
             assert record["layers"][name] == pytest.approx(want[name], rel=1e-5, abs=1e-6), (record["step"], name)
 
 
+class DictStack(nn.Module):
+    """`Stack` with its blocks as the values of a `ModuleDict` keyed "0", "1", ..., as OLMo-core's
+    `Transformer.blocks` holds them; `blocks` gives them as a list, for `_run`."""
+
+    def __init__(self, blocks) -> None:
+        super().__init__()
+        self.layers = nn.ModuleDict({str(i): block for i, block in enumerate(blocks)})
+        self.head = nn.Linear(WIDTH, 1)
+        self.scales = [0.5 + i / len(self.layers) for i in range(len(self.layers))]
+
+    @property
+    def blocks(self) -> list[nn.Module]:
+        return list(self.layers.values())
+
+    def forward(self, x):
+        for scale, block in zip(self.scales, self.layers.values()):
+            x = block(x * scale)
+        return self.head(x)
+
+
+@pytest.mark.parametrize("n", SIZES)
+def test_blocks_held_in_a_moduledict_share_entries_under_default_capture(n):
+    """As a list's blocks do: the hook on each block (the default selection, which takes a `ModuleDict`'s values
+    as it takes a `ModuleList`'s items) leaves the block's forward with the uncaptured run's entries, and the hook's
+    own function with a fixed number for any number of blocks."""
+    plain = _run(n, None, stack=DictStack)
+    watched = _run(n, "blocks", stack=DictStack)
+    if MEASURED:
+        assert plain["forward"] == [FORWARD_ENTRIES]
+    assert watched["forward"] == plain["forward"]
+    assert watched["forward_after_first_step"] == plain["forward_after_first_step"]
+    assert watched["limit_hits"] == [] and watched["graph_breaks"] == {}
+    assert 1 <= watched["hook"] < _limit()[1]
+    if MEASURED:
+        assert watched["hook"] == HOOK_ENTRIES["steps"]
+    assert [list(r["layers"]) for r in watched["records"]] == [[f"layers.{i}" for i in range(n)]] * 3
+
+
+@pytest.mark.parametrize(("where", "stack"), [("model", Stack), ("model", DictStack), ("blocks", DictStack)],
+                         ids=["model-list", "model-dict", "blocks-dict"])
+def test_init_after_module_compile_and_before_the_first_call_records_every_block(where, stack):
+    """`init`'s rule: before the model's first compiled call. `Module.compile()` compiles a module in place and
+    PyTorch traces it at its first call, so capture started after `Module.compile()` on the whole model, or on
+    each block, and before the first call records every block, with the statistics of the same training
+    uncompiled. Blocks in a list compiled one by one are held by `test_each_compiled_block_writes_its_own_row`;
+    a wrapper made by `torch.compile(model)` is still refused (`test_capture.py`)."""
+    n = 4
+    runs, entries = [], 0
+    for compiled in (False, True):
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+        model = stack([Block() for _ in range(n)])
+        if compiled:
+            for module in [model] if where == "model" else model.blocks:
+                module.compile(backend="aot_eager")
+        sink = tensorquill.MemorySink()
+        session = tensorquill.init(model, sink=sink, every=1, heartbeat_seconds=None)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01)
+        for _ in range(3):
+            opt.zero_grad()
+            model(torch.randn(4, WIDTH)).sum().backward()
+            opt.step()
+        session.close()
+        runs.append(sink.records)
+        entries = _entries(type(model).forward if where == "model" else Block.forward)
+    assert entries >= 1
+    names = [f"{'blocks' if stack is Stack else 'layers'}.{i}" for i in range(n)]
+    eager, compiled = runs
+    for plain, record in zip(eager, compiled, strict=True):
+        assert list(record["layers"]) == names
+        for name in names:
+            assert record["layers"][name] == pytest.approx(plain["layers"][name], rel=1e-5, abs=1e-6), name
+
+
 EXPERTS = 8
 
 

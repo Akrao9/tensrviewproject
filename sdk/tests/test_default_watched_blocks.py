@@ -294,3 +294,163 @@ def test_a_model_with_children_does_not_add_its_root():
                                every=1, layers="all")
     session.close()
     assert session.layer_names == ["0", "1"]
+
+
+# ==== Step 2, ticket 01: blocks held in a ModuleDict ================================================
+# A model that keeps its blocks as the values of an `nn.ModuleDict` (OLMo-core's `Transformer.blocks` and
+# torchtitan's `layers`, keyed "0", "1", ...) fell back to every leaf module with parameters, the set
+# `layers="all"` takes. The list rules now hold for the dict form, each held below for both forms.
+
+
+def _box(kind: str, modules: list[nn.Module]) -> nn.Module:
+    """The modules in a `ModuleList` or, keyed `b0`, `b1`, ..., in a `ModuleDict`."""
+    if kind == "list":
+        return nn.ModuleList(modules)
+    return nn.ModuleDict({f"b{i}": module for i, module in enumerate(modules)})
+
+
+def _key(kind: str, i: int) -> str:
+    return str(i) if kind == "list" else f"b{i}"
+
+
+class BoxedAttn(nn.Module):
+    def __init__(self, kind: str, experts: int = 4) -> None:
+        super().__init__()
+        self.qkv = nn.Linear(8, 8)
+        self.experts = _box(kind, [Expert() for _ in range(experts)])
+
+
+class BoxedStage(nn.Module):
+    def __init__(self, kind: str) -> None:
+        super().__init__()
+        self.blocks = _box(kind, [EncoderLayer() for _ in range(2)])
+
+
+class Holder(nn.Module):
+    """A model whose one container is `self.layers`, beside an embedding and a head."""
+
+    def __init__(self, layers: nn.Module) -> None:
+        super().__init__()
+        self.embed = nn.Linear(8, 8)
+        self.layers = layers
+        self.head = nn.Linear(8, 1)
+
+
+def _stack(kind, n=3):
+    return Holder(_box(kind, [EncoderLayer() for _ in range(n)]))
+
+
+class DictBlocks(nn.Module):
+    """OLMo-core's layout: the blocks are the values of `self.blocks`, keyed by their index as a string."""
+
+    def __init__(self, n: int = 12) -> None:
+        super().__init__()
+        self.embed = nn.Linear(8, 8)
+        self.blocks = nn.ModuleDict({str(i): EncoderLayer() for i in range(n)})
+        self.head = nn.Linear(8, 1)
+
+    def forward(self, x):
+        h = self.embed(x)
+        for block in self.blocks.values():
+            h = block(h)
+        return self.head(h).pow(2).mean()
+
+
+def test_blocks_in_a_moduledict_are_watched_in_the_order_registered_under_their_keys():
+    # "10" and "11" come after "9": the order is the dict's, not the keys' sorted order.
+    assert _names(DictBlocks()) == [f"blocks.{i}" for i in range(12)]
+    blocks = nn.ModuleDict()
+    for key in ("zeta", "alpha", "mid"):
+        blocks[key] = EncoderLayer()
+    assert _names(Holder(blocks)) == ["layers.zeta", "layers.alpha", "layers.mid"]
+
+
+def test_a_moduledict_of_blocks_is_watched_by_default_with_no_option_given():
+    torch.manual_seed(0)
+    model = DictBlocks(4)
+    names = [f"blocks.{i}" for i in range(4)]
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, run_id="dict-blocks", sink=sink, every=1, heartbeat_seconds=None)
+    assert session.layer_names == names
+    assert [name for name, module in model.named_modules() if module._forward_hooks] == names
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    for _ in range(2):
+        optimizer.zero_grad()
+        model(torch.randn(4, 8)).backward()
+        optimizer.step()
+    session.close()
+    steps = _steps(sink.records)
+    assert len(steps) == 2 and all(list(r["layers"]) == names for r in steps)
+    assert all(r["layers"][name]["std"] > 0 for r in steps for name in names)
+
+
+@pytest.mark.parametrize("kind", ["list", "dict"])
+@pytest.mark.parametrize(
+    ("make", "names"),
+    [
+        (lambda kind: _stack(kind), ["layers.{0}", "layers.{1}", "layers.{2}"]),
+        # a container inside a block already taken (the experts) is not taken as well
+        (lambda kind: Holder(_box(kind, [BoxedAttn(kind) for _ in range(3)])), ["layers.{0}", "layers.{1}", "layers.{2}"]),
+        # stages, each a container of blocks: the outermost container's items are the blocks
+        (lambda kind: Holder(_box(kind, [BoxedStage(kind) for _ in range(3)])), ["layers.{0}", "layers.{1}", "layers.{2}"]),
+        # a stack of two block classes, each composite
+        (lambda kind: Holder(_box(kind, [EncoderLayer(), BoxedAttn(kind), EncoderLayer()])),
+         ["layers.{0}", "layers.{1}", "layers.{2}"]),
+        # whole sub-models: two blocks, not their layers
+        (lambda kind: Holder(_box(kind, [Stack(EncoderLayer, 2), Stack(DecoderLayer, 3)])), ["layers.{0}", "layers.{1}"]),
+        # one entry is no repeated block, and an empty container is none
+        (lambda kind: _stack(kind, 1), []),
+        (lambda kind: Holder(_box(kind, [])), []),
+        # single layers (heads by name) are not blocks
+        (lambda kind: Holder(_box(kind, [nn.Linear(8, 1) for _ in range(3)])), []),
+        # blocks mixed with a leaf module are not taken for blocks
+        (lambda kind: Holder(_box(kind, [EncoderLayer(), nn.LayerNorm(8), EncoderLayer()])), []),
+    ],
+    ids=["plain", "experts-inside", "stages", "two-classes", "sub-models", "one-entry", "empty", "leaf-heads",
+         "mixed-with-a-leaf"],
+)
+def test_the_list_rules_hold_for_a_dict(kind, make, names):
+    assert _names(make(kind)) == [name.format(*(_key(kind, i) for i in range(3))) for name in names]
+
+
+def test_a_list_and_a_dict_side_by_side_are_both_watched_in_the_models_order():
+    class Both(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoder = nn.ModuleDict({"first": DecoderLayer(), "second": DecoderLayer()})
+            self.encoder = nn.ModuleList([EncoderLayer() for _ in range(2)])
+
+    assert _names(Both()) == ["decoder.first", "decoder.second", "encoder.0", "encoder.1"]
+
+
+@pytest.mark.parametrize(("outer", "inner"), [("list", "dict"), ("dict", "list")])
+def test_the_outermost_container_wins_whether_it_is_a_list_or_a_dict(outer, inner):
+    model = Holder(_box(outer, [BoxedStage(inner) for _ in range(3)]))
+    assert _names(model) == [f"layers.{_key(outer, i)}" for i in range(3)]
+
+
+def test_a_block_in_a_list_and_a_dict_is_watched_once_under_its_first_name():
+    class Shared(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = nn.ModuleList([EncoderLayer() for _ in range(2)])
+            self.decoder = nn.ModuleDict({"a": self.encoder[1], "b": EncoderLayer(), "c": EncoderLayer()})
+
+    blocks = _block_layers(Shared())
+    assert [name for name, _ in blocks] == ["encoder.0", "encoder.1", "decoder.b", "decoder.c"]
+    assert len({id(module) for _, module in blocks}) == len(blocks)
+
+
+def test_a_gpt2_shaped_dict_of_parts_still_gives_the_list_of_blocks_inside_it():
+    class GPT(nn.Module):
+        """nanoGPT's layout: `transformer` is a dict of an embedding, a dropout, the list of blocks and a norm."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer = nn.ModuleDict({
+                "wte": nn.Embedding(16, 8), "wpe": nn.Embedding(4, 8), "drop": nn.Dropout(0.0),
+                "h": nn.ModuleList([EncoderLayer() for _ in range(3)]), "ln_f": nn.LayerNorm(8),
+            })
+            self.lm_head = nn.Linear(8, 16)
+
+    assert _names(GPT()) == ["transformer.h.0", "transformer.h.1", "transformer.h.2"]

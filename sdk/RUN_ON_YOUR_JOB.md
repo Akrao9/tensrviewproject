@@ -131,7 +131,7 @@ trainer = L.Trainer(callbacks=[TensorQuillCallback()], logger=MLFlowLogger(...))
 
 ### Plain PyTorch
 
-Call `init` after `model.to(device)` and before `torch.compile`:
+Call `init` after `model.to(device)` and before the model's first compiled call (here, before `torch.compile`; with `Module.compile()`, after it and before the first call):
 
 ```python
 import tensorquill

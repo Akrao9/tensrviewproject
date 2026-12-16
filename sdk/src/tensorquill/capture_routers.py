@@ -12,7 +12,7 @@ out of `capture.py` as it stood, which re-exports every name here, so `tensorqui
 - `_router_stats`, what a record says of one router's counts: tokens routed, entropy, diversity, dead experts.
 
 The two rules stated at the top of `capture.py` hold for the hook here. It is made by its factory
-(`_router_hook` returns it) when `Session` registers it, before `torch.compile`, so the function registered
+(`_router_hook` returns it) when `Session` registers it, before the model's first compiled call, so the function registered
 is the one made there, as before the move; nothing in the package keys on a hook's `__module__` or
 `__qualname__`.
 
