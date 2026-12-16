@@ -5,6 +5,14 @@ The table's rows build their parameters by hand (a stand-in for a DTensor, as `t
 run on every floor without torch.distributed set up. The two-rank row shards a real model with `fully_shard` and takes
 no forward pass, which PyTorch 2.6 can do on the CPU; the rows that train under FSDP2 are in
 `test_whole_norms_ranks.py`.
+
+Deliberate breaks, each made on the code of Dec 16, 2026 and taken out again, run on the five `test_whole_norms*.py`
+files and `test_capture_stopped_every_reader.py` (macOS, CPU, PyTorch 2.15.0, Python 3.12):
+
+- summing over replicas (a Replicate axis of the mesh taken whole in `slice_table`, so a hybrid mesh's replicas join
+  the shard group), 2 fail: the table test here and `test_whole_norms_ranks.py`'s hybrid test;
+- the label not made again when a parameter unfrozen after `init` is added (`Session._add_params`), 1 fails: the
+  unfrozen-parameter test here.
 """
 
 from __future__ import annotations

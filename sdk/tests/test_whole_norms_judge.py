@@ -1,7 +1,14 @@
 """The judge's share of the whole values: each rank's records fed to its `RankCross`, and the run's cross-rank object
 carrying `replica.whole_norms` (the block `evidence_whole.newest_whole` makes), within the intake's cap. Built
 records; needs neither pyarrow nor the server binary. The row through a live server is in
-`test_whole_norms_server.py`."""
+`test_whole_norms_server.py`.
+
+Deliberate breaks, each made on the code of Dec 16, 2026 and taken out again, run on the five `test_whole_norms*.py`
+files and `test_capture_stopped_every_reader.py` (macOS, CPU, PyTorch 2.15.0, Python 3.12):
+
+- the judge's window of each rank not resolved across attempts in `newest_whole`, 1 fails: the test here of a restart
+  under the same launch that has not reached the old last step.
+"""
 
 from __future__ import annotations
 

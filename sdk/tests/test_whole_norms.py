@@ -3,6 +3,21 @@
 Every row here builds its records by hand, so it needs neither torch.distributed nor pyarrow nor the server binary, and
 runs on every floor. The expected values are worked by hand: a whole parameter's norm is the root of the sum of its
 slices' squares, so slices of 3 and 4 make 5.
+
+Deliberate breaks, each made on the code of Dec 16, 2026 and taken out again, run on the five `test_whole_norms*.py`
+files and `test_capture_stopped_every_reader.py` (macOS, CPU, PyTorch 2.15.0, Python 3.12); those of the label and the judge are in
+`test_whole_norms_label.py` and `test_whole_norms_judge.py`:
+
+- a plain sum in place of the root of the sum of squares (`_combine` and `_group_total`), 22 fail: here the
+  root-of-squares test, the no-gradient test, the hybrid-mesh test, four rows of the missing-rank test (stopped, not
+  yet, ended, grads not read), the different-starts, not-combined, weight-norms and both judge's-block tests; in
+  `test_whole_norms_judge.py` the cross-rank object and both resume tests; in `test_whole_norms_ranks.py` the two-rank
+  and the hybrid tests; the server test; and the four whole-norms rows of the capture-stopped matrix;
+- combining with a rank missing (an absent rank taken as an empty slice, and any rank without a value counted 0), 20
+  fail: here the empty-slice test, the no-gradient test, all five rows of the missing-rank test, the different-starts,
+  records-before-the-label and unread-label tests and two judge's-block tests (the rank behind, the rank with no
+  records); in `test_whole_norms_judge.py` the cross-rank object test; in `test_whole_norms_ranks.py` the missing-rank
+  and partly-written-line tests; the server test; and the four whole-norms rows of the capture-stopped matrix.
 """
 
 from __future__ import annotations
