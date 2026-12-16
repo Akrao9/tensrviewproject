@@ -61,13 +61,18 @@ def shard(model: nn.Module, flavor: str) -> nn.Module:
 
 
 class FailingStore:
-    """The process group's store as a rank that cannot reach it sees it: every call raises, or only the reads."""
+    """The process group's store as a rank that cannot reach it sees it: every call raises, or only the reads, or
+    only the reads after the first."""
 
-    def __init__(self, inner, reads_only: bool) -> None:
-        self.inner, self.reads_only = inner, reads_only
+    def __init__(self, inner, reads_only: bool, reads_allowed: int = 0) -> None:
+        self.inner, self.reads_only, self.reads_allowed = inner, reads_only, reads_allowed
 
     def __getattr__(self, name):
-        if name in ("get", "wait", "check", "compare_set", "add", "multi_get") or not self.reads_only:
+        reads = ("get", "wait", "check", "compare_set", "add", "multi_get")
+        if name in reads and self.reads_allowed > 0:
+            self.reads_allowed -= 1
+            return getattr(self.inner, name)
+        if name in reads or not self.reads_only:
             def refuse(*args, **kwargs):
                 raise RuntimeError(f"planted: the store cannot be {'read' if self.reads_only else 'reached'}")
             return refuse
@@ -86,12 +91,14 @@ def main() -> int:
     parser.add_argument("--rank1-probe-every", type=int, default=None, help="another probe_every on rank 1")
     parser.add_argument("--rank1-no-probe", action="store_true", help="no probe= on rank 1")
     parser.add_argument("--rank1-no-init", action="store_true", help="rank 1 never calls tensorquill.init")
-    parser.add_argument("--rank1-store", choices=["fails", "reads-fail"], default=None)
+    parser.add_argument("--rank1-store", choices=["fails", "reads-fail", "reads-fail-later"], default=None)
     parser.add_argument("--raise", dest="raise_where", choices=["before", "inside", "after"], default=None,
                         help="rank 1's probe raises at its second probe step, before, inside or after the model's forward")
     parser.add_argument("--rank1-slow", type=float, default=0.0, help="rank 1 sleeps this long before each probe step's optimizer step")
     parser.add_argument("--eval-and-save", action="store_true", help="an evaluation forward and a state_dict() right after each probe step")
     parser.add_argument("--start-step", type=int, default=0)
+    parser.add_argument("--stepping", choices=("auto", "manual", "record", "scaler", "two"), default="auto",
+                        help="automatic steps, session.step(), session.record_step(), a GradScaler, or two optimizers")
     parser.add_argument("--rank1-start-step", type=int, default=None, help="another start_step on rank 1")
     parser.add_argument("--slow-sink", type=float, default=0.0, help="each sink write sleeps this long first")
     parser.add_argument("--rank1-sink-fails-in-probe", action="store_true",
@@ -124,7 +131,10 @@ def main() -> int:
             print(f"cannot train a sharded model on the CPU with {args.flavor} on PyTorch {torch.__version__}: {error!r}", file=sys.stderr)
             return 77
     say(f"model ready ({args.flavor})")
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    params = list(model.parameters())
+    optimizers = ([torch.optim.SGD(params[: len(params) // 2], lr=0.01), torch.optim.SGD(params[len(params) // 2:], lr=0.01)]
+                  if args.stepping == "two" else [torch.optim.SGD(params, lr=0.01)])
+    scaler = torch.amp.GradScaler("cpu", init_scale=1.0) if args.stepping == "scaler" else None
 
     in_probe, written_in_probe = [False], [False]
 
@@ -202,7 +212,8 @@ def main() -> int:
     if rank == 1 and args.rank1_store is not None:
         from torch.distributed import distributed_c10d
         inner = distributed_c10d._get_default_store()
-        distributed_c10d._get_default_store = lambda: FailingStore(inner, args.rank1_store == "reads-fail")
+        distributed_c10d._get_default_store = lambda: FailingStore(
+            inner, args.rank1_store != "fails", 1 if args.rank1_store == "reads-fail-later" else 0)
     if rank == 1 and args.rank1_commit_raises_at is not None:
         from tensorquill import capture_step
 
@@ -221,6 +232,7 @@ def main() -> int:
             model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY,
             run_id=f"fsdp-probe-{args.flavor}", probe=probe if has_probe else None, probe_every=probe_every,
             start_step=start_step, heartbeat_seconds=None, stack_seconds=None,
+            auto_step=args.stepping not in ("manual", "record"), **({"scaler": scaler} if scaler is not None else {}),
             **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
         )
     say("session started")
@@ -230,13 +242,24 @@ def main() -> int:
         x, y = torch.cat([b[0] for b in batches]), torch.cat([b[1] for b in batches])
         say(f"step {step} forward")
         loss = ((model(x) - y) ** 2).mean()
-        loss.backward()
+        (scaler.scale(loss) if scaler is not None else loss).backward()
         due = (step + 1) % args.probe_every == 0
         if rank == 1 and due and args.rank1_slow:
             time.sleep(args.rank1_slow)
         say(f"step {step} optimizer")
-        optimizer.step()
-        optimizer.zero_grad()
+        for optimizer in optimizers:
+            if scaler is not None:
+                scaler.step(optimizer)
+            else:
+                optimizer.step()
+        if scaler is not None:
+            scaler.update()
+        if session is not None and args.stepping == "manual":
+            session.step()
+        elif session is not None and args.stepping == "record":
+            session.record_step(loss=loss.detach())
+        for optimizer in optimizers:
+            optimizer.zero_grad()
         if due and args.eval_and_save:
             model.eval()
             with torch.no_grad():

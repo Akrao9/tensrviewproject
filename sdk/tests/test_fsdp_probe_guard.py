@@ -65,8 +65,13 @@ def test_a_port_taken_between_its_choice_and_the_listen_is_chosen_again(tmp_path
 
 
 @needs_cpu_fsdp2
-def test_on_fsdp2_every_rank_runs_the_probe_and_both_train_to_the_end_when_one_rank_stops(tmp_path: Path) -> None:
-    run = _run("fsdp2", tmp_path / "fsdp2")
+@pytest.mark.parametrize("stepping", ["auto", "manual", "record", "scaler", "two"])
+def test_on_fsdp2_every_rank_runs_the_probe_and_both_train_to_the_end_when_one_rank_stops(
+    stepping: str, tmp_path: Path
+) -> None:
+    """Steps ended automatically, by `session.step()`, by `session.record_step()`, at a `GradScaler`'s update, or
+    by the first of two optimizers: the stopped rank counts its step ends as the healthy one does."""
+    run = _run("fsdp2", tmp_path / "fsdp2", "--stepping", stepping)
     healthy, stopped = run["ranks"]
     assert all(r["in_time"] for r in run["ranks"]), f"a rank did not finish in {DEADLINE:.0f} s: {_where(run)}"
     assert [r["code"] for r in run["ranks"]] == [0, 0], _where(run)

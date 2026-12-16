@@ -128,13 +128,26 @@ def test_a_rank_whose_store_cannot_be_reached_turns_the_probe_off_and_so_do_the_
     zero, one = run["ranks"]
     assert zero["entered"] == one["entered"] == 0, where(run)
     assert "did not give its probe options" in zero["records"][0]["probe"]["not_run"]
-    assert "could not put its probe options" in one["records"][0]["probe"]["not_run"]
+    assert "could not read the process group's store" in one["records"][0]["probe"]["not_run"]
+    assert "cannot be reached" in one["records"][0]["probe"]["not_run"]
 
 
-def test_a_rank_that_cannot_read_the_store_runs_the_probe_on_its_own_options(tmp_path: Path) -> None:
-    """Rank 1 puts its options in and cannot read the others': rank 0 finds every rank's options the same and runs the
-    probe, rank 1 runs it on its own options and says why, and both run it at every probe step."""
+def test_a_rank_that_cannot_read_the_store_gives_no_options_and_the_probe_is_off_on_every_rank(tmp_path: Path) -> None:
+    """Rank 1 can write to the store and not read it: it finds that out before it puts its options in, turns its probe
+    off without giving them, and rank 0, missing them, turns its own off when its wait runs out."""
     run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-store", "reads-fail", "--wait", "2", steps=8)
+    _ended_together(run, steps=8)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == 0, where(run)
+    assert "did not give its probe options" in zero["records"][0]["probe"]["not_run"]
+    assert "could not read the process group's store" in one["records"][0]["probe"]["not_run"]
+
+
+def test_a_store_that_fails_once_a_rank_gave_its_options_leaves_it_running_the_probe_on_them(tmp_path: Path) -> None:
+    """Rank 1 reads the store once and puts its options in, and every read after fails: rank 0 finds every rank's
+    options the same and runs the probe, rank 1 runs it on its own options and says why, and both run it at every probe
+    step. Had their options differed, rank 1 would run a probe rank 0 does not: the one case the exchange leaves open."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-store", "reads-fail-later", "--wait", "2", steps=8)
     _ended_together(run, steps=8)
     zero, one = run["ranks"]
     assert zero["entered"] == one["entered"] == 2, where(run)
@@ -144,11 +157,13 @@ def test_a_rank_that_cannot_read_the_store_runs_the_probe_on_its_own_options(tmp
 
 
 def test_ranks_that_resume_at_the_same_step_agree_on_the_probe_steps(tmp_path: Path) -> None:
-    """Both ranks start a session at step 8, as a resume does: each counts its probe steps from there, the same ones."""
-    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--start-step", "8", steps=8)
+    """Both ranks start a session at step 6, as a resume does: each counts its probe steps from the session's own
+    start, every `probe_every`-th step it ends, as a session on one process does (`Session._cadence`), so both
+    probe at steps 9 and 13."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--start-step", "6", steps=8)
     _ended_together(run, steps=8)
     for r in run["ranks"]:
-        assert r["entered"] == 2 and [step for step, _ in probes(r["records"])] == [11, 15], where(run)
+        assert r["entered"] == 2 and [step for step, _ in probes(r["records"])] == [9, 13], where(run)
 
 
 def test_a_probe_step_that_is_also_an_evaluation_and_a_save_trains_on_unchanged(
