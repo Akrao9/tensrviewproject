@@ -5577,8 +5577,9 @@ def init(
             `fn(model)`. It runs without the compiler, in eval mode and without gradients,
             right after the step's statistics are recorded, and restores each module's
             training flag and the random number generator state afterwards. On a model
-            sharded across more than one rank, or by FSDP1, it is off and said once; on a
-            model FSDP2 shards over a mesh of one rank it runs, and every unit sharded before
+            sharded across more than one rank, or by FSDP1 in any part, it is off and said
+            once; on a model FSDP2 alone shards over a mesh of one rank, in a job whose
+            default process group (where one is initialised) holds one rank, it runs, and every unit sharded before
             it is sharded again after it, except after a probe that raised: the root unit then
             keeps its gathered parameters until FSDP2 shards it again, at the next backward or
             a `state_dict()`, and nothing is said of them meanwhile. A unit that could not be

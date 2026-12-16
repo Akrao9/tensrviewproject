@@ -3,12 +3,14 @@
 Across ranks the probe stays off (`test_fsdp_probe_guard.py`, `test_fsdp_check.py` and
 `test_fsdp_sink_failure_check.py` hold that, unchanged): there a rank that skipped its probe or left it part-way would
 leave its peers' collectives waiting. With one rank there is no peer, so on a model FSDP2 shards over a mesh of one
-(a mesh of one, and a hybrid mesh of one by one) the probe runs. The number of ranks is read at `init` from the
-model's own parameters (`capture_options._sharded_ranks`: the size of each DTensor parameter's device mesh), with no
-collective and no import, and not from the environment or the process group. FSDP1 keeps the probe off on one rank
-too, with the words used across ranks.
+(a mesh of one, and a hybrid mesh of one by one) the probe runs. What decides, at `init`, with no collective and no
+import: the model is sharded by FSDP2 alone (`capture_options._sharding`, which reads every module and parameter, so
+any FSDP1 part keeps the probe off); the model's own mesh reads one rank (`capture_options._sharded_ranks`: the size
+of each DTensor parameter's device mesh); and, where a default process group is initialised, its world size is one
+(`capture_options._group_is_one_rank`). The environment is never read. FSDP1 keeps the probe off on one rank too, with
+the words used across ranks.
 
-Held here, each in a process group of one over Gloo on the CPU:
+Held here, each in a process group of one over Gloo on the CPU unless said:
 
 - the probe runs, its histograms, attention numbers and head numbers equal those of the same model unsharded within
   a relative 1e-6 (the histograms' counts exactly), and the probe's kinds are checked; the head is read whole,
@@ -24,9 +26,11 @@ Held here, each in a process group of one over Gloo on the CPU:
   right after it, while a parameter truly added is still named;
 - a unit whose `reshard()` raises is named under the record's `reshard_failed` and said once, beside the probe's
   results or its own error, which it never replaces, and every unit after it is still tried;
-- the mesh decides: a process whose environment and process group say one rank, holding parameters on a mesh of two,
-  keeps the probe off; a model on a mesh of one whose process group was destroyed before `init` keeps it on, and
-  `init` starts no group; a model sharded after `init` is not seen;
+- the mesh and the group decide: a process whose environment and process group say one rank, holding parameters on a
+  mesh of two, keeps the probe off; in a job of two Gloo ranks, each rank's model sharded over its own one-rank slice of
+  a two-by-one mesh keeps it off, as the group reads two; a model on a mesh of one whose process group was destroyed
+  before `init` keeps it on, and `init` starts no group; a model sharded after `init` is not seen;
+- an FSDP1 part under an FSDP2 unit on a mesh of one keeps the probe off, with today's words, which name FSDP1;
 - a unit the caller gathered before the probe is left gathered;
 - the probe's streams, as on an unsharded model, and the writer and the heartbeat while a probe runs.
 
@@ -34,14 +38,24 @@ FSDP2 on the CPU needs PyTorch 2.7 or later, so those rows skip on 2.6; the FSDP
 The probe on blocks compiled one by one is in `test_per_block_compile.py`, and both cases have their rows in
 `test_capture_leaves_the_run_unchanged.py`.
 
-Deliberate breaks, each taken out again (Dec 16, 2026, macOS, CPU, PyTorch 2.15.0, Python 3.12):
+Deliberate breaks, each taken out again (Dec 16, 2026, macOS, CPU, PyTorch 2.15.0, Python 3.12), each run on this
+file; the first and third also on the two-rank guards, and the ones of no unit's reshard, of every unit sharded
+again, of the training flags and of the fork also on `test_capture_leaves_the_run_unchanged.py`:
 
-- the rank count ignored (every FSDP2 model taken as one rank): the two-rank FSDP2 guards fail
-  (`test_fsdp_probe_guard.py`'s two fsdp2 rows, `test_fsdp_check.py`'s FSDP2 test and
-  `test_fsdp_sink_failure_check.py`'s fsdp2 row) and so does the mesh-of-two test here: 5 in all;
-- no unit sharded again after the probe: the two rows of the training-after-a-probe test and the raised-probe unit
+- the mesh's rank count ignored (the group still read): the mesh-of-two test here fails, 1 in all; the two-rank guards
+  pass, as the group reads two there;
+- the group ignored (the mesh still read): the two-rank slice test here fails, 1 in all;
+- both ignored (every FSDP2 model taken as one rank): the two-rank FSDP2 guards fail (`test_fsdp_probe_guard.py`'s
+  two fsdp2 rows, `test_fsdp_check.py`'s FSDP2 test and `test_fsdp_sink_failure_check.py`'s fsdp2 row) and so do
+  the mesh-of-two and two-rank slice tests here: 6 in all;
+- the probe left on wherever FSDP2 is found, beside FSDP1 or not: the FSDP1-part test fails;
+- no unit's `reshard()` called after the probe: 7 here (the two rows of the training-after-a-probe test, the
+  raised-probe unit test, the scan test, the two reshard-failure tests and the checkpoint test);
+- every unit sharded again, also one the caller had gathered before the probe: the gathered-unit test and the scan
   test fail;
-- every unit sharded again, also one the caller had gathered before the probe: the gathered-unit test fails;
+- each unit's `reshard()` called without its own guard: the two reshard-failure tests fail;
+- the scan's hold on the gathered parameters taken out: the raised-probe unit test, the scan test and the
+  reshard-failure test of a probe that returned fail;
 - the training flags not put back after the probe: 4 rows here and the 4 probe rows of the run-unchanged set;
 - the probe's fork of torch's stream taken out (`torch.random.fork_rng` in `run_probe`): the streams test here and
   the 4 probe rows of the run-unchanged set.
@@ -466,6 +480,86 @@ def test_a_model_whose_mesh_lists_two_ranks_keeps_the_probe_off_in_a_process_tha
     session.close()
     lines = [str(w.message) for w in said if SAID in str(w.message)]
     assert len(lines) == 1 and "(FSDP2, sharded DTensor parameters)" in lines[0], lines
+
+
+def _off_words(model: nn.Module) -> list[str]:
+    """What `init` says of the probe on `model`, with a probe that fails the test if it is entered."""
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), heartbeat_seconds=None, stack_seconds=None,
+                                   probe=lambda m: pytest.fail("the probe was entered"))
+    session.close()
+    return [str(w.message) for w in said if SAID in str(w.message)]
+
+
+def test_an_fsdp1_part_under_an_fsdp2_unit_on_a_mesh_of_one_keeps_the_probe_off(one_rank):
+    """The decision is made from the kinds of sharding found anywhere in the model, not from the first module found:
+    a model FSDP2 shards over a mesh of one whose first block FSDP1 wraps keeps the probe off, said once with today's
+    words, which name FSDP1. No forward is run, so this runs on PyTorch 2.6 too."""
+    from torch.distributed.fsdp import FullyShardedDataParallel, fully_shard
+
+    model = _model()
+    model.blocks[0] = FullyShardedDataParallel(model.blocks[0], device_id=torch.device("cpu"), use_orig_params=True)
+    fully_shard(model, mesh=_mesh("one"))
+    assert _off_words(model) == [
+        "TensorQuill: the probe is off for this session: the model is sharded across ranks (FSDP1,"
+        " FullyShardedDataParallel), so a probe's forward would be a collective that every rank must enter. A rank"
+        " that skipped it or left it part-way would leave the ranks' collectives mismatched. Everything else is"
+        " captured as usual; the record of the first step says so under `probe`, and the checks that read the probe"
+        " are reported as unavailable."]
+
+
+def _one_rank_slice(out: str) -> None:
+    """One of two Gloo ranks: its model FSDP2 shards over the one-rank `shard` slice of a two-by-one mesh, so the
+    model's mesh reads one rank while the job has two. Writes what `init` said of the probe."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    dist.init_process_group("gloo")
+    try:
+        mesh = init_device_mesh("cpu", (2, 1), mesh_dim_names=("replicate", "shard"))
+        model = _model()
+        fully_shard(model, mesh=mesh["shard"])
+        sizes = {p.device_mesh.size() for p in model.parameters()}
+        said = _off_words(model)
+        with open(f"{out}/{dist.get_rank()}.json", "w") as handle:
+            json.dump({"mesh_sizes": sorted(sizes), "said": said}, handle)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _slice_entry(index: int, out: str) -> None:
+    import os
+
+    os.environ["RANK"] = str(index)
+    _one_rank_slice(out)
+
+
+@pytest.mark.skipif(not torch.distributed.is_available(), reason="needs torch.distributed")
+def test_in_a_job_of_two_ranks_a_model_on_a_one_rank_slice_of_the_mesh_keeps_the_probe_off(tmp_path, monkeypatch):
+    """Two Gloo ranks, each holding a model FSDP2 shards over its own one-rank slice of a two-by-one mesh: the
+    model's mesh reads one rank, and the default process group's world size, read where one is initialised (no
+    collective, no import), reads two, so the probe stays off on both, with today's words. No forward is run, so this
+    runs on PyTorch 2.6 too."""
+    import os
+    import sys
+
+    import torch.multiprocessing as mp
+
+    from _ports import free_port
+
+    if "GLOO_SOCKET_IFNAME" not in os.environ:
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
+    for name, value in (("MASTER_ADDR", "127.0.0.1"), ("MASTER_PORT", str(free_port())), ("WORLD_SIZE", "2")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("RANK", raising=False)
+    mp.start_processes(_slice_entry, args=(str(tmp_path),), nprocs=2, start_method="spawn")
+    for rank in (0, 1):
+        found = json.loads((tmp_path / f"{rank}.json").read_text())
+        assert found["mesh_sizes"] == [1], found
+        assert len(found["said"]) == 1 and "(FSDP2, fully_shard)" in found["said"][0], found
 
 
 @needs_cpu_fsdp2

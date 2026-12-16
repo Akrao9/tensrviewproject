@@ -52,40 +52,57 @@ CAPTURE_MODES: dict[str, dict[str, Any]] = {
 }
 
 
+def _sharding(model: nn.Module) -> dict[str, str]:
+    """Each kind of sharding found anywhere in `model` (`fsdp1`, `fsdp2`) with the words of the first place it was
+    found; empty when none is, or when anything unexpected is met. FSDP1: a `FullyShardedDataParallel` wrapper, at
+    the root or nested, or a module inside one (FSDP1 marks every module it manages with `_is_fsdp_managed_module`
+    and every original parameter it flattened with `_fsdp_flattened`). FSDP2: a module `fully_shard` was applied
+    to, or a parameter that is a DTensor with a `Shard` placement, which is what a module inside one holds. FSDP2
+    marks the modules it manages with `_is_fsdp_managed_module` too (PyTorch 2.6.0 and 2.15.0), so in a model that
+    holds a module `fully_shard` was applied to that mark is not read as FSDP1; FSDP1 is still found there by its
+    wrapper or its flattened parameters. Read from types and attributes on this rank alone, so asking adds no
+    collective."""
+    found: dict[str, str] = {}
+    try:
+        fsdp = sys.modules.get("torch.distributed.fsdp")
+        v1 = getattr(fsdp, "FullyShardedDataParallel", None)
+        v2 = getattr(fsdp, "FSDPModule", None)
+        inside = "FSDP1, inside a FullyShardedDataParallel wrapper"
+        ones: list[tuple[bool, str]] = []
+        unit = False
+        for module in model.modules():
+            if isinstance(v1, type) and isinstance(module, v1):
+                ones.append((False, "FSDP1, FullyShardedDataParallel"))
+            if isinstance(v2, type) and isinstance(module, v2):
+                unit = True
+                found.setdefault("fsdp2", "FSDP2, fully_shard")
+            if getattr(module, "_is_fsdp_managed_module", False) is True:
+                ones.append((True, inside))
+        for parameter in model.parameters():
+            if getattr(parameter, "_fsdp_flattened", False) is True:
+                ones.append((False, inside))
+            if _DTensor is not None and isinstance(parameter, _DTensor) and any(
+                type(placement).__name__ == "Shard" for placement in parameter.placements
+            ):
+                found.setdefault("fsdp2", "FSDP2, sharded DTensor parameters")
+        kept = [words for mark, words in ones if not (mark and unit)]
+        if kept:
+            found["fsdp1"] = kept[0]
+    except Exception:  # noqa: BLE001
+        return {}
+    return found
+
+
 def _sharded(model: nn.Module) -> str | None:
-    """How `model` is sharded across ranks, or None: FSDP1 (a `FullyShardedDataParallel` wrapper,
-    at the root or nested, or a module inside one: FSDP1 marks every module it manages with
-    `_is_fsdp_managed_module` and every original parameter it flattened with `_fsdp_flattened`),
-    FSDP2 (a module `fully_shard` was applied to, or a parameter that is a DTensor with a `Shard`
-    placement, which is what a module inside one holds).
+    """How `model` is sharded across ranks, or None: the words of `_sharding`, FSDP1's where the model holds both
+    kinds (an FSDP1 part under an FSDP2 unit reads as FSDP1).
 
     Under either, a forward is a collective: each sharded unit gathers its parameters from every
     rank. Read from types and attributes on this rank alone, so asking adds no collective, and
     anything unexpected reads as not sharded: this is asked at `init`, which it must never fail.
     Not seen: a model sharded after `init`."""
-    try:
-        fsdp = sys.modules.get("torch.distributed.fsdp")
-        v1 = getattr(fsdp, "FullyShardedDataParallel", None)
-        v2 = getattr(fsdp, "FSDPModule", None)
-        for module in model.modules():
-            if isinstance(v1, type) and isinstance(module, v1):
-                return "FSDP1, FullyShardedDataParallel"
-            if isinstance(v2, type) and isinstance(module, v2):
-                return "FSDP2, fully_shard"
-            if getattr(module, "_is_fsdp_managed_module", False) is True:
-                return "FSDP1, inside a FullyShardedDataParallel wrapper"
-        for parameter in model.parameters():
-            if getattr(parameter, "_fsdp_flattened", False) is True:
-                return "FSDP1, inside a FullyShardedDataParallel wrapper"
-        if _DTensor is not None:
-            for parameter in model.parameters():
-                if isinstance(parameter, _DTensor) and any(
-                    type(placement).__name__ == "Shard" for placement in parameter.placements
-                ):
-                    return "FSDP2, sharded DTensor parameters"
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+    found = _sharding(model)
+    return found.get("fsdp1") or found.get("fsdp2")
 
 
 def _sharded_ranks(model: nn.Module) -> int | None:
@@ -96,14 +113,14 @@ def _sharded_ranks(model: nn.Module) -> int | None:
     the ranks it lists (`DeviceMesh.size()`, PyTorch 2.6.0 and 2.15.0 alike), so asking adds no collective and
     imports nothing: `_DTensor` is the class `capture_stats` tried to import at its own import.
 
-    Not the process group or `WORLD_SIZE`: a process whose environment says one rank while the model's mesh
-    lists several is judged by the mesh, and so is a model whose process group was destroyed after it was sharded
-    (a mesh is made only with one: `DeviceMesh` asks the default group for this process's rank, and
+    Not the process group or `WORLD_SIZE`: a process whose environment or group says one rank while the model's
+    mesh lists several is judged by the mesh, and so is a model whose process group was destroyed after it was
+    sharded (a mesh is made only with one: `DeviceMesh` asks the default group for this process's rank, and
     `init_device_mesh` starts the group itself when there is none). No group is started or asked here. A
-    parameter on a one-rank slice of a larger mesh reads one, as its forward gathers over that slice alone (read in
-    PyTorch's source, not run). FSDP1 holds no DTensor and keeps no mesh, so a model it wraps reads None, as does
-    one with no DTensor parameter or one whose mesh cannot be read: the probe's decision takes None as more than
-    one rank."""
+    parameter on a one-rank slice of a larger mesh reads one, as its forward gathers over that slice alone; the
+    probe's decision then also asks the default group (`_group_is_one_rank`), so in a job of several ranks it stays
+    off. FSDP1 holds no DTensor and keeps no mesh, so a model it wraps reads None, as does one with no DTensor
+    parameter or one whose mesh cannot be read: the probe's decision takes None as more than one rank."""
     if _DTensor is None:
         return None
     try:
@@ -111,6 +128,20 @@ def _sharded_ranks(model: nn.Module) -> int | None:
     except Exception:  # noqa: BLE001
         return None
     return max(sizes) if sizes else None
+
+
+def _group_is_one_rank() -> bool:
+    """Whether the default process group, where one is initialised, holds one rank: True with no group (none started,
+    or destroyed) and with a group of one, False with a larger one or when it cannot be read. Read from
+    `torch.distributed` only if it is already imported (nothing is imported here); `get_world_size()` reads the
+    group's size on this process, so asking adds no collective. Not `WORLD_SIZE` or any other environment variable."""
+    dist = sys.modules.get("torch.distributed")
+    try:
+        if dist is None or not dist.is_available() or not dist.is_initialized():
+            return True
+        return int(dist.get_world_size()) == 1
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _explicit_step(step: Any, what: str = "session.log(..., step=...): step", least: int = 0) -> int:
@@ -260,8 +291,10 @@ def _plan_session(
     probe_fn = probe_callable(probe) if probe is not None else None
     probe_off = None
     if probe_fn is not None:
-        how = _sharded(model)
-        if how is not None and not (how.startswith("FSDP2") and _sharded_ranks(model) == 1):
+        how = _sharded(model)  # on only for FSDP2 alone, on a mesh of one rank, in a job of one rank
+        if how is not None and not (
+            set(_sharding(model)) == {"fsdp2"} and _sharded_ranks(model) == 1 and _group_is_one_rank()
+        ):
             probe_fn = None
             probe_off = (
                 f"the model is sharded across ranks ({how}), so a probe's forward would be a collective"
