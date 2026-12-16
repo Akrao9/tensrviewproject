@@ -5,8 +5,8 @@ runs on every floor. The expected values are worked by hand: a whole parameter's
 slices' squares, so slices of 3 and 4 make 5.
 
 Deliberate breaks, each made on the code of Dec 16, 2026 and taken out again, run on the five `test_whole_norms*.py`
-files and `test_capture_stopped_every_reader.py` (macOS, CPU, PyTorch 2.15.0, Python 3.12); those of the label and the judge are in
-`test_whole_norms_label.py` and `test_whole_norms_judge.py`:
+files and `test_capture_stopped_every_reader.py` (macOS, CPU, PyTorch 2.15.0, Python 3.12); those of the label and
+the judge are in `test_whole_norms_label.py` and `test_whole_norms_judge.py`:
 
 - a plain sum in place of the root of the sum of squares (`_combine` and `_group_total`), 22 fail: here the
   root-of-squares test, the no-gradient test, the hybrid-mesh test, four rows of the missing-rank test (stopped, not

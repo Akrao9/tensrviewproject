@@ -1002,30 +1002,38 @@ def _unit_type() -> type | None:
     return unit if isinstance(unit, type) and DTensor is not None else None
 
 
-def _held(module: nn.Module, unit: type) -> Iterator[torch.Tensor]:
-    """The parameters registered on `module` and below it, not below a unit inside it."""
-    yield from module.parameters(recurse=False)
+def _held(module: nn.Module, unit: type) -> Iterator[tuple[nn.Module, str, torch.Tensor]]:
+    """Each parameter registered on `module` and below it, not below a unit inside it, with the module that registers
+    it and its name there."""
+    for name, p in module.named_parameters(recurse=False):
+        yield module, name, p
     for child in module.children():
         if not isinstance(child, unit):
             yield from _held(child, unit)
 
 
-def _sharded_units(model: nn.Module) -> list[nn.Module]:
-    """The FSDP2 units inside `model` (modules `fully_shard` was applied to) whose parameters, those below the
-    unit and not below a unit inside it, are all registered sharded, as DTensors, before the probe. Found by the
-    type FSDP2 gives such a module (`_unit_type`); none on a model FSDP2 never touched. Anything that cannot be
-    read gives none."""
+def _sharded_units(model: nn.Module) -> list[tuple[nn.Module, set[tuple[int, str]]]]:
+    """The FSDP2 units inside `model` (modules `fully_shard` was applied to) with a parameter registered sharded, as
+    a DTensor, before the probe, each with the places (the registering module and the name) of those parameters,
+    counting those below the unit and not below a unit inside it. A plain parameter FSDP2 does not manage beside them
+    is passed over; a unit with none sharded, as one the caller gathered, is left out. Found by the type FSDP2 gives
+    such a module (`_unit_type`); none on a model FSDP2 never touched. Anything that cannot be read gives none."""
     try:
         unit = _unit_type()
         if unit is None:
             return []
-        return [module for module in model.modules()
-                if isinstance(module, unit) and all(isinstance(p, DTensor) for p in _held(module, unit))]
+        found = []
+        for module in model.modules():
+            if isinstance(module, unit):
+                places = {(id(owner), name) for owner, name, p in _held(module, unit) if isinstance(p, DTensor)}
+                if places:
+                    found.append((module, places))
+        return found
     except Exception:  # noqa: BLE001
         return []
 
 
-def _reshard(model: nn.Module, units: list[nn.Module], state: ProbeState) -> None:
+def _reshard(model: nn.Module, units: list[tuple[nn.Module, set[tuple[int, str]]]], state: ProbeState) -> None:
     """Shard again the FSDP2 units that were sharded before the probe, and note on `state` what stays gathered.
     Never raises.
 
@@ -1039,11 +1047,11 @@ def _reshard(model: nn.Module, units: list[nn.Module], state: ProbeState) -> Non
     After a probe that raised, the unit it raised in is sharded again, but the root's own state still reads as inside
     a forward, where its `reshard()` keeps the gathered parameters. The root then holds them until FSDP2 shards it
     again, at the next backward, or at a `state_dict()` or `load_state_dict()`, whose FSDP2 hook shards it first
-    (measured on the CPU, PyTorch 2.15.0, Dec 16, 2026). The parameters still gathered after this, of any unit sharded
-    before the probe, are in `state.left_gathered`: the session's scan of new parameters holds its judgement of them
-    until they read sharded again (`Session._say_new_trainable`)."""
+    (measured on the CPU, PyTorch 2.15.0, Dec 16, 2026). The parameters registered gathered after this in a place that
+    held a sharded one before the probe are in `state.left_gathered`: the session's scan of new parameters holds its
+    judgement of them until they read sharded again (`Session._say_new_trainable`)."""
     failed: dict[nn.Module, str] = {}
-    for unit in units:
+    for unit, _ in units:
         try:
             unit.reshard()
         except Exception as error:  # noqa: BLE001  the probe's own error and results are kept
@@ -1053,8 +1061,9 @@ def _reshard(model: nn.Module, units: list[nn.Module], state: ProbeState) -> Non
             names = {id(m): name or "(root)" for name, m in model.named_modules()}
             state.reshard_failed = {names.get(id(unit), type(unit).__name__): why for unit, why in failed.items()}
         kind = _unit_type()
-        state.left_gathered = [p for unit in units for p in _held(unit, kind) if not isinstance(p, DTensor)] if (
-            kind is not None) else []
+        if kind is not None:
+            state.left_gathered = [p for unit, places in units for owner, name, p in _held(unit, kind)
+                                   if (id(owner), name) in places and not isinstance(p, DTensor)]
     except Exception:  # noqa: BLE001
         pass
 

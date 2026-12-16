@@ -52,8 +52,9 @@ again, of the training flags and of the fork also on `test_capture_leaves_the_ru
 - the probe left on wherever FSDP2 is found, beside FSDP1 or not: the FSDP1-part test fails;
 - no unit's `reshard()` called after the probe: 7 here (the two rows of the training-after-a-probe test, the
   raised-probe unit test, the scan test, the two reshard-failure tests and the checkpoint test);
-- every unit sharded again, also one the caller had gathered before the probe: the gathered-unit test and the scan
-  test fail;
+- every unit sharded again, also one the caller had gathered before the probe: the gathered-unit test fails;
+- a unit taken only when every parameter it holds is sharded, as before Dec 16, 2026: both rows of the test of a root
+  that also holds a parameter FSDP2 does not manage fail;
 - each unit's `reshard()` called without its own guard: the two reshard-failure tests fail;
 - the scan's hold on the gathered parameters taken out: the raised-probe unit test, the scan test and the
   reshard-failure test of a probe that returned fail;
@@ -66,6 +67,7 @@ from __future__ import annotations
 
 import json
 import random
+from datetime import timedelta
 import threading
 import time
 import warnings
@@ -347,6 +349,32 @@ def test_the_scan_due_on_the_step_a_probe_raised_holds_the_gathered_root_and_sti
     assert [line.split(":")[0] for line in named] == [f"{NEW} 'blocks.0.extra'", f"{NEW} 'extra'"]
 
 
+@needs_cpu_fsdp2
+@pytest.mark.parametrize("raises", [False, True])
+def test_a_root_that_also_holds_a_parameter_fsdp2_does_not_manage_is_held_as_any_root(one_rank, raises):
+    """A root unit holding a plain parameter that FSDP2 does not manage (registered after `fully_shard`, before
+    `init`) is sharded again after a probe that returned, as any root, and after one that raised its gathered
+    parameters are held from the scan of new parameters; that parameter is recorded from `init` and never named."""
+    model = _shard(_model(), "one")
+    model.scale = nn.Parameter(torch.ones(1))
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                                   stack_seconds=None, probe=_raising_probe if raises else PROBE, probe_every=1)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        data = torch.Generator().manual_seed(2)
+        for step in range(2):
+            optimizer.zero_grad()
+            ids = torch.randint(0, VOCAB, (2, 8), generator=data)
+            F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+            optimizer.step()
+            if step == 0:
+                gathered = sorted(n for n, p in model.named_parameters() if type(p).__name__ != "DTensor")
+        session.close()
+    assert gathered == (["embed.weight", "lm_head.bias", "lm_head.weight", "scale"] if raises else ["scale"])
+    assert not any(str(w.message).startswith(NEW) for w in said), [str(w.message) for w in said]
+
+
 def _reshard_raises(unit: nn.Module) -> None:
     def reshard() -> None:
         raise RuntimeError("planted in reshard")
@@ -517,7 +545,7 @@ def _one_rank_slice(out: str) -> None:
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
-    dist.init_process_group("gloo")
+    dist.init_process_group("gloo", timeout=timedelta(seconds=30))
     try:
         mesh = init_device_mesh("cpu", (2, 1), mesh_dim_names=("replicate", "shard"))
         model = _model()
