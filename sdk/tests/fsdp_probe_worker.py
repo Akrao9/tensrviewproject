@@ -92,6 +92,10 @@ def main() -> int:
     parser.add_argument("--rank1-slow", type=float, default=0.0, help="rank 1 sleeps this long before each probe step's optimizer step")
     parser.add_argument("--eval-and-save", action="store_true", help="an evaluation forward and a state_dict() right after each probe step")
     parser.add_argument("--start-step", type=int, default=0)
+    parser.add_argument("--rank1-start-step", type=int, default=None, help="another start_step on rank 1")
+    parser.add_argument("--slow-sink", type=float, default=0.0, help="each sink write sleeps this long first")
+    parser.add_argument("--rank1-commit-raises-at", type=int, default=None,
+                        help="on rank 1 the session's step end raises at this step, before it counts it")
     parser.add_argument("--wait", type=float, default=None, help="the probe options' wait at init, in seconds")
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
@@ -138,6 +142,7 @@ def main() -> int:
             self.heartbeat = Heartbeat()
 
         def write(self, records: list[dict]) -> None:
+            time.sleep(args.slow_sink)
             if rank == 1 and args.stop_at >= 0 and any(r.get("step", -1) >= args.stop_at for r in records):
                 raise OSError("planted: the sink fails on rank 1")
             for record in records:
@@ -184,12 +189,24 @@ def main() -> int:
         from torch.distributed import distributed_c10d
         inner = distributed_c10d._get_default_store()
         distributed_c10d._get_default_store = lambda: FailingStore(inner, args.rank1_store == "reads-fail")
+    if rank == 1 and args.rank1_commit_raises_at is not None:
+        from tensorquill import capture_step
+
+        commit = capture_step._StepAccount.commit
+
+        def raising(self, step, *more, **kwargs):
+            if self.session._next_step == args.rank1_commit_raises_at:
+                raise RuntimeError("planted: the step end raises on rank 1")
+            return commit(self, step, *more, **kwargs)
+
+        capture_step._StepAccount.commit = raising
+    start_step = args.rank1_start_step if rank == 1 and args.rank1_start_step is not None else args.start_step
     session = None
     if not (rank == 1 and args.rank1_no_init):
         session = tensorquill.init(
             model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY,
             run_id=f"fsdp-probe-{args.flavor}", probe=probe if has_probe else None, probe_every=probe_every,
-            start_step=args.start_step, heartbeat_seconds=None, stack_seconds=None,
+            start_step=start_step, heartbeat_seconds=None, stack_seconds=None,
             **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
         )
     say("session started")

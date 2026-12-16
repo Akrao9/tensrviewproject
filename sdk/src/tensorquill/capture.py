@@ -849,6 +849,11 @@ class Session:
         if replica_probe:
             if self._probe_off is not None:
                 self._compare_off = self._probe_off
+            elif self._probe_ranks:
+                self._compare_off = (
+                    "the model is sharded across ranks, so every rank's probe runs one forward with the same gathered"
+                    " parameters, and the ranks' activations can differ only by their probe batches"
+                )
             else:
                 lacks = [what for what, missing in (
                     ("probe= (the same fixed batch on every rank)", self._probe_fn is None),
@@ -3454,6 +3459,13 @@ class Session:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _probe_after_raise(self, ticks: int) -> None:
+        """A step end that raised and stopped capture: counted if it was not before it raised (`ticks` is the count
+        before it began), and its probe run as a stopped session runs it, if it is due and was not run."""
+        if self._probe_ranks and self._probe_ends == ticks:
+            self._probe_tick()
+        self._probe_when_stopped()
+
     def _probe_when_stopped(self) -> None:
         """On a stopped session whose probe runs on every rank: run the probe at a probe step all the same and drop
         what it gives, so the other ranks' probe gathers meet this rank's. Its errors are dropped too."""
@@ -3490,6 +3502,8 @@ class Session:
                 result["replica_probe"] = {"group": list(self._obs_group or []), **{k: made[k] for k in (
                     "device", "device_name", "threads", "signature", "seed")}, "input": given,
                     "parameters": dict(self._compare_coverage), **{k: made[k] for k in ("buffers", "blocks", "unread")}}
+            if self._probe_ranks and self._compare_off is not None:
+                result["replica_probe"] = {"group": list(self._obs_group or []), "not_run": self._compare_off}
             for name, why in self._probe_state.histograms_unread.items():
                 if name not in self._probe_unread_said:
                     self._probe_unread_said.add(name)
@@ -3501,6 +3515,8 @@ class Session:
             failed: dict[str, Any] = {"error": f"{type(error).__name__}: {error}"}
             if self._compare:
                 failed["replica_probe"] = {"group": list(self._obs_group or []), "error": failed["error"]}
+            elif self._probe_ranks and self._compare_off is not None:
+                failed["replica_probe"] = {"group": list(self._obs_group or []), "not_run": self._compare_off}
             if state.reshard_failed:
                 failed["reshard_failed"] = dict(state.reshard_failed)
             return failed

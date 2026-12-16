@@ -455,8 +455,9 @@ class _StepAccount:
 
     def after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """After every optimizer step (`auto_step`). Handles follower merges, lead transition, and rollback."""
+        s = self.session
+        ticks = getattr(s, "_probe_ends", 0)
         try:
-            s = self.session
             if s._closed or _initialising_state(_caller_frame(1)) or not s._owns(optimizer):
                 return
             if self.step_depth > 1:
@@ -528,6 +529,8 @@ class _StepAccount:
             if not isinstance(error, Exception) or self._from_signal_handler(error):
                 raise
             s._stop(error, f"its hook after an optimizer's step raised {_short(error)}")
+            if self.leading and not self.commit_on_update:
+                s._probe_after_raise(ticks)
 
     def keep_late(self, optimizer: Any, closure: bool) -> dict[str, Any]:
         """Snapshot the device rows and host state a follower may modify on the already-ended step."""
@@ -770,6 +773,7 @@ class _StepAccount:
 
     def scaler_after_update(self, ends: bool) -> None:
         s = self.session
+        ticks = getattr(s, "_probe_ends", 0)
         self.consumed_verdicts.clear()
         self.given_back.clear()
         try:
@@ -786,6 +790,8 @@ class _StepAccount:
             if not isinstance(error, Exception) or self._from_signal_handler(error):
                 raise
             s._stop(error, f"its hook after the scaler's update raised {_short(error)}")
+            if ends and self.commit_on_update:
+                s._probe_after_raise(ticks)
 
     def record_scaler(self, scaler: Any, *, manual: bool = False) -> bool:
         """Read device verdicts once per optimizer, at the first boundary following `scaler.step()`."""
@@ -889,6 +895,7 @@ class _StepAccount:
             s._say_lr_on_device(stacklevel=4)
         if s._restart_held is not None:
             s._say_numbering(step, stacklevel=4)
+        ticks = s._probe_ends
         try:
             if not s._grads_recorded and s._should_record_grads():
                 s.record_grads()
@@ -903,6 +910,7 @@ class _StepAccount:
             if not isinstance(error, Exception) or self._from_signal_handler(error):
                 raise
             s._stop(error, f"session.step() raised {_short(error)}")
+            s._probe_after_raise(ticks)
 
     def manual_record_step(
         self,

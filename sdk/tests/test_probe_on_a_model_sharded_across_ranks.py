@@ -61,3 +61,151 @@ def test_a_probe_that_raises_on_one_rank_leaves_every_rank_training_and_the_run_
     assert f"raises {place} the forward" in found[7].get("error", ""), found[7]
     assert all("error" not in found[s] and found[s]["histograms"] for s in SCHEDULED if s != 7), found
     _same_parameters(run, without_probe)
+
+
+def test_every_probe_step_is_announced_to_the_heartbeat_on_both_ranks_the_stopped_one_too(tmp_path: Path) -> None:
+    """The guard's scenario (rank 1's sink fails from step 5): each rank's heartbeat is told `probe` before each of
+    its probes starts and `train` after it ends, the stopped rank's at every probe step after its stop too, so a rank
+    awaited inside the probe's gathers reads as a pause to the server, not as a hang."""
+    run = harness.run("fsdp2", tmp_path / "run", steps=STEPS)
+    _ended_together(run)
+    for rank, r in enumerate(run["ranks"]):
+        assert r["entered"] == len(SCHEDULED), where(run)
+        shown = [p for p in r["phases"] if not p.startswith("stopped")]
+        assert shown == [line for n in range(1, len(SCHEDULED) + 1)
+                         for line in ("phase probe", f"probe {n} start", f"probe {n} end", "phase train")], (rank, r["phases"])
+    assert "stopped sink_error" in run["ranks"][1]["phases"]
+
+
+def test_a_rank_that_enters_the_probe_late_is_awaited_inside_it_as_a_declared_pause(tmp_path: Path) -> None:
+    """Rank 1 sleeps 1.5 s before each probe step's optimizer step, and every sink write is slow, so each rank's writer
+    is writing while its probe runs: rank 0 waits for rank 1 inside its probe's gathers, after its heartbeat was told
+    `probe` and before its probe's own code starts, and both train every step with every probe recorded."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-slow", "1.5", "--slow-sink", "0.05", steps=8)
+    _ended_together(run, steps=8)
+    zero = run["ranks"][0]
+    starts = {line: at for at, line in zero["timed_phases"]}
+    told = [at for at, line in zero["timed_phases"] if line == "phase probe"]
+    assert told and starts["probe 1 start"] - told[0] > 1.0, zero["timed_phases"]
+    for r in run["ranks"]:
+        assert [step for step, p in probes(r["records"]) if p.get("histograms")] == [3, 7], where(run)
+
+
+@pytest.mark.parametrize("more, words", [
+    (("--rank1-probe-every", "8"), "probe_every=8"),
+    (("--rank1-no-probe",), "probe=False"),
+    (("--rank1-start-step", "4"), "start_step=4"),
+])
+def test_probe_options_that_differ_between_ranks_turn_the_probe_off_on_every_rank(
+    more: tuple[str, ...], words: str, tmp_path: Path
+) -> None:
+    """Compared at `init` through the process group's store: the probe is off on every rank with a probe, said once,
+    the first record names the difference, the callback is never entered and both ranks train every step."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, *more, steps=8)
+    _ended_together(run, steps=8)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == 0, where(run)
+    note = zero["records"][0]["probe"]["not_run"]
+    assert "differ" in note and words in note, note
+    assert [step for step, _ in probes(zero["records"])] == [0]
+    assert zero["log"].count("the probe is off") == 1, zero["log"]
+
+
+def test_a_rank_that_never_calls_init_turns_the_probe_off_once_the_wait_runs_out(tmp_path: Path) -> None:
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-no-init", "--wait", "2", steps=8)
+    _ended_together(run, steps=8)
+    zero = run["ranks"][0]
+    assert zero["entered"] == 0, where(run)
+    note = zero["records"][0]["probe"]["not_run"]
+    assert "rank 1 of 2 did not give its probe options" in note and "within 2 s" in note, note
+
+
+def test_a_rank_whose_store_cannot_be_reached_turns_the_probe_off_and_so_do_the_others(tmp_path: Path) -> None:
+    """Rank 1 cannot put its options in the store: its probe is off with that reason, and rank 0, missing them, turns
+    its own off when its wait runs out, so neither enters a probe that the other skips."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-store", "fails", "--wait", "2", steps=8)
+    _ended_together(run, steps=8)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == 0, where(run)
+    assert "did not give its probe options" in zero["records"][0]["probe"]["not_run"]
+    assert "could not put its probe options" in one["records"][0]["probe"]["not_run"]
+
+
+def test_a_rank_that_cannot_read_the_store_runs_the_probe_on_its_own_options(tmp_path: Path) -> None:
+    """Rank 1 puts its options in and cannot read the others': rank 0 finds every rank's options the same and runs the
+    probe, rank 1 runs it on its own options and says why, and both run it at every probe step."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-store", "reads-fail", "--wait", "2", steps=8)
+    _ended_together(run, steps=8)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == 2, where(run)
+    assert "runs the probe on its own options" in one["log"], one["log"]
+    for r in (zero, one):
+        assert [step for step, p in probes(r["records"]) if p.get("histograms")] == [3, 7]
+
+
+def test_ranks_that_resume_at_the_same_step_agree_on_the_probe_steps(tmp_path: Path) -> None:
+    """Both ranks start a session at step 8, as a resume does: each counts its probe steps from there, the same ones."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--start-step", "8", steps=8)
+    _ended_together(run, steps=8)
+    for r in run["ranks"]:
+        assert r["entered"] == 2 and [step for step, _ in probes(r["records"])] == [11, 15], where(run)
+
+
+def test_a_probe_step_that_is_also_an_evaluation_and_a_save_trains_on_unchanged(
+    tmp_path: Path, without_probe: dict
+) -> None:
+    """An evaluation forward and a `state_dict()` right after each probe step, on both ranks: every rank trains every
+    step, and the parameters at the end are those of the run without the probe."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--eval-and-save", "--save", steps=STEPS)
+    _ended_together(run)
+    _same_parameters(run, without_probe)
+
+
+def test_a_step_end_that_raises_on_one_rank_at_a_probe_step_still_runs_its_probe(tmp_path: Path) -> None:
+    """On rank 1 the session's own step end raises at step 7, a probe step, before it counts the step: capture stops
+    there, and the step is counted and its probe run all the same, so both ranks train every step."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-commit-raises-at", "7", steps=STEPS)
+    _ended_together(run)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == len(SCHEDULED), where(run)
+    assert "stopped capturing" in one["log"]
+
+
+def test_the_activation_compare_is_refused_by_name_on_a_model_sharded_across_ranks(tmp_path: Path) -> None:
+    from tensorquill import activation_compare
+
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--replica-probe", steps=8)
+    _ended_together(run, steps=8)
+    zero = run["ranks"][0]
+    assert zero["entered"] == 2
+    notes = [(r["step"], r["replica_probe"]) for r in zero["records"] if "replica_probe" in r]
+    assert [step for step, _ in notes] == [3, 7], notes
+    notes = [n for _, n in notes]
+    assert len(notes) == 2 and all("sharded across ranks" in n["not_run"] and n["group"] == [0, 1] for n in notes)
+    check, _ = activation_compare.kind_check(activation_compare.compare_probes(zero["records"]))
+    assert check["value"] == "unavailable" and "sharded across ranks" in check["reason"], check
+
+
+def test_each_ranks_probe_equals_a_one_rank_run_on_the_same_global_batch(tmp_path: Path) -> None:
+    """With the same probe batch on each rank, each rank's probe gives the histograms of the run on one process that
+    trains the unsharded model on both ranks' batches at once (the same global batch): the same blocks, the same
+    counts in each of the 64 bins but for at most one value moved to a neighbouring bin, and each histogram's edges
+    within a relative 1e-5 (the sharded run averages its gradients in another order; measured on the CPU with PyTorch
+    2.15.0 on Dec 16, 2026: edges within a relative 1.2e-7 and no value moved)."""
+    sharded = harness.run("fsdp2", tmp_path / "sharded", *HEALTHY, steps=8)
+    _ended_together(sharded, steps=8)
+    one = harness.run("global", tmp_path / "one", steps=8)
+    _ended_together(one, steps=8)
+    reference = dict(probes(one["ranks"][0]["records"]))
+    assert sorted(reference) == [3, 7]
+    for rank, r in enumerate(sharded["ranks"]):
+        found = dict(probes(r["records"]))
+        assert sorted(found) == [3, 7], rank
+        for step in (3, 7):
+            mine, theirs = found[step]["histograms"], reference[step]["histograms"]
+            assert sorted(mine) == sorted(theirs) and mine, (rank, step, sorted(mine), sorted(theirs))
+            for block in theirs:
+                a, b = mine[block], theirs[block]
+                assert a["lo"] == pytest.approx(b["lo"], rel=1e-5) and a["hi"] == pytest.approx(b["hi"], rel=1e-5)
+                assert sum(a["counts"]) == sum(b["counts"]) and a["nonfinite"] == b["nonfinite"]
+                assert sum(abs(x - y) for x, y in zip(a["counts"], b["counts"])) <= 2, (rank, step, block)
