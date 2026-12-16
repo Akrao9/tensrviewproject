@@ -5544,7 +5544,10 @@ def init(
             `model(batch)`), a mapping of keyword inputs (`model(**batch)`), or a callable
             `fn(model)`. It runs without the compiler, in eval mode and without gradients,
             right after the step's statistics are recorded, and restores each module's
-            training flag and the random number generator state afterwards.
+            training flag and the random number generator state afterwards. On a model
+            sharded across more than one rank, or by FSDP1, it is off and said once; on a
+            model FSDP2 shards over a mesh of one rank it runs, and every unit sharded before
+            it is sharded again after it.
         probe_every: steps between probe passes (default 1000).
         probe_head: the language-model head the probe reads output-logit numbers from
             (`head` in the probe record: norm, signed mean, log Z, and the gap between
@@ -5557,9 +5560,9 @@ def init(
             as a replicated weight is signed) and writes it under `replica_probe`, with the step's replica
             observation made whether or not it is due; the judge compares the ranks' records afterwards, so
             no collective is added. Needs `probe=` (the same batch on every rank) and `replica_group=`;
-            without either it is said once and nothing is written. On a sharded model it is not run, and the
-            first record says why. An incident is raised only where every compared rank ran its probe on the
-            CPU: on a GPU the differences are kept as evidence and the check reads unavailable (bitwise equality
+            without either it is said once and nothing is written. Where the probe is off (a model sharded
+            across more than one rank, or by FSDP1) it is not run, and the first record says why. An incident
+            is raised only where every compared rank ran its probe on the CPU: on a GPU the differences are kept as evidence and the check reads unavailable (bitwise equality
             across GPU ranks has not been measured), so such a run reads degraded. Under DDP a model with
             BatchNorm running statistics (or any buffer a training forward updates that DDP synchronises only at
             the next forward) cannot be compared: the ranks' buffers differ at the probe, the steps are not

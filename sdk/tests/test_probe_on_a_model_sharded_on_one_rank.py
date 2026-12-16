@@ -1,0 +1,484 @@
+"""The probe on a model sharded with FSDP2 in a job of one rank.
+
+Across ranks the probe stays off (`test_fsdp_probe_guard.py`, `test_fsdp_check.py` and
+`test_fsdp_sink_failure_check.py` hold that, unchanged): there a rank that skipped its probe or left it part-way would
+leave its peers' collectives waiting. With one rank there is no peer, so on a model FSDP2 shards over a mesh of one
+(a mesh of one, and a hybrid mesh of one by one) the probe runs. The number of ranks is read at `init` from the
+model's own parameters (`capture_options._sharded_ranks`: the size of each DTensor parameter's device mesh), with no
+collective and no import, and not from the environment or the process group. FSDP1 keeps the probe off on one rank
+too, with the words used across ranks.
+
+Held here, each in a process group of one over Gloo on the CPU:
+
+- the probe runs, its histograms, attention numbers and head numbers equal those of the same model unsharded within
+  a relative 1e-6 (the histograms' counts exactly), and the probe's kinds are checked; the head is read whole,
+  whether it sits in the root unit or is a unit of its own, because FSDP2 has gathered its weight before the probe's
+  hook reads it;
+- after a probe every unit sharded before it is sharded again, so the model holds its own sharded parameters, and
+  the steps after it are bit for bit those of a run without the probe;
+- a probe that raises inside a block is reported and training goes on as without the probe; the root unit keeps its
+  gathered parameters until the next backward, as FSDP2 leaves any forward that raised;
+- the mesh decides: a process whose environment and process group say one rank, holding parameters on a mesh of two,
+  keeps the probe off; a model sharded after `init` is not seen;
+- a unit the caller gathered before the probe is left gathered;
+- the probe's streams, as on an unsharded model, and the writer and the heartbeat while a probe runs.
+
+FSDP2 on the CPU needs PyTorch 2.7 or later, so those rows skip on 2.6; the FSDP1 and mesh-of-two rows run there.
+The probe on blocks compiled one by one is in `test_per_block_compile.py`, and both cases have their rows in
+`test_capture_leaves_the_run_unchanged.py`.
+
+Deliberate breaks, each taken out again (Dec 16, 2026, macOS, CPU, PyTorch 2.15.0, Python 3.12):
+
+- the rank count ignored (every FSDP2 model taken as one rank): the two-rank FSDP2 guards fail
+  (`test_fsdp_probe_guard.py`'s two fsdp2 rows, `test_fsdp_check.py`'s FSDP2 test and
+  `test_fsdp_sink_failure_check.py`'s fsdp2 row) and so does the mesh-of-two test here: 5 in all;
+- no unit sharded again after the probe: the two rows of the training-after-a-probe test and the raised-probe unit
+  test fail;
+- every unit sharded again, also one the caller had gathered before the probe: the gathered-unit test fails;
+- the training flags not put back after the probe: 4 rows here and the 4 probe rows of the run-unchanged set;
+- the probe's fork of torch's stream taken out (`torch.random.fork_rng` in `run_probe`): the streams test here and
+  the 4 probe rows of the run-unchanged set.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import threading
+import time
+import warnings
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+import tensorquill
+from tensorquill.evidence import ATTN_KINDS, detect_attention_anomalies
+
+WIDTH, VOCAB, HEADS, STEPS, PROBE_EVERY = 16, 32, 2, 4, 2
+SAID = "the probe is off"
+
+
+def _version() -> tuple[int, int]:
+    return tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])  # type: ignore[return-value]
+
+
+needs_cpu_fsdp2 = pytest.mark.skipif(_version() < (2, 7), reason="FSDP2 on the CPU needs PyTorch 2.7 or later")
+
+
+@pytest.fixture
+def one_rank():
+    import torch.distributed as dist
+
+    if not dist.is_available():
+        pytest.skip("this PyTorch has no torch.distributed")
+    dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
+
+
+class Attention(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.qkv = nn.Linear(WIDTH, 3 * WIDTH)
+        self.out = nn.Linear(WIDTH, WIDTH)
+
+    fail = False
+    noisy = False
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fail:
+            raise RuntimeError("planted inside the block")
+        if self.noisy:
+            x = x + torch.rand_like(x)
+        batch, tokens, _ = x.shape
+        q, k, v = self.qkv(x).view(batch, tokens, 3, HEADS, WIDTH // HEADS).permute(2, 0, 3, 1, 4)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return x + self.out(y.transpose(1, 2).reshape(batch, tokens, WIDTH))
+
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(VOCAB, WIDTH)
+        self.blocks = nn.ModuleList(Attention() for _ in range(2))
+        self.lm_head = nn.Linear(WIDTH, VOCAB)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        x = self.embed(ids)
+        for block in self.blocks:
+            x = block(x)
+        return self.lm_head(x)
+
+
+def _mesh(shape: str):
+    from torch.distributed.device_mesh import init_device_mesh
+
+    if shape == "one":
+        return init_device_mesh("cpu", (1,))
+    return init_device_mesh("cpu", (1, 1), mesh_dim_names=("replicate", "shard"))
+
+
+def _shard(model: Model, shape: str, head: str = "root") -> Model:
+    """FSDP2 on a mesh of one (`one`) or a hybrid mesh of one by one (`hybrid`), a unit per block and the root;
+    with `head="own"` the head is a unit of its own too."""
+    from torch.distributed.fsdp import fully_shard
+
+    mesh = _mesh(shape)
+    for block in model.blocks:
+        fully_shard(block, mesh=mesh)
+    if head == "own":
+        fully_shard(model.lm_head, mesh=mesh)
+    fully_shard(model, mesh=mesh)
+    return model
+
+
+def _local(tensor: torch.Tensor) -> torch.Tensor:
+    local = getattr(tensor, "to_local", None)
+    return (local() if callable(local) else tensor).detach().clone()
+
+
+PROBE = torch.randint(0, VOCAB, (2, 8), generator=torch.Generator().manual_seed(1))
+
+
+def _train(model: nn.Module, *, probe=PROBE, steps: int = STEPS, **init):
+    """Train `model` from one seed for `steps` steps under capture, with `probe=` every `PROBE_EVERY` steps
+    unless `probe` is None. Returns the records, what `init` said, each step's gradients and the final
+    parameters, all as local tensors."""
+    options = dict(sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None, stack_seconds=None,
+                   probe_head="lm_head")
+    if probe is not None:
+        options.update(probe=probe, probe_every=PROBE_EVERY)
+    options.update(init)
+    held = dict(model.named_parameters())
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, **options)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        grads: list[dict[str, torch.Tensor]] = []
+        optimizer.register_step_pre_hook(
+            lambda *_: grads.append({name: _local(p.grad) for name, p in model.named_parameters()}))
+        data = torch.Generator().manual_seed(2)
+        for _ in range(steps):
+            optimizer.zero_grad()
+            ids = torch.randint(0, VOCAB, (2, 8), generator=data)
+            F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+            optimizer.step()
+        records = getattr(session._sink, "records", None)
+        session.close()
+    own = all(p is held[name] for name, p in model.named_parameters())
+    params = {name: _local(p) for name, p in model.named_parameters()}
+    return {"records": records, "said": [str(w.message) for w in said], "grads": grads, "params": params,
+            "own_parameters": own, "training": all(m.training for m in model.modules())}
+
+
+def _model() -> Model:
+    torch.manual_seed(0)
+    return Model()
+
+
+@needs_cpu_fsdp2
+@pytest.mark.parametrize("head", ["root", "own"])
+@pytest.mark.parametrize("shape", ["one", "hybrid"])
+def test_on_one_rank_the_probe_runs_on_a_sharded_model_and_reads_as_the_unsharded_model(one_rank, shape, head):
+    plain = _train(_model())
+    sharded = _train(_shard(_model(), shape, head))
+    assert not any(SAID in line for line in sharded["said"]), sharded["said"]
+    probes = [(r["step"], r["probe"]) for r in sharded["records"] if "probe" in r]
+    assert [step for step, _ in probes] == list(range(PROBE_EVERY - 1, STEPS, PROBE_EVERY)), probes
+    reference = [r["probe"] for r in plain["records"] if "probe" in r]
+    for (_, got), want in zip(probes, reference):
+        assert "error" not in got and "not_run" not in got, got
+        assert set(got["histograms"]) == set(want["histograms"]) == {"blocks.0", "blocks.1"}
+        for name, hist in want["histograms"].items():
+            assert got["histograms"][name]["counts"] == hist["counts"], name
+            assert got["histograms"][name]["lo"] == pytest.approx(hist["lo"], rel=1e-6, abs=1e-6)
+            assert got["histograms"][name]["hi"] == pytest.approx(hist["hi"], rel=1e-6, abs=1e-6)
+        assert set(got["attention"]) == set(want["attention"]) == {"blocks.0", "blocks.1"}
+        for name, att in want["attention"].items():
+            assert got["attention"][name]["entropy"] == pytest.approx(att["entropy"], rel=1e-6, abs=1e-6)
+            assert got["attention"][name]["max_logit"] == pytest.approx(att["max_logit"], rel=1e-6, abs=1e-6)
+        assert "not_read" not in got["head"], got["head"]
+        for key in ("norm", "mean", "log_z", "gap"):
+            assert got["head"][key] == pytest.approx(want["head"][key], rel=1e-6, abs=1e-6), key
+    not_checked: list[dict] = []
+    detect_attention_anomalies(sharded["records"], not_checked=not_checked)
+    assert not_checked == []
+
+
+def _same(a: dict[str, torch.Tensor], b: dict[str, torch.Tensor]) -> list[str]:
+    return [name for name in b if not torch.equal(a[name], b[name])]
+
+
+@needs_cpu_fsdp2
+@pytest.mark.parametrize("shape", ["one", "hybrid"])
+def test_after_a_probe_on_a_sharded_model_training_goes_on_as_without_the_probe(one_rank, shape):
+    """The probe's forward is FSDP2's too: it gathers each unit's parameters, and FSDP2 leaves the root unit's
+    gathered after a forward, expecting a backward. After the probe every unit is sharded again, so the model holds
+    its own sharded parameters as a step without a probe leaves them, and the next steps' gradients and the
+    parameters at the end are bit for bit those of a run without the probe."""
+    without = _train(_shard(_model(), shape), probe=None)
+    probed = _train(_shard(_model(), shape))
+    assert [r["step"] for r in probed["records"] if "histograms" in r.get("probe", {})] == [1, 3]
+    assert len(probed["grads"]) == len(without["grads"]) == STEPS
+    for step, (got, want) in enumerate(zip(probed["grads"], without["grads"])):
+        assert _same(got, want) == [], step
+    assert _same(probed["params"], without["params"]) == []
+    assert probed["own_parameters"] and without["own_parameters"]
+    assert probed["training"]
+    assert probed["said"] == without["said"] == []
+
+
+def _raising_probe(model: nn.Module) -> torch.Tensor:
+    """A probe that raises inside the second block's forward, after FSDP2 has gathered that block's parameters."""
+    block = model.blocks[1]
+    block.fail = True
+    try:
+        return model(PROBE)
+    finally:
+        block.fail = False
+
+
+@needs_cpu_fsdp2
+def test_a_probe_that_raises_inside_a_sharded_model_is_reported_and_training_goes_on(one_rank):
+    """The probe's error is on its step's record and said once a probe, training goes on, the model is in training
+    mode again, and the steps after it are bit for bit those of a run without the probe. The unit the forward raised
+    in is sharded again; the root unit keeps its gathered parameters until the next backward, as FSDP2 leaves any
+    forward that raised (its own state still reads as inside a forward, and its `reshard()` then keeps them)."""
+    without = _train(_shard(_model(), "one"), probe=None, steps=STEPS + 1)
+    failed = _train(_shard(_model(), "one"), probe=_raising_probe, steps=STEPS + 1)
+    probes = [(r["step"], r["probe"]) for r in failed["records"] if "probe" in r]
+    assert probes == [(1, {"error": "RuntimeError: planted inside the block"}),
+                      (3, {"error": "RuntimeError: planted inside the block"})]
+    assert failed["said"] == ["TensorQuill probe failed and was skipped: RuntimeError('planted inside the block')"] * 2
+    assert failed["own_parameters"] and failed["training"]
+    for step, (got, want) in enumerate(zip(failed["grads"], without["grads"])):
+        assert _same(got, want) == [], step
+    assert _same(failed["params"], without["params"]) == []
+
+
+@needs_cpu_fsdp2
+def test_right_after_a_probe_that_raised_the_unit_it_raised_in_is_sharded_again(one_rank):
+    model = _shard(_model(), "one")
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                               stack_seconds=None, probe=_raising_probe, probe_every=1)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = session._probe()
+        assert result == {"error": "RuntimeError: planted inside the block"}
+        kinds = {name: type(p).__name__ for name, p in model.named_parameters()}
+        assert {name for name, kind in kinds.items() if kind != "DTensor"} == {
+            "embed.weight", "lm_head.weight", "lm_head.bias"}
+        assert all(module.training for module in model.modules())
+    finally:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the session's own reading of the root's gathered parameters at close
+            session.close()
+
+
+def _probe_said(model: nn.Module, **init) -> tuple[list[str], list[dict]]:
+    """What `init` says and the probes recorded over `STEPS` steps of `model` with `probe=` set."""
+    run = _train(model, **init)
+    return [line for line in run["said"] if SAID in line], [r["probe"] for r in run["records"] if "probe" in r]
+
+
+def test_fsdp1_on_one_rank_keeps_the_probe_off_with_todays_words(one_rank):
+    """FSDP1 is not part of this change: its flattened parameters hold no DTensor and no mesh to count ranks from,
+    so on one rank as on several the probe is off, said once with the words used across ranks."""
+    from torch.distributed.fsdp import FullyShardedDataParallel
+
+    model = FullyShardedDataParallel(_model(), device_id=torch.device("cpu"), use_orig_params=True)
+    said, probes = _probe_said(model, probe_head=None)
+    assert len(said) == 1 and "FSDP1" in said[0], said
+    assert probes == [{"not_run": "the model is sharded across ranks (FSDP1, FullyShardedDataParallel), so a probe's"
+                                  " forward would be a collective that every rank must enter"}]
+
+
+def test_a_model_whose_mesh_lists_two_ranks_keeps_the_probe_off_in_a_process_that_reports_one(one_rank, monkeypatch):
+    """The rank count is the model's mesh's, not the process group's or the environment's: a process whose
+    environment and default group say one rank (a wrong environment), holding parameters on a mesh of two, keeps
+    the probe off. The mesh is made without its process groups and the DTensors without a check, so nothing here
+    talks to a second rank, which does not exist."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    assert dist.get_world_size() == 1
+    mesh = DeviceMesh("cpu", torch.arange(2), _init_backend=False)
+    model = nn.Linear(4, 4)
+    model.weight = nn.Parameter(DTensor.from_local(model.weight.detach()[:2].clone(), mesh, [Shard(0)],
+                                                   run_check=False))
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), heartbeat_seconds=None, stack_seconds=None,
+                                   probe=lambda m: pytest.fail("the probe was entered"))
+    session.close()
+    lines = [str(w.message) for w in said if SAID in str(w.message)]
+    assert len(lines) == 1 and "(FSDP2, sharded DTensor parameters)" in lines[0], lines
+
+
+@needs_cpu_fsdp2
+def test_a_model_sharded_after_init_is_not_seen(one_rank):
+    """Asked at `init` alone, as before: a model sharded after it keeps the probe `init` decided on, here on."""
+    model = _model()
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                                   stack_seconds=None, probe=PROBE, probe_every=1)
+        try:
+            _shard(model, "one")
+            result = session._probe()
+        finally:
+            session.close()
+    assert set(result["histograms"]) == {"blocks.0", "blocks.1"} and "error" not in result, result
+    assert not any(SAID in str(w.message) for w in said)
+
+
+def _numpy():
+    try:  # the core SDK does not need NumPy, and CI's CPU jobs do not install it
+        import numpy
+    except ImportError:
+        return None
+    return numpy
+
+
+def _streams():
+    numpy = _numpy()
+    return torch.get_rng_state(), random.getstate(), numpy.random.get_state() if numpy else None
+
+
+def _same_streams(a, b) -> bool:
+    return (torch.equal(a[0], b[0]) and a[1] == b[1]
+            and (a[2] is None or (a[2][0] == b[2][0] and (a[2][1] == b[2][1]).all() and a[2][2:] == b[2][2:])))
+
+
+def _drawing_probe(model: nn.Module) -> torch.Tensor:
+    """Draws from torch's, Python's and NumPy's global streams, then runs the forward, whose blocks draw too."""
+    numpy = _numpy()
+    torch.rand(5)
+    random.random()
+    if numpy:
+        numpy.random.rand(3)
+    return model(PROBE)
+
+
+@needs_cpu_fsdp2
+def test_the_probes_streams_on_a_sharded_model_of_one_rank(one_rank):
+    """As on a model that is not sharded (`test_probe.py`, `test_probe_and_loader_leave_training_alone.py` and the
+    seeded tests of `test_replica_probe_capture.py`): the draws the probe makes, its callable's and its forward's,
+    leave torch's, Python's and NumPy's streams as they were, and with the activation compare on its forward draws
+    the same numbers from any state of the training streams."""
+    import torch.distributed as dist
+
+    signatures = []
+    for seed in (1, 2):
+        model = _shard(_model(), "one")
+        for block in model.blocks:
+            block.noisy = True
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                                   stack_seconds=None, probe=_drawing_probe, probe_every=1,
+                                   replica_group=dist.group.WORLD, replica_probe=True)
+        try:
+            ids = torch.randint(0, VOCAB, (2, 8), generator=torch.Generator().manual_seed(3))
+            F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+            torch.manual_seed(seed)
+            random.seed(seed)
+            if _numpy():
+                _numpy().random.seed(seed)
+            before = _streams()
+            result = session._probe()
+            assert _same_streams(_streams(), before)
+            assert "error" not in result and set(result["histograms"]) == {"blocks.0", "blocks.1"}, result
+            compared = result["replica_probe"]
+            assert compared["unread"] == {} and set(compared["blocks"]) == {"blocks.0", "blocks.1"}, compared
+            signatures.append({name: block["sig"] for name, block in compared["blocks"].items()})
+        finally:
+            session.close()
+    assert signatures[0] == signatures[1]
+
+
+@needs_cpu_fsdp2
+def test_the_writer_writes_while_a_probe_runs_on_a_sharded_model(one_rank):
+    """The writer thread hands the sink the records queued before the probe while the probe runs: here the sink
+    holds its first write until the probe has started, and the probe waits for that write."""
+    go, wrote = threading.Event(), threading.Event()
+    seen: list[bool] = []
+
+    class Sink:
+        def __init__(self) -> None:
+            self.records: list[dict] = []
+
+        def write(self, records: list[dict]) -> None:
+            go.wait(10)
+            self.records.extend(records)
+            wrote.set()
+
+        def close(self) -> None:
+            pass
+
+    def probe(model: nn.Module) -> torch.Tensor:
+        if not seen:
+            go.set()
+            seen.append(wrote.wait(10))
+        return model(PROBE)
+
+    run = _train(_shard(_model(), "one"), probe=probe, sink=Sink())
+    assert seen == [True]
+    assert [r["step"] for r in run["records"]] == list(range(STEPS))
+    assert [r["step"] for r in run["records"] if "histograms" in r.get("probe", {})] == [1, 3]
+
+
+@needs_cpu_fsdp2
+def test_the_heartbeat_goes_on_during_a_long_probe_with_the_probed_step_counted(one_rank, tmp_path):
+    """During a probe on a sharded model of one rank the beat file is still written every interval, in the training
+    phase, and its work counter already counts the step the probe belongs to: the step is committed before its probe
+    runs, so the time the probe takes is time after that step, not a step that has not ended. A server reads the
+    pause between steps as it reads any (`server/src/watchdog.rs`): a probe longer than a rank's stall threshold
+    would read as a stall there, on any model, as before this change."""
+    beats: list[dict] = []
+    path = tmp_path / "records.jsonl"
+    beat = path.with_name("records.beat.json")
+
+    def probe(model: nn.Module) -> torch.Tensor:
+        if not beats:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and len({b["beat"] for b in beats}) < 3:
+                try:
+                    beats.append(json.loads(beat.read_text()))
+                except (OSError, ValueError):
+                    pass
+                time.sleep(0.02)
+        return model(PROBE)
+
+    _train(_shard(_model(), "one"), probe=probe, sink=tensorquill.JsonlSink(path), heartbeat_seconds=0.05)
+    written = [b for b in beats if b["beat"] > beats[0]["beat"]]  # the first read may be of a beat from before
+    assert len({b["beat"] for b in written}) >= 2, beats
+    assert {b["phase"] for b in written} == {"train"}
+    assert {b["work"] for b in written} == {PROBE_EVERY}
+
+
+@needs_cpu_fsdp2
+def test_a_unit_gathered_before_the_probe_is_left_gathered(one_rank):
+    """Only the units sharded before the probe are sharded again after it: the root unit, which the caller gathered
+    and which FSDP2 does not shard after a forward, stays gathered. (A unit inside it FSDP2 shards again after its
+    own forward, gathered before or not.)"""
+    model = _shard(_model(), "one")
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                               stack_seconds=None, probe=PROBE, probe_every=1)
+    try:
+        ids = torch.randint(0, VOCAB, (2, 8), generator=torch.Generator().manual_seed(3))
+        F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+        model.unshard()
+        result = session._probe()
+        kinds = {name: type(p).__name__ for name, p in model.named_parameters()}
+        assert "error" not in result, result
+        assert {name for name, kind in kinds.items() if kind != "DTensor"} == {
+            "embed.weight", "lm_head.weight", "lm_head.bias"}
+        model.reshard()
+    finally:
+        session.close()

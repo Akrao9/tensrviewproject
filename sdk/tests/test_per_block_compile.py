@@ -48,7 +48,16 @@ What each hook closes over (`INVENTORY`), and what PyTorch guards of it, read fr
 So routers given by hand an `indices=` or `logits=` object of their own each still get a compiled entry each on 2.6,
 up to the limit of 8 (with one such object for each router in the `routers="auto"` form, the forward had 8 entries
 at 12 and at 30 blocks, against 2 without capture); one object shared by the routers does not. That is the user's
-object, left as it is given. The probe's hooks (`probe=`) are not covered here.
+object, left as it is given.
+
+The probe's hooks (`probe=`), a pre-hook and a hook on each block, close over the session's one `ProbeState` and
+hold the block's name as a default argument; while no probe runs they return before reading anything, and the probe
+runs each block's forward without the compiler (`torch.compiler.set_stance("force_eager")`, which PyTorch 2.6.0
+has too). With a probe every second step, on 12 and 30 blocks in both positions, the block's forward keeps the
+entries it has without the probe (2), none is added after the first step, no graph is compiled and no compiled call
+is made while the probe runs, every step's statistics equal the run's without the probe, and no hook is added to or
+removed from any module after `init`, at a probe or at `close()`. Measured on PyTorch 2.15.0 (macOS) and 2.6.0
+(Linux container), Dec 16, 2026.
 
 Not equal to the run without capture: with every layer watched, a model called without gradients in training mode
 as well as in evaluation mode gets one entry more, for any number of blocks
@@ -68,7 +77,11 @@ Each test was broken on purpose and the break taken out again, on both versions 
 - the buffers not marked at all (the mark raising inside `_mark_static`): the inventory fails;
 - one `_AutoIndices` and `_AutoLogits` for each router in `routers="auto"`: on 2.6 the 12 router tests of that
   form and the inventory fail, on 2.15 the inventory alone;
-- PyTorch's limit raised at `init`: the 3 settings tests fail.
+- PyTorch's limit raised at `init`: the 3 settings tests fail;
+- the probe sent through the blocks' compiled calls (the eager stance taken out of `probe._open_probe`): the 4 rows
+  of the probe's entry test fail on the forward's count, 3 entries against 2 (2.15.0, Dec 16, 2026);
+- the probe's hooks put on the blocks at the first probe instead of at `init`: the 2 rows of the hook test fail, and
+  the entry test passes, since a hook added after the first compiled call does not run in it (2.15.0, Dec 16, 2026).
 
 Not run here: CUDA graphs, BF16 and a GPU (the buffers are still marked static for CUDA graphs; what PyTorch's
 CUDA graph trees do with an unguarded static buffer that differs between blocks is for a GPU run).
@@ -805,3 +818,245 @@ def test_blocks_whose_output_is_refused_share_entries_and_are_each_named(n):
     assert watched["limit_hits"] == [] and watched["graph_breaks"] == {}
     assert [len(r.get("layers", {})) for r in watched["records"]] == [0, 0, 0]
     assert sorted(watched["records"][0]["layers_not_read"]) == sorted(f"blocks.{i}" for i in range(n))
+
+
+PROBE_ROWS = 3
+"""The probe batch's rows, other than the training batch's, so a probe that went through a block's compiled call
+would need an entry of its own whatever PyTorch guards."""
+
+
+def _counting(backend: str):
+    """`backend` with a count of the graphs it compiled and of the calls made into what it compiled."""
+    from torch._dynamo.backends.registry import lookup_backend
+
+    inner = lookup_backend(backend)
+    count = {"graphs": 0, "calls": 0}
+
+    def compile_graph(gm, example_inputs):
+        count["graphs"] += 1
+        run = inner(gm, example_inputs)
+
+        def call(*args):
+            count["calls"] += 1
+            return run(*args)
+
+        return call
+
+    return compile_graph, count
+
+
+def _hooks(model: nn.Module) -> dict[str, tuple]:
+    """Every hook on every module of `model`, by module name: which hook objects each of PyTorch's hook tables
+    holds, in order."""
+    tables = ("_forward_pre_hooks", "_forward_hooks", "_backward_pre_hooks", "_backward_hooks",
+              "_forward_pre_hooks_with_kwargs", "_forward_hooks_with_kwargs", "_forward_hooks_always_called",
+              "_state_dict_hooks", "_state_dict_pre_hooks", "_load_state_dict_pre_hooks",
+              "_load_state_dict_post_hooks")
+    return {
+        name: tuple((table, tuple((key, id(value)) for key, value in getattr(module, table, {}).items()))
+                    for table in tables)
+        for name, module in model.named_modules()
+    }
+
+
+def _probe_run(n: int, position: str, *, probe: bool, steps: int = 4, backend: str | None = "aot_eager",
+               probe_every: int = 2):
+    """Train a stack of `n` blocks, each compiled on its own on a counting `backend` before its first call, for
+    `steps` steps under capture watching `position`, with a probe of `PROBE_ROWS` rows every `probe_every`
+    steps when `probe`. Returns the entries of the block's forward after the first step and at the end, the graphs
+    compiled and the compiled calls made while a probe ran, the records, and every module's hooks after `init`,
+    after the first step, after each probe and after `close()`."""
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+    torch.manual_seed(0)
+    model = Stack([Block() for _ in range(n)])
+    count = None
+    if backend is not None:
+        compile_graph, count = _counting(backend)
+        for block in model.blocks:
+            block.compile(backend=compile_graph)
+    during: list[tuple[int, int]] = []
+    batch = torch.randn(PROBE_ROWS, WIDTH, generator=torch.Generator().manual_seed(7))
+    hooks: dict[str, dict[str, tuple]] = {}
+
+    def run_probe(m):
+        before = (count["graphs"], count["calls"]) if count else (0, 0)
+        out = m(batch)
+        after = (count["graphs"], count["calls"]) if count else (0, 0)
+        during.append((after[0] - before[0], after[1] - before[1]))
+        return out
+
+    options = {"probe": run_probe, "probe_every": probe_every} if probe else {}
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                               capture="full", layers=position, **options)
+    hooks["init"] = _hooks(model)
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    after_first = None
+    with _DynamoLog() as log:
+        for step in range(steps):
+            opt.zero_grad()
+            model(torch.randn(4, WIDTH)).sum().backward()
+            opt.step()
+            if step == 0:
+                after_first = _entries(Block.forward)
+                hooks["first step"] = _hooks(model)
+            if probe and step % probe_every == probe_every - 1:
+                hooks[f"probe at step {step}"] = _hooks(model)
+    records = session._sink.records
+    session.close()
+    hooks["close"] = _hooks(model)
+    return {
+        "forward": _entries(Block.forward), "forward_after_first_step": after_first, "during_probes": during,
+        "limit_hits": log.limit_hits(), "graph_breaks": dict(torch._dynamo.utils.counters["graph_break"]),
+        "records": records, "hooks": hooks,
+    }
+
+
+def _statistics(records) -> str:
+    """Each record's step, layer statistics, gradient norms and rates, as text, so that NaN equals NaN: a stack of
+    30 blocks overflows within a few steps."""
+    return json.dumps([{key: r[key] for key in ("step", "layers", "grad_norm", "grad_norms", "lr") if key in r}
+                       for r in records])
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+@pytest.mark.parametrize("n", (12, 30))
+def test_a_probe_on_blocks_compiled_one_by_one_adds_no_entry_and_does_not_enter_the_compiler(n, position):
+    """The probe runs each block's forward without the compiler: no graph is compiled and no compiled call is made
+    while it runs, the block's forward has the entries it has without the probe, none is added after the first
+    step, and every step's statistics equal those of the same run without the probe."""
+    plain = _probe_run(n, position, probe=False)
+    probed = _probe_run(n, position, probe=True)
+    assert probed["forward"] == probed["forward_after_first_step"] == plain["forward"]
+    if MEASURED:
+        assert probed["forward"] == FORWARD_ENTRIES
+    assert probed["during_probes"] == [(0, 0), (0, 0)]
+    assert probed["limit_hits"] == [] and probed["graph_breaks"] == {}
+    assert _statistics(probed["records"]) == _statistics(plain["records"])
+    probes = [(r["step"], r["probe"]) for r in probed["records"] if "probe" in r]
+    assert [step for step, _ in probes] == [1, 3]
+    assert all(set(p["histograms"]) == {f"blocks.{i}" for i in range(n)} and "error" not in p for _, p in probes)
+
+
+def test_a_probe_on_blocks_compiled_one_by_one_reads_what_it_reads_on_the_blocks_uncompiled():
+    compiled = _probe_run(12, "blocks", probe=True)
+    eager = _probe_run(12, "blocks", probe=True, backend=None)
+    for got, want in zip((r["probe"] for r in compiled["records"] if "probe" in r),
+                         (r["probe"] for r in eager["records"] if "probe" in r)):
+        assert set(got["histograms"]) == set(want["histograms"])
+        for name, hist in want["histograms"].items():
+            assert got["histograms"][name]["counts"] == hist["counts"], name
+            assert got["histograms"][name]["lo"] == pytest.approx(hist["lo"], rel=1e-6), name
+            assert got["histograms"][name]["hi"] == pytest.approx(hist["hi"], rel=1e-6), name
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+def test_no_hook_is_added_to_or_removed_from_a_module_after_the_first_compiled_call(position):
+    """The probe's hooks are put on the blocks at `init`, with the statistics hooks, before the first compiled
+    call; after it no module's hooks change, not at a probe and not at `close()`."""
+    probed = _probe_run(12, position, probe=True)
+    first, *later = probed["hooks"].items()
+    assert [name for name, _ in later] == ["first step", "probe at step 1", "probe at step 3", "close"]
+    for name, hooks in later:
+        assert hooks == first[1], f"the hooks differ {name} from init's"
+    on_block = dict(probed["hooks"]["init"]["blocks.0"])
+    assert len(on_block["_forward_pre_hooks"]) == 1
+    assert len(on_block["_forward_hooks"]) == (2 if position == "blocks" else 1)
+
+
+class NoisyBlock(Block):
+    def forward(self, x):
+        return super().forward(x) + torch.rand_like(x)
+
+
+@pytest.fixture
+def one_rank():
+    import torch.distributed as dist
+
+    if not dist.is_available():
+        pytest.skip("this PyTorch has no torch.distributed")
+    dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+    try:
+        yield dist.group.WORLD
+    finally:
+        dist.destroy_process_group()
+
+
+def test_the_probes_streams_on_blocks_compiled_one_by_one(one_rank):
+    """As on a model run eagerly (`test_probe.py`, `test_probe_and_loader_leave_training_alone.py` and the seeded
+    tests of `test_replica_probe_capture.py`): the draws the probe makes, its callable's and its blocks', leave
+    torch's, Python's and NumPy's streams as they were, and with the activation compare on, the blocks draw the same
+    numbers from any state of the training streams."""
+    import random
+
+    numpy = _numpy()
+    batch = torch.randn(PROBE_ROWS, WIDTH, generator=torch.Generator().manual_seed(7))
+
+    def probe(m):
+        torch.rand(5)
+        random.random()
+        if numpy:
+            numpy.random.rand(3)
+        return m(batch)
+
+    def streams():
+        return torch.get_rng_state(), random.getstate(), numpy.random.get_state() if numpy else None
+
+    signatures = []
+    for seed in (1, 2):
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+        model = Stack([NoisyBlock() for _ in range(12)])
+        for block in model.blocks:
+            block.compile(backend="aot_eager")
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                                   stack_seconds=None, probe=probe, probe_every=1, replica_group=one_rank,
+                                   replica_probe=True)
+        try:
+            model(torch.randn(4, WIDTH)).sum().backward()
+            torch.manual_seed(seed)
+            random.seed(seed)
+            if numpy:
+                numpy.random.seed(seed)
+            before = streams()
+            result = session._probe()
+            after = streams()
+            assert torch.equal(after[0], before[0]) and after[1] == before[1]
+            assert numpy is None or (after[2][0] == before[2][0] and (after[2][1] == before[2][1]).all()
+                                     and after[2][2:] == before[2][2:])
+            compared = result["replica_probe"]
+            assert compared["unread"] == {} and len(compared["blocks"]) == 12, compared
+            signatures.append({name: block["sig"] for name, block in compared["blocks"].items()})
+        finally:
+            session.close()
+    assert signatures[0] == signatures[1]
+    assert _entries(NoisyBlock.forward) <= FORWARD_ENTRIES
+
+
+def _numpy():
+    try:  # the core SDK does not need NumPy, and CI's CPU jobs do not install it
+        import numpy
+    except ImportError:
+        return None
+    return numpy
+
+
+def test_the_probe_hooks_close_over_one_shared_state_and_hold_their_block_s_name():
+    """The probe's two hooks on each block close over the session's one `ProbeState` and nothing else; each holds
+    its block's name as a default argument, read only while a probe runs. In compiled code the state's `active` is
+    False, so a hook returns before it reads the name, and the blocks share their entries (the test above)."""
+    model = Stack([Block() for _ in range(3)])
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
+                               probe=torch.zeros(PROBE_ROWS, WIDTH))
+    try:
+        pres = [list(block._forward_pre_hooks.values()) for block in model.blocks]
+        posts = [[h for h in block._forward_hooks.values() if h.__name__ == "post"] for block in model.blocks]
+        assert [len(p) for p in pres] == [1, 1, 1] and [len(p) for p in posts] == [1, 1, 1]
+        for kind in (pres, posts):
+            hooks = [found[0] for found in kind]
+            closed = [_closed_over(hook) for hook in hooks]
+            assert [set(c) for c in closed] == [{"state"}] * 3
+            assert all(c["state"] is closed[0]["state"] for c in closed)
+            assert [hook.__defaults__ for hook in hooks] == [(f"blocks.{i}",) for i in range(3)]
+    finally:
+        session.close()

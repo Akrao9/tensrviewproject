@@ -88,6 +88,28 @@ def _sharded(model: nn.Module) -> str | None:
     return None
 
 
+def _sharded_ranks(model: nn.Module) -> int | None:
+    """How many ranks a model `_sharded` calls sharded spans, read from the model's own parameters, or None when
+    that cannot be read: the size of the device mesh of each DTensor parameter (every dimension of it, so a hybrid
+    mesh of two replicas of one shard is two), the largest of them. FSDP2 makes every parameter of a module given
+    to `fully_shard` a DTensor on its mesh. A DTensor's mesh is held by this process and its size is the count of
+    the ranks it lists (`DeviceMesh.size()`, PyTorch 2.6.0 and 2.15.0 alike), so asking adds no collective and
+    imports nothing: `_DTensor` is the class `capture_stats` tried to import at its own import.
+
+    Not the process group or `WORLD_SIZE`: a process whose environment says one rank while the model's mesh
+    lists several is judged by the mesh. A sharded model with no process group cannot be made (a `DeviceMesh`
+    starts the default group itself), so none is consulted here. FSDP1 holds no DTensor and keeps no mesh, so a
+    model it wraps reads None, as does one with no DTensor parameter or one whose mesh cannot be read: the
+    probe's decision takes None as more than one rank."""
+    if _DTensor is None:
+        return None
+    try:
+        sizes = [int(p.device_mesh.size()) for p in model.parameters() if isinstance(p, _DTensor)]
+    except Exception:  # noqa: BLE001
+        return None
+    return max(sizes) if sizes else None
+
+
 def _explicit_step(step: Any, what: str = "session.log(..., step=...): step", least: int = 0) -> int:
     """`Session.log`'s `step=` as an `int`, or the refusal of contract section 4.2: a bool, a float and
     anything not an integer raise `TypeError`, a negative integer `ValueError`. Any `numbers.Integral`
@@ -236,7 +258,7 @@ def _plan_session(
     probe_off = None
     if probe_fn is not None:
         how = _sharded(model)
-        if how is not None:
+        if how is not None and not (how.startswith("FSDP2") and _sharded_ranks(model) == 1):
             probe_fn = None
             probe_off = (
                 f"the model is sharded across ranks ({how}), so a probe's forward would be a collective"

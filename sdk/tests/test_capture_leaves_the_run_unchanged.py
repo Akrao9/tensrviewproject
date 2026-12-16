@@ -36,6 +36,12 @@ tests named above, 39 rows in all on a CPU; the rows are named below by their ca
   automatic steps, where no gradient is read;
 - one parameter scaled in place at the flush: all 39 fail.
 
+A probe (`probe=` every second step, a callable that draws from torch's and Python's streams before its forward) has
+rows of its own: on blocks compiled one by one, and on the model sharded by FSDP2 on a mesh of one rank in a process
+group of one (from PyTorch 2.7, which FSDP2 on the CPU needs), each by automatic and manual steps, against the
+uncaptured run of the same execution. With the training flags not put back after the probe all 4 fail, and with the
+probe's fork of the streams taken out all 4 fail (Dec 16, 2026, PyTorch 2.15.0).
+
 The CPU tests also pass on the declared floors: Python 3.11.18 with PyTorch 2.6.0 in a Linux container (arm64),
 the same day. Nothing here has run on a GPU."""
 
@@ -108,6 +114,14 @@ def _attempt(capture, steps_by, execution, case, device, out, start, stop, saved
     """One training attempt of steps `start` to `stop`, under capture when `capture` is not None, resumed from
     `saved` when that is given. Returns the model, the optimizer and the state a resume would load."""
     model = _Model().to(device)
+    if execution == "sharded":
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+
+        mesh = init_device_mesh(device, (1,))
+        for block in model.blocks:
+            fully_shard(block, mesh=mesh)
+        fully_shard(model, mesh=mesh)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
     scaler = torch.amp.GradScaler(device) if case == "scaler" else None
     if execution == "blocks":
@@ -130,7 +144,7 @@ def _attempt(capture, steps_by, execution, case, device, out, start, stop, saved
         else:
             optimizer.load_state_dict(saved["optimizer"])
     optimizer.register_step_pre_hook(
-        lambda *_: grads.append({name: p.grad.detach().clone() for name, p in model.named_parameters()}))
+        lambda *_: grads.append({name: _local(p.grad) for name, p in model.named_parameters()}))
     data = torch.randn(SAMPLES, DIM).to(device)
     order = torch.randperm(SAMPLES).to(device)
     microbatches = 2 if case == "accumulation" else 1
@@ -185,16 +199,22 @@ def _run(capture=None, *, steps_by="auto", execution="eager", case=None, device=
     if resumes:
         model, optimizer, _ = _attempt(capture, steps_by, execution, case, device, out, first_stop, STEPS, state,
                                        grads)
-    tensors = {f"model {name}": value.detach().clone() for name, value in model.state_dict().items()}
+    tensors = {f"model {name}": _local(value) for name, value in model.state_dict().items()}
     for index, held in enumerate(optimizer.state_dict()["state"].values()):
         for name, value in held.items():
-            tensors[f"optimizer state {index} {name}"] = torch.as_tensor(value).detach().clone()
+            tensors[f"optimizer state {index} {name}"] = _local(torch.as_tensor(value))
     streams = {"torch": torch.get_rng_state(), "python": random.getstate()}
     if HAS_NUMPY:
         streams["numpy"] = _numpy_random().get_state()
     if device == "cuda":
         streams["cuda"] = torch.cuda.get_rng_state_all()
     return {"tensors": tensors, "grads": grads, "streams": streams}
+
+
+def _local(tensor: torch.Tensor) -> torch.Tensor:
+    """A copy of `tensor`, or of this rank's part of a DTensor (on one rank, all of it)."""
+    local = getattr(tensor, "to_local", None)
+    return (local() if callable(local) else tensor).detach().clone()
 
 
 def _same(a, b) -> bool:
@@ -271,6 +291,53 @@ def test_capture_leaves_parameters_gradients_and_streams_as_the_uncaptured_run_h
 def test_capture_leaves_the_run_unchanged_in_each_way_a_loop_drives_it(case, steps_by):
     run = _run(CAPTURE["default"], steps_by=steps_by, case=case)
     assert _differences(run, _reference(case=case)) == []
+
+
+PROBE_BATCH = torch.randn(BATCH, DIM, generator=torch.Generator().manual_seed(11))
+
+
+def _probe_options(calls: list) -> dict:
+    """`probe=` every second step, a callable that draws from torch's and Python's streams before the forward, as a
+    probe may: what it draws and what the forward does must leave the run as it was."""
+
+    def probe(model):
+        calls.append(model.training)
+        torch.rand(1)
+        random.random()
+        return model(PROBE_BATCH)
+
+    return {"probe": probe, "probe_every": 2}
+
+
+@pytest.fixture
+def one_rank():
+    import torch.distributed as dist
+
+    if not dist.is_available():
+        pytest.skip("this PyTorch has no torch.distributed")
+    dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("steps_by", ["auto", "manual"])
+def test_a_probe_on_blocks_compiled_one_by_one_leaves_the_run_unchanged(steps_by):
+    calls: list = []
+    run = _run(_probe_options(calls), steps_by=steps_by, execution="blocks")
+    assert calls == [False] * (STEPS // 2)
+    assert _differences(run, _reference("blocks")) == []
+
+
+@pytest.mark.skipif(tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2]) < (2, 7),
+                    reason="FSDP2 on the CPU needs PyTorch 2.7 or later")
+@pytest.mark.parametrize("steps_by", ["auto", "manual"])
+def test_a_probe_on_a_model_sharded_on_one_rank_leaves_the_run_unchanged(one_rank, steps_by):
+    calls: list = []
+    run = _run(_probe_options(calls), steps_by=steps_by, execution="sharded")
+    assert calls == [False] * (STEPS // 2)
+    assert _differences(run, _reference("sharded")) == []
 
 
 def test_the_numpy_stream_is_among_those_compared():

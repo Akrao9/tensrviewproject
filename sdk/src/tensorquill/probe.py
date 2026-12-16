@@ -994,6 +994,43 @@ def _eager_stance() -> contextlib.AbstractContextManager[Any]:
     return set_stance("force_eager") if set_stance is not None else contextlib.nullcontext()
 
 
+def _sharded_units(model: nn.Module) -> list[nn.Module]:
+    """The FSDP2 units inside `model` (modules `fully_shard` was applied to) whose parameters, those below the
+    unit and not below a unit inside it, are all registered sharded, as DTensors, before the probe. Found by the
+    type FSDP2 gives such a module, from `torch.distributed.fsdp` if it is already imported (nothing is imported
+    here); none on a model FSDP2 never touched. Anything that cannot be read gives none."""
+    try:
+        unit = getattr(sys.modules.get("torch.distributed.fsdp"), "FSDPModule", None)
+        if not isinstance(unit, type):
+            return []
+
+        def held(module: nn.Module) -> Iterator[torch.Tensor]:
+            yield from module.parameters(recurse=False)
+            for child in module.children():
+                if not isinstance(child, unit):
+                    yield from held(child)
+
+        return [
+            module for module in model.modules()
+            if isinstance(module, unit) and all(type(p).__name__ == "DTensor" for p in held(module))
+        ]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _reshard(units: list[nn.Module]) -> None:
+    """Shard again the FSDP2 units that were sharded before the probe. The probe's forward gathers each unit's
+    parameters, and FSDP2 keeps the root unit's gathered after a forward, expecting the backward that a training
+    forward has; after a probe none comes, so the root would hold its gathered parameters, not the sharded ones the
+    optimizer and the session hold, until the next backward. `FSDPModule.reshard()` frees the gathered copy and
+    registers the sharded parameters again; it sends nothing to another rank (PyTorch 2.6.0 and 2.15.0). After a
+    probe that raised, the unit it raised in is sharded again, but the root's own state still reads as inside a
+    forward, where its `reshard()` keeps the gathered parameters: the root holds them until the next backward, as
+    FSDP2 leaves any forward that raised."""
+    for unit in units:
+        unit.reshard()
+
+
 def run_probe(
     model: nn.Module,
     fn: Callable[[nn.Module], Any],
@@ -1004,8 +1041,10 @@ def run_probe(
 
     The deterministic-algorithms setting is the process's and is left as it is: with it on,
     the histograms count without `histc` (`_histc_counts`) and `index_add_` takes PyTorch's
-    deterministic path on CUDA, so the probe's own work runs either way."""
+    deterministic path on CUDA, so the probe's own work runs either way. On a model sharded by FSDP2 the
+    units sharded before the probe are sharded again after it, whether it returned or raised (`_reshard`)."""
     training = {module: module.training for module in model.modules()}
+    units = _sharded_units(model)
     held = {t.device for t in (*model.parameters(), *model.buffers())} | set(devices)
     cuda = sorted((d for d in held if d.type == "cuda"), key=str)
     state.histograms, state.attention, state.block = {}, {}, None
@@ -1036,6 +1075,7 @@ def run_probe(
     finally:
         for module, flag in training.items():
             module.training = flag
+        _reshard(units)
     result: dict[str, Any] = {"histograms": state.histograms, "attention": state.attention}
     if switched:
         result["attention_note"] = "FlashAttention switched to SDPA for the probe"

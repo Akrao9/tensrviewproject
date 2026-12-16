@@ -192,8 +192,8 @@ def _sharding(m: _Model, optimizers: Any) -> dict[str, Any]:
     if seen:
         return _finding("sharding", OBSERVATION, FOUND,
                         f"the model is sharded across ranks ({'; '.join(seen)}): normal for a large model; the probe "
-                        "is then off (its forward would be a collective), and gradients kept in main_grad are not "
-                        "read where only this rank's shard is reduced", seen)
+                        "is then off across more than one rank or under FSDP1 (its forward would be a collective), "
+                        "and gradients kept in main_grad are not read where only this rank's shard is reduced", seen)
     return _finding("sharding", OBSERVATION, OK,
                     "no FSDP wrapper or fully_shard module, no sharded DTensor parameter, no Megatron-LM ddp_config or "
                     "main_param_sharded mark was found; DeepSpeed ZeRO is not seen from the model (an optimizer that "
