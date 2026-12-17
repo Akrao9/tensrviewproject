@@ -305,3 +305,278 @@ def test_each_record_says_how_many_microbatches_its_update_covered(tmp_path):
     """Stated at the step call as the callback states OLMo-core's split, an uneven last update included."""
     plain_loop(tmp_path, steps=6, microbatches=[2, 2, 3, 1, 2, 1])
     assert [r["microbatches"] for r in records(tmp_path)] == [2, 2, 3, 1, 2, 1]
+
+
+def test_values_logged_late_for_past_steps_are_scalar_rows_on_those_steps_marked_whole_when_told(tmp_path):
+    """A framework hands its metrics over a few updates late, each for the update it was recorded at, as OLMo-core's
+    `log_metrics` does every `metrics_collect_interval` updates. `log(values, step=n)` puts them on update n as a
+    scalar-only row, never a step; `whole=True` marks values already reduced across ranks as the job's
+    (`"whole": true` on the row), and a value the rank computed alone is logged without it."""
+    torch.manual_seed(0)
+    model = Model()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=RATES[0])
+    session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(tmp_path / f"{RUN}.rank0.jsonl")),
+                               auto_step=False, every=2, heartbeat_seconds=None, quiet=True)
+    losses, pending = {}, {}
+    for step in range(1, 7):
+        loss = model(torch.randn(BATCH, DIM)).pow(2).mean()
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        session.step(step=step)
+        losses[step] = pending[step] = loss.item()
+        if step % 3 == 0:
+            for at in sorted(pending):
+                session.log({"train/loss": pending[at]}, step=at, whole=True)
+                session.log({"rank/own": float(at)}, step=at)
+            pending.clear()
+    session.close()
+    rows = [json.loads(line) for line in (tmp_path / f"{RUN}.rank0.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in records(tmp_path)] == [1, 2, 3, 4, 5, 6]
+    forwarded = [r for r in rows if r.get("seq") is not None]
+    assert [(r["step"], r["scalars"], r.get("whole")) for r in forwarded] == [
+        row for at in range(1, 7) for row in ((at, {"train/loss": losses[at]}, True), (at, {"rank/own": float(at)}, None))]
+    tensorquill.init(Model(), enabled=False, quiet=True).log({"x": 1.0}, step=1, whole=True)
+    check = tensorquill.init(Model(), sink=tensorquill.MemorySink(), auto_step=False, heartbeat_seconds=None, quiet=True)
+    with pytest.raises(ValueError, match="step="):
+        check.log({"x": 1.0}, whole=True)
+    with pytest.raises(TypeError, match="whole"):
+        check.log({"x": 1.0}, step=1, whole="yes")
+    check.close()
+
+
+_THREADS = r'''
+import json, queue, sys, threading
+import torch, tensorquill
+
+folder = sys.argv[1]
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 1))
+optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+session = tensorquill.init(model, run_id="threads", sink=tensorquill.JsonlSink(folder + "/threads.rank0.jsonl"),
+                           auto_step=False, every=2, heartbeat_seconds=None, quiet=True)
+ended, errors, logged = queue.Queue(), [], []
+
+def bookkeeping():
+    try:
+        while (step := ended.get()) is not None:
+            for k in range(3):
+                session.log({f"m/{k}": step * 10.0 + k}, step=step, whole=k == 0)
+                logged.append([step, k])
+    except BaseException as error:
+        errors.append(repr(error))
+
+def during_close():
+    try:
+        step = 1000
+        while not stop.is_set():
+            session.log({"m/0": float(step)}, step=step)
+            logged.append([step, 0])
+            step += 1
+    except BaseException as error:
+        errors.append(repr(error))
+
+thread = threading.Thread(target=bookkeeping)
+thread.start()
+for step in range(1, 301):
+    model(torch.randn(4, 8)).pow(2).mean().backward()
+    optimizer.step()
+    optimizer.zero_grad()
+    session.step(step=step)
+    ended.put(step)
+ended.put(None)
+thread.join()
+stop = threading.Event()
+thread = threading.Thread(target=during_close)
+thread.start()
+while not any(step >= 1000 for step, _ in list(logged)):
+    pass
+before = len(logged)
+session.close()
+stop.set()
+thread.join()
+session.log({"m/0": 1.0}, step=10**9)
+print(json.dumps({"errors": errors, "logged": logged, "before": before}))
+'''
+
+
+def test_a_second_thread_logging_past_steps_while_training_steps_flushes_and_closes_loses_nothing(tmp_path):
+    """Under `python -W error`: a thread logs three rows for each update as soon as it has ended, while the training
+    thread goes on stepping and flushing every second update, then logs without pause while the session closes.
+    Nothing raises on either thread; every line of the file is whole; every row logged before `close()` was called
+    is in it, on its step and with its mark, and none twice; a row logged while it closed is written or left out,
+    and one logged after it is left out. The rows are never steps: the file holds exactly the 300 updates."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    source = str(Path(tensorquill.__file__).resolve().parents[1])
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([source, *filter(None, [os.environ.get("PYTHONPATH")])])}
+    done = subprocess.run([sys.executable, "-W", "error", "-c", _THREADS, str(tmp_path)], env=env, capture_output=True,
+                          text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-3000:]
+    said = json.loads(done.stdout.splitlines()[-1])
+    assert said["errors"] == []
+    lines = (tmp_path / "threads.rank0.jsonl").read_text().splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert [r["step"] for r in rows if r.get("seq") is None] == list(range(1, 301))
+    written = [(r["step"], int(next(iter(r["scalars"])).split("/")[1])) for r in rows if r.get("seq") is not None]
+    assert len(written) == len(set(written))
+    logged = [tuple(item) for item in said["logged"]]
+    assert set(logged[:said["before"]]) <= set(written) <= set(logged)
+    for r in rows:
+        if r.get("seq") is not None and r["step"] < 1000:
+            (name, value), = r["scalars"].items()
+            assert value == r["step"] * 10.0 + int(name.split("/")[1]) and r.get("whole") is (True if name == "m/0" else None)
+    assert all(step < 10**9 for step, _ in written)
+
+
+def _late_logging_run(folder, late=None, *, steps=4):
+    """Four updates of the plain loop's model, each with its gradients, total norm and rates recorded; `late(session,
+    step)` is called after each update's `step`. Returns the file's rows."""
+    torch.manual_seed(0)
+    model = Model()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=RATES[0])
+    folder.mkdir(parents=True, exist_ok=True)
+    session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(folder / f"{RUN}.rank0.jsonl")),
+                               auto_step=False, every=2, heartbeat_seconds=None, quiet=True)
+    for step in range(1, steps + 1):
+        model(torch.randn(BATCH, DIM)).pow(2).mean().backward()
+        session.record_grads()
+        total = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(p.grad) for p in model.parameters()]))
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        session.record_grad_norm(total, whole=True)
+        session.step(step=step, lr=RATES[0])
+        if late is not None:
+            late(session, step)
+    session.close()
+    if late is not None:
+        late(session, None)
+    return [json.loads(line) for line in (folder / f"{RUN}.rank0.jsonl").read_text().splitlines()]
+
+
+def _steps_only(rows):
+    return [{k: v for k, v in r.items() if k not in ("ts", "attempt")} for r in rows if r.get("seq") is None]
+
+
+@pytest.mark.parametrize("how", ["stopped", "closed"])
+def test_values_logged_after_capture_stopped_or_closed_are_dropped_and_change_nothing(tmp_path, how):
+    """A value logged for a past step once capture has stopped (after update 2) or the session has closed is dropped
+    without a word, with or without `whole=True`: no row, and the evidence is that of the same run without those
+    calls, so no step reads as lost for them."""
+
+    def late(session, step):
+        if how == "stopped" and step == 2:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                session.stop(Planted("the loop's own code raised"))
+        if (how == "stopped" and step is not None and step >= 2) or (how == "closed" and step is None):
+            session.log({"m": 1.0}, step=1)
+            session.log({"m": 2.0}, step=2, whole=True)
+
+    def quiet(session, step):
+        if how == "stopped" and step == 2:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                session.stop(Planted("the loop's own code raised"))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rows = _late_logging_run(tmp_path / "late", late)
+    twin = _late_logging_run(tmp_path / "twin", quiet)
+    assert [r for r in rows if r.get("seq") is not None] == []
+    assert _steps_only(rows) == _steps_only(twin)
+    assert tensorquill.build_evidence(rows) == tensorquill.build_evidence(twin)
+
+
+def test_a_logged_name_tensorquill_uses_itself_is_kept_apart_from_its_own_value(tmp_path):
+    """`log({"grad_norm": ..., "lr": ..., "step": ...}, step=2)`: the step records keep TensorQuill's own gradient
+    norm, rate and step, and every detector reads those (no detector reads a scalar row), so the evidence is that of
+    the run without the call; the logged values are the scalar row's, under their names. The MCP series of such a
+    name shows the logged value at the step it was logged for, as it shows any scalar-only row's value over a step
+    record's at the same step."""
+    from tensorquill import mcp_server
+
+    logged = {"grad_norm": -1.0, "lr": 9.0, "step": 77.0}
+    rows = _late_logging_run(tmp_path / "late", lambda session, step: step == 3 and session.log(logged, step=2))
+    twin = _late_logging_run(tmp_path / "twin")
+    assert _steps_only(rows) == _steps_only(twin)
+    assert [(r["step"], r["scalars"]) for r in rows if r.get("seq") is not None] == [(2, logged)]
+    assert tensorquill.build_evidence(rows) == tensorquill.build_evidence(twin)
+    path = tmp_path / "late" / f"{RUN}.rank0.jsonl"
+    reply = mcp_server.call_tool(mcp_server.Source(path), 1, {"name": "get_series", "arguments": {"name": "grad_norm"}})
+    series = json.loads(reply["result"]["content"][0]["text"])
+    own = {r["step"]: r["grad_norm"] for r in _steps_only(twin)}
+    assert dict(zip(series["steps"], series["values"]["value"])) == pytest.approx({**own, 2: -1.0}, rel=1e-5)
+
+
+def test_thousands_of_names_in_one_call_and_a_new_name_every_call_are_all_written(tmp_path):
+    """`log` sets no limit on names: 5,000 names in one call and 2,000 calls of one new name each, for past steps,
+    are all in the file, each on its step."""
+    many = {f"many/{n}": float(n) for n in range(5000)}
+
+    def late(session, step):
+        if step == 4:
+            session.log(many, step=1)
+            for n in range(2000):
+                session.log({f"new/{n}": float(n)}, step=n % 4 + 1)
+
+    rows = [r for r in _late_logging_run(tmp_path, late) if r.get("seq") is not None]
+    assert rows[0]["step"] == 1 and rows[0]["scalars"] == many
+    assert [(r["step"], r["scalars"]) for r in rows[1:]] == [(n % 4 + 1, {f"new/{n}": float(n)}) for n in range(2000)]
+
+
+def test_a_writer_a_full_queue_behind_stops_capture_once_while_another_thread_logs(tmp_path, monkeypatch):
+    """The writer is held until its queue is full while a second thread logs values for past steps without pause:
+    capture stops with the one warning of a writer behind, training goes on, the second thread's calls before and
+    after the stop raise nothing, and nothing is said again."""
+    import threading
+    import time
+
+    from tensorquill import capture
+
+    monkeypatch.setattr(capture, "QUEUE_STEPS", 2)
+    release, done, errors = threading.Event(), threading.Event(), []
+
+    class Slow(tensorquill.MemorySink):
+        def write(self, records):
+            release.wait(60)
+            super().write(records)
+
+    model = Model()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    session = tensorquill.init(model, sink=Slow(), run_id=RUN, auto_step=False, every=1, heartbeat_seconds=None,
+                               stack_seconds=None, quiet=True)
+
+    def bookkeeping():
+        n = 0
+        try:
+            while not done.is_set():
+                n += 1
+                session.log({"m": float(n)}, step=n, whole=True)
+        except BaseException as error:  # noqa: BLE001
+            errors.append(repr(error))
+
+    thread = threading.Thread(target=bookkeeping)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        thread.start()
+        step, deadline = 0, time.monotonic() + 60
+        while not session._stopped and time.monotonic() < deadline:
+            step += 1
+            model(torch.randn(BATCH, DIM)).pow(2).mean().backward()
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            session.step(step=step)
+        for _ in range(5):
+            step += 1
+            session.step(step=step)
+        done.set()
+        thread.join()
+        release.set()
+        session.close()
+    told = [str(w.message) for w in caught if "TensorQuill" in str(w.message)]
+    assert session._stopped and errors == []
+    assert len(told) == 1 and "behind training" in told[0], told

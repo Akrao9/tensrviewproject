@@ -123,3 +123,37 @@ def test_both_ranks_record_skip_step_adamws_skip_on_the_same_update_as_olmo_core
             assert record.get("step_skipped_by") == ("optimizer" if record["step_skipped"] else None)
         decided[rank] = [(r["step"], r["step_skipped"], r.get("step_skipped_by")) for r in records]
     assert decided[0] == decided[1]
+
+
+def test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_said_to_be_the_jobs(tmp_path):
+    """OLMo-core's bookkeeping runs on its own thread and hands its callbacks each step's metrics every 3 updates.
+    On each rank every metric is a scalar row on its step, once, as OLMo-core handed it to that rank; those OLMo-core
+    reduced across ranks (the loss, the data loading time) are the same on both ranks and marked the job's value
+    (`"whole": true`), and a rank's own (`experiment/rank`, recorded with no reduction) is unmarked and differs."""
+    from tensorquill.olmo_core import LEFT_OUT
+
+    folder = _fit(tmp_path, "metrics")
+    run = _run(folder)
+    forwarded = {}
+    for rank in (0, 1):
+        said = json.loads((tmp_path / f"metrics{rank}.json").read_text())
+        assert "MainThread" not in said["threads"]
+        given = {int(step): values for step, values in said["given"].items()}
+        rows = [json.loads(line) for line in (folder / f"{run}.rank{rank}.jsonl").read_text().splitlines()]
+        assert [r["step"] for r in rows if r.get("seq") is None] == list(range(1, STEPS + 1))
+        got, marks = {}, {}
+        for row in rows:
+            if row.get("seq") is not None:
+                for name, value in row["scalars"].items():
+                    assert (row["step"], name) not in got
+                    got[row["step"], name], marks[row["step"], name] = value, row.get("whole")
+        assert got == {(step, name): value for step, values in given.items() for name, value in values.items()
+                       if name not in LEFT_OUT}
+        assert all(marks[step, "train/CE loss"] is True and marks[step, "experiment/rank"] is None
+                   and got[step, "experiment/rank"] == float(rank) for step in range(1, STEPS + 1))
+        forwarded[rank] = got, marks
+    for step in range(1, STEPS + 1):
+        assert forwarded[0][0][step, "train/CE loss"] == forwarded[1][0][step, "train/CE loss"]
+    whole = {key for key, mark in forwarded[0][1].items() if mark}
+    assert whole == {key for key, mark in forwarded[1][1].items() if mark}
+    assert all(forwarded[0][0][key] == forwarded[1][0][key] for key in whole)

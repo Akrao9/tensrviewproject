@@ -2166,7 +2166,8 @@ class Session:
             self._clip_calls = calls + 1 if type(calls) is int else 1
             self._clip_step_calls += 1
 
-    def log(self, values: Mapping[str, Any] | None = None, *, step: Any = None, **named: Any) -> None:
+    def log(self, values: Mapping[str, Any] | None = None, *, step: Any = None, whole: bool = False,
+            **named: Any) -> None:
         """Record scalars such as the loss for the step in progress, without a GPU sync.
 
         `session.log({"train/loss": loss})` or `session.log(loss=loss)`. Values are
@@ -2201,6 +2202,13 @@ class Session:
         `seq` 0, 1, 2... in the order of these calls, and a reader takes the highest `seq` where
         two meet at a step. A key `"step"` in the dictionary is an ordinary scalar.
 
+        `whole=True` with `step=N` says the values are the job's, already reduced across ranks before
+        they were logged and the same on every rank (a framework's reduced loss, say), not this rank's own:
+        the record carries `"whole": true`. Leave it out for a value a rank computed alone. It marks a
+        scalar-only record only, so `whole=True` without `step=` raises `ValueError`, and a `whole` that is
+        not a bool raises `TypeError` (a scalar named `"whole"` goes in the dictionary), before anything
+        is recorded.
+
         The record is made eagerly. Inside a function compiled with `torch.compile(fullgraph=True)`,
         `step=N` therefore raises Dynamo's `torch._dynamo.exc.Unsupported` before anything is
         recorded. Call it outside the compiled function, which is where a value logged outside a
@@ -2209,9 +2217,14 @@ class Session:
         """
         if self._closed_call("log()"):
             return
+        if type(whole) is not bool:
+            raise TypeError(f"whole= takes True or False, got {type(whole).__name__}; a scalar named whole goes in the "
+                            "dictionary")
         if step is not None:
-            self._log_at(step, dict(values or {}, **named))
+            self._log_at(step, dict(values or {}, **named), whole)
             return
+        if whole:
+            raise ValueError("whole=True marks the values of a scalar-only record as the job's; give their step with step=")
         converted = self._scalar_values(dict(values or {}, **named))
         if _is_dynamo_compiling():
             if self._evaluating.on:
@@ -2222,8 +2235,8 @@ class Session:
         self._write_scalars(converted, values.take if type(values) is _MirrorCall else None)
 
     @torch.compiler.disable
-    def _log_at(self, step: Any, values: Mapping[str, Any]) -> None:
-        """`log(values, step=step)`: one scalar-only record, its `seq` and `ts` taken at the call, after
+    def _log_at(self, step: Any, values: Mapping[str, Any], whole: bool = False) -> None:
+        """`log(values, step=step, whole=whole)`: one scalar-only record, its `seq` and `ts` taken at the call, after
         every check. A call with no values writes nothing and takes no `seq`.
 
         Always run eagerly: inside a compiled function it is one graph break, and neither the step, nor
@@ -2248,6 +2261,7 @@ class Session:
                 "seq": seq,
                 "ts": time.time(),
                 "scalars": converted,
+                **({"whole": True} if whole else {}),
             })
         finally:
             if locked:

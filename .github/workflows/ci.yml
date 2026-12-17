@@ -605,7 +605,7 @@ jobs:
           python -c "$CASES_CHECK"
   olmo-core:
     name: CPU OLMo-core cases with OLMo-core 2.6.0 and PyTorch 2.11
-    needs: changes
+    needs: [changes, server-binary]
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -616,6 +616,13 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: sdk/pyproject.toml
+      # The binary server-binary built, for the case that streams the forwarded metrics through the server.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tensorquill-server-debug
+          path: server/target/debug
+      - name: Make the downloaded binary executable
+        run: chmod +x ../server/target/debug/tensorquill-server
       - name: Install
         # PyTorch 2.11 is the version these cases were read against; the constraint keeps OLMo-core's requirement from moving it.
         run: |
@@ -628,6 +635,7 @@ jobs:
       - name: The OLMo-core cases, each required case run
         env:
           CASES_REPORT: ${{ runner.temp }}/olmo-core-cases.xml
+          TENSORQUILL_SERVER_BIN: ${{ github.workspace }}/server/target/debug/tensorquill-server
           REQUIRED_CASES: |
             tests/test_olmo_core_callback.py::test_one_record_per_update_numbered_with_olmo_cores_steps_with_every_groups_rate
             tests/test_olmo_core_callback.py::test_each_gradient_norm_and_the_total_are_read_before_clipping_also_on_checkpoint_steps[adamw]
@@ -709,8 +717,30 @@ jobs:
             tests/test_olmo_core_two_ranks.py::test_the_callbacks_records_from_two_fsdp2_ranks_combine_into_whole_values
             tests/test_olmo_core_two_ranks.py::test_the_total_olmo_core_reduced_is_recorded_once_a_rank_and_said_to_be_the_jobs
             tests/test_olmo_core_two_ranks.py::test_both_ranks_record_skip_step_adamws_skip_on_the_same_update_as_olmo_core_says
+            tests/test_olmo_core_two_ranks.py::test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_said_to_be_the_jobs
+            tests/test_olmo_core_metrics.py::test_by_default_every_metric_is_a_scalar_row_on_the_step_olmo_core_recorded_it_at
+            tests/test_olmo_core_metrics.py::test_forwarded_rows_are_never_steps_and_leave_the_evidence_as_it_is_without_them
+            tests/test_olmo_core_metrics.py::test_the_metrics_handed_over_at_a_checkpoint_save_and_at_the_end_are_in_the_file
+            tests/test_olmo_core_metrics.py::test_values_that_are_not_plain_numbers_are_taken_as_log_takes_them_and_nothing_raises
+            tests/test_olmo_core_metrics.py::test_with_olmo_cores_wandb_callback_on_each_value_is_recorded_once_on_olmo_cores_step
+            tests/test_olmo_core_metrics.py::test_system_readings_are_on_by_default_and_can_be_turned_off
+            tests/test_olmo_core_metrics.py::test_every_option_of_init_is_taken_and_passed_on_unchanged_and_the_callbacks_own_are_refused_otherwise
+            tests/test_olmo_core_metrics.py::test_an_unexpected_error_in_forwarding_is_said_once_and_capture_goes_on
+            tests/test_olmo_core_metrics.py::test_rows_forwarded_in_a_resumed_attempt_carry_that_attempt
+            tests/test_olmo_core_metrics.py::test_forwarded_rows_go_through_the_real_server_as_scalar_rows_with_their_marks
+            tests/test_olmo_core_metrics.py::test_a_list_of_names_and_prefixes_narrows_what_is_forwarded_and_false_turns_it_off[names]
+            tests/test_olmo_core_metrics.py::test_a_list_of_names_and_prefixes_narrows_what_is_forwarded_and_false_turns_it_off[prefix]
+            tests/test_olmo_core_metrics.py::test_a_list_of_names_and_prefixes_narrows_what_is_forwarded_and_false_turns_it_off[neither-a-name-nor-a-prefix-and-a-name-left-out]
+            tests/test_olmo_core_metrics.py::test_a_list_of_names_and_prefixes_narrows_what_is_forwarded_and_false_turns_it_off[off]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_values_logged_late_for_past_steps_are_scalar_rows_on_those_steps_marked_whole_when_told
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_second_thread_logging_past_steps_while_training_steps_flushes_and_closes_loses_nothing
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_values_logged_after_capture_stopped_or_closed_are_dropped_and_change_nothing[stopped]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_values_logged_after_capture_stopped_or_closed_are_dropped_and_change_nothing[closed]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_logged_name_tensorquill_uses_itself_is_kept_apart_from_its_own_value
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_thousands_of_names_in_one_call_and_a_new_name_every_call_are_all_written
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_writer_a_full_queue_behind_stops_capture_once_while_another_thread_logs
         run: |
-          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it tests/test_olmo_core_two_ranks.py
+          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it tests/test_olmo_core_two_ranks.py tests/test_olmo_core_metrics.py
           python -c "$CASES_CHECK"
   server-binary:
     # The debug binary the SDK suite's shards (the server job) run against, built once and handed to them as an

@@ -4,7 +4,9 @@ started with the environment of a node of its own (RANK, WORLD_SIZE 2, LOCAL_RAN
 TensorQuill's callback given no run ID and both ranks writing to one folder (`TENSORQUILL_DIR`). With `skip`, the
 optimizer is SkipStepAdamW, trained 72 updates with the loss spike of `test_olmo_core_callback.py` planted on every
 rank at its update 68, and each rank writes OLMo-core's own "optim/step skipped" of every update to
-`<tmp>/skips<rank>.json`. Not a test module."""
+`<tmp>/skips<rank>.json`. With `metrics`, OLMo-core's bookkeeping runs on its own thread (`async_bookkeeping`) and
+collects its metrics every 3 updates; each rank records a metric of its own, `experiment/rank`, and writes what its
+callbacks were handed and on which threads to `<tmp>/metrics<rank>.json`. Not a test module."""
 
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ STEPS = 6
 SKIP_STEPS = 72
 
 
-def main(tmp: Path, skip: bool) -> None:
+def main(tmp: Path, case: str | None) -> None:
     import torch.distributed as dist
     from olmo_core.distributed.parallel import DataParallelType
     from olmo_core.distributed.utils import init_distributed
@@ -29,12 +31,27 @@ def main(tmp: Path, skip: bool) -> None:
     init_distributed(backend="gloo", timeout=timedelta(seconds=60))
     try:
         rank = dist.get_rank()
+        skip = case == "skip"
         options = {"optim": "skip_step_adamw", "steps": SKIP_STEPS} if skip else {"steps": STEPS}
         configs = base._configs(tmp, **options) if rank == 0 else None  # rank 0 writes the tokens file
         dist.barrier()
         configs = configs or base._configs(tmp, **options)
         configs["train_module"].dp_config = TransformerDataParallelConfig(name=DataParallelType.fsdp)
+        if case == "metrics":
+            configs["trainer"].async_bookkeeping = True
+            configs["trainer"].metrics_collect_interval = 3
         trainer = base._build(configs)
+        metrics = None
+        if case == "metrics":
+            from test_olmo_core_metrics import _Metrics
+
+            class Metrics(_Metrics):
+                def post_train_batch(self) -> None:
+                    super().post_train_batch()
+                    self.trainer.record_metric("experiment/rank", float(rank))
+
+            metrics = Metrics()
+            trainer.add_callback("spy", metrics)
         spy = base._SkipSpy() if skip else None
         if spy is not None:
             trainer.add_callback("spy", spy)
@@ -42,10 +59,13 @@ def main(tmp: Path, skip: bool) -> None:
         trainer.fit()
         if spy is not None:
             (tmp / f"skips{rank}.json").write_text(json.dumps(spy.skipped))
+        if metrics is not None:
+            (tmp / f"metrics{rank}.json").write_text(json.dumps({"given": metrics.given,
+                                                                 "threads": sorted(metrics.threads)}))
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2:] == ["skip"])
+    main(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else None)

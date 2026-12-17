@@ -7,7 +7,8 @@ PyTorch 2.11.0; not on a GPU.
 
 from __future__ import annotations
 
-from typing import Any, Callable, ClassVar
+import inspect
+from typing import Any, Callable, ClassVar, Sequence
 
 import torch
 from olmo_core.train.callbacks import Callback
@@ -26,8 +27,14 @@ from .capture_updates import SkipStepAdamWReader
 from .tracker import _brief, _say
 
 READ_AGAINST = "2.6.0"
+LEFT_OUT = ("throughput/device/TPS", "throughput/device/TPS (actual avg)", "throughput/device/MFU",
+            "throughput/device/MFU (actual avg)")
 
 _METHODS = ("pre_train", "pre_epoch", "pre_step", "pre_optim_step", "post_train_batch", "on_error", "close")
+_INIT_OPTIONS = frozenset(name for name in inspect.signature(init).parameters if name != "model")
+_OURS = {"auto_step": ("False", "the callback ends each update itself, numbered with OLMo-core's global_step"),
+         "mirror_scalars": ("False", "the callback forwards OLMo-core's metrics on the steps they belong to, and the "
+                                     "mirror would record W&B's copy of them again on the step in progress")}
 _TOTAL_NORM = "optim/total grad norm"
 
 
@@ -36,8 +43,11 @@ class TensorQuillCallback(Callback):
 
     Add it to the trainer once it is built, `trainer.add_callback("tensorquill", TensorQuillCallback())`, not to the
     `TrainerConfig`: a callback in the config enters the config that OLMo-core saves with the run, which an
-    experiment that compares configs at a resume would then refuse. Keyword arguments go to `tensorquill.init`
-    (`run_id=`, `every=`, `capture=`, ...), except `auto_step`, which is this callback's own.
+    experiment that compares configs at a resume would then refuse. `metrics=` is the callback's own; every other
+    keyword argument is one of `tensorquill.init`'s (`run_id=`, `every=`, `capture=`, ...), passed on unchanged,
+    and a name `init` does not take raises `TypeError`. The callback sets `auto_step=False` and
+    `mirror_scalars=False` itself and refuses either given as anything else, by name, and turns system readings
+    on (`system=True`) unless `system=False` is given.
 
     - **Start.** Capture starts in `pre_train`, after OLMo-core has loaded any checkpoint and before its dry-run
       batch, the model's first call; `start_step` defaults to the trainer's `global_step` there. The priority (100)
@@ -89,13 +99,42 @@ class TensorQuillCallback(Callback):
       goes on calling `step()` after `stop()` does. Training goes on unchanged either way.
     - **Once per trainer.** The first TensorQuill callback in the trainer's order records; another one, or the
       same one added under a second name, records nothing, said once.
+    - **Metrics.** The metrics OLMo-core hands its callbacks' `log_metrics(step, metrics)` (every
+      `metrics_collect_interval` updates, at a checkpoint save and at the end; on OLMo-core's bookkeeping thread
+      when it runs one) are logged with `session.log(values, step=step)`: scalar rows on the step OLMo-core names,
+      never a step, the losses, evaluators' values and other callbacks' metrics alike. A metric OLMo-core reduced
+      across ranks before handing it over (one recorded with a reduce type, as the loss is) is logged with
+      `whole=True`, so its row says it is the job's value; one recorded with none is the rank's own and unmarked.
+      `metrics=` narrows forwarding to a list of exact names and of prefixes ending with "/" (`["train/CE loss",
+      "eval/"]`); `metrics=False` forwards nothing. OLMo-core's tokens per second and MFU (`LEFT_OUT`, the
+      speed monitor's names in 2.6.0) are never forwarded, so that the throughput and MFU on TensorQuill's
+      records are computed from its own. A value `log` refuses (text, None, an integer past its digit limit) is
+      left out alone and said once by name; NaN and the infinities are kept, as `log` keeps them, and `log` sets
+      no limit on a name's length or on how many names there are. The tracker mirror is off, since it would record
+      OLMo-core's W&B values again on the step in progress. Any other error turns forwarding off for the rest of
+      the run with one warning; capture goes on. Tested Dec 17, 2026 on the CPU of an arm64 Mac with Python 3.12
+      and PyTorch 2.11.0, and on two CPU ranks with OLMo-core's bookkeeping on its own thread.
 
-    Not yet carried: the trainer's metrics, evaluation phases, and checkpoint saves and loads.
+    Not yet carried: evaluation phases, and checkpoint saves and loads.
     """
 
     priority: ClassVar[int] = 100
 
-    def __init__(self, **init_kwargs: Any) -> None:
+    def __init__(self, *, metrics: bool | Sequence[str] = True, **init_kwargs: Any) -> None:
+        if not isinstance(metrics, bool):
+            metrics = [metrics] if isinstance(metrics, str) else list(metrics)
+            if not all(isinstance(entry, str) and entry for entry in metrics):
+                raise TypeError("metrics= takes True, False or a list of metric names and prefixes (each ending with /)")
+        unknown = sorted(set(init_kwargs) - _INIT_OPTIONS)
+        if unknown:
+            raise TypeError(f"TensorQuillCallback takes metrics= and tensorquill.init's options; {', '.join(unknown)} "
+                            "is none of them")
+        for name, (value, why) in _OURS.items():
+            if name in init_kwargs and init_kwargs[name] is not False:
+                raise ValueError(f"TensorQuillCallback sets {name}={value} itself ({why}); "
+                                 f"{name}={init_kwargs[name]!r} is refused")
+        self.metrics = metrics
+        self._refused: set[str] = set()
         self.init_kwargs = init_kwargs
         self.session: Any = None
         self._off = False
@@ -128,11 +167,12 @@ class TensorQuillCallback(Callback):
         if sum(cb is self for cb in ours) > 1:
             _say("TensorQuill: the same TensorQuill callback was added to this trainer under more than one name; "
                  "it records once.", stacklevel=4)
-        kwargs = dict(self.init_kwargs)
+        kwargs = {**self.init_kwargs, "auto_step": False, "mirror_scalars": False}
+        kwargs.setdefault("system", True)
         kwargs.setdefault("start_step", self.trainer.global_step)
         if kwargs.get("updates") and SkipStepAdamW is not None:
             kwargs["update_adapters"] = {SkipStepAdamW: SkipStepAdamWReader(), **dict(kwargs.get("update_adapters") or {})}
-        self.session = init(self.trainer.train_module.model, auto_step=False, **kwargs)
+        self.session = init(self.trainer.train_module.model, **kwargs)
         if self.session.updates:
             self.trainer.train_module.optim.register_step_post_hook(self._read_updates)
         self._dry_run = self.session.not_a_step()
@@ -202,6 +242,48 @@ class TensorQuillCallback(Callback):
                 self._stop(error)
         with cuda_sync_debug_mode(0):
             self.session.step(step=step, lr=rates, skipped=skipped, microbatches=microbatches)
+
+    def log_metrics(self, step: int, metrics: dict[str, float]) -> None:
+        """Forward the metrics OLMo-core hands over for `step` as scalar rows on that step (`session.log(values,
+        step=step)`), those it reduced across ranks marked the job's (`whole=True`). Runs on OLMo-core's bookkeeping
+        thread under a process group with a CPU backend; never raises there and never stops capture."""
+        if self.session is None:
+            return
+        try:
+            reduced = getattr(self.trainer, "_metrics_reduce_type", None) or {}
+            kept = {name: value for name, value in metrics.items() if self._forwards(name)}
+            whole = {name: value for name, value in kept.items() if reduced.get(name) is not None}
+            own = {name: value for name, value in kept.items() if name not in whole}
+            for values, mark in ((whole, True), (own, False)):
+                if values:
+                    self._log(step, values, mark)
+        except Exception as error:  # noqa: BLE001  nothing here may reach OLMo-core's thread
+            self.metrics = False
+            _say(f"TensorQuill's OLMo-core callback could not forward the metrics of step {step} ({_brief(error)}), "
+                 "so it forwards none from here on; capture goes on.", stacklevel=3)
+
+    def _log(self, step: int, values: dict[str, Any], whole: bool) -> None:
+        """One `log` call for the values; when `log` refuses one of them (it refuses the whole call), one call a value,
+        each refused value left out and said once by name."""
+        try:
+            self.session.log(values, step=step, whole=whole)
+            return
+        except (TypeError, ValueError):
+            pass
+        for name, value in values.items():
+            try:
+                self.session.log({name: value}, step=step, whole=whole)
+            except (TypeError, ValueError) as error:
+                if name not in self._refused:
+                    self._refused.add(name)
+                    _say(f"TensorQuill: OLMo-core's metric {name[:200]!r} is not forwarded: {_brief(error)}.",
+                         stacklevel=4)
+
+    def _forwards(self, name: str) -> bool:
+        if name in LEFT_OUT or self.metrics is False:
+            return False
+        return self.metrics is True or any(name == entry or (entry.endswith("/") and name.startswith(entry))
+                                           for entry in self.metrics)
 
     def on_error(self, exc: BaseException) -> None:
         self._close("on_error", lambda: self.session.__exit__(type(exc), exc, exc.__traceback__))

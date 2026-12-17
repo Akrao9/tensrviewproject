@@ -85,7 +85,8 @@ class DisabledSession:
     def record_grad_norm(self, norm: Any, *, whole: bool = False) -> None:
         return None
 
-    def log(self, values: Mapping[str, Any] | None = None, *, step: Any = None, **named: Any) -> None:
+    def log(self, values: Mapping[str, Any] | None = None, *, step: Any = None, whole: bool = False,
+            **named: Any) -> None:
         return None
 
     def data(

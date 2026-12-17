@@ -520,7 +520,7 @@ def test_the_records_have_the_keys_of_the_plain_loop_that_makes_the_same_calls(t
     trainer.fit()
     (tmp_path / "plain").mkdir()
     plain_loop(tmp_path / "plain")
-    olmo_keys = {frozenset(r) for r in _records(out)}
+    olmo_keys = {frozenset(r) - {"system"} for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1, (olmo_keys, plain_keys)
 
@@ -599,7 +599,7 @@ def test_with_skip_step_adamw_the_records_have_the_keys_of_the_plain_loop_with_i
     trainer.fit()
     (tmp_path / "plain").mkdir()
     plain_loop(tmp_path / "plain", skip_at=set())
-    olmo_keys = {frozenset(r) for r in _records(out)}
+    olmo_keys = {frozenset(r) - {"system"} for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1 and "step_skipped" in next(iter(olmo_keys))
 
@@ -792,7 +792,7 @@ def test_with_update_sizes_the_records_have_the_keys_of_the_plain_loop_reading_t
     trainer.fit()
     (tmp_path / "plain").mkdir()
     plain_loop(tmp_path / "plain", skip_at=set(), updates=True)
-    olmo_keys = {frozenset(r) for r in _records(out)}
+    olmo_keys = {frozenset(r) - {"system"} for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1 and "update_rms" in next(iter(olmo_keys))
 
