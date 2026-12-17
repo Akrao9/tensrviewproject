@@ -388,6 +388,37 @@ def test_on_cuda_reading_the_update_sizes_makes_no_sync():
     assert all("update_not_read" not in r for r in sink.records)
 
 
+@pytest.mark.parametrize("order", ["fa", "af"], ids=["skipping-one-first", "skipping-one-second"])
+def test_beside_another_optimizer_the_readers_flag_adds_no_host_read(order):
+    """Under automatic steps, with a second FactorAdamW that never skips beside the one that skips at SKIPS, each
+    reader's flag is kept with no read of a tensor's value on the host, also when the skipping one steps after the
+    other ended the step (`order="af"`) and its flag is added to that step's row: the loop with update sizes makes the
+    reads it makes without them (no flush falls inside the counted steps). A plain AdamW would not do here: the
+    built-in Adam reading takes the step count from its CPU tensor, a read the counter counts though it is no device
+    sync."""
+    from test_optimizer_skip_flag import _Syncs
+
+    counts = {}
+    for updates in (False, True):
+        model = _model()
+        plain = FactorAdamW(model[0].parameters(), factors=[1.0] * len(SKIPS))
+        factor = FactorAdamW(model[2].parameters(), factors=SKIPS)
+        optimizers = {"a": plain, "f": factor}
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), capture="full", every=16, auto_step=True,
+                                   updates=updates, run_id="two",
+                                   **({"update_adapters": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}))
+        with _Syncs() as syncs:
+            for _ in SKIPS:
+                model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
+                for name in order:
+                    optimizers[name].step()
+                plain.zero_grad()
+                factor.zero_grad()
+        counts[updates] = syncs.count
+        session.close()
+    assert counts[True] == counts[False]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the sync check needs CUDA")
 def test_on_cuda_a_step_that_takes_the_readers_flag_makes_no_sync():
     """As the row above, with the step call given no `skipped=`, so it takes the flag the reader handed over: CUDA's
@@ -417,26 +448,30 @@ def test_on_cuda_a_step_that_takes_the_readers_flag_makes_no_sync():
     assert all("update_not_read" not in r for r in sink.records)
 
 
-def test_the_reader_makes_no_host_read():
-    """Reading the update sizes adds no read of a tensor's value on the host to the loop (the session's flush makes
-    its reads either way; with a flush every 16 steps none falls inside the counted steps)."""
+@pytest.mark.parametrize("auto, given", [(False, True), (False, False), (True, False)],
+                         ids=["flag-given-at-the-step", "the-readers-flag", "automatic-steps"])
+def test_the_reader_makes_no_host_read(auto, given):
+    """Reading the update sizes adds no read of a tensor's value on the host to the loop, whether the step call is
+    given the optimizer's flag, takes the one the reader handed over (no `skipped=`), or the steps are automatic (the
+    session's flush makes its reads either way; with a flush every 16 steps none falls inside the counted steps)."""
     from test_optimizer_skip_flag import _Syncs
 
     counts = {}
     for updates in (False, True):
         model = _model()
         optim = FactorAdamW(model.parameters(), factors=SKIPS)
-        session = tensorquill.init(model, sink=tensorquill.MemorySink(), capture="full", every=16, auto_step=False,
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), capture="full", every=16, auto_step=auto,
                                    updates=updates, run_id="factor",
                                    **({"update_adapters": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}))
         with _Syncs() as syncs:
             for _ in range(len(SKIPS)):
                 model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
                 optim.step()
-                if updates:
+                if updates and not auto:
                     session.record_updates(optim)
                 optim.zero_grad()
-                session.step(skipped=optim.step_skipped)
+                if not auto:
+                    session.step(**({"skipped": optim.step_skipped} if given else {}))
         counts[updates] = syncs.count
         session.close()
     assert counts[True] == counts[False]
