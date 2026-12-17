@@ -665,8 +665,8 @@ def test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_upda
 def test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call(foreach, auto):
     """SkipStepAdamW itself in a plain loop, without OLMo-core's trainer: the loop gives it each loss, a spike is planted
     at update 10, and the reader is registered in the `init` call. Every applied update's size is the weights' change
-    (float64, weight decay 0) and the skipped one has none. With the flag given to `step` nothing is said of it; with
-    the optimizer hooks ending the steps, no flag reaches the record and its refused value is said once."""
+    (float64, weight decay 0) and the skipped one has none, and reads skipped by the optimizer: with the flag given to
+    `step`, and with the optimizer hooks ending the steps, where the reader hands the flag over. Nothing is said."""
     from olmo_core.optim import SkipStepAdamW
 
     from tensorquill.capture_updates import SkipStepAdamWReader
@@ -698,8 +698,9 @@ def test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call(fore
     for i, record in enumerate(records):
         if not skipped[i]:
             assert record["update_rms"] == pytest.approx(sizes[i], rel=1e-6), record["step"]
-    said = [r["update_not_read"] for r in records if "update_not_read" in r]
-    assert said == [] if not auto else (len(said) == 1 and "not a finite number" in said[0]["SkipStepAdamW"])
+    assert [i + 1 for i, r in enumerate(records) if r["step_skipped"]] == [UPDATE_SPIKE_AT]
+    assert records[UPDATE_SPIKE_AT - 1]["step_skipped_by"] == "optimizer"
+    assert [r["update_not_read"] for r in records if "update_not_read" in r] == []
 
 
 def test_with_updates_a_reader_given_for_skip_step_adamw_wins_over_the_callbacks(tmp_path, out):

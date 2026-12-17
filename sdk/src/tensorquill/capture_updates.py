@@ -119,6 +119,14 @@ class UpdateReader:
     def after(self, optimizer: Any, before: Any) -> Any:
         raise NotImplementedError
 
+    def skipped(self, optimizer: Any) -> Any:
+        """The optimizer's own flag for the update `after` just read, a 0-d tensor (1 skipped, 0 applied) left on its
+        device, or None: an optimizer that decides on the device whether to apply its update (OLMo-core's
+        SkipStepAdamW). Given, the session takes it as the step's `skipped=` when the step call gives none, so the
+        record says the optimizer skipped the update also when the optimizer hooks end the steps. Never read on the
+        host."""
+        return None
+
 
 class Resolved(NamedTuple):
     """What `resolve` found for one optimizer: `source` is `EXPLICIT`, `PROVIDER` or `BUILTIN` with the reader (None
@@ -517,11 +525,10 @@ class SkipStepAdamWReader(UpdateReader):
     reading, the size is the shard's, not the whole parameter's this module's measurement asks for.
 
     A skipped update is never given a size: the value is divided by `step_skipped == 0` on the device, so a skipped
-    step, or a factor that is neither 0 nor 1, gives a value that is not finite, which the session refuses on the
-    device and says once; the evidence then lists the update size under `not_checked` and reads `update_spike`
-    unavailable, the run degraded, since nothing told it the update was skipped. Give the optimizer's `step_skipped`
-    to `session.step(skipped=...)` as well, as the OLMo-core callback does: the record then says the update was
-    skipped by the optimizer, its sizes are left out and nothing is said. An optimizer without a 0-d `step_skipped` tensor or a `stepfix` bool, a group without
+    step, or a factor that is neither 0 nor 1, gives a value that is not finite. The reader hands the optimizer's
+    `step_skipped` to the step as well (`skipped`), which takes it when the step call gives no `skipped=` (with the
+    optimizer hooks ending the steps, or a `step()` without it), as when the OLMo-core callback gives it: the record
+    then says the update was skipped by the optimizer, its sizes are left out and nothing is said. An optimizer without a 0-d `step_skipped` tensor or a `stepfix` bool, a group without
     `lr`, `betas` or `eps`, and a state without `exp_avg`, `exp_avg_sq` and a 0-d `step` tensor are not read,
     with the reason; nothing is read on the host. The work is the built-in Adam reading's, all on the device: one
     float32 temporary the size of each parameter's moments (two for moments kept in a lower precision), elementwise
@@ -573,6 +580,10 @@ class SkipStepAdamWReader(UpdateReader):
                 out[p] = (size / math.sqrt(update.numel()) / (flag.detach() == 0)).float()
         return out
 
+    def skipped(self, optimizer: Any) -> Any:
+        flag = getattr(optimizer, "step_skipped", None)
+        return flag if isinstance(flag, torch.Tensor) and flag.dim() == 0 else None
+
 
 _BY_OPTIMIZER = ("optimizer", "scaler_and_optimizer")
 
@@ -614,6 +625,7 @@ class UpdateTracker:
         self._last_rows: dict[int, set[int]] = {}
         self._readers: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
         self._readers_off: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
+        self.reader_skipped: Any = None
         self._reasons: dict[str, list[tuple[str, str, int | None, int | None]]] = {}
         self._reasons_placed: dict[str, tuple[set[int], list[tuple[str, str, int | None, int | None]]]] = {}
         self._pending: dict[int, tuple[Any, Any]] = {}
@@ -929,6 +941,9 @@ class UpdateTracker:
                 values = reader.after(optimizer, None)
             else:
                 values = reader(optimizer)
+            if callable(getattr(reader, "skipped", None)):
+                flag = reader.skipped(optimizer)
+                self.reader_skipped = flag if isinstance(flag, torch.Tensor) and flag.dim() == 0 else None
         except Exception as error:  # noqa: BLE001
             if self._from_signal_handler(error):
                 raise

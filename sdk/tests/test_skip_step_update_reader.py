@@ -148,11 +148,7 @@ def test_each_applied_update_is_the_weights_change_also_after_skips(stepfix, aut
         assert sizes.keys() == truths[i].keys()
         for name, size in sizes.items():
             assert size == pytest.approx(truths[i][name], rel=1e-6), (i, name)
-    said = [r["update_not_read"] for r in records if "update_not_read" in r]
-    if auto:  # no flag reaches the record: the first skipped update's value is refused and said, once
-        assert len(said) == 1 and "not a finite number of 0 or more" in said[0]["FactorAdamW"]
-    else:
-        assert said == []
+    assert [r["update_not_read"] for r in records if "update_not_read" in r] == []
 
 
 def test_with_the_flag_given_a_skipped_update_has_no_size_and_nothing_is_said():
@@ -163,26 +159,74 @@ def test_with_the_flag_given_a_skipped_update_has_no_size_and_nothing_is_said():
     assert all("update_not_read" not in r for r in records)
 
 
-def test_with_no_flag_on_the_record_a_skipped_update_still_has_no_size():
-    """The optimizer hooks end the steps (`auto_step`), so nothing tells the record the update was skipped: the reader
-    gives a value that is not finite for a skipped update, the session refuses it on the device and says so once,
-    and no size is recorded, never a size of 0 or the moments' size of an update that was not applied."""
-    records, truths = _train(auto=True)
+@pytest.mark.parametrize("auto", [True, False], ids=["auto", "manual-no-flag"])
+def test_with_no_flag_given_the_readers_flag_reports_a_skipped_update_as_the_optimizers(auto):
+    """The optimizer hooks end the steps (`auto_step`), or the loop reads the updates and gives `step()` no
+    `skipped=`: the reader hands the optimizer's own flag to the step, so each skipped update reads skipped by the
+    optimizer, with no size, and nothing is said; the applied ones read applied, from the optimizer alone, and no
+    check is claimed of a loss scaler."""
+    records, truths = _train(auto=auto, flag=False)
     skipped = [i for i, f in enumerate(SKIPS) if f == 0.0]
-    assert all("update_rms" not in records[i] for i in skipped)
+    assert [i for i, r in enumerate(records) if r["step_skipped"]] == skipped
+    assert all(records[i]["step_skipped_by"] == "optimizer" and "update_rms" not in records[i] for i in skipped)
     assert all(truths[i][name] == 0.0 for i in skipped for name in truths[i])
-    said = [r["update_not_read"] for r in records if "update_not_read" in r]
-    assert len(said) == 1 and "not a finite number of 0 or more" in said[0]["FactorAdamW"]
+    assert all(r["step_skipped_from"] == "optimizer" for r in records)
+    assert [r["update_not_read"] for r in records if "update_not_read" in r] == []
+    evidence = tensorquill.build_evidence(records)
+    assert evidence["skipped_updates"]["optimizer"] == 3 and "not_checked" not in evidence
+    assert evidence["kind_checks"]["update_spike"]["value"] != "unavailable"
+
+
+def test_a_flag_handed_over_inside_not_a_step_is_not_on_the_next_steps_record():
+    """A warm-up update inside `not_a_step()` that the optimizer skipped, read with `record_updates`: the flag the reader
+    handed over is the marker's, gone at its end: the update after it, read without `record_updates` (which would hand
+    over a flag of its own), has no verdict, and the next reads applied."""
+    model = _model()
+    optim = FactorAdamW(model.parameters(), factors=[0.0, 1.0, 1.0])
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, auto_step=False, updates=True,
+                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+    with session.not_a_step():
+        model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
+        optim.step()
+        session.record_updates(optim)
+        optim.zero_grad()
+    for update in range(2):
+        model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
+        optim.step()
+        if update:
+            session.record_updates(optim)
+        optim.zero_grad()
+        session.step()
+    session.close()
+    assert [r.get("step_skipped") for r in sink.records] == [None, False]
+
+
+def test_a_skipped_given_at_the_step_call_is_the_verdict_and_the_readers_flag_is_not_added():
+    """The loop says `skipped=False` at every step call, the caller's word: the record says so even where the optimizer
+    skipped, as the caller's verdict, and the reader's flag adds nothing to it."""
+    model = _model()
+    optim = FactorAdamW(model.parameters(), factors=SKIPS)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, auto_step=False, updates=True,
+                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+    for _ in SKIPS:
+        model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
+        optim.step()
+        session.record_updates(optim)
+        optim.zero_grad()
+        session.step(skipped=False)
+    session.close()
+    assert all(r["step_skipped"] is False and "step_skipped_by" not in r and "step_skipped_from" not in r
+               for r in sink.records)
 
 
 @pytest.mark.parametrize("flag", [True, False], ids=["flag", "no-flag"])
 def test_a_factor_neither_0_nor_1_is_not_read_and_says_why(flag):
+    """Given at the step call or handed over by the reader, a flag of 0.5 reads skipped with why it was not read."""
     records, _ = _train([1.0, 0.5, 1.0], flag=flag)
     assert "update_rms" in records[0] and "update_rms" in records[2] and "update_rms" not in records[1]
-    if flag:
-        assert records[1]["step_skipped"] is True and "neither 0 nor 1" in records[1]["step_skipped_not_read"]
-    else:
-        assert "not a finite number of 0 or more" in records[1]["update_not_read"]["FactorAdamW"]
+    assert records[1]["step_skipped"] is True and "neither 0 nor 1" in records[1]["step_skipped_not_read"]
 
 
 def _unknown(what):

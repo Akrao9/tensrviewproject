@@ -274,7 +274,7 @@ def _learning_rates(optimizer: Any) -> list[float] | None:
 NOT_A_STEP_PHASE = "not_a_step"
 _KEPT_BUFFERS = ("_grad", "_clip", "_update", "_spread")
 _KEPT_FLAGS = ("_grads_recorded", "_grads_partial", "_read_all", "_by_hand", "_clip_recorded", "_clip_unread",
-               "_clip_step_calls", "_clip_whole", "_update_recorded", "_spread_recorded", "_spread_scope",
+               "_clip_step_calls", "_clip_whole", "_update_recorded", "_reader_skipped", "_spread_recorded", "_spread_scope",
                "_pending_data_wait")
 
 
@@ -647,8 +647,11 @@ class _StepAccount:
                 stepped_with = callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
                 if follows and not s._update_recorded:
                     self.read_late_updates(optimizer, closure=stepped_with)
-                elif s._updates_tracker.read_step(optimizer, s._update, s._next_step, closure=stepped_with):
-                    s._update_recorded = True
+                    s._updates_tracker.reader_skipped = None
+                else:
+                    if s._updates_tracker.read_step(optimizer, s._update, s._next_step, closure=stepped_with):
+                        s._update_recorded = True
+                    self.take_reader_skipped()
             if follows:
                 self.follow()
                 s._observe_again(optimizer)
@@ -1133,6 +1136,14 @@ class _StepAccount:
             self.take_back_step(self.wrapped)
             raise
 
+    def take_reader_skipped(self) -> None:
+        """Keep the skip flag an update reader handed over for the update it just read (`UpdateReader.skipped`) for this
+        step, as a step call's `skipped=` tensor is kept (`_kept_skip_flag`): device work alone, no read."""
+        s = self.session
+        flag, s._updates_tracker.reader_skipped = s._updates_tracker.reader_skipped, None
+        if flag is not None:
+            s._reader_skipped = _kept_skip_flag(flag)
+
     def count_end(self) -> int:
         """Count one step end and give the count before it. The one place a session's step ends are counted, whatever
         ended the step: a committed step (`commit`), and every step end whose record is not written
@@ -1162,6 +1173,9 @@ class _StepAccount:
         s = self.session
         if s._not_a_step is not None:
             s._not_a_step.cut_by_step(s._next_step if step is None else step, self._warn, 4 + self.wrapped)
+        reader_skipped, s._reader_skipped = s._reader_skipped, None
+        if optimizer_skipped is None and caller_skipped is None:
+            optimizer_skipped = reader_skipped
         ticks = self.count_end()
         if s._said_later:
             s._say_later()

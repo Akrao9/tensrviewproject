@@ -777,6 +777,7 @@ class Session:
         self._update = torch.zeros(n_params if self.updates else 0, 2, **f32)
         self._ring_update = torch.zeros(every, *self._update.shape, **f32)
         self._update_recorded = False
+        self._reader_skipped: torch.Tensor | None = None
         self._ring_update_seen: list[bool] = []
         this = weakref.ref(self)
         self._updates_tracker = _updates.UpdateTracker(
@@ -2131,6 +2132,7 @@ class Session:
             raise RuntimeError("pass updates=True to tensorquill.init to record update sizes")
         if self._updates_tracker.read_step(optimizer, self._update, self._next_step, manual=True):
             self._update_recorded = True
+        self._step_account.take_reader_skipped()
 
     @torch.no_grad()
     def record_grad_norm(self, norm: torch.Tensor | float, *, whole: bool = False) -> None:
@@ -3665,6 +3667,7 @@ class Session:
             self._clip_unread = None
             self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
             self._clip_whole = None
+            self._reader_skipped = None
             lost = sorted(self._pending_scalars) + [
                 f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})" for _ in [0]
                 if self._pending_checkpoint]
