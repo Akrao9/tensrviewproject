@@ -317,6 +317,28 @@ def test_the_mcp_all_ranks_status_reads_a_shared_folder(tmp_path):
     assert [(row["rank"], row["judged"]) for row in answer["per_rank"]] == [(0, True), (1, True)]
 
 
+
+def test_the_mcp_whole_series_of_a_shared_folder_gives_every_steps_values_and_names_a_rank_kept_out(tmp_path):
+    """MCP `get_series` with `whole` gives a shared folder's run every step's whole values, as it gives a store's run
+    folder's, with the same rules as the folder's all-ranks view: a rank two processes wrote as is kept out by name."""
+    from tensorquill import mcp_server
+
+    records = _dated(two_ranks(steps=range(4)))
+    _folder(tmp_path, records)
+    series = mcp_server.get_series(mcp_server.Source(tmp_path), {"name": "w", "whole": True})
+    (one,) = series["groups"]
+    assert one["ranks"] == [0, 1] and one["steps"] == [0, 1, 2, 3]
+    assert one["values"]["grad_norm"] == [5.0] * 4 and one["by_rank"] == {"0": [3.0] * 4, "1": [4.0] * 4}
+    assert series["not_checked"] == []
+    total = mcp_server.get_series(mcp_server.Source(tmp_path), {"name": "grad_norm", "whole": True})
+    assert total["groups"][0]["steps"] == [0, 1, 2, 3]
+    with (tmp_path / "r.rank1.4242.jsonl").open("w", encoding="utf-8") as out:
+        for row in records[1]:
+            out.write(json.dumps({**row, "attempt": row["attempt"] + 7}) + "\n")
+    kept = mcp_server.get_series(mcp_server.Source(tmp_path), {"name": "w", "whole": True})
+    assert all(value is None for group in kept["groups"] for value in group["values"]["grad_norm"])
+    assert {(n["why"], tuple(n["ranks"])) for n in kept["not_checked"]} == {("rank_collision", (1,))}
+
 def test_a_total_norm_recorded_whole_by_the_caller_is_said_to_be_the_jobs_not_a_slices():
     """OLMo-core reduces its total norm across ranks before the adapter records it (`record_grad_norm(whole=True)`);
     capture's own norms on a sharded model are each rank's slices."""

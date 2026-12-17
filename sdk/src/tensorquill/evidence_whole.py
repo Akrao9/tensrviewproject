@@ -617,7 +617,13 @@ def whole_norms(source: str | Path) -> dict[str, Any]:
     """Every step's whole values of a run folder in a server's store (`runs/<run_id>`): `whole_series` over every
     `rank=<n>` folder's stored records (every attempt; reading the parts needs pyarrow), with the stops and the
     ended ranks the run's status (`watchdog.json`) gives. A rank the labels name that has no folder is
-    `no_records`."""
+    `no_records`. Of a folder of records files every rank writes to, the run its all-ranks view reads
+    (`evidence_all_ranks.records_whole_norms`)."""
+    from . import evidence_all_ranks as _ev_all_ranks
+
+    found = _ev_all_ranks.records_whole_norms(source)
+    if found is not None:
+        return found
     folder = Path(source)
     records: dict[int, list[dict[str, Any]]] = {}
     for entry in sorted(folder.iterdir()):

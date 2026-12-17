@@ -1420,20 +1420,11 @@ def _records_options(found: Mapping[str, Any]) -> None:
                          " --rank N")
 
 
-def _records_view(source: Path) -> dict[str, Any] | None:
-    """The all-ranks view of a run kept as records files in one folder all ranks write to (`_records_run`; the other
-    runs there are named in `read_from.other_runs_here`, never read with it): each rank
-    judged here from its records by `build_evidence` and the ranks put together by `combine_rank_evidence`, as
-    `compare` reads such a run, with the whole values the judge gives for the same records (`newest_whole` over
-    each rank's `RankSlices`, the ends and stops from the markers beside the files) under `whole_norms`. Unlike the
-    view of a store, the incidents are worked out here, from every record, at every look.
-
-    A rank is kept out, unknown with why and named in the whole values' `not_checked`, when its file cannot be read
-    just now (`not_read`: read again at the next look), when two processes wrote as it (`rank_collision`: the second
-    writer's `<run_id>.rank<N>.<pid>.jsonl`), or when its file holds records of another run ID (`other_run_id`):
-    records of two run IDs are never combined. A rank the labels name with no file of this run is `no_records`,
-    and the other run IDs this folder holds records of that rank under are said. None when `source` is not a
-    folder of records files."""
+def _records_read(source: Path) -> dict[str, Any] | None:
+    """What the all-ranks view of a folder of records files reads (`_records_view`), and what every step's whole values
+    of it come from (`records_whole_norms`): the run written to last and the folder's runs; the ranks kept out, each
+    with its `(why, reason)` (`rank_collision`, `not_read`, `other_run_id`); the evidence of the ranks read
+    (`opened`) and their records and ends (`held`). None when `source` is not a folder of records files."""
     from . import compare as _compare
 
     found = _records_run(source)
@@ -1479,6 +1470,51 @@ def _records_view(source: Path) -> dict[str, Any] | None:
         held = {}
         opened = None
     held_out.update((n, ("not_read", why)) for n, why in (held.get("unread_ranks") or {}).items())
+    return {"run": run, "runs": runs, "run_id": run_id, "held_out": held_out, "opened": opened, "held": held}
+
+
+def _elsewhere(read: Mapping[str, Any], entries: Iterable[Mapping[str, Any]]) -> dict[int, list[str]]:
+    """The other run IDs the folder holds records of each rank named in `entries` under."""
+    return {n: [other["run_id"] for other in read["runs"] if other is not read["run"] and n in other["files"]]
+            for n in {r for entry in entries for r in entry.get("ranks") or ()}}
+
+
+def records_whole_norms(source: str | Path) -> dict[str, Any] | None:
+    """Every step's whole values of the run a folder of records files holds, the run its all-ranks view reads
+    (`_records_view`): `whole_series` over each rank's records, with the ranks that view keeps out named at each
+    step, and the ends and stops from the markers beside the files. None for any other folder."""
+    read = _records_read(Path(source))
+    if read is None:
+        return None
+    held, held_out = read["held"], read["held_out"]
+    ends = held.get("run_ends") or {}
+    kept = {n: rows for n, rows in (held.get("rank_records") or {}).items() if n not in held_out}
+    found = _ev_whole.whole_series(kept, stops=_ev_whole.stops_from_ends(ends), ended=_ev_whole.ended_from_ends(ends),
+                                   held_out=held_out)
+    for entry in found["steps"]:
+        _ev_whole.said_elsewhere(entry["not_checked"], _elsewhere(read, entry["not_checked"]))
+    return found
+
+
+def _records_view(source: Path) -> dict[str, Any] | None:
+    """The all-ranks view of a run kept as records files in one folder all ranks write to (`_records_run`; the other
+    runs there are named in `read_from.other_runs_here`, never read with it): each rank
+    judged here from its records by `build_evidence` and the ranks put together by `combine_rank_evidence`, as
+    `compare` reads such a run, with the whole values the judge gives for the same records (`newest_whole` over
+    each rank's `RankSlices`, the ends and stops from the markers beside the files) under `whole_norms`. Unlike the
+    view of a store, the incidents are worked out here, from every record, at every look.
+
+    A rank is kept out, unknown with why and named in the whole values' `not_checked`, when its file cannot be read
+    just now (`not_read`: read again at the next look), when two processes wrote as it (`rank_collision`: the second
+    writer's `<run_id>.rank<N>.<pid>.jsonl`), or when its file holds records of another run ID (`other_run_id`):
+    records of two run IDs are never combined. A rank the labels name with no file of this run is `no_records`,
+    and the other run IDs this folder holds records of that rank under are said. None when `source` is not a
+    folder of records files."""
+    read = _records_read(source)
+    if read is None:
+        return None
+    run, runs, run_id = read["run"], read["runs"], read["run_id"]
+    held_out, opened, held = read["held_out"], read["opened"], read["held"]
     by_rank = held.get("rank_records") or {}
     ends = held.get("run_ends") or {}
     if opened is not None:
@@ -1496,9 +1532,7 @@ def _records_view(source: Path) -> dict[str, Any] | None:
     block = _ev_whole.newest_whole(slices, stops=_ev_whole.stops_from_ends(ends), ended=_ev_whole.ended_from_ends(ends),
                                    held_out=held_out)
     if block is not None:
-        _ev_whole.said_elsewhere(block["not_checked"], {
-            n: [other["run_id"] for other in runs if other is not run and n in other["files"]]
-            for n in {r for entry in block["not_checked"] for r in entry.get("ranks") or ()}})
+        _ev_whole.said_elsewhere(block["not_checked"], _elsewhere(read, block["not_checked"]))
     judged, unknown = combined.get("judged_ranks") or [], combined.get("unknown_ranks") or []
     stopped = set(combined.get("capture_stopped_ranks") or ())
     why = {**(read_from.get("unknown_why") or {}), **{n: said for n, (_, said) in held_out.items()}}

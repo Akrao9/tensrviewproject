@@ -455,7 +455,8 @@ WHOLE_COLUMNS = ("grad_norm", "weight_norm")
 def _whole_series(source: Source, name: str, kind: str | None, stat: str | None, start: int | None, end: int | None,
                   max_points: int, fits: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
     """A sharded parameter's whole values (or, for `grad_norm`, the whole model's total) per step, combined from the
-    stored records of every rank of a run folder by `evidence_whole.whole_series`: per replica group its ranks, the
+    stored records of every rank of a run folder, or the records of the run a folder of records files every rank
+    writes to holds (`evidence_whole.whole_norms`), by `evidence_whole.whole_series`: per replica group its ranks, the
     steps, the whole values and each rank's slice's value; the steps of the range at which a value was not made,
     each with its ranks and why (`not_checked`); the parameter's reason when it is sharded and never combined. Read
     on each call, with no index kept; thinned to `max_points` steps as any series is."""
@@ -466,7 +467,8 @@ def _whole_series(source: Source, name: str, kind: str | None, stat: str | None,
     shape, folder, _ = source.locate()
     if shape != "store":
         raise ToolError("whole values are combined from every rank's records of a run folder in a tensorquill-server"
-                        " store: start the server on the run folder (runs/<run_id>) to read them.")
+                        " store, or of a folder of records files every rank writes to: start the server on the run"
+                        " folder (runs/<run_id>) or on that folder to read them.")
     found = _ev_whole.whole_norms(folder)
     total = name == "grad_norm"
     columns = ("grad_norm",) if total else tuple(c for c in WHOLE_COLUMNS if stat in (None, c))
