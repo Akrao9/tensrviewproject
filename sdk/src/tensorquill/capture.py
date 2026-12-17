@@ -23,6 +23,7 @@ import numbers
 import operator
 import os
 import queue
+import re
 import shlex
 import shutil
 import signal
@@ -424,6 +425,21 @@ QUEUE_LOCK_SECONDS = 1.0
 SCALARS_LOCK_SECONDS = 1.0
 
 SCALARS_FLUSH_SECONDS = 10.0
+
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _list_folder(text: str) -> tuple[list[str] | None, str | None]:
+    """A checkpoint folder's names, or None and why they were not read: `remote` for a URL, which is never looked
+    at, `missing` for a folder not there, `unreadable` for one that cannot be listed."""
+    if _URL.match(text):
+        return None, "remote"
+    try:
+        return [entry.name for entry in Path(text).iterdir()], None
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
 
 
 _is_dynamo_compiling = torch.compiler.is_dynamo_compiling
@@ -892,6 +908,8 @@ class Session:
         self._ring_data: list[Any] = []
         self._pending_checkpoint: dict[str, Any] = {}
         self._ring_checkpoint: list[dict[str, Any] | None] = []
+        self._handed_checkpoints: collections.deque[tuple[dict[str, Any], str, int | None]] = collections.deque()
+        self._deferred_saves: list[dict[str, Any]] = []
         self._snapshot_due = start_step > 0
         self._snapshot_before: int | None = None
         self._each_snapshot: dict[int, int | None] | None = None
@@ -2569,6 +2587,15 @@ class Session:
             self._late_said = False
             raise
 
+    def _leave_out_deferred(self) -> None:
+        """At `close()`: saves still waiting for a row (`_place_deferred`), which no step follows, are left out and
+        said once in a warning, as a load after the last step is that finds no row (`_attach_pending_load`)."""
+        if self._deferred_saves:
+            steps = ", ".join(str(manifest["after_step"]) for manifest in self._deferred_saves)
+            self._deferred_saves = []
+            _warn(f"TensorQuill: checkpoint saves recorded after the last step (after steps {steps}) were left out of "
+                  "the records: every step in memory already carries a save", stacklevel=3)
+
     def _attach_pending_load(self) -> None:
         """At `close()`: a checkpoint load recorded after the last step, which no step follows (the Hugging Face
         `Trainer`'s `load_best_model_at_end` loads after the last step and before `on_train_end`), goes on the newest
@@ -2891,8 +2918,8 @@ class Session:
             pass
         return found
 
-    def checkpoint_files(self, folder: str | Path, *, event: str = "save", resume_config: Any = None,
-                         resume_allowed: Any = ()) -> None:
+    def checkpoint_files(self, folder: str | Path, *, event: str = "save", after_step: int | None = None,
+                         record_folder: bool = False, resume_config: Any = None, resume_allowed: Any = ()) -> None:
         """`checkpoint` for a checkpoint folder, as the Hugging Face `Trainer` and Accelerate's
         `save_state` write: the components are read from the file names (`optimizer.pt`,
         `scheduler.pt`, `scaler.pt`, `rng_state*.pth` or `random_states_*.pkl`, the model's
@@ -2905,25 +2932,58 @@ class Session:
         and the JSON header are read, never a tensor's bytes. A folder with only pickled weights
         (`.bin`, `.pt`) is not opened, and a header that cannot be trusted is refused: both read
         `{"state": "unavailable", "why": "folder"}`, a refusal with its reason. A save opens no
-        file. `resume_config=` and `resume_allowed=` are `checkpoint`'s, with the sidecar inside the folder."""
+        file. `resume_config=` and `resume_allowed=` are `checkpoint`'s, with the sidecar inside the folder.
+
+        With `record_folder=True` the folder is on the record as the text given (`folder`: a path can hold a user's
+        or a bucket's name, so it is written only when asked for), and a folder whose contents are not read is still
+        recorded, with no component and `contents: {"state": "unavailable", "why": ...}` saying why: named by a URL
+        (`s3://`, `gs://` and the like, never looked at: `remote`), not there (`missing`), not listed
+        (`unreadable`), or holding none of the names above (`layout`, as an OLMo-core checkpoint folder). Nothing in
+        the folder is opened then, and the readers list a resume judged from it under `not_checked`, never a
+        component missing. Without it a folder that cannot be listed records nothing, and one of another layout
+        records no component.
+
+        `after_step=` names the step a save followed, for a save that completed in the background while later steps
+        ran (OLMo-core's asynchronous checkpoint): it goes on that step's record while the step is in memory, else on
+        the oldest later one that carries no save, else on the next step's, keeping its own `after_step`; one left
+        without a record at `close()` is said once. A save from a thread other than the one that made the session is
+        handed to that thread, which records it at its next step end, `flush()` or `close()`, as having followed the
+        step given, or the newest committed when the call was made. One made after `close()` is dropped. Run on
+        macOS with Python 3.12 and PyTorch 2.15.0, Dec 17, 2026."""
         if self._closed_call("checkpoint_files()"):
             return
-        try:
-            names = [entry.name for entry in Path(folder).iterdir()]
-        except OSError:
-            return
-        manifest = files_manifest(names)
+        if after_step is not None and (type(after_step) is not int or after_step < 0):
+            raise TypeError(f"after_step= takes the step a save followed, a whole number from 0, not {after_step!r}")
+        if after_step is not None and event != "save":
+            raise ValueError("after_step= names the step a save followed; a load takes none")
+        text = os.fspath(folder)
+        text = text.decode(errors="replace") if isinstance(text, bytes) else text
+        if record_folder:
+            names, why = _list_folder(text)
+        else:
+            try:
+                names, why = [entry.name for entry in Path(folder).iterdir()], None
+            except OSError:
+                return
+        manifest = files_manifest(names or ())
+        if record_folder:
+            if why is None and not manifest["components"]:
+                why = "layout"
+            if why is not None:
+                manifest["contents"] = {"state": "unavailable", "why": why}
+            manifest["folder"] = text
         if event == "load":
-            step = trainer_global_step(folder, names)
+            step = trainer_global_step(folder, names) if names is not None else None
             if step is not None:
                 manifest["counters"] = {"global_step": step}
             try:
-                manifest["tensors"] = folder_tensor_coverage(folder, self._model, names)
+                manifest["tensors"] = (folder_tensor_coverage(folder, self._model, names) if names is not None
+                                       else dict(FOLDER_TENSORS))
             except Exception:  # noqa: BLE001  nothing here may stop the training
                 manifest["tensors"] = {**FOLDER_TENSORS, "why": "error"}
         if resume_config is not None:
             self._resume_config(manifest, event, resume_config, folder, resume_allowed)
-        self._record_manifest(manifest, event)
+        self._record_manifest(manifest, event, after_step)
 
     def _resume_config(self, manifest: dict[str, Any], event: str, given: Any, target: Any, allowed: Any) -> None:
         """`manifest["resume_config"]` for `checkpoint` and `checkpoint_files` (`resume_config.save_entry`,
@@ -2945,16 +3005,81 @@ class Session:
                                          else {"v": _resume_config.CONFIG_VERSION, "state": "unavailable",
                                                "why": "error"})
 
-    def _record_manifest(self, manifest: dict[str, Any], event: str) -> None:
+    def _record_manifest(self, manifest: dict[str, Any], event: str, after_step: int | None = None) -> None:
         if event not in ("save", "load"):
             raise ValueError('event must be "save" or "load"')
+        if event == "save" and threading.get_ident() != self._data_thread:
+            if after_step is None and self._steps_committed:
+                after_step = self._next_step - 1
+            self._handed_checkpoints.append((manifest, event, after_step))
+            return
+        self._place_handed(later=True)
+        self._place_manifest(manifest, event, after_step)
+        if self._deferred_saves:
+            self._place_deferred()
+
+    def _place_handed(self, later: bool = False) -> None:
+        """The checkpoint notes another thread handed over (`_record_manifest`), placed on this thread, oldest first;
+        with `later`, the saves among them only made to wait, for the caller to place with its own."""
+        handed = self._handed_checkpoints
+        while handed:
+            try:
+                manifest, event, after_step = handed.popleft()
+            except IndexError:
+                break
+            self._place_manifest(manifest, event, after_step, later=True)
+        if self._deferred_saves and not later:
+            self._place_deferred()
+
+    def _place_deferred(self) -> None:
+        """Saves given with the step they followed (`after_step=`, or handed from another thread): each on that step's
+        row while it is in memory, else on the oldest row of a later step that carries no save; one with no such row
+        waits for the next step's row. A save takes its own step's row from a save of an earlier step placed there,
+        which is placed again."""
+        rows = list(zip(range(len(self._ring_checkpoint)), self._steps))
+        waiting, moved = [], []
+        for manifest in self._deferred_saves:
+            step = manifest["after_step"]
+            own = [at for at, at_step in rows if at_step == step]
+            row = (self._ring_checkpoint[own[-1]] or {}) if own else None
+            riding = row.get("save") if row is not None else None
+            if row is None or (riding is not None and riding.get("after_step") == step):
+                waiting.append(manifest)
+                continue
+            if riding is not None:
+                moved.append(riding)
+            row["save"] = manifest
+            self._ring_checkpoint[own[-1]] = row
+        left = []
+        for manifest in waiting + moved:
+            step = manifest["after_step"]
+            for at, at_step in rows:
+                row = self._ring_checkpoint[at] or {}
+                if at_step > step and "save" not in row:
+                    row["save"] = manifest
+                    self._ring_checkpoint[at] = row
+                    break
+            else:
+                left.append(manifest)
+        self._deferred_saves = left
+
+    def _place_manifest(self, manifest: dict[str, Any], event: str, after_step: int | None, later: bool = False) -> None:
         last = self._next_step - 1 if self._steps_committed else None
         if event == "save":
-            manifest["after_step"] = last
+            manifest["after_step"] = last if after_step is None else after_step
+            if after_step is not None:
+                self._deferred_saves.append(manifest)
+                if not later:
+                    self._place_deferred()
+                return
             if self._steps:
                 row = self._ring_checkpoint[-1] or {}
+                riding = row.get("save")
                 row["save"] = manifest
                 self._ring_checkpoint[-1] = row
+                if isinstance(riding, dict) and riding.get("after_step") != last:
+                    self._deferred_saves.append(riding)
+                    self._place_deferred()
                 return
         else:
             self._snapshot_due = True
@@ -3498,6 +3623,8 @@ class Session:
         finally:
             if locked:
                 self._give()
+        if self._handed_checkpoints or self._deferred_saves:
+            self._place_handed()
 
     def _take_back_locked(self, on_take_back: Callable[[], None]) -> list[str]:
         """Reset ring rows, counts, and pending values under the scalars lock, returning lost labels."""
@@ -3655,6 +3782,7 @@ class Session:
         if skip:
             return
         self._take_traced_late()
+        self._place_handed()
         self._flush(hold_newest=False)
         self._put_scalar_records()
         if abandon is not None:
@@ -4826,6 +4954,8 @@ class Session:
                 self._close_said = [] if self._close_said is None else self._close_said
                 self._take_traced_late()
                 self._attach_pending()
+                self._place_handed()
+                self._leave_out_deferred()
                 self._attach_pending_load()
                 try:
                     self._updates_tracker.place_late_reasons(self._next_step - 1, bool(self._steps))

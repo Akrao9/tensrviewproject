@@ -9,7 +9,10 @@ gradients are then cleared; each update, `record_grads()` after the last backwar
 the optimizer's step `record_grad_norm(total, whole=True)` (the total is the job's, as OLMo-core's is reduced across
 ranks) and `step(step=n, lr=[...], microbatches=k)`;
 `close()` at a clean end, `with session:`'s exit with the exception when training raised, and `stop(error)` when
-the loop's own code around TensorQuill raised. Each value recorded is checked against the loop's own arithmetic.
+the loop's own code around TensorQuill raised. Around them, as the callback makes them: `log(values, step=n,
+whole=...)` for the trainer's metrics, also from another thread; `phase("eval")` and `tick()` around an evaluation;
+`checkpoint_files(folder, event=..., after_step=n, record_folder=True)` at a save or a load, a save also from another
+thread. Each value recorded is checked against the loop's own arithmetic.
 It imports no OLMo-core; the OLMo-core callback's tests compare their records' keys with this loop's.
 
 Deliberate breaks, made in `capture.py` and taken out again (Dec 16, 2026, macOS, Python 3.12, PyTorch 2.11.0):
@@ -20,6 +23,7 @@ a closed or stopped session fails the last test. Run on Python 3.11.18 with PyTo
 from __future__ import annotations
 
 import json
+import time
 import warnings
 
 import pytest
@@ -580,3 +584,359 @@ def test_a_writer_a_full_queue_behind_stops_capture_once_while_another_thread_lo
     told = [str(w.message) for w in caught if "TensorQuill" in str(w.message)]
     assert session._stopped and errors == []
     assert len(told) == 1 and "behind training" in told[0], told
+
+
+def _checkpointing_run(folder, calls, *, steps=6, every=2):
+    """The plain loop's model trained `steps` updates; `calls(session, step)` is called after each update's `step`,
+    and with step 0 before the first. Returns the step records."""
+    torch.manual_seed(0)
+    model = Model()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=RATES[0])
+    folder.mkdir(parents=True, exist_ok=True)
+    session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(folder / f"{RUN}.rank0.jsonl")),
+                               auto_step=False, every=every, heartbeat_seconds=None, quiet=True)
+    calls(session, 0)
+    for step in range(1, steps + 1):
+        model(torch.randn(BATCH, DIM)).pow(2).mean().backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        session.step(step=step)
+        calls(session, step)
+    session.close()
+    return records(folder)
+
+
+def _layout(folder):
+    """A checkpoint folder laid out as OLMo-core 2.6.0 writes one: nothing in it is a name TensorQuill's folder reader
+    knows."""
+    (folder / "train").mkdir(parents=True)
+    (folder / "model_and_optim").mkdir()
+    (folder / "train" / "rank0.pt").write_bytes(b"")
+    (folder / "model_and_optim" / ".metadata").write_bytes(b"")
+    (folder / ".metadata.json").write_text("{}")
+    return folder
+
+
+def test_a_checkpoint_folder_is_on_the_record_with_its_kind_step_and_folder_and_unread_contents_are_said(tmp_path):
+    """`checkpoint_files(..., record_folder=True)` of a folder laid out as nothing TensorQuill reads: the save is on
+    the record of the step it follows and the load on the first step after it, each with its folder as text and
+    `contents` saying the folder's contents were not read and why; nothing in the folder is opened, and no component
+    is claimed."""
+    loaded, saved = _layout(tmp_path / "ckpt" / "step0"), _layout(tmp_path / "ckpt" / "step3")
+    opened = []
+
+    def calls(session, step):
+        if step == 0:
+            session.checkpoint_files(loaded, event="load", record_folder=True)
+        if step == 3:
+            session.checkpoint_files(str(saved), event="save", record_folder=True)
+
+    import builtins
+    real_open = builtins.open
+
+    def watched(file, *args, **kwargs):
+        if str(file).startswith(str(tmp_path / "ckpt")):
+            opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    builtins.open = watched
+    try:
+        steps = _checkpointing_run(tmp_path / "records", calls)
+    finally:
+        builtins.open = real_open
+    assert opened == []
+    marks = {r["step"]: r["checkpoint"] for r in steps if "checkpoint" in r}
+    assert set(marks) == {1, 3}
+    not_read = {"state": "unavailable", "why": "layout"}
+    assert marks[3]["save"] == {"components": {}, "contents": not_read, "folder": str(saved), "after_step": 3}
+    load = marks[1]["load"]
+    assert {k: load[k] for k in ("components", "contents", "folder")} == {
+        "components": {}, "contents": not_read, "folder": str(loaded)}
+    assert load["tensors"] == {"state": "unavailable", "why": "folder"}
+
+
+@pytest.mark.parametrize("where, why", [("s3://bucket/run/step3", "remote"), ("gs://bucket/step3", "remote"),
+                                        ("missing", "missing"), ("a-file", "unreadable")])
+def test_a_remote_missing_or_unreadable_folder_is_recorded_as_text_and_nothing_is_fetched(tmp_path, monkeypatch,
+                                                                                           where, why):
+    """A folder named by a URL is recorded as its text and never looked at; one that is not there, or is not a folder,
+    is recorded with why its contents were not read. Nothing raises and no network call is made."""
+    import socket
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("a network call")
+
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    monkeypatch.setattr(socket, "getaddrinfo", no_network)
+    (tmp_path / "a-file").write_text("")
+    target = where if "://" in where else str(tmp_path / where)
+    steps = _checkpointing_run(tmp_path / "records", lambda session, step: step == 0 and (
+        session.checkpoint_files(target, event="load", record_folder=True)) or step == 3 and session.checkpoint_files(
+        target, record_folder=True))
+    marks = {r["step"]: r["checkpoint"] for r in steps if "checkpoint" in r}
+    assert marks[3]["save"] == {"components": {}, "contents": {"state": "unavailable", "why": why},
+                                "folder": target, "after_step": 3}
+    assert marks[1]["load"]["contents"] == {"state": "unavailable", "why": why}
+    assert marks[1]["load"]["folder"] == target
+
+
+def test_saves_handed_over_from_another_thread_land_on_the_step_they_followed_and_none_is_lost(tmp_path):
+    """A save thread calls `checkpoint_files(folder, after_step=n)` for a save after every third update, two updates
+    after it was made, while the training thread goes on stepping and flushing every fourth; the save after the last
+    update comes before `close()`, and one more after `close()`. Every save before `close()` is on a record, on
+    the step it followed while that step is in memory, else on a later one, always with its own `after_step`; none is
+    written twice, nothing raises, nothing is said, and the one after `close()` is dropped."""
+    import queue
+    import threading
+
+    folder = tmp_path / "ckpt"
+    handed, errors, session = queue.Queue(), [], None
+
+    def saver():
+        try:
+            while (step := handed.get()) is not None:
+                (folder / f"step{step}").mkdir(parents=True)
+                session.checkpoint_files(folder / f"step{step}", after_step=step, record_folder=True)
+                handed.task_done()
+        except BaseException as error:  # noqa: BLE001
+            errors.append(repr(error))
+
+    thread = threading.Thread(target=saver)
+
+    def calls(given, step):
+        nonlocal session
+        if step == 0:
+            session = given
+            thread.start()
+        elif step % 3 == 2 and step > 2:
+            handed.put(step - 2)
+        if step == 40:
+            handed.put(40)
+            handed.join()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        steps = _checkpointing_run(tmp_path / "records", calls, steps=40, every=4)
+    handed.put(41)
+    handed.put(None)
+    thread.join(10)
+    assert errors == []
+    saves = [(r["step"], r["checkpoint"]["save"]) for r in steps if "save" in r.get("checkpoint", {})]
+    assert sorted(save["after_step"] for _, save in saves) == [*range(3, 39, 3), 40]
+    for at, save in saves:
+        assert at >= save["after_step"] and save["folder"] == str(folder / f"step{save['after_step']}")
+
+
+def test_two_saves_after_the_last_step_with_one_step_in_memory_leave_one_out_with_a_warning(tmp_path):
+    """The limit: a record carries one save. Two saves handed over after the last update, with only that update in
+    memory: the save that followed it is on it, and the one of the update before is left out at `close()`, said once."""
+    import threading
+
+    def calls(session, step):
+        if step == 4:
+            for n in (3, 4):
+                thread = threading.Thread(target=session.checkpoint_files, args=(tmp_path / "missing",),
+                                          kwargs={"after_step": n, "record_folder": True})
+                thread.start()
+                thread.join()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        steps = _checkpointing_run(tmp_path / "records", calls, steps=4, every=4)
+    saves = [r["checkpoint"]["save"]["after_step"] for r in steps if "save" in r.get("checkpoint", {})]
+    said = [str(w.message) for w in caught if "TensorQuill" in str(w.message)]
+    assert saves == [4] and len(said) == 1 and "after steps 3" in said[0], (saves, said)
+
+
+def test_a_save_on_its_own_step_takes_that_row_from_an_earlier_save_which_goes_on_the_next(tmp_path):
+    """The save before the first update has no row of its own and goes on update 1's; the save after update 1, made
+    next, takes that row back, and the earlier one goes on update 2's."""
+
+    def calls(session, step):
+        if step == 1:
+            session.checkpoint_files(tmp_path / "step0", after_step=0, record_folder=True)
+            session.checkpoint_files(tmp_path / "step1", after_step=1, record_folder=True)
+
+    steps = _checkpointing_run(tmp_path / "records", calls, every=6)
+    assert [(r["step"], r["checkpoint"]["save"]["after_step"]) for r in steps if "checkpoint" in r] == [(1, 1), (2, 0)]
+
+
+@pytest.mark.parametrize("how", ["stopped", "closed"])
+def test_a_save_handed_over_around_a_stop_or_close_raises_nothing_and_is_not_written_after_it(tmp_path, how):
+    """A save thread hands over a save after update 2; capture then stops (or the session closes) and the thread hands
+    over another. Nothing raises on either thread and a stopped session goes on taking its steps. A stopped session
+    writes neither save (its steps in memory are not written); a closed one writes the first on update 2's record,
+    and drops the second."""
+    import threading
+
+    errors = []
+
+    def hand(session, step):
+        def call():
+            try:
+                session.checkpoint_files(tmp_path / f"step{step}", after_step=step, record_folder=True)
+            except BaseException as error:  # noqa: BLE001
+                errors.append(repr(error))
+
+        thread = threading.Thread(target=call)
+        thread.start()
+        thread.join()
+
+    def calls(session, step):
+        if step == 2:
+            hand(session, 2)
+            session.stop(RuntimeError("planted")) if how == "stopped" else session.close()
+            hand(session, 3)
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        steps = _checkpointing_run(tmp_path / "records", calls, every=6)
+    assert errors == []
+    assert [r["step"] for r in steps] == ([] if how == "stopped" else [1, 2])
+    saves = [(r["step"], r["checkpoint"]["save"]["after_step"]) for r in steps if "checkpoint" in r]
+    assert saves == ([] if how == "stopped" else [(2, 2)])
+
+
+def test_an_evaluation_under_the_eval_phase_is_said_by_the_beat_file_and_left_out_of_the_next_steps_time(tmp_path):
+    """The loop evaluates for half a second after update 3 under `session.phase("eval")`, ticking the session once a
+    batch: the beat file (written off the training thread, so waited for) says "eval" during it and "train" after,
+    update 4's `step_time` leaves it out, and the
+    records of the updates around it have the same keys."""
+    from tensorquill.beatfile import beat_file_path
+
+    torch.manual_seed(0)
+    model = Model()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=RATES[0])
+    path = tmp_path / f"{RUN}.rank0.jsonl"
+    session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(path)), auto_step=False, every=2,
+                               data_wait=True, quiet=True)
+    said = []
+
+    def beat(phase):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                now = json.loads(beat_file_path(path).read_text())["phase"]
+            except (OSError, ValueError, KeyError):
+                now = None
+            if now == phase:
+                break
+            time.sleep(0.02)
+        said.append(now)
+
+    for step in range(1, 7):
+        model(torch.randn(BATCH, DIM)).pow(2).mean().backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        session.step(step=step)
+        if step == 3:
+            with session.phase("eval"), torch.no_grad():
+                for _ in range(5):
+                    session.tick()
+                    model(torch.randn(BATCH, DIM))
+                    time.sleep(0.1)
+                beat("eval")
+            beat("train")
+    session.close()
+    steps = {r["step"]: r for r in records(tmp_path)}
+    assert said == ["eval", "train"]
+    assert steps[4]["step_time"] < 0.3
+    assert set(steps[3]) == set(steps[4]) == set(steps[5])
+
+
+def test_a_save_handed_over_while_the_training_thread_flushes_is_on_a_later_record_not_lost(tmp_path, monkeypatch):
+    """A save thread records the save after update 3 while the training thread is inside the flush of updates 1 to 4,
+    after it took their rows and before it let them go: the save is on update 5's record, the next step end's, not
+    lost with the rows written."""
+    import threading
+
+    import tensorquill.capture as capture
+
+    gather, held = capture._checkpoints_gather, {}
+
+    def gathering(rows, moves):
+        gathered = gather(rows, moves)
+        if "session" in held and not held.get("done"):
+            held["done"] = True
+            thread = threading.Thread(target=held["session"].checkpoint_files, args=(tmp_path / "step3",),
+                                      kwargs={"after_step": 3, "record_folder": True})
+            thread.start()
+            thread.join(10)
+        return gathered
+
+    monkeypatch.setattr(capture, "_checkpoints_gather", gathering)
+    steps = _checkpointing_run(tmp_path / "records", lambda session, step: held.setdefault("session", session),
+                               every=4)
+    assert held["done"]
+    assert [(r["step"], r["checkpoint"]["save"]["after_step"]) for r in steps if "checkpoint" in r] == [(5, 3)]
+
+
+_SAVES = r'''
+import json, queue, sys, threading
+import torch, tensorquill
+
+folder = sys.argv[1]
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 1))
+optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+session = tensorquill.init(model, run_id="saves", sink=tensorquill.JsonlSink(folder + "/saves.rank0.jsonl"),
+                           auto_step=False, every=4, heartbeat_seconds=None, quiet=True)
+handed, errors = queue.Queue(), []
+
+def saver():
+    try:
+        while (step := handed.get()) is not None:
+            session.checkpoint_files(folder + "/ckpt/step" + str(step), after_step=step, record_folder=True)
+            handed.task_done()
+    except BaseException as error:
+        errors.append(repr(error))
+
+thread = threading.Thread(target=saver)
+thread.start()
+for step in range(1, 41):
+    model(torch.randn(4, 8)).pow(2).mean().backward()
+    optimizer.step()
+    optimizer.zero_grad()
+    session.step(step=step)
+    if step % 3 == 2 and step > 2:
+        handed.put(step - 2)
+handed.join()
+for step in (39, 40):
+    handed.put(step)
+handed.join()
+session.close()
+handed.put(41)
+handed.put(None)
+thread.join()
+print(json.dumps({"errors": errors}))
+'''
+
+
+def test_saves_handed_over_from_another_thread_under_python_w_error_lose_nothing_and_close_still_ends_the_file(
+        tmp_path):
+    """Under `python -W error`: a save thread records a save after every third update, two updates late, while the
+    training thread steps and flushes every fourth; then the saves after updates 39 and 40, after the last update,
+    and one after `close()`. Nothing raises on either thread. Every save up to update 36 is on a record, on or after
+    the step it followed, none twice, and the save after 40 on update 40's; the one after 39, which finds no record
+    free, is left out at `close()` with the one warning, which `-W error` turns into a line on stderr, and `close()`
+    still writes the end file."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    source = str(Path(tensorquill.__file__).resolve().parents[1])
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([source, *filter(None, [os.environ.get("PYTHONPATH")])])}
+    done = subprocess.run([sys.executable, "-W", "error", "-c", _SAVES, str(tmp_path)], env=env, capture_output=True,
+                          text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-3000:]
+    assert json.loads(done.stdout.splitlines()[-1])["errors"] == []
+    rows = [json.loads(line) for line in (tmp_path / "saves.rank0.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in rows] == list(range(1, 41))
+    saves = [(r["step"], r["checkpoint"]["save"]) for r in rows if "save" in r.get("checkpoint", {})]
+    assert sorted(save["after_step"] for _, save in saves) == [*range(3, 37, 3), 40]
+    for at, save in saves:
+        assert at >= save["after_step"] and save["folder"] == f"{tmp_path}/ckpt/step{save['after_step']}"
+    assert (40, 40) in [(at, save["after_step"]) for at, save in saves]
+    assert "after steps 39" in done.stderr and done.stderr.count("were left out of the records") == 1
+    assert json.loads((tmp_path / "saves.rank0.end.json").read_text())["outcome"] == "closed"

@@ -472,6 +472,18 @@ cases = {
         " object on a save is not read: tensors are judged from a load only.",
         resumed(save={"components": without(COMPONENTS, "rng"), "tensors": TWO_MISSING}), True,
         [{"component": "rng", "finding": "missing"}]),
+    "a_resume_from_a_folder_whose_contents_were_not_read": records(
+        "A checkpoint folder recorded with `record_folder=True` whose files are none TensorQuill's folder reader knows"
+        " (an OLMo-core folder): no component is claimed, so none reads as missing; the resume is listed under"
+        " `not_checked` with why, and tensor coverage is unavailable.",
+        resumed({"components": {}, "contents": unavailable("layout"), "folder": "save/step9",
+                 "tensors": unavailable("folder")}), False, block=[entry(unavailable("folder"))],
+        not_checked=["resume_state"]),
+    "a_resume_judged_from_a_save_whose_folder_was_not_read": records(
+        "No load was recorded, and the save after step 9 named a remote folder, never fetched: nothing is claimed of"
+        " it, and the resume is listed under `not_checked`.",
+        resumed(save={"components": {}, "contents": unavailable("remote"), "folder": "s3://bucket/step9"}), False,
+        not_checked=["resume_state"]),
     "a_tensors_entry_that_is_not_an_object": records(
         "`tensors` is a string. It is ignored: no finding, no entry.",
         resumed({"components": COMPONENTS, "tensors": "compared"}), False),

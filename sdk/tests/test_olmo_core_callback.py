@@ -425,6 +425,10 @@ def test_one_session_per_trainer_however_many_times_the_callback_is_added(tmp_pa
     said = _said(caught, [])
     assert len(said) == 1 and "more than one" in said[0], said
     assert [r["step"] for r in _records(out)] == list(range(1, STEPS + 1))
+    rows = _rows(out)
+    assert [r["checkpoint"]["save"]["after_step"] for r in rows if "save" in r.get("checkpoint", {})] == [0, STEPS]
+    forwarded = [(r["step"], tuple(sorted(r["scalars"])), r.get("whole")) for r in rows if r.get("seq") is not None]
+    assert forwarded and len(forwarded) == len(set(forwarded))
     assert sorted(p.name for p in out.glob("*.jsonl")) == [f"{RUN}.rank0.jsonl"]
     assert _end(out)["outcome"] == "closed"
 
@@ -520,7 +524,7 @@ def test_the_records_have_the_keys_of_the_plain_loop_that_makes_the_same_calls(t
     trainer.fit()
     (tmp_path / "plain").mkdir()
     plain_loop(tmp_path / "plain")
-    olmo_keys = {frozenset(r) - {"system"} for r in _records(out)}
+    olmo_keys = {frozenset(r) - {"system", "checkpoint"} for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1, (olmo_keys, plain_keys)
 
@@ -599,7 +603,7 @@ def test_with_skip_step_adamw_the_records_have_the_keys_of_the_plain_loop_with_i
     trainer.fit()
     (tmp_path / "plain").mkdir()
     plain_loop(tmp_path / "plain", skip_at=set())
-    olmo_keys = {frozenset(r) - {"system"} for r in _records(out)}
+    olmo_keys = {frozenset(r) - {"system", "checkpoint"} for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1 and "step_skipped" in next(iter(olmo_keys))
 
@@ -792,7 +796,7 @@ def test_with_update_sizes_the_records_have_the_keys_of_the_plain_loop_reading_t
     trainer.fit()
     (tmp_path / "plain").mkdir()
     plain_loop(tmp_path / "plain", skip_at=set(), updates=True)
-    olmo_keys = {frozenset(r) - {"system"} for r in _records(out)}
+    olmo_keys = {frozenset(r) - {"system", "checkpoint"} for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1 and "update_rms" in next(iter(olmo_keys))
 
@@ -810,7 +814,8 @@ def test_the_dry_run_batch_is_left_out_of_the_first_record(tmp_path, out, monkey
     with nothing and the marker with one that marks nothing (its mock batch is drawn from a generator of its own, so the
     global stream is the same either way). The test runs the dry run with the embeddings scaled by 100 and puts them back exactly after it, so the dry run's
     activations are larger than any step's and its largest magnitude would be kept as the first step's.
-    `not-marked`: with `Session.not_a_step` made to mark nothing, the first record differs, so the test can fail."""
+    `not-marked`: with `Session.not_a_step` made to mark nothing, the first record differs, so the test can fail.
+    The checkpoint saves are left out of the comparison: the two runs save into folders of their own."""
     if not marked:
         from tensorquill.capture import Session
         from tensorquill.capture_step import NotAStep
@@ -849,7 +854,8 @@ def test_the_dry_run_batch_is_left_out_of_the_first_record(tmp_path, out, monkey
         reference.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
         reference._dry_run_batch = lambda: None
         reference.fit()
-    got, expected = _without_wall_clock(_records(out)), _without_wall_clock(_records(reference_out))
+    got, expected = (_without_wall_clock([{k: v for k, v in r.items() if k != "checkpoint"} for r in _records(folder)])
+                     for folder in (out, reference_out))
     assert [r["step"] for r in got] == list(range(1, 7))
     if marked:
         assert got == expected

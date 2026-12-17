@@ -913,6 +913,14 @@ def _scheduler_position(last_epoch: int, resumed_at: int, saves: Iterable[tuple[
                   " no save is recorded after the step before the resume")
 
 
+CONTENTS_NOT_READ = {
+    "remote": "a remote folder, never fetched",
+    "missing": "the folder was not there",
+    "unreadable": "the folder could not be listed",
+    "layout": "none of its files is one TensorQuill's folder reader knows",
+}
+
+
 def _state_findings(
     first: Mapping[str, Any],
     resumed_at: int,
@@ -930,7 +938,9 @@ def _state_findings(
     without momentum) is no `empty_in_checkpoint`; a Lightning checkpoint lacks no RNG state; an Accelerate folder lacks
     no data position. Since Dec 10, 2026 the scheduler's `last_epoch` is judged by
     `_scheduler_position` against `saves` (the run's recorded saves before the resume, oldest first), and a reason it
-    could not be compared is added to `unjudged`."""
+    could not be compared is added to `unjudged`. Since Dec 17, 2026 a manifest whose folder's contents were not read
+    (`contents` unavailable, `Session.checkpoint_files(record_folder=True)`) is not compared at all: no component is
+    expected of it, and why is added to `unjudged`."""
     checkpoint = first.get("checkpoint") if isinstance(first.get("checkpoint"), Mapping) else {}
     findings: list[dict[str, Any]] = []
     checked = False
@@ -939,7 +949,12 @@ def _state_findings(
     manifest, source = (load, "load") if isinstance(load, Mapping) else (
         (saved[1], "save") if saved is not None else (None, None)
     )
-    if manifest is not None:
+    contents = manifest.get("contents") if manifest is not None else None
+    if isinstance(contents, Mapping) and contents.get("state") == "unavailable":
+        if unjudged is not None:
+            unjudged.append(f"the contents of the {source}'s folder were not read "
+                            f"({CONTENTS_NOT_READ.get(contents.get('why'), 'unavailable')}), so no component is compared")
+    elif manifest is not None:
         checked = True
         components = _components(manifest)
         findings += _presence(components, lr_varies, first_scale is not None, True, snapshot, not _lightning(manifest))
@@ -1070,7 +1085,7 @@ def _slim(manifest: Mapping[str, Any]) -> dict[str, Any]:
     slim: dict[str, Any] = {"components": {
         name: {k: copy.deepcopy(v) for k, v in body.items() if k not in ("keys", "keys_hash", "files", "tensors")}
         if isinstance(body, Mapping) else {} for name, body in _components(manifest).items()}}
-    for key in ("counters", "optimizers", "other", "shares_live", "state_id"):
+    for key in ("counters", "optimizers", "other", "shares_live", "state_id", "contents"):
         if key in manifest:
             slim[key] = copy.deepcopy(manifest[key])
     return slim
@@ -1391,7 +1406,7 @@ class ResumeState:
                 if source == "save":
                     change["saved_after_step"] = saved[0]  # type: ignore[index]
                 self.state_changes.append(change)
-            elif not checked and has_checkpoint:
+            elif not checked and has_checkpoint and not unjudged:
                 self.state_skipped.append({
                     "check": "resume_state", "step": resumed_at, "rank": rank,
                     "reason": "no checkpoint manifest, optimizer snapshot or loss scale recorded for this resume",

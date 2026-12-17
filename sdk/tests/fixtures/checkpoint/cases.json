@@ -8259,6 +8259,346 @@
     ]
    }
   },
+  "a_resume_from_a_folder_whose_contents_were_not_read": {
+   "group": "records",
+   "status": "new",
+   "says": "A checkpoint folder recorded with `record_folder=True` whose files are none TensorQuill's folder reader knows (an OLMo-core folder): no component is claimed, so none reads as missing; the resume is listed under `not_checked` with why, and tensor coverage is unavailable.",
+   "records": [
+    {
+     "step": 0,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 1,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 2,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 3,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 4,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 5,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 6,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 7,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 8,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 9,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0,
+     "checkpoint": {
+      "load": {
+       "components": {},
+       "contents": {
+        "state": "unavailable",
+        "why": "layout"
+       },
+       "folder": "save/step9",
+       "tensors": {
+        "state": "unavailable",
+        "why": "folder"
+       }
+      }
+     }
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 12,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 13,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 14,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    }
+   ],
+   "expected": {
+    "fires": false,
+    "checkpoint_tensors": {
+     "resumes": 1,
+     "entries": [
+      {
+       "step": 10,
+       "rank": 0,
+       "attempt": 2000,
+       "state": "unavailable",
+       "why": "folder"
+      }
+     ]
+    },
+    "not_checked": [
+     "resume_state"
+    ]
+   },
+   "today": {
+    "fires": false
+   }
+  },
+  "a_resume_judged_from_a_save_whose_folder_was_not_read": {
+   "group": "records",
+   "status": "pin",
+   "says": "No load was recorded, and the save after step 9 named a remote folder, never fetched: nothing is claimed of it, and the resume is listed under `not_checked`.",
+   "records": [
+    {
+     "step": 0,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 1,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 2,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 3,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 4,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 5,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 6,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 7,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 8,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 9,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0,
+     "checkpoint": {
+      "save": {
+       "components": {},
+       "contents": {
+        "state": "unavailable",
+        "why": "remote"
+       },
+       "folder": "s3://bucket/step9",
+       "after_step": 9
+      }
+     }
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 12,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 13,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 14,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    }
+   ],
+   "expected": {
+    "fires": false,
+    "checkpoint_tensors": null,
+    "not_checked": [
+     "resume_state"
+    ]
+   },
+   "today": {
+    "fires": false
+   }
+  },
   "a_tensors_entry_that_is_not_an_object": {
    "group": "records",
    "status": "pin",

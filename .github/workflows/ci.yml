@@ -739,8 +739,30 @@ jobs:
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_logged_name_tensorquill_uses_itself_is_kept_apart_from_its_own_value
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_thousands_of_names_in_one_call_and_a_new_name_every_call_are_all_written
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_writer_a_full_queue_behind_stops_capture_once_while_another_thread_logs
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_each_evaluation_of_an_olmo_core_evaluator_is_marked_and_another_callbacks_is_not
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_an_evaluation_is_left_out_of_the_next_updates_step_time
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_long_evaluation_reads_as_evaluating_on_the_server_and_never_as_stuck
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_an_evaluator_that_raises_leaves_the_session_closed_in_the_training_phase
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_every_save_and_the_resumes_load_are_on_the_record_and_raise_no_incident[sync]
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_every_save_and_the_resumes_load_are_on_the_record_and_raise_no_incident[async]
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_every_save_and_the_resumes_load_are_on_the_record_and_raise_no_incident[async-flushed-every-4]
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_remote_or_missing_folder_is_recorded_as_text_and_nothing_raises_or_reaches_the_network
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_save_that_fails_is_not_recorded
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_checkpoint_folder_is_on_the_record_with_its_kind_step_and_folder_and_unread_contents_are_said
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_remote_missing_or_unreadable_folder_is_recorded_as_text_and_nothing_is_fetched[s3://bucket/run/step3-remote]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_remote_missing_or_unreadable_folder_is_recorded_as_text_and_nothing_is_fetched[gs://bucket/step3-remote]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_remote_missing_or_unreadable_folder_is_recorded_as_text_and_nothing_is_fetched[missing-missing]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_remote_missing_or_unreadable_folder_is_recorded_as_text_and_nothing_is_fetched[a-file-unreadable]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_saves_handed_over_from_another_thread_land_on_the_step_they_followed_and_none_is_lost
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_two_saves_after_the_last_step_with_one_step_in_memory_leave_one_out_with_a_warning
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_save_on_its_own_step_takes_that_row_from_an_earlier_save_which_goes_on_the_next
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_save_handed_over_around_a_stop_or_close_raises_nothing_and_is_not_written_after_it[stopped]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_save_handed_over_around_a_stop_or_close_raises_nothing_and_is_not_written_after_it[closed]
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_an_evaluation_under_the_eval_phase_is_said_by_the_beat_file_and_left_out_of_the_next_steps_time
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_save_handed_over_while_the_training_thread_flushes_is_on_a_later_record_not_lost
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_saves_handed_over_from_another_thread_under_python_w_error_lose_nothing_and_close_still_ends_the_file
         run: |
-          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it tests/test_olmo_core_two_ranks.py tests/test_olmo_core_metrics.py
+          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it tests/test_olmo_core_two_ranks.py tests/test_olmo_core_metrics.py tests/test_olmo_core_evaluations_and_checkpoints.py
           python -c "$CASES_CHECK"
   server-binary:
     # The debug binary the SDK suite's shards (the server job) run against, built once and handed to them as an

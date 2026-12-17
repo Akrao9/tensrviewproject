@@ -7,11 +7,13 @@ PyTorch 2.11.0; not on a GPU.
 
 from __future__ import annotations
 
+import functools
 import inspect
+import re
 from typing import Any, Callable, ClassVar, Sequence
 
 import torch
-from olmo_core.train.callbacks import Callback
+from olmo_core.train.callbacks import Callback, EvaluatorCallback
 
 try:
     from olmo_core.utils import cuda_sync_debug_mode
@@ -21,6 +23,10 @@ try:
     from olmo_core.optim import SkipStepAdamW
 except ImportError:  # an OLMo-core without it: no reader is registered for it
     SkipStepAdamW = None
+try:
+    from olmo_core.train.checkpoint import Checkpointer
+except ImportError:  # an OLMo-core without it: a save's step is the newest step ended when it is recorded
+    Checkpointer = None
 
 from .capture import init
 from .capture_updates import SkipStepAdamWReader
@@ -36,6 +42,17 @@ _OURS = {"auto_step": ("False", "the callback ends each update itself, numbered 
          "mirror_scalars": ("False", "the callback forwards OLMo-core's metrics on the steps they belong to, and the "
                                      "mirror would record W&B's copy of them again on the step in progress")}
 _TOTAL_NORM = "optim/total grad norm"
+
+
+def _saved_step(trainer: Any, path: Any) -> int | None:
+    """The step in a checkpoint folder's name as OLMo-core's checkpointer names it (`step<N>` in 2.6.0), or None."""
+    pattern = getattr(type(getattr(trainer, "checkpointer", None)), "CHECKPOINT_DIR", None) or (
+        Checkpointer.CHECKPOINT_DIR if Checkpointer is not None else None)
+    if not isinstance(pattern, str):
+        return None
+    name = str(path).rstrip("/").rsplit("/", 1)[-1]
+    found = re.fullmatch(re.escape(pattern).replace(re.escape("{step}"), r"(\d+)"), name)
+    return int(found.group(1)) if found else None
 
 
 class TensorQuillCallback(Callback):
@@ -114,8 +131,16 @@ class TensorQuillCallback(Callback):
       OLMo-core's W&B values again on the step in progress. Any other error turns forwarding off for the rest of
       the run with one warning; capture goes on. Tested Dec 17, 2026 on the CPU of an arm64 Mac with Python 3.12
       and PyTorch 2.11.0, and on two CPU ranks with OLMo-core's bookkeeping on its own thread.
-
-    Not yet carried: evaluation phases, and checkpoint saves and loads.
+    - **Evaluations.** Each evaluator on OLMo-core's `EvaluatorCallback` base runs its `perform_eval` (at start-up,
+      every `eval_interval` updates, at the finish) inside `session.phase("eval")`, back to the phase it
+      interrupted after it, also when it raises; the train module's `eval_batch` ticks the session once a batch (`session.tick()`). An
+      evaluation run by another callback is not marked.
+    - **Checkpoints.** Each save and load OLMo-core reports (`post_checkpoint_saved`, `post_checkpoint_loaded`) is
+      recorded with `session.checkpoint_files(folder, event=..., after_step=n, record_folder=True)`, a save on the
+      step in its folder's name, also one completed on another thread; a load made before capture started is
+      recorded when it starts. TensorQuill reads nothing in an OLMo-core folder and claims no component of it.
+      Tested Dec 17, 2026 on the CPU of an arm64 Mac with Python 3.12 and PyTorch 2.11.0, saves synchronous and
+      asynchronous.
     """
 
     priority: ClassVar[int] = 100
@@ -137,6 +162,10 @@ class TensorQuillCallback(Callback):
         self._refused: set[str] = set()
         self.init_kwargs = init_kwargs
         self.session: Any = None
+        self._loaded: list[str] = []
+        self._said_checkpoint = False
+        self._last_metrics: Any = None
+        self._last_checkpoint: tuple[str, str] | None = None
         self._off = False
         self._started = False
         self._grads_at: int | None = None
@@ -175,6 +204,16 @@ class TensorQuillCallback(Callback):
         self.session = init(self.trainer.train_module.model, **kwargs)
         if self.session.updates:
             self.trainer.train_module.optim.register_step_post_hook(self._read_updates)
+        for folder in self._loaded:
+            self._checkpoint(folder, "load", None)
+        self._loaded = []
+        for callback in self.trainer.callbacks.values():
+            if isinstance(callback, EvaluatorCallback) and "perform_eval" not in vars(callback):
+                callback.perform_eval = self._evaluating(callback.perform_eval)
+        module = self.trainer.train_module
+        if "eval_batch" not in vars(module):
+            module.eval_batch = self._ticking(module.eval_batch)
+
         self._dry_run = self.session.not_a_step()
 
     def pre_epoch(self) -> None:
@@ -198,6 +237,74 @@ class TensorQuillCallback(Callback):
             return
         each = tokens // shape[1]
         self._microbatches = (self.trainer.global_step, 1 if shape[0] <= each else -(-shape[0] // each))
+
+    def _evaluating(self, perform: Callable[..., Any]) -> Callable[..., Any]:
+        """An evaluator's `perform_eval`, run inside `session.phase("eval")`, which goes back to the phase it
+        interrupted after it, also when it raises: "train", or "not_a_step" for an evaluation at start-up, which
+        OLMo-core runs before its dry-run batch. What it raises goes on to OLMo-core unchanged."""
+
+        @functools.wraps(perform)
+        def perform_eval(*args: Any, **kwargs: Any) -> Any:
+            marked = self._marked("eval")
+            try:
+                return perform(*args, **kwargs)
+            finally:
+                if marked is not None:
+                    self._guarded("perform_eval", lambda: marked.__exit__(None, None, None))
+
+        return perform_eval
+
+    def _ticking(self, evaluate: Callable[..., Any]) -> Callable[..., Any]:
+        """The train module's `eval_batch`, which ticks the session before each batch (`Session.tick`, a count)."""
+
+        @functools.wraps(evaluate)
+        def eval_batch(*args: Any, **kwargs: Any) -> Any:
+            if self.session is not None and not self._off:
+                self._guarded("eval_batch", self.session.tick)
+            return evaluate(*args, **kwargs)
+
+        return eval_batch
+
+    def _marked(self, phase: str) -> Any:
+        """`session.phase(phase)` entered, or None while capture is off or when entering it raised, which stops
+        capture."""
+        if self.session is None or self._off:
+            return None
+        marked = self.session.phase(phase)
+        try:
+            marked.__enter__()
+        except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
+            self._stop(error)
+            return None
+        return marked
+
+    def post_checkpoint_saved(self, path: Any) -> None:
+        """Record the save OLMo-core made at `path`, on the step in its folder's name (`step<N>`): on the training
+        thread for a synchronous save, on the thread that completed it for an asynchronous one, whose record the
+        session places on that step. Never raises and never stops capture, on either thread."""
+        if self.session is not None:
+            self._checkpoint(path, "save", _saved_step(self.trainer, path))
+
+    def post_checkpoint_loaded(self, path: Any) -> None:
+        """Record the load of `path`. OLMo-core loads before `pre_train`, when no session exists yet: the load is then
+        recorded once capture starts, on the first step after it."""
+        if self.session is None:
+            if not self._off:
+                self._loaded.append(path)
+            return
+        self._checkpoint(path, "load", None)
+
+    def _checkpoint(self, path: Any, event: str, step: int | None) -> None:
+        if self._last_checkpoint == (event, str(path)):
+            return
+        self._last_checkpoint = (event, str(path))
+        try:
+            self.session.checkpoint_files(path, event=event, after_step=step, record_folder=True)
+        except Exception as error:  # noqa: BLE001  nothing here may reach OLMo-core, on any thread
+            if not self._said_checkpoint:
+                self._said_checkpoint = True
+                _say(f"TensorQuill's OLMo-core callback could not record a checkpoint {event} ({_brief(error)}); "
+                     "capture goes on.", stacklevel=3)
 
     def _read_updates(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """After each step of the trainer's optimizer, before OLMo-core clears the gradients, read the sizes of the
@@ -246,9 +353,11 @@ class TensorQuillCallback(Callback):
     def log_metrics(self, step: int, metrics: dict[str, float]) -> None:
         """Forward the metrics OLMo-core hands over for `step` as scalar rows on that step (`session.log(values,
         step=step)`), those it reduced across ranks marked the job's (`whole=True`). Runs on OLMo-core's bookkeeping
-        thread under a process group with a CPU backend; never raises there and never stops capture."""
-        if self.session is None:
+        thread under a process group with a CPU backend; never raises there and never stops capture. The same
+        dictionary handed again at once, as OLMo-core does to a callback added under two names, is forwarded once."""
+        if self.session is None or metrics is self._last_metrics:
             return
+        self._last_metrics = metrics
         try:
             reduced = getattr(self.trainer, "_metrics_reduce_type", None) or {}
             kept = {name: value for name, value in metrics.items() if self._forwards(name)}

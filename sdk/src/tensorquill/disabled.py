@@ -139,8 +139,8 @@ class DisabledSession:
                    path: str | Path | None = None, resume_config: Any = None, resume_allowed: Any = ()) -> None:
         return None
 
-    def checkpoint_files(self, folder: str | Path, *, event: str = "save", resume_config: Any = None,
-                         resume_allowed: Any = ()) -> None:
+    def checkpoint_files(self, folder: str | Path, *, event: str = "save", after_step: int | None = None,
+                         record_folder: bool = False, resume_config: Any = None, resume_allowed: Any = ()) -> None:
         return None
 
     def record_replica_spread(self, group_or_spread: Any = None) -> None:
