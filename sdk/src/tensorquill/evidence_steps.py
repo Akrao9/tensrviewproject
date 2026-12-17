@@ -461,8 +461,8 @@ def microbatches(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
     """How many microbatches one rank's updates covered, the evidence's `microbatches`: `known`, the step records
     with a count, `unknown`, those without (written before the count, or with nothing stated or noted), `counts`, the
     known steps by their count (keys the counts as strings, in order), and `noted_differs`, only where some record's
-    stated count differs from its `data()` notes (`microbatches_noted`): how many such steps, the first, and its two
-    counts. None unless a record carries `microbatches`, so the evidence of a capture written before the count is what
+    count, stated or counted, differs from its `data()` notes, an evaluation's included (`microbatches_noted`): how
+    many such steps, the first, and its two counts (`stated` the record's count, `noted` its notes). None unless a record carries `microbatches`, so the evidence of a capture written before the count is what
     it was. A scalar row (a non-null `seq`) is no step and is not counted. It raises nothing and changes no kind's
     verdict."""
     return _Microbatches().feed(r for r in records if isinstance(r, Mapping) and r.get("seq") is None).result()

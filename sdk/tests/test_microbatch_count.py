@@ -1,8 +1,9 @@
 """How many microbatches each update covered, on its step record as `microbatches`: the count the caller states at
 the step call (`session.step(microbatches=n)`, `session.record_step(microbatches=n)`), or else the batches the step's
 `data()` notes made while the phase is `"train"`. With neither the record has no count, which reads unknown, never 1.
-A stated count that differs from a step's notes is the one recorded, with the notes' count beside it
-(`microbatches_noted`), and the evidence's `microbatches` block lists such steps.
+A count, stated or counted, that differs from the number of the step's notes (`data.batches`, an evaluation's
+included) is the one recorded, with the notes' number beside it (`microbatches_noted`), and the evidence's
+`microbatches` block lists such steps.
 """
 
 from __future__ import annotations
@@ -110,6 +111,19 @@ def test_a_stated_count_that_differs_from_the_notes_is_recorded_and_the_notes_li
     block = tensorquill.build_evidence(records)["microbatches"]
     assert block == {"known": 4, "unknown": 0, "counts": {"2": 4},
                      "noted_differs": {"steps": 1, "first_step": 1, "stated": 2, "noted": 1}}
+
+
+@pytest.mark.parametrize("stated", [True, False], ids=["stated", "counted"])
+def test_an_evaluations_note_on_a_steps_data_is_listed_beside_the_count(stated):
+    """An evaluation after each update notes its batch under `phase("eval")`: the next update's `data` holds it, so
+    its `data.batches` is 3 against a count of 2. The record keeps the count and gives the notes' beside it
+    (`microbatches_noted`), and the evidence lists such steps, whether the count was stated or counted."""
+    records = run([2, 2, 2, 2], stated=stated, evaluate=True)
+    assert [r["microbatches"] for r in records] == [2, 2, 2, 2]
+    assert [r["data"]["batches"] for r in records] == [2, 3, 3, 3]
+    assert [r.get("microbatches_noted") for r in records] == [None, 3, 3, 3]
+    assert tensorquill.build_evidence(records)["microbatches"]["noted_differs"] == \
+        {"steps": 3, "first_step": 1, "stated": 2, "noted": 3}
 
 
 def test_an_update_with_no_forward_reads_zero_when_stated_and_unknown_otherwise():

@@ -3427,9 +3427,9 @@ class Session:
         `microbatches` is how many forwards and backwards (microbatches) this update covered, put on the record as
         `microbatches`; 0 for an update reported with none. Without it the record takes the number of this step's
         `data()` notes made while the phase is `"train"` (one a microbatch, as `data()` asks; `watch_loader` makes
-        them), and with neither it has no `microbatches`, which reads unknown, never 1. A count given here that
-        differs from the step's notes, where there are any, is the one recorded, with the notes' count beside it as
-        `microbatches_noted`. A bool, a tensor (its value would need a read of the device) or anything that is not
+        them), and with neither it has no `microbatches`, which reads unknown, never 1. Where the step has notes and
+        their number (`data.batches`, an evaluation's notes included) differs from the count recorded, given here or
+        counted, it is beside the count as `microbatches_noted`. A bool, a tensor (its value would need a read of the device) or anything that is not
         a whole number raises `TypeError`, and a negative count `ValueError`, here, with `skipped`'s checks.
 
         Past those checks nothing of the capture's own is raised: an `Exception` while the step is recorded (a weight
