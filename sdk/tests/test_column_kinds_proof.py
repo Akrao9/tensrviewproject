@@ -79,6 +79,7 @@ OVERFLOWS = {
     "a probe's block signatures": {"replica_probe": {"v": 1, "blocks": {"blocks.0": {"sig": "-46116", "std": 0.8}}}},
     # The names of the unchanged weights held as 16-bit floats (`stalled_weights`'s input beside a mixed weight_dtypes).
     "a 16-bit stall's names": {"weights_unchanged_16bit": ["a"], "weight_dtypes": {"bfloat16": 1, "float32": 1}},
+    "the microbatch count": {"microbatches": 2, "microbatches_noted": 1},
     "the capture's marks": {"moe_refused": {"r": "why"}, "grads_not_read": {"c": "why"}, "layers_not_read": {"d": "why"},
                             "update_not_read": "why", "step_skipped_by": "scaler", "scaler_applied": False,
                             "clip_calls": 1, "optimizer_ownership": "all", "weight_dtypes": {"a": "float32"}},

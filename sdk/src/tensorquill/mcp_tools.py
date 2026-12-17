@@ -75,6 +75,15 @@ _KIND_KEYS_WORDS = (
     " one rank and had no other to compare it with, which is why it reads not_configured. With no `kind_checks`,"
     " no kind's entry has any of these."
 )
+_MICROBATCHES_WORDS = (
+    " `microbatches`, only where a step record says how many microbatches its update covered: `known` and"
+    " `unknown` count the step records with and without a count, `counts` the known steps by their count, and"
+    " `noted_differs`, only where the count the training loop stated differs from its data notes on some step, how many"
+    " such steps, the first, and its `stated` and `noted` counts (the stated one is recorded). A layer's mean, std and"
+    " zero_frac are of an update's last microbatch, its abs_max the largest over all of them; gradient norms, router"
+    " counts and data notes span the update. For a run folder it is `microbatches_by_rank`. With no key, no record"
+    " has a count: the loop stated none and noted no data, or the capture was written before the count."
+)
 _MEASUREMENTS_WORDS = (
     " `gradient_trend`, `attention_trends`, `update_trends` and `weight_jumps`, each only where the records hold"
     " what it reads, are descriptions of the run: numbers with no threshold, which no rule reads and which change"
@@ -154,7 +163,8 @@ TOOLS: tuple[dict[str, Any], ...] = (
             " rank's whole, whatever its run state says."
             " Where one rank's evidence has them, `head_trends` gives the probe's language-model head numbers over"
             " the run: values with no threshold, never an incident (get_series with kind head gives each probe's). "
-            + _SKIPS_WORDS + _TENSORS_WORDS + _BY_RANK_WORDS + _KIND_KEYS_WORDS + _MEASUREMENTS_WORDS + _RULES_WORDS
+            + _SKIPS_WORDS + _TENSORS_WORDS + _BY_RANK_WORDS + _KIND_KEYS_WORDS + _MEASUREMENTS_WORDS
+            + _MICROBATCHES_WORDS + _RULES_WORDS
         ),
         "inputSchema": {
             "type": "object",
@@ -202,7 +212,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "The recorded values of one layer (module: mean, std, abs_max, zero_frac), parameter (grad_norm, update_rms,"
             " weight_norm), MoE router (diversity, largest share and expert, experts with no tokens; `expert` adds"
             " that expert's share; token_entropy, token_entropy_share, max_abs_logit and z_loss where the capture"
-            " recorded the router's token entropy and logit statistics, which routing_entropy_collapse judges), logged scalar (such as the loss, grad_norm or lr), captured batch data metric (kind='data': input_tokens, pad_tokens, non_pad_tokens, loss_tokens, loss_frac, counted_loss_frac, min_loss_tokens, max_loss_tokens, min_loss_frac, max_loss_frac and zero_loss_batches), or,"
+            " recorded the router's token entropy and logit statistics, which routing_entropy_collapse judges), logged scalar (such as the loss, grad_norm, lr or microbatches, how many microbatches each update covered), captured batch data metric (kind='data': input_tokens, pad_tokens, non_pad_tokens, loss_tokens, loss_frac, counted_loss_frac, min_loss_tokens, max_loss_tokens, min_loss_frac, max_loss_frac and zero_loss_batches), or,"
             " from the probe, its language-model head (kind head: norm, mean, log_z, gap, gap_relative, positions)"
             " or an attention module (kind attention: entropy_share, the mean of its heads' finite shares; max_logit;"
             " heads; the rows counted) over a step range. A name that is also a layer's is the layer unless"

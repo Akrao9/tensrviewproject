@@ -942,7 +942,7 @@ def _skipped_updates_by_rank(found: Mapping[int, Any]) -> list[dict[str, Any]]:
 #: The blocks of one rank's evidence or report that say how its observations were made, or what
 #: they measured, carried into the all-ranks view as `<block>_by_rank` (WAVE_AF_CONTRACT.md,
 #: section 2, EV-04): each rank's are its own, so they are not added up or merged.
-RANK_BLOCKS = ("moe_source", *_ev_trends.MEASUREMENT_BLOCKS)
+RANK_BLOCKS = ("moe_source", *_ev_trends.MEASUREMENT_BLOCKS, "microbatches")
 
 
 def _rank_blocks(found: Mapping[int, Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:

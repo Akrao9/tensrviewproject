@@ -457,6 +457,52 @@ class _SkippedUpdates:
         return dict(self.unread) if self.unread is not None else None
 
 
+def microbatches(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """How many microbatches one rank's updates covered, the evidence's `microbatches`: `known`, the step records
+    with a count, `unknown`, those without (written before the count, or with nothing stated or noted), `counts`, the
+    known steps by their count (keys the counts as strings, in order), and `noted_differs`, only where some record's
+    stated count differs from its `data()` notes (`microbatches_noted`): how many such steps, the first, and its two
+    counts. None unless a record carries `microbatches`, so the evidence of a capture written before the count is what
+    it was. A scalar row (a non-null `seq`) is no step and is not counted. It raises nothing and changes no kind's
+    verdict."""
+    return _Microbatches().feed(r for r in records if isinstance(r, Mapping) and r.get("seq") is None).result()
+
+
+class _Microbatches:
+    """`microbatches`'s state, fed step records in any order."""
+
+    __slots__ = ("counts", "unknown", "differs")
+
+    def __init__(self) -> None:
+        self.counts: dict[int, int] = {}
+        self.unknown = 0
+        self.differs: dict[str, Any] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Microbatches":
+        for record in records:
+            count = record.get("microbatches")
+            if not isinstance(count, int) or isinstance(count, bool):
+                self.unknown += 1
+                continue
+            self.counts[count] = self.counts.get(count, 0) + 1
+            noted = record.get("microbatches_noted")
+            if isinstance(noted, int) and not isinstance(noted, bool):
+                step = int(record["step"])
+                if self.differs is None:
+                    self.differs = {"steps": 0, "first_step": step, "stated": count, "noted": noted}
+                elif step < self.differs["first_step"]:
+                    self.differs.update(first_step=step, stated=count, noted=noted)
+                self.differs["steps"] += 1
+        return self
+
+    def result(self) -> dict[str, Any] | None:
+        if not self.counts:
+            return None
+        return {"known": sum(self.counts.values()), "unknown": self.unknown,
+                "counts": {str(count): self.counts[count] for count in sorted(self.counts)},
+                **({"noted_differs": dict(self.differs)} if self.differs is not None else {})}
+
+
 SUMMED_STATS = ("mean", "std")
 LAYER_OVERFLOW_CHECK = "layer_overflow"
 FLOAT32_MAX = 3.4028234663852886e38

@@ -321,7 +321,7 @@ def report_from_evidence(
         "incidents": incidents,
     }
     for key in ("moe_source", "slices", *_ev_trends.MEASUREMENT_BLOCKS, "skipped_updates", "checkpoint_tensors",
-                "resume_config"):
+                "resume_config", "microbatches"):
         if isinstance(evidence.get(key), Mapping) and evidence[key]:
             report[key] = dict(evidence[key])
     return report

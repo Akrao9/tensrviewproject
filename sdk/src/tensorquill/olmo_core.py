@@ -27,7 +27,7 @@ from .tracker import _brief, _say
 
 READ_AGAINST = "2.6.0"
 
-_METHODS = ("pre_train", "pre_epoch", "pre_optim_step", "post_train_batch", "on_error", "close")
+_METHODS = ("pre_train", "pre_epoch", "pre_step", "pre_optim_step", "post_train_batch", "on_error", "close")
 _TOTAL_NORM = "optim/total grad norm"
 
 
@@ -52,7 +52,8 @@ class TensorQuillCallback(Callback):
     - **Steps.** One record per optimizer update (`auto_step=False`), numbered with OLMo-core's `global_step`, which
       counts from 1, with the learning rate of every parameter group as the group holds it after OLMo-core's
       scheduler set it. A step OLMo-core skips on purpose (`steps_to_skip`), which runs no batch and no update,
-      has no record.
+      has no record. Each record says how many microbatches its update covered (`microbatches`), worked out in
+      `pre_step` from the batch's shape and `rank_microbatch_size` as OLMo-core's `split_batch` splits it.
     - **Gradients.** Each parameter's gradient norm is read in `pre_optim_step`, where OLMo-core's gradients are
       accumulated over the update's microbatches and not yet clipped. The total norm before clipping is the one
       OLMo-core computed for its clipping, read in `post_train_batch` from the trainer's metric
@@ -89,7 +90,7 @@ class TensorQuillCallback(Callback):
     - **Once per trainer.** The first TensorQuill callback in the trainer's order records; another one, or the
       same one added under a second name, records nothing, said once.
 
-    Not yet carried: the trainer's metrics, evaluation phases, checkpoint saves and loads and the microbatch count.
+    Not yet carried: the trainer's metrics, evaluation phases, and checkpoint saves and loads.
     """
 
     priority: ClassVar[int] = 100
@@ -102,6 +103,7 @@ class TensorQuillCallback(Callback):
         self._grads_at: int | None = None
         self._stepped_at: int | None = None
         self._dry_run: Any = None
+        self._microbatches: tuple[int, int] | None = None
 
     def pre_train(self) -> None:
         if self._started or self._off:
@@ -141,6 +143,22 @@ class TensorQuillCallback(Callback):
             dry_run, self._dry_run = self._dry_run, None
             self._guarded("pre_epoch", dry_run.end)
 
+    def pre_step(self, batch: Any) -> None:
+        """How many microbatches the train module will split `batch` into, worked out from shapes alone as OLMo-core
+        2.6.0's `split_batch` splits it: one when the batch's sequences fit in `rank_microbatch_size` tokens, else
+        the ceiling of sequences over sequences a microbatch. Kept with the step's number for `post_train_batch`."""
+        self._microbatches = None
+        if self.session is not None and not self._off:
+            self._guarded("pre_step", lambda: self._count(batch))
+
+    def _count(self, batch: Any) -> None:
+        shape = getattr(batch.get("input_ids") if isinstance(batch, dict) else None, "shape", None)
+        tokens = getattr(self.trainer.train_module, "rank_microbatch_size", None)
+        if shape is None or len(shape) != 2 or not isinstance(tokens, int) or not 0 < shape[1] <= tokens:
+            return
+        each = tokens // shape[1]
+        self._microbatches = (self.trainer.global_step, 1 if shape[0] <= each else -(-shape[0] // each))
+
     def _read_updates(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """After each step of the trainer's optimizer, before OLMo-core clears the gradients, read the sizes of the
         update just applied (`record_updates`), as a plain loop calls it right after `optimizer.step()`."""
@@ -168,7 +186,9 @@ class TensorQuillCallback(Callback):
         """End the update `step` on the session, with its total norm and rates while capture is on. After capture
         stopped, or when reading them raises (which stops it), the update is still ended: a stopped session goes on
         counting its step ends, which keep its probe at its peers' steps on a model sharded across ranks."""
-        rates = skipped = None
+        rates = skipped = microbatches = None
+        if self._microbatches is not None and self._microbatches[0] == step:
+            microbatches = self._microbatches[1]
         if not self._off:
             try:
                 norm = self.trainer.get_metric(_TOTAL_NORM)
@@ -181,7 +201,7 @@ class TensorQuillCallback(Callback):
             except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
                 self._stop(error)
         with cuda_sync_debug_mode(0):
-            self.session.step(step=step, lr=rates, skipped=skipped)
+            self.session.step(step=step, lr=rates, skipped=skipped, microbatches=microbatches)
 
     def on_error(self, exc: BaseException) -> None:
         self._close("on_error", lambda: self.session.__exit__(type(exc), exc, exc.__traceback__))

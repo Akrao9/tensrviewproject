@@ -160,6 +160,8 @@ from .capture_step import (
     _CLIP_CALLS,
     _CLIP_WHOLE,
     _CLOSURE_READER,
+    _MICROBATCHES,
+    _MICROBATCHES_NOTED,
     _OPTIMIZER_SKIPPED,
     _SKIP_FLAG_NOT_READ,
     SKIP_APPLIED,
@@ -2769,6 +2771,8 @@ class Session:
             world_size=_world_size() if stats is not None else None,
             reply=reply,
         )
+        if self._phase == "train":
+            self._data_step.trained += 1
 
     def watch_loader(
         self,
@@ -3215,6 +3219,7 @@ class Session:
         step: int | None = None,
         lr: float | Sequence[float] | None = None,
         skipped: bool | torch.Tensor | None = None,
+        microbatches: int | None = None,
     ) -> None:
         """Mark the end of one optimizer step. Only for `auto_step=False`.
 
@@ -3265,6 +3270,14 @@ class Session:
         anything of the step is recorded, on the sessions a wrong `lr` raises on: a closed session,
         or one whose capture has stopped, returns without raising for either.
 
+        `microbatches` is how many forwards and backwards (microbatches) this update covered, put on the record as
+        `microbatches`; 0 for an update reported with none. Without it the record takes the number of this step's
+        `data()` notes made while the phase is `"train"` (one a microbatch, as `data()` asks; `watch_loader` makes
+        them), and with neither it has no `microbatches`, which reads unknown, never 1. A count given here that
+        differs from the step's notes, where there are any, is the one recorded, with the notes' count beside it as
+        `microbatches_noted`. A bool, a tensor (its value would need a read of the device) or anything that is not
+        a whole number raises `TypeError`, and a negative count `ValueError`, here, with `skipped`'s checks.
+
         Past those checks nothing of the capture's own is raised: an `Exception` while the step is recorded (a weight
         check whose operator the device lacks, say) takes the step back and stops capture with one warning, as the
         optimizer hooks do; one that is not an `Exception` (KeyboardInterrupt), or that is raised from a signal handler,
@@ -3273,7 +3286,7 @@ class Session:
         account = self._step_account
         account.wrapped += 1
         try:
-            account.manual_step(step=step, lr=lr, skipped=skipped)
+            account.manual_step(step=step, lr=lr, skipped=skipped, microbatches=microbatches)
         finally:
             account.wrapped -= 1
 
@@ -3288,6 +3301,7 @@ class Session:
         skipped: bool | torch.Tensor | None = None,
         loss_name: str = "train/loss",
         scalars: Mapping[str, Any] | None = None,
+        microbatches: int | None = None,
     ) -> None:
         """Record one optimizer update in a single call, for frameworks using `auto_step=False`
         (Megatron-LM, DeepSpeed ZeRO, or custom steppers).
@@ -3297,10 +3311,10 @@ class Session:
         with `step()`, `lr=`, and `skipped=` (derived from `not update_successful` when
         `update_successful=` is given). Pass either `update_successful=` or `skipped=`, not both.
         `skipped=` takes what `step()` takes, an optimizer's 0-d tensor flag too; `update_successful=`
-        only a bool.
+        only a bool. `microbatches=` is `step()`'s.
 
         Every argument is checked before anything is recorded, so a bad `loss`, `scalars`,
-        `grad_norm`, `lr`, `step`, `update_successful` or `skipped` raises without leaving a
+        `grad_norm`, `lr`, `step`, `update_successful`, `skipped` or `microbatches` raises without leaving a
         norm, scalar or learning rate behind and without disturbing values already logged before
         this call. An exception raised while the step is being recorded takes the step back
         and comes out. The step's end itself is `step()`, which stops capture with one warning
@@ -3318,6 +3332,7 @@ class Session:
                 skipped=skipped,
                 loss_name=loss_name,
                 scalars=scalars,
+                microbatches=microbatches,
             )
         finally:
             account.wrapped -= 1
@@ -5213,6 +5228,10 @@ class Session:
                     record["clip_grad_norm_whole"] = True
             if lrs[i] is not None:
                 record["lr"] = lrs[i]
+            if amps is not None and amps[i] and _MICROBATCHES in amps[i]:
+                record["microbatches"] = amps[i][_MICROBATCHES]
+                if _MICROBATCHES_NOTED in amps[i]:
+                    record["microbatches_noted"] = amps[i][_MICROBATCHES_NOTED]
             if amps is not None and amps[i]:
                 amp = amps[i]
                 by_scaler = "step_skipped" in amp and bool(amp["step_skipped"])

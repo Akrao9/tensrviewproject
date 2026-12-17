@@ -33,7 +33,7 @@ from .evidence_status import read_watchdog
 SERIES_KINDS = ("layer", "parameter", "router", "scalar", "data", "head", "attention")
 
 
-RUN_LEVEL = ("grad_norm", "clip_grad_norm", "grad_scale", "lr", "data_wait", "step_time")
+RUN_LEVEL = ("grad_norm", "clip_grad_norm", "grad_scale", "lr", "data_wait", "step_time", "microbatches")
 DATA_SCALARS = (
     "input_tokens", "pad_tokens", "non_pad_tokens", "loss_tokens", "loss_frac", "counted_loss_frac",
     "min_loss_tokens", "max_loss_tokens", "min_loss_frac", "max_loss_frac", "zero_loss_batches",

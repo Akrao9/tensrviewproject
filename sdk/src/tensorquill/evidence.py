@@ -128,7 +128,7 @@ from .evidence_moe import (
 from .evidence_steps import (
     PARTIAL_STEP_WORDS, RESUME_LR_TOLERANCE, SKIPPED_BY, _LossScale, _NO_ATTEMPT, _NonFinite, _RepeatedSteps, _ResumeLr,
     _SkippedUpdates, _compare_resume, _loss_scale_judged, _lr_values, _non_finite_gradients, partial_step,
-    resume_lr_incident, skipped_by, skipped_updates,
+    resume_lr_incident, skipped_by, skipped_updates, _Microbatches, microbatches,
 )
 from .evidence_gradients import (
     CLIP_GROUPS_NONE_REASON, CLIP_GROUPS_REASON, GRADS_NOT_READ_KINDS, GRADS_NOT_READ_NAMED, _Baseline, _GradSpikes,

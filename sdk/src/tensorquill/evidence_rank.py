@@ -420,6 +420,7 @@ class RankJudge:
         self.moe_source = _ev_moe._MoeSource()
         self.slice_words = _ev_whole.SliceWords()
         self.skipped = _ev_steps._SkippedUpdates()
+        self.microbatches = _ev_steps._Microbatches()
         self.memory = _ev_system._LatestMemory()
         self.top_k = _ev_moe._LastTopK()
         self.update = _ev_gradients._UpdateSpikes(self._grad_key, options["update_window"])
@@ -683,6 +684,7 @@ class RankJudge:
         self.moe_source.feed(records)
         self.slice_words.feed(records)
         self.skipped.feed(records)
+        self.microbatches.feed(records)
         self.memory.feed(records)
         self.top_k.feed(records)
         self.update.feed(records)
@@ -884,6 +886,7 @@ class RankJudge:
             "moe_source": self.moe_source.result(),
             "slices": self.slice_words.result(),
             "skipped_updates": self.skipped.result(),
+            "microbatches": self.microbatches.result(),
             "superseded": self.superseded.late,
             "resume_config": self.resume_config.block(),
             "measurements": self.measurements.blocks(),
@@ -1125,6 +1128,7 @@ def _build_evidence(
         **({"run_end": read_end_marker(ended)} if (ended := _records_file(source, records_file)) else {}),
         **({"not_checked": not_checked} if not_checked else {}),
         **({"skipped_updates": skipped} if (skipped := parts["skipped_updates"]) else {}),
+        **({"microbatches": counted} if (counted := parts.get("microbatches")) else {}),
         **({"checkpoint_tensors": tensors_block} if (tensors_block := _ev_checks.checkpoint_tensors_block(tensor_entries)) else {}),
         **({"resume_config": config_block} if (config_block := parts.get("resume_config")) else {}),
         **({"lines_left_out": left_out} if left_out else {}),

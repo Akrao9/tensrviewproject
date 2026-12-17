@@ -148,7 +148,7 @@ class DisabledSession:
         return None
 
     def step(self, step: int | None = None, lr: float | Sequence[float] | None = None,
-             skipped: Any = None) -> None:
+             skipped: Any = None, microbatches: int | None = None) -> None:
         return None
 
     def record_step(
@@ -162,6 +162,7 @@ class DisabledSession:
         skipped: Any = None,
         loss_name: str = "train/loss",
         scalars: Mapping[str, Any] | None = None,
+        microbatches: int | None = None,
     ) -> None:
         return None
 

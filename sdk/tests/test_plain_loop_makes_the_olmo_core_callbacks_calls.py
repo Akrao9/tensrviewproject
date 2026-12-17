@@ -7,7 +7,7 @@ The calls, in order: `init(model, auto_step=False, start_step=...)`; `not_a_step
 backward on other data before the first update (OLMo-core's dry-run batch), ended before the first update, whose
 gradients are then cleared; each update, `record_grads()` after the last backward and before clipping, then after
 the optimizer's step `record_grad_norm(total, whole=True)` (the total is the job's, as OLMo-core's is reduced across
-ranks) and `step(step=n, lr=[...])`;
+ranks) and `step(step=n, lr=[...], microbatches=k)`;
 `close()` at a clean end, `with session:`'s exit with the exception when training raised, and `stop(error)` when
 the loop's own code around TensorQuill raised. Each value recorded is checked against the loop's own arithmetic.
 It imports no OLMo-core; the OLMo-core callback's tests compare their records' keys with this loop's.
@@ -84,7 +84,7 @@ class SkipBySGD(torch.optim.Optimizer):
 
 
 def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=None, model=None, skip_at=None,
-               updates=False, warm_up="marked"):
+               updates=False, warm_up="marked", microbatches=None):
     """Train `steps` updates numbered `start + 1` on, recording into `folder`; returns what the loop itself read
     of each update before clipping, `{step: {"grad_norms": {...}, "total": ..., "moved": ..., "sizes": ...}}`
     (`moved`: whether the update changed any weight; `sizes`: each parameter's change as an RMS), and the model.
@@ -92,7 +92,9 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
     as the OLMo-core callback gives SkipStepAdamW's. With `updates` it is `FactorAdamW` (skipping at `skip_at`),
     whose reader is registered and read after each step, as the callback does for SkipStepAdamW. `warm_up`:
     `"marked"` runs a warm-up forward and backward on other data (`_spiking`) inside `session.not_a_step()` before the
-    first update, as the callback marks OLMo-core's dry run; `"unmarked"` the same outside it; None none."""
+    first update, as the callback marks OLMo-core's dry run; `"unmarked"` the same outside it; None none.
+    `microbatches`: how many microbatches each update runs, in order (`MICRO` each by default); the loop states the
+    count at the step call, as the callback states the number OLMo-core splits each batch into."""
     torch.manual_seed(0)
     model = Model() if model is None else model
     groups = [{"params": list(model.blocks.parameters()), "lr": RATES[0]},
@@ -116,9 +118,10 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
         for step in range(start + 1, start + steps + 1):
             if step == raise_at:
                 raise Planted("training raised")
-            for _ in range(MICRO):
+            micro = MICRO if microbatches is None else microbatches[step - start - 1]
+            for _ in range(micro):
                 x = torch.randn(BATCH, DIM)
-                loss = model(x).pow(2).mean() / MICRO
+                loss = model(x).pow(2).mean() / micro
                 loss.backward()
             params = [p for p in model.parameters() if p.grad is not None]
             norms = {name: torch.linalg.vector_norm(p.grad.double()).item()
@@ -141,7 +144,7 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
             session.record_grad_norm(total, whole=True)
             flag = getattr(optimizer, "step_skipped", None)
             session.step(step=step, lr=[group["lr"] for group in optimizer.param_groups],
-                         **({"skipped": flag} if isinstance(flag, torch.Tensor) else {}))
+                         **({"skipped": flag} if isinstance(flag, torch.Tensor) else {}), microbatches=micro)
             seen[step] = {"grad_norms": norms, "total": sum(n * n for n in norms.values()) ** 0.5,
                           "moved": any(not torch.equal(b, p) for b, p in zip(before, model.parameters())),
                           "sizes": {name: ((p.detach() - b).double().norm() / p.numel() ** 0.5).item()
@@ -296,3 +299,9 @@ def test_a_warm_up_inside_not_a_step_before_the_first_update_leaves_the_records_
     assert [r["step"] for r in runs["marked"]] == [1, 2, 3, 4]
     assert runs["marked"] == runs[None]
     assert runs["unmarked"][0]["layers"] != runs[None][0]["layers"] and runs["unmarked"][1:] == runs[None][1:]
+
+
+def test_each_record_says_how_many_microbatches_its_update_covered(tmp_path):
+    """Stated at the step call as the callback states OLMo-core's split, an uneven last update included."""
+    plain_loop(tmp_path, steps=6, microbatches=[2, 2, 3, 1, 2, 1])
+    assert [r["microbatches"] for r in records(tmp_path)] == [2, 2, 3, 1, 2, 1]

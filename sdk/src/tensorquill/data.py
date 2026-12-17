@@ -789,6 +789,7 @@ class DataStep:
 
     def __init__(self) -> None:
         self.batches = 0
+        self.trained = 0
         self._hash: Any = hashlib.blake2b(digest_size=8)
         self._known = True
         self._mixed = False

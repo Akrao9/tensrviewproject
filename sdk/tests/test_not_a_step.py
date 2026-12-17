@@ -129,9 +129,11 @@ def test_a_warm_up_inside_the_marker_leaves_every_record_as_a_run_without_it(cap
     assert without_wall_clock(with_warm_up) == without_wall_clock(without)
 
 
-LEAKS = {"default": {"data", "layers"}, "full": {"data", "layers"}, "routers": {"data", "moe", "moe_stats"}}
-"""What the warm-up puts on the first record without the marker: its `data` note always, and the layer statistics
-(the largest magnitude, kept over the step's forwards) or the router counts the capture reads."""
+LEAKS = {"default": {"data", "layers", "microbatches"}, "full": {"data", "layers", "microbatches"},
+         "routers": {"data", "microbatches", "moe", "moe_stats"}}
+"""What the warm-up puts on the first record without the marker: its `data` note always, and with it one more
+microbatch counted, and the layer statistics (the largest magnitude, kept over the step's forwards) or the router
+counts the capture reads."""
 
 
 @pytest.mark.parametrize("steps_by", ["manual", "auto"])

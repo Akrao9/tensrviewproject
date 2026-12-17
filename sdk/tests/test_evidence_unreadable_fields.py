@@ -169,7 +169,7 @@ FIELDS = ("ts", "grad_norm", "clip_grad_norm", "grad_norms", "lr", "update_rms",
           "weight_dtypes", "optimizer_ownership", "moe", "moe_top_k", "moe_stats", "moe_refused", "scalars", "layers",
           "probe", "data", "checkpoint", "system", "data_wait", "step_time", "grad_scale", "step_skipped",
           "step_skipped_part", "scaler_applied", "clip_calls", "replica", "replica_spread", "replica_spread_scope",
-          "update_not_read", "grads_not_read", "layers_not_read", "batch_hash")
+          "update_not_read", "grads_not_read", "layers_not_read", "batch_hash", "microbatches", "microbatches_noted")
 BAD = ([1, 2], 0.001, True, "x", {"w": "x"}, {"w": [1]}, [{"w": 1}], None, -1)
 
 

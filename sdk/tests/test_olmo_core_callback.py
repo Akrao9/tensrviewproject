@@ -867,3 +867,41 @@ def test_a_fit_with_nothing_left_to_train_ends_the_marker_at_its_close(tmp_path,
         assert trainer.global_step == 3
     assert [r["step"] for r in _records(out)] == [1, 2, 3]
     assert _end(out)["outcome"] == "closed"
+
+
+class _Microbatch(Callback):
+    """Sets the train module's microbatch size, in tokens, at the first epoch, after OLMo-core's `pre_train` has
+    checked it divides the batch, so the batch splits unevenly."""
+
+    priority = 0
+
+    def __init__(self, tokens: int) -> None:
+        self.tokens = tokens
+
+    def pre_epoch(self) -> None:
+        self.trainer.train_module.rank_microbatch_size = self.tokens
+
+
+@pytest.mark.parametrize("instances", [2, 3, 1], ids=["even", "uneven", "one-each"])
+def test_each_record_says_how_many_microbatches_olmo_core_split_its_batch_into(tmp_path, out, instances):
+    """Each update's count equals the training forwards the test counts on the model between OLMo-core's steps,
+    and the test's own arithmetic: a batch of 4 sequences in microbatches of `instances` sequences is
+    ceil(4 / instances) of them (2, then 2 of 3 and 1 sequences, then 4). The dry run's forwards, at step 0, and
+    nothing else, are left out."""
+    trainer = _build(_configs(tmp_path, steps=6))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    if instances != 2:
+        trainer.add_callback("microbatch", _Microbatch(instances * SEQ))
+    forwards: dict[int, int] = {}
+
+    def count(module, args):
+        if module.training and torch.is_grad_enabled():
+            forwards[trainer.global_step] = forwards.get(trainer.global_step, 0) + 1
+
+    trainer.train_module.model.register_forward_pre_hook(count)
+    trainer.fit()
+    worked_out = -(-4 // instances)
+    assert forwards.pop(0) == 2  # the dry run, split by the configured size
+    assert forwards == dict.fromkeys(range(1, 7), worked_out)
+    assert [(r["step"], r["microbatches"]) for r in _records(out)] == list(forwards.items())
+    assert not any("microbatches_noted" in r for r in _records(out))
