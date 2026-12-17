@@ -455,9 +455,9 @@ class _StepAccount:
 
     def after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """After every optimizer step (`auto_step`). Handles follower merges, lead transition, and rollback."""
-        s = self.session
-        ticks = s._step_ends
         try:
+            s = self.session
+            ticks = s._step_ends
             if (s._closed and not s._probe_ranks) or _initialising_state(_caller_frame(1)) or not s._owns(optimizer):
                 return
             if self.step_depth > 1:
