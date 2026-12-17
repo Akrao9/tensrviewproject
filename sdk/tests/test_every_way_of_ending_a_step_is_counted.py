@@ -1,5 +1,6 @@
-"""Every way of ending a step goes through one count of step ends, on a healthy session, a stopped one and one
-whose step end raised.
+"""Every way of ending a step goes through one count of step ends, on a healthy session, a stopped one, a closed one,
+one whose step end raised, and one whose step end was taken back by a `flush()` entered inside it (as from a signal
+handler) at a probe step.
 
 On a model sharded across ranks the probe's steps follow from that count alone (`Session._cadence_probe`), so a way
 of ending a step that does not pass through it puts one rank's probe out of step with its peers'. Each case here is
@@ -59,6 +60,15 @@ def _train(way: str, state: str, monkeypatch: pytest.MonkeyPatch) -> tuple[int, 
             **({"ends_step": optimizers[1]} if way == "ends_step" else {}),
         )
         session._probe_ranks = True
+        if state == "taken-back":
+            scalars = session._commit_scalars
+
+            def flushing() -> None:
+                scalars()
+                if session._next_step == STOP_AT + 1:
+                    session.flush()  # as a signal handler's flush() inside the step end takes the step back
+
+            session._commit_scalars = flushing
         for step in range(STEPS):
             if step == STOP_AT and state == "stopped":
                 session.stop(RuntimeError("planted: the loop's own code raised"))
@@ -93,7 +103,7 @@ def _train(way: str, state: str, monkeypatch: pytest.MonkeyPatch) -> tuple[int, 
     return ends, len(passes)
 
 
-@pytest.mark.parametrize("state", ["healthy", "stopped", "raised", "closed"])
+@pytest.mark.parametrize("state", ["healthy", "stopped", "raised", "closed", "taken-back"])
 @pytest.mark.parametrize("way", WAYS)
 def test_every_step_end_is_counted_once_and_the_probe_passes_at_the_same_steps(
     way: str, state: str, monkeypatch: pytest.MonkeyPatch

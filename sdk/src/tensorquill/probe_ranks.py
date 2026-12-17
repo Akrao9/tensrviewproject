@@ -129,15 +129,20 @@ def compare(options: dict[str, Any], wants_probe: bool) -> tuple[bool, str | Non
     failed: BaseException | None = None
     pause = 0.01
     while True:
-        failed = None
+        tried, failing = False, None
         for r, key in keys.items():
             if r in found:
                 continue
+            if time.monotonic() >= deadline:
+                break
+            tried = True
             try:
                 if tracker.call_bounded(lambda key=key: store.check([key]), _bound(deadline)):
                     found[r] = json.loads(tracker.call_bounded(lambda key=key: store.get(key), _bound(deadline)))
             except Exception as error:  # noqa: BLE001  tried again until the wait runs out
-                failed = error
+                failing = error
+        if tried:
+            failed = failing  # the last round that read anything says whether the store still fails
         if len(found) == world or time.monotonic() >= deadline:
             break
         time.sleep(min(pause, max(deadline - time.monotonic(), 0.0)))

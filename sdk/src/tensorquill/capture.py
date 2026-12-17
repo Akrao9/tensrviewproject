@@ -1004,7 +1004,9 @@ class Session:
         """Compare this rank's probe options with the other ranks' through the store (`probe_ranks.compare`), on a
         model sharded across ranks whose probe would run on every rank, and turn the probe off with the reason when
         they do not agree. The last thing a session does as it is made: once a rank has given its options, a rank
-        whose `init` then raised would leave the others to run a probe it has no session to run. Never raises."""
+        whose `init` then raised would leave the others to run a probe it has no session to run. What `init` does
+        after the session is made (keeping the manifest, stopping capture for a sink it could not write, saying where
+        the records go, warning of restarted numbering) never raises. Never raises."""
         try:
             stepping = ("manual" if not auto_step else "scaler" if plan.scaler is not None
                         else "ends_step" if ends_step is not None else "lead")
@@ -1019,7 +1021,7 @@ class Session:
                 self._compare_off = why
             self._say_probe_off(stacklevel=6)
         if warning is not None:
-            _warn(warning, stacklevel=6)
+            _warn(warning, stacklevel=5)
 
     def _install(
         self, undo: list[Callable[[], Any]], *, plan: _Plan, modules: Mapping[str, nn.Module], clip_norm: bool,
