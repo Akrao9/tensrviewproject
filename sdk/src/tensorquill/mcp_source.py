@@ -22,7 +22,8 @@ from .identity import MalformedRecordError, check as check_identity, in_file, is
 from .evidence_rank import judged_rank, rank_conflict, with_run_end, with_writers, build_evidence
 from .sink import GZIP_SUFFIX, RECORDS_SUFFIX, is_records_path, read_end_marker, read_records, writers_block
 from .evidence_common import ALL_RANKS_VIEW
-from .evidence_all_ranks import _discover_rank_folders, _records_run, all_ranks_evidence
+from . import evidence_all_ranks as _ev_all_ranks
+from .evidence_all_ranks import _discover_rank_folders, all_ranks_evidence
 from .evidence_records import (
     _load_counted, _parquet_parts, rank_number, attempts_first_seen, check_one_run, load_records, resolve_attempts,
     scalar_points_in_order, set_apart_scalars,
@@ -428,7 +429,7 @@ def records_folder_view(where: Path) -> dict[str, Any] | None:
     """`Source.open`'s answer for the all-ranks view of a folder of records files every rank writes to
     (`all_ranks_evidence`: its run written to last, every rank judged here from its records), or None for any other
     folder."""
-    if _records_run(where) is None:
+    if _ev_all_ranks._records_run(where) is None:
         return None
     evidence = all_ranks_evidence(where)
     return {"shape": "all_ranks", "evidence": evidence, "default_rank": None,

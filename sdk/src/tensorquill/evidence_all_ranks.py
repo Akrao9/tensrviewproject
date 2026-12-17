@@ -1426,6 +1426,7 @@ def _records_read(source: Path) -> dict[str, Any] | None:
     with its `(why, reason)` (`rank_collision`, `not_read`, `other_run_id`); the evidence of the ranks read
     (`opened`) and their records and ends (`held`). None when `source` is not a folder of records files."""
     from . import compare as _compare
+    from .runs_find import RunLookupError
 
     found = _records_run(source)
     if found is None:
@@ -1456,7 +1457,7 @@ def _records_read(source: Path) -> dict[str, Any] | None:
         try:
             opened = _compare._open_local_all_ranks(run, files, first, records, unfinished, held=held,
                                                     unknown_ranks={n: why for n, (_, why) in held_out.items()})
-        except _compare._runs_find.RunLookupError:
+        except RunLookupError:
             opened = None
         others = {n: ids for n, rows in (held.get("rank_records") or {}).items()
                   if (ids := sorted({str(r.get("run_id")) for r in rows})) != [run_id]}

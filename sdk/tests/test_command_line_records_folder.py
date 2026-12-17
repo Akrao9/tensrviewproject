@@ -185,3 +185,16 @@ def test_the_folder_walks_close_their_scandir_iterators(folder):
         assert [run["run_id"] for run in runs._store_runs(store / "runs")] == ["r1", "r2"]
         gc.collect()
     assert [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)] == []
+
+
+def test_the_mcp_source_finds_a_records_folder_through_the_module_that_defines_the_finder(folder):
+    """The MCP source's all-ranks view of a records folder asks `evidence_all_ranks._records_run` on that module, so a
+    patch of the finder there is the one patch every reader sees."""
+    from tensorquill import evidence_all_ranks, mcp_source
+
+    _run("finder")
+    where = folder / "tensorquill-out"
+    assert mcp_source.records_folder_view(where)["shape"] == "all_ranks"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(evidence_all_ranks, "_records_run", lambda source: None)
+        assert mcp_source.records_folder_view(where) is None
