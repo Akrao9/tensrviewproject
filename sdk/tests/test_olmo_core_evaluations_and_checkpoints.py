@@ -373,6 +373,26 @@ def test_a_remote_or_missing_folder_is_recorded_as_text_and_nothing_raises_or_re
     assert marks[6]["load"]["contents"] == {"state": "unavailable", "why": "remote"}
 
 
+@pytest.mark.parametrize("added", ["once", "under-two-names"])
+def test_a_folder_loaded_again_is_recorded_again_once_each_time(tmp_path, out, added):
+    """The same folder loaded at update 5 and again at update 8, each load reported to every callback as OLMo-core's
+    `load_checkpoint` reports one: both loads are on the record, on the first step after each. With the callback
+    added under two names, OLMo-core reports each load to it twice, and each is still recorded once."""
+
+    class LoadsAgain(Callback):
+        def post_step(self) -> None:
+            if self.trainer.global_step in (5, 8):
+                for callback in list(self.trainer.callbacks.values()):
+                    callback.post_checkpoint_loaded(str(tmp_path / "save" / "step4"))
+
+    trainer = _fit(tmp_path, ("loads", LoadsAgain()))
+    if added == "under-two-names":
+        trainer.add_callback("again", trainer.callbacks["tensorquill"])
+    trainer.fit()
+    loads = [(r["step"], r["checkpoint"]["load"]["folder"]) for r in _rows(out) if "load" in r.get("checkpoint", {})]
+    assert loads == [(6, str(tmp_path / "save" / "step4")), (9, str(tmp_path / "save" / "step4"))]
+
+
 @pytest.mark.parametrize("trouble", ["a-folder-name-with-no-step", "reading-the-step-raises"])
 def test_a_save_whose_step_cannot_be_read_from_its_folder_is_recorded_and_nothing_reaches_olmo_core(
         tmp_path, out, monkeypatch, trouble):

@@ -750,6 +750,8 @@ jobs:
             tests/test_olmo_core_evaluations_and_checkpoints.py::test_every_save_and_the_resumes_load_are_on_the_record_and_raise_no_incident[async-flushed-every-4]
             tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_remote_or_missing_folder_is_recorded_as_text_and_nothing_raises_or_reaches_the_network
             tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_save_that_fails_is_not_recorded
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_folder_loaded_again_is_recorded_again_once_each_time[once]
+            tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_folder_loaded_again_is_recorded_again_once_each_time[under-two-names]
             tests/test_olmo_core_evaluations_and_checkpoints.py::test_an_asynchronous_save_that_completes_after_the_last_update_is_on_the_last_record
             tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_save_whose_step_cannot_be_read_from_its_folder_is_recorded_and_nothing_reaches_olmo_core[a-folder-name-with-no-step]
             tests/test_olmo_core_evaluations_and_checkpoints.py::test_a_save_whose_step_cannot_be_read_from_its_folder_is_recorded_and_nothing_reaches_olmo_core[reading-the-step-raises]

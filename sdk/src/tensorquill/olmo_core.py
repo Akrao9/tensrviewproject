@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import inspect
 import re
+import threading
 from typing import Any, Callable, ClassVar, Sequence
 
 import torch
@@ -173,7 +174,8 @@ class TensorQuillCallback(Callback):
         self._loaded: list[str] = []
         self._said_checkpoint = False
         self._last_metrics: Any = None
-        self._last_checkpoint: tuple[str, str] | None = None
+        self._copies = 1
+        self._reported: dict[tuple[int, str], int] = {}
         self._off = False
         self._started = False
         self._grads_at: int | None = None
@@ -202,7 +204,8 @@ class TensorQuillCallback(Callback):
             _say("TensorQuill: this trainer has more than one TensorQuill callback; the first in its order "
                  "records and this one records nothing.", stacklevel=4)
             return
-        if sum(cb is self for cb in ours) > 1:
+        self._copies = sum(cb is self for cb in ours)
+        if self._copies > 1:
             _say("TensorQuill: the same TensorQuill callback was added to this trainer under more than one name; "
                  "it records once.", stacklevel=4)
         kwargs = {**self.init_kwargs, "auto_step": False, "mirror_scalars": False}
@@ -319,10 +322,17 @@ class TensorQuillCallback(Callback):
 
     def _checkpoint(self, path: Any, event: str) -> None:
         """Record a save or a load of `path`, a save on the step in its folder's name (none when the name holds none, as
-        a `CHECKPOINT_DIR` without "{step}" names it). Nothing it raises reaches OLMo-core, on any thread: said once."""
-        if self._last_checkpoint == (event, str(path)):
-            return
-        self._last_checkpoint = (event, str(path))
+        a `CHECKPOINT_DIR` without "{step}" names it). Nothing it raises reaches OLMo-core, on any thread: said once.
+
+        OLMo-core reports a save or load to each of its callbacks in turn, on one thread; added under `n` names, this
+        callback hears each report `n` times in a row there, and records the first of each `n` on that thread. Added
+        once, it records every report, the same folder loaded again included."""
+        if self._copies > 1:
+            key = (threading.get_ident(), event)
+            heard = self._reported.get(key, 0)
+            self._reported[key] = heard + 1
+            if heard % self._copies:
+                return
         try:
             step = _saved_step(self.trainer, path) if event == "save" else None
             self.session.checkpoint_files(path, event=event, after_step=step, record_folder=True)
