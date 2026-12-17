@@ -116,14 +116,39 @@ def test_a_stated_count_that_differs_from_the_notes_is_recorded_and_the_notes_li
 @pytest.mark.parametrize("stated", [True, False], ids=["stated", "counted"])
 def test_an_evaluations_note_on_a_steps_data_is_listed_beside_the_count(stated):
     """An evaluation after each update notes its batch under `phase("eval")`: the next update's `data` holds it, so
-    its `data.batches` is 3 against a count of 2. The record keeps the count and gives the notes' beside it
-    (`microbatches_noted`), and the evidence lists such steps, whether the count was stated or counted."""
+    its `data.batches` is 3 against a count of 2, whether the count was stated or counted from the two training notes.
+    The record keeps the count and its data the notes; the evidence lists such steps apart (`batches_differ`), and
+    no stated count differs from the training notes (`noted_differs`)."""
     records = run([2, 2, 2, 2], stated=stated, evaluate=True)
     assert [r["microbatches"] for r in records] == [2, 2, 2, 2]
     assert [r["data"]["batches"] for r in records] == [2, 3, 3, 3]
-    assert [r.get("microbatches_noted") for r in records] == [None, 3, 3, 3]
-    assert tensorquill.build_evidence(records)["microbatches"]["noted_differs"] == \
-        {"steps": 3, "first_step": 1, "stated": 2, "noted": 3}
+    assert [r.get("microbatches_noted") for r in records] == [None] * 4
+    block = tensorquill.build_evidence(records)["microbatches"]
+    assert block["batches_differ"] == {"steps": 3, "first_step": 1, "count": 2, "batches": 3}
+    assert "noted_differs" not in block
+    judge = ev.RankJudge(samples=False)
+    judge.feed(records[:2])
+    judge.feed(records[2:])
+    assert judge.evidence()["microbatches"] == block
+
+
+@pytest.mark.parametrize("stated, noted, data, batches_differ", [
+    (3, 2, [2, 3, 3, 3], None),
+    (4, 2, [2, 3, 3, 3], {"steps": 3, "first_step": 1, "count": 4, "batches": 3}),
+], ids=["evaluation-note-makes-up-the-count", "both-differ"])
+def test_a_stated_count_is_compared_with_the_training_notes_whatever_an_evaluation_noted(stated, noted, data,
+                                                                                         batches_differ):
+    """The loop states a count its training notes do not reach, and an evaluation after each update notes a batch
+    too. The stated count is compared with the training notes alone (`microbatches_noted`, `noted_differs`), so an
+    evaluation's note that brings the step's notes up to the stated count hides nothing; where the notes of every phase
+    differ from both, that is listed too (`batches_differ`)."""
+    records = run([stated] * 4, noted=[noted] * 4, evaluate=True)
+    assert [r["microbatches"] for r in records] == [stated] * 4
+    assert [r["data"]["batches"] for r in records] == data
+    assert [r.get("microbatches_noted") for r in records] == [noted] * 4
+    block = tensorquill.build_evidence(records)["microbatches"]
+    assert block["noted_differs"] == {"steps": 4, "first_step": 0, "stated": stated, "noted": noted}
+    assert block.get("batches_differ") == batches_differ
 
 
 def test_an_update_with_no_forward_reads_zero_when_stated_and_unknown_otherwise():

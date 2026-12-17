@@ -1392,12 +1392,10 @@ class _StepAccount:
         if flag_not_read is not None:
             self.pending_amp = {**self.pending_amp, _OPTIMIZER_SKIPPED: SKIP_NEITHER, _FLAG_NOT_READ: flag_not_read}
         counted = s._data_step.trained if s._data_step is not None else 0
-        notes = s._data_step.batches if s._data_step is not None else 0
         if microbatches is not None or counted:
-            count = counted if microbatches is None else microbatches
-            self.pending_amp = {**self.pending_amp, _MICROBATCHES: count}
-            if notes and notes != count:
-                self.pending_amp[_MICROBATCHES_NOTED] = notes
+            self.pending_amp = {**self.pending_amp, _MICROBATCHES: counted if microbatches is None else microbatches}
+            if microbatches is not None and counted and counted != microbatches:
+                self.pending_amp[_MICROBATCHES_NOTED] = counted
         s._ring_amp.append(self.pending_amp)
         if s._data_timing:
             clock = time.perf_counter()

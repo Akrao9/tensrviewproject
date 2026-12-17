@@ -482,10 +482,12 @@ class _SkippedUpdates:
 def microbatches(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
     """How many microbatches one rank's updates covered, the evidence's `microbatches`: `known`, the step records
     with a count, `unknown`, those without (written before the count, or with nothing stated or noted), `counts`, the
-    known steps by their count (keys the counts as strings, in order), and `noted_differs`, only where some record's
-    count, stated or counted, differs from its `data()` notes, an evaluation's included (`microbatches_noted`): how
-    many such steps, the first, and its two counts (`stated` the record's count, `noted` its notes). None unless a record carries `microbatches`, so the evidence of a capture written before the count is what
-    it was. A scalar row (a non-null `seq`) is no step and is not counted. It raises nothing and changes no kind's
+    known steps by their count (keys the counts as strings, in order), `noted_differs`, only where some record's
+    stated count differs from its `data()` notes made in phase `train` (`microbatches_noted`): how many such steps,
+    the first, and its two counts (`stated`, `noted`), and `batches_differ`, only where some record's notes of every
+    phase (`data.batches`, an evaluation's included) number above 0 and other than both its count and its training
+    notes: how many such steps, the first, and its `count` and `batches`. None unless a record carries
+    `microbatches`, so the evidence of a capture written before the count is what it was. A scalar row (a non-null `seq`) is no step and is not counted. It raises nothing and changes no kind's
     verdict."""
     return _Microbatches().feed(r for r in records if isinstance(r, Mapping) and r.get("seq") is None).result()
 
@@ -493,12 +495,13 @@ def microbatches(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
 class _Microbatches:
     """`microbatches`'s state, fed step records in any order."""
 
-    __slots__ = ("counts", "unknown", "differs")
+    __slots__ = ("counts", "unknown", "differs", "batches")
 
     def __init__(self) -> None:
         self.counts: dict[int, int] = {}
         self.unknown = 0
         self.differs: dict[str, Any] | None = None
+        self.batches: dict[str, Any] | None = None
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Microbatches":
         for record in records:
@@ -515,6 +518,16 @@ class _Microbatches:
                 elif step < self.differs["first_step"]:
                     self.differs.update(first_step=step, stated=count, noted=noted)
                 self.differs["steps"] += 1
+            data = record.get("data")
+            batches = data.get("batches") if isinstance(data, Mapping) else None
+            if (isinstance(batches, int) and not isinstance(batches, bool) and batches > 0 and batches != count
+                    and batches != noted):
+                step = int(record["step"])
+                if self.batches is None:
+                    self.batches = {"steps": 0, "first_step": step, "count": count, "batches": batches}
+                elif step < self.batches["first_step"]:
+                    self.batches.update(first_step=step, count=count, batches=batches)
+                self.batches["steps"] += 1
         return self
 
     def result(self) -> dict[str, Any] | None:
@@ -522,7 +535,8 @@ class _Microbatches:
             return None
         return {"known": sum(self.counts.values()), "unknown": self.unknown,
                 "counts": {str(count): self.counts[count] for count in sorted(self.counts)},
-                **({"noted_differs": dict(self.differs)} if self.differs is not None else {})}
+                **({"noted_differs": dict(self.differs)} if self.differs is not None else {}),
+                **({"batches_differ": dict(self.batches)} if self.batches is not None else {})}
 
 
 SUMMED_STATS = ("mean", "std")
