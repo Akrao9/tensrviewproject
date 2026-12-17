@@ -436,8 +436,10 @@ def test_a_second_thread_logging_past_steps_while_training_steps_flushes_and_clo
 
     source = str(Path(tensorquill.__file__).resolve().parents[1])
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([source, *filter(None, [os.environ.get("PYTHONPATH")])])}
-    done = subprocess.run([sys.executable, "-W", "error", "-c", _THREADS, str(tmp_path)], env=env, capture_output=True,
-                          text=True, timeout=300)
+    # Without NumPy, importing PyTorch itself warns ("Failed to initialize NumPy"), which `-W error` would turn
+    # into a failed import before TensorQuill runs. Only that message is let through; every other warning is an error.
+    done = subprocess.run([sys.executable, "-W", "error", "-W", "ignore:Failed to initialize NumPy", "-c", _THREADS,
+                           str(tmp_path)], env=env, capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stderr[-3000:]
     said = json.loads(done.stdout.splitlines()[-1])
     assert said["errors"] == []
@@ -981,8 +983,10 @@ def test_saves_handed_over_from_another_thread_under_python_w_error_lose_nothing
 
     source = str(Path(tensorquill.__file__).resolve().parents[1])
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([source, *filter(None, [os.environ.get("PYTHONPATH")])])}
-    done = subprocess.run([sys.executable, "-W", "error", "-c", _SAVES, str(tmp_path)], env=env, capture_output=True,
-                          text=True, timeout=300)
+    # Without NumPy, importing PyTorch itself warns ("Failed to initialize NumPy"), which `-W error` would turn
+    # into a failed import before TensorQuill runs. Only that message is let through; every other warning is an error.
+    done = subprocess.run([sys.executable, "-W", "error", "-W", "ignore:Failed to initialize NumPy", "-c", _SAVES,
+                           str(tmp_path)], env=env, capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stderr[-3000:]
     assert json.loads(done.stdout.splitlines()[-1])["errors"] == []
     rows = [json.loads(line) for line in (tmp_path / "saves.rank0.jsonl").read_text().splitlines()]
