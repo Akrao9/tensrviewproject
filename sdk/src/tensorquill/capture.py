@@ -2151,9 +2151,11 @@ class Session:
         then carries `clip_grad_norm_whole: true`, when every call of the step said so, and the readers call it
         the job's. A call inside a compiled region never marks it. Nothing is reduced here.
 
-        A DTensor placed `Replicate` has the same value on every rank of its mesh, so it is the job's and is marked as
-        with `whole=True`: what `clip_grad_norm_` returns under FSDP2 (read with PyTorch 2.11 and 2.15). One with a
-        `Partial` placement holds only this rank's addend of the norm and is not recorded; the session says why once.
+        A DTensor placed `Replicate` has the same value on every rank of its mesh, so on a mesh of every rank of the job
+        it is the job's and is marked as with `whole=True`: what `clip_grad_norm_` returns under FSDP2 (read with
+        PyTorch 2.11 and 2.15). On a smaller mesh (one pipeline stage's, a slice of a larger mesh) it is that mesh's
+        total and is recorded without the mark. One with a `Partial` placement holds only this rank's addend of the
+        norm and is not recorded; the session says why once.
         """
         if self._closed_call("record_grad_norm()"):
             return
@@ -2166,7 +2168,8 @@ class Session:
                                              " addend of the norm, not the total (record_grad_norm(norm.full_tensor(),"
                                              " whole=True) records the total)")
                         return
-                    whole = whole or all(p.is_replicate() for p in value.placements)
+                    whole = whole or (all(p.is_replicate() for p in value.placements)
+                                      and _mesh_is_the_jobs(value.device_mesh))
                 value = unwrap_local(value)
             unread = _value_unread(value)
             if unread is not None:
@@ -5523,6 +5526,12 @@ class Session:
 
 _MOST_INT_BITS = 14284
 _TOO_MANY_DIGITS = 10**4300
+
+
+def _mesh_is_the_jobs(mesh: Any) -> bool:
+    """Whether a DeviceMesh holds as many ranks as the default process group, so a value placed `Replicate` on all of
+    it is the same on every rank of the job; a pipeline stage's mesh, or any slice of a larger mesh, does not."""
+    return torch.distributed.is_initialized() and mesh.size() == torch.distributed.get_world_size()
 
 
 def _value_unread(tensor: torch.Tensor) -> str | None:

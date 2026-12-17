@@ -357,6 +357,54 @@ def _norm_as(placement: str):
     return DTensor.from_local(torch.tensor(3.0), mesh, [Replicate() if placement == "replicate" else Partial()])
 
 
+def _sub_mesh_rank(rank: int, out: str, port: str) -> None:
+    """One of two Gloo ranks: a norm placed `Replicate` on the mesh of both ranks, then one placed `Replicate` on a
+    mesh of this rank alone (a slice of a 2 x 1 mesh, as one pipeline stage holds), each given to `record_grad_norm`
+    on a step of its own."""
+    import os
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate
+
+    os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "127.0.0.1", port
+    dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        world = init_device_mesh("cpu", (2,))
+        stage = init_device_mesh("cpu", (2, 1), mesh_dim_names=("stage", "shard"))["shard"]
+        model = nn.Linear(4, 1)
+        session = tensorquill.init(model, run_id="r", sink=tensorquill.JsonlSink(f"{out}/r.{rank}.jsonl"),
+                                   auto_step=False, every=1, heartbeat_seconds=None, stack_seconds=None, quiet=True)
+        for step, mesh in enumerate((world, stage), start=1):
+            model(torch.ones(1, 4)).sum().backward()
+            session.record_grad_norm(DTensor.from_local(torch.tensor(3.0), mesh, [Replicate()]))
+            session.step(step=step)
+        session.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_a_norm_replicated_on_a_mesh_smaller_than_the_job_is_recorded_but_not_marked_the_jobs(tmp_path):
+    """On two Gloo ranks, a norm `Replicate` on the mesh of both is the job's and is marked so; one `Replicate` on
+    a mesh of one rank (one pipeline stage's) is that mesh's total, the same only on its own rank: it is recorded on
+    each rank and not marked."""
+    import json
+
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+    from _ports import free_port
+
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("needs torch.distributed with Gloo")
+    mp.start_processes(_sub_mesh_rank, args=(str(tmp_path), str(free_port())), nprocs=2, start_method="spawn")
+    for rank in (0, 1):
+        lines = (tmp_path / f"r.{rank}.jsonl").read_text().splitlines()
+        records = [r for r in map(json.loads, lines) if "step" in r and r.get("seq") is None]
+        assert [(r["step"], r["clip_grad_norm"], r.get("clip_grad_norm_whole")) for r in records] == [
+            (1, 3.0, True), (2, 3.0, None)]
+
+
 @pytest.mark.parametrize("placement", ["replicate", "partial"])
 def test_a_total_norm_that_is_a_dtensor_is_the_jobs_when_replicated_and_not_recorded_when_partial(one_rank, placement):
     """A norm placed `Replicate` is the same on every rank of its mesh, the job's total (what `clip_grad_norm_`
