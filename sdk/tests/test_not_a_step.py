@@ -239,6 +239,24 @@ def test_every_host_field_a_step_resets_at_its_end_is_kept_by_the_marker():
     assert per_step - kept == set()
 
 
+def test_record_step_inside_an_open_marker_keeps_the_norm_and_the_loss_it_is_given():
+    """`record_step` ends the step: the norm and the loss given to it are the step's own, recorded after the marker
+    that was still open is ended there, with the one warning, which names the caller's line."""
+    model = nn.Linear(4, 4)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, auto_step=False, heartbeat_seconds=None, quiet=True, every=2)
+    session.not_a_step()
+    model(torch.randn(2, 4)).sum().backward()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session.record_step(loss=1.0, grad_norm=7.0)
+    session.close()
+    [record] = [r for r in sink.records if "step" in r and r.get("seq") is None]
+    assert record["clip_grad_norm"] == 7.0 and record["scalars"] == {"train/loss": 1.0}
+    said = [w for w in caught if "not_a_step" in str(w.message)]
+    assert len(said) == 1 and said[0].filename == __file__
+
+
 def test_a_marker_opened_between_two_microbatches_keeps_the_first():
     """The step in progress holds again at the marker's end what it held at its start: a forward inside it, made
     without gradients in training mode (which capture reads as training), between the first and the second

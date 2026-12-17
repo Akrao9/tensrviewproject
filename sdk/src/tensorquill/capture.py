@@ -3450,7 +3450,8 @@ class Session:
         with `step()`, `lr=`, and `skipped=` (derived from `not update_successful` when
         `update_successful=` is given). Pass either `update_successful=` or `skipped=`, not both.
         `skipped=` takes what `step()` takes, an optimizer's 0-d tensor flag too; `update_successful=`
-        only a bool. `microbatches=` is `step()`'s.
+        only a bool. `microbatches=` is `step()`'s. A `not_a_step()` marker still open is ended first, with its one
+        warning, so the norm and the values given here are the step's own.
 
         Every argument is checked before anything is recorded, so a bad `loss`, `scalars`,
         `grad_norm`, `lr`, `step`, `update_successful`, `skipped` or `microbatches` raises without leaving a

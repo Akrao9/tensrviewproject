@@ -1116,6 +1116,8 @@ class _StepAccount:
         if s._restart_held is not None:
             s._say_numbering(step, stacklevel=4)
         try:
+            if s._not_a_step is not None:
+                s._not_a_step.cut_by_step(s._next_step if step is None else step, self._warn, 3 + self.wrapped)
             if grad_norm is not None:
                 s.record_grad_norm(grad_norm)
             if converted:
