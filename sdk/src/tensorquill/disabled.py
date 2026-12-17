@@ -149,7 +149,7 @@ class DisabledSession:
         return None
 
     def step(self, step: int | None = None, lr: float | Sequence[float] | None = None,
-             skipped: Any = None, microbatches: int | None = None) -> None:
+             skipped: Any = None, microbatches: int | None = None, skip_flag_not_read: str | None = None) -> None:
         return None
 
     def record_step(
