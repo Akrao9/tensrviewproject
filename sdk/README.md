@@ -427,7 +427,7 @@ trainer.add_callback("tensorquill", TensorQuillCallback(run_id="my-run"))  # key
 trainer.fit()
 ```
 
-OLMo-core is not an extra: install `ai2-olmo-core` as the training job does. `tensorquill.olmo_core` is the only module that imports it. Read and tested against OLMo-core 2.6.0 with PyTorch 2.11, on the CPU only, on one process and on two FSDP2 ranks over Gloo; nothing of it has run on a GPU.
+OLMo-core is not an extra: install `ai2-olmo-core` as the training job does. `tensorquill.olmo_core` is the only module that imports it. Read and tested against OLMo-core 2.6.0 with PyTorch 2.11, on the CPU only; nothing of it has run on a GPU.
 
 What it carries now, each through a call a plain PyTorch loop makes the same way:
 
