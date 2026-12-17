@@ -49,7 +49,7 @@ def _saved_step(trainer: Any, path: Any) -> int | None:
     """The step in a checkpoint folder's name as OLMo-core's checkpointer names it (`step<N>` in 2.6.0), or None."""
     pattern = getattr(type(getattr(trainer, "checkpointer", None)), "CHECKPOINT_DIR", None) or (
         Checkpointer.CHECKPOINT_DIR if Checkpointer is not None else None)
-    if not isinstance(pattern, str):
+    if not isinstance(pattern, str) or "{step}" not in pattern:
         return None
     name = str(path).rstrip("/").rsplit("/", 1)[-1]
     found = re.fullmatch(re.escape(pattern).replace(re.escape("{step}"), r"(\d+)"), name)
@@ -214,7 +214,7 @@ class TensorQuillCallback(Callback):
         if self.session.updates:
             self.trainer.train_module.optim.register_step_post_hook(self._read_updates)
         for folder in self._loaded:
-            self._checkpoint(folder, "load", None)
+            self._checkpoint(folder, "load")
         self._loaded = []
         for callback in self.trainer.callbacks.values():
             if isinstance(callback, EvaluatorCallback) and "perform_eval" not in vars(callback):
@@ -306,7 +306,7 @@ class TensorQuillCallback(Callback):
         thread for a synchronous save, on the thread that completed it for an asynchronous one, whose record the
         session places on that step. Never raises and never stops capture, on either thread."""
         if self.session is not None:
-            self._checkpoint(path, "save", _saved_step(self.trainer, path))
+            self._checkpoint(path, "save")
 
     def post_checkpoint_loaded(self, path: Any) -> None:
         """Record the load of `path`. OLMo-core loads before `pre_train`, when no session exists yet: the load is then
@@ -315,13 +315,16 @@ class TensorQuillCallback(Callback):
             if not self._off:
                 self._loaded.append(path)
             return
-        self._checkpoint(path, "load", None)
+        self._checkpoint(path, "load")
 
-    def _checkpoint(self, path: Any, event: str, step: int | None) -> None:
+    def _checkpoint(self, path: Any, event: str) -> None:
+        """Record a save or a load of `path`, a save on the step in its folder's name (none when the name holds none, as
+        a `CHECKPOINT_DIR` without "{step}" names it). Nothing it raises reaches OLMo-core, on any thread: said once."""
         if self._last_checkpoint == (event, str(path)):
             return
         self._last_checkpoint = (event, str(path))
         try:
+            step = _saved_step(self.trainer, path) if event == "save" else None
             self.session.checkpoint_files(path, event=event, after_step=step, record_folder=True)
         except Exception as error:  # noqa: BLE001  nothing here may reach OLMo-core, on any thread
             if not self._said_checkpoint:

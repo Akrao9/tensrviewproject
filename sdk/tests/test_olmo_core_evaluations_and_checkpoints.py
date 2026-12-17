@@ -350,6 +350,53 @@ def test_a_remote_or_missing_folder_is_recorded_as_text_and_nothing_raises_or_re
     assert marks[6]["load"]["contents"] == {"state": "unavailable", "why": "remote"}
 
 
+@pytest.mark.parametrize("trouble", ["a-folder-name-with-no-step", "reading-the-step-raises"])
+def test_a_save_whose_step_cannot_be_read_from_its_folder_is_recorded_and_nothing_reaches_olmo_core(
+        tmp_path, out, monkeypatch, trouble):
+    """A checkpointer whose folders hold no step in their name (a `CHECKPOINT_DIR` without "{step}", as "latest"), and
+    one whose step could not be read at all: the save OLMo-core reports at update 3 is still on the record, on the
+    step it was reported at, training finishes and no warning is given for the first; the second is said once."""
+    import warnings
+
+    from olmo_core.train.checkpoint import Checkpointer
+
+    import tensorquill.olmo_core as adapter
+
+    if trouble == "reading-the-step-raises":
+        def raises(*args):
+            raise RuntimeError("the step could not be read")
+
+        monkeypatch.setattr(adapter, "_saved_step", raises)
+
+    class NoStep(Checkpointer):
+        CHECKPOINT_DIR = "latest"
+
+    class Latest(Callback):
+        """At update 3, reports a save as a checkpointer whose folder names hold no step would (OLMo-core 2.6.0's own
+        cannot run so: it reads the step back from each folder's name)."""
+
+        def post_step(self) -> None:
+            if self.trainer.global_step == 3:
+                checkpointer = self.trainer.checkpointer
+                kind, checkpointer.__class__ = checkpointer.__class__, NoStep
+                try:
+                    self.trainer.callbacks["tensorquill"].post_checkpoint_saved(str(tmp_path / "elsewhere" / "latest"))
+                finally:
+                    checkpointer.__class__ = kind
+
+    trainer = _fit(tmp_path, ("latest", Latest()))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trainer.fit()
+    assert trainer.global_step == STEPS
+    marks = {r["step"]: r["checkpoint"] for r in _rows(out) if "checkpoint" in r}
+    if trouble == "a-folder-name-with-no-step":
+        assert marks[3]["save"]["folder"] == str(tmp_path / "elsewhere" / "latest") and marks[3]["save"]["after_step"] == 3
+    said = [str(w.message) for w in caught if "TensorQuill" in str(w.message)]
+    assert len(said) == (trouble == "reading-the-step-raises"), said
+    assert len(_records(out)) == STEPS and (out / f"{RUN}.rank0.end.json").exists()
+
+
 def test_a_save_that_fails_is_not_recorded(tmp_path, out):
     """The asynchronous save of step 10 fails as it completes: OLMo-core reports no save for it and raises at its next
     wait for it; the saves before it are on the record and that one is not."""
