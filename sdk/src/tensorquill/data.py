@@ -1551,6 +1551,7 @@ def trainer_global_step(folder: Any, names: Iterable[str]) -> int | None:
 
 
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_CONTROL_OR_SPACE = "".join(map(chr, range(0x21)))
 
 
 def list_folder(text: str) -> tuple[list[str] | None, str | None]:
@@ -1577,12 +1578,19 @@ def folder_text(text: str) -> tuple[str, list[str] | None]:
     before its first `?` or `#`, the text cannot be told from a path that holds an `@`: everything from the scheme to
     that `@` is taken out and named `userinfo_or_path`, and the rest is read as a URL of its own. Where that `@` is
     past a `?` or a `#`, neither what comes before it (a secret's first part) nor what follows (a query's signature)
-    is safe, and the scheme alone is kept (`unsplit`)."""
-    if not _URL.match(text):
+    is safe, and the scheme alone is kept (`unsplit`).
+
+    Any text that holds `://` is read as a URL, from its first character that is no space or control character (a
+    URL parser leaves those out, and tabs and line breaks anywhere): what comes before the first `://` is its scheme.
+    A scheme no URL parser takes (one in quotes, or after a byte-order mark) leaves the URL no authority, so an `@`
+    past the `://` takes out all before it, as `userinfo_or_path`. A text taken apart is written from that first
+    character; one with nothing taken out is written as given."""
+    if "://" not in text:
         return text, None
-    scheme, rest = text.split("://", 1)
+    url = text.lstrip(_CONTROL_OR_SPACE)
+    scheme, rest = url.split("://", 1)
     try:
-        parts = urllib.parse.urlsplit(text)
+        parts = urllib.parse.urlsplit(url)
     except ValueError:
         return scheme + "://", ["unsplit"]
     at = rest.rfind("@")
@@ -1591,8 +1599,8 @@ def folder_text(text: str) -> tuple[str, list[str] | None]:
             return scheme + "://", ["unsplit"]
         kept, removed = folder_text(f"{scheme}://{rest[at + 1:]}")
         return kept, ["userinfo_or_path", *(removed or ())]
-    before = text.split("#", 1)[0]
-    removed = [name for name, there in (("userinfo", at >= 0), ("query", "?" in before), ("fragment", "#" in text))
+    before = url.split("#", 1)[0]
+    removed = [name for name, there in (("userinfo", at >= 0), ("query", "?" in before), ("fragment", "#" in url))
                if there]
     if not removed:
         return text, None
