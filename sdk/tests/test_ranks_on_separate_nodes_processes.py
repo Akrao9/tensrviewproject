@@ -212,6 +212,58 @@ def test_two_nodes_writing_folders_of_their_own_and_sending_to_one_server_give_t
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")
 @pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
+def test_the_server_restarting_during_the_run_leaves_steps_not_stored_unchecked_until_the_senders_deliver_them(
+        tmp_path):
+    """Both ranks send to one server, which is stopped once the judge has whole values for a step and started again on
+    the same store and port a second later, while the ranks still train (a step every 1.5 s). While it is down the
+    store's whole values go no further than the newest step both ranks stored, before the last: the steps not stored
+    are not checked. Once it is up, each rank's sender delivers the rest, in order and none twice, and the whole values
+    reach the last step with nothing left not checked."""
+    from _judge_harness import JudgedServer
+
+    store = tmp_path / "store"
+    servers = [JudgedServer(store, 0, "--flush-steps", "1")]
+    folders = [tmp_path / "node0", tmp_path / "node1"]
+    seen: dict = {}
+
+    def look():
+        runs = store / "runs"
+        if "down" not in seen:
+            folder = next(runs.iterdir(), None) if runs.is_dir() else None
+            view = ev.all_ranks_evidence(folder) if folder is not None else {}
+            groups = (view.get(evidence_whole.WHOLE_CHECK) or {}).get("groups") or []
+            if groups and groups[0]["step"] is not None:
+                assert servers[0].terminate() == 0
+                seen["down"], seen["folder"] = time.monotonic(), folder
+                seen["view"] = ev.all_ranks_evidence(folder)
+                seen["stored"] = {rank: [r["step"] for r in ev.load_records(folder, rank=rank, all_attempts=True)]
+                                  for rank in (0, 1)}
+        elif len(servers) == 1 and time.monotonic() - seen["down"] > 1.0:
+            servers.append(JudgedServer(store, servers[0].port, "--flush-steps", "1"))
+        time.sleep(0.1)
+
+    try:
+        _two_nodes(tmp_path, {"delay": {"0": 1.5, "1": 1.5}}, folders=folders,
+                   endpoints={0: servers[0].endpoint, 1: servers[0].endpoint}, look=look)
+        run = _session(tmp_path, 0)["run_id"]
+        folder = store / "runs" / run
+        later = _until(lambda: _whole_through(folder, STEPS - 1), "whole values through the last step after the restart")
+    finally:
+        statuses = [server.terminate() for server in servers if server.process.poll() is None]
+    assert len(servers) == 2 and statuses == [0] and seen["folder"] == folder
+    newest = min(max(steps, default=-1) for steps in seen["stored"].values())
+    assert all(steps == list(range(len(steps))) for steps in seen["stored"].values())
+    assert seen["view"][evidence_whole.WHOLE_CHECK]["groups"][0]["step"] <= newest < STEPS - 1
+    assert later[evidence_whole.WHOLE_CHECK]["not_checked"] == []
+    assert later[evidence_whole.WHOLE_CHECK]["groups"][0]["ranks"] == [0, 1]
+    for rank in (0, 1):
+        sent = [(r["step"], r.get("grad_norm")) for r in _records(folders[rank], run, rank)]
+        stored = [(r["step"], r.get("grad_norm")) for r in ev.load_records(folder, rank=rank, all_attempts=True)]
+        assert stored == sent and [step for step, _ in sent] == list(range(STEPS))
+
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")
+@pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
 def test_a_rank_whose_sender_was_down_is_named_until_its_records_are_sent_after_the_run(tmp_path):
     from _judge_harness import JudgedServer
 
