@@ -359,22 +359,22 @@ def test_l25_no_generation_is_trusted_with_several_agents(tmp_path):
 def test_l25_the_generation_is_read_only_from_one_agents_restart_count(monkeypatch):
     for name in ("TORCHELASTIC_RESTART_COUNT", "GROUP_WORLD_SIZE", "WORLD_SIZE"):
         monkeypatch.delenv(name, raising=False)
-    assert T._generation(2) is None  # not under torchrun
+    assert T.restart_generation(2) is None  # not under torchrun
     monkeypatch.setenv("TORCHELASTIC_RESTART_COUNT", "3")
-    assert T._generation(2) is None  # agents unknown
+    assert T.restart_generation(2) is None  # agents unknown
     monkeypatch.setenv("GROUP_WORLD_SIZE", "2")
-    assert T._generation(2) is None  # several agents: counts can differ
+    assert T.restart_generation(2) is None  # several agents: counts can differ
     monkeypatch.setenv("GROUP_WORLD_SIZE", "1")
-    assert T._generation(2) is None  # no WORLD_SIZE: not torchrun's workers
+    assert T.restart_generation(2) is None  # no WORLD_SIZE: not torchrun's workers
     monkeypatch.setenv("WORLD_SIZE", "2")
-    assert T._generation(2) == 3
+    assert T.restart_generation(2) == 3
     monkeypatch.setenv("WORLD_SIZE", "4")
-    assert T._generation(2) is None  # the process group is not the launcher's world
+    assert T.restart_generation(2) is None  # the process group is not the launcher's world
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setenv("TORCHELASTIC_RESTART_COUNT", "0")
-    assert T._generation(2) is None  # the first start keeps today's keys
+    assert T.restart_generation(2) is None  # the first start keeps today's keys
     monkeypatch.setenv("TORCHELASTIC_RESTART_COUNT", "x")
-    assert T._generation(2) is None
+    assert T.restart_generation(2) is None
 
 
 # =============================================================================================

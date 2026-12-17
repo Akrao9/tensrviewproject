@@ -48,7 +48,8 @@ defaults:
 #   the change counts as code.
 # - Any other change: the short SDK matrix (cpu: the floor, Python 3.11 with PyTorch 2.6, and the newest pair,
 #   Python 3.14 with PyTorch 2.15; each cell in three shards since Dec 4, 2026), the extras shards, the framework
-#   cases, the server binary, the Rust tests and lints, the four server shards, shards-check and the packaging smoke.
+#   cases, the olmo-core cases, the server binary, the Rust tests and lints, the four server shards, shards-check and
+#   the packaging smoke.
 # - The nightly schedule, and a run started by hand with full=true: the same with the whole matrix (every cell in
 #   FULL_CELLS below), whatever changed. A fault that shows only on a middle version (Python 3.11 to 3.13, PyTorch
 #   2.9 to 2.14) is found there, so on main it waits for the next nightly run, and on a branch for a run asked for
@@ -653,6 +654,9 @@ jobs:
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[step-warnings-as-errors]
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[close-warnings]
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[close-warnings-as-errors]
+            tests/test_olmo_core_callback.py::test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session[record_grads]
+            tests/test_olmo_core_callback.py::test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session[record_grad_norm]
+            tests/test_olmo_core_callback.py::test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session[get_metric]
             tests/test_olmo_core_callback.py::test_a_callback_method_missing_from_another_olmo_core_leaves_capture_off_with_one_warning
             tests/test_olmo_core_callback.py::test_a_trainer_attribute_missing_from_another_olmo_core_stops_capture_with_one_warning
             tests/test_olmo_core_callback.py::test_one_session_per_trainer_however_many_times_the_callback_is_added[two-callbacks]

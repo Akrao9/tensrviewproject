@@ -90,7 +90,7 @@ def compare(options: dict[str, Any], wants_probe: bool) -> tuple[bool, str | Non
     dist = sys.modules.get("torch.distributed")
     try:
         rank, world = int(dist.get_rank()), int(dist.get_world_size())
-        scope = f"{tracker._generation(world) or 0}/{next(_exchanges)}"
+        scope = f"{tracker.restart_generation(world) or 0}/{next(_exchanges)}"
         store = dist.distributed_c10d._get_default_store()
         wait = _wait_seconds(store)
         mine = json.dumps(options, sort_keys=True, default=str)
@@ -134,8 +134,8 @@ def compare(options: dict[str, Any], wants_probe: bool) -> tuple[bool, str | Non
             if r in found:
                 continue
             try:
-                if tracker._call_bounded(lambda key=key: store.check([key]), _bound(deadline)):
-                    found[r] = json.loads(tracker._call_bounded(lambda key=key: store.get(key), _bound(deadline)))
+                if tracker.call_bounded(lambda key=key: store.check([key]), _bound(deadline)):
+                    found[r] = json.loads(tracker.call_bounded(lambda key=key: store.get(key), _bound(deadline)))
             except Exception as error:  # noqa: BLE001  tried again until the wait runs out
                 failed = error
         if len(found) == world or time.monotonic() >= deadline:
@@ -186,7 +186,7 @@ def _retried(call: Any, deadline: float) -> Any:
     pause = 0.01
     while True:
         try:
-            return tracker._call_bounded(call, _bound(deadline))
+            return tracker.call_bounded(call, _bound(deadline))
         except Exception:  # noqa: BLE001
             if time.monotonic() >= deadline:
                 raise

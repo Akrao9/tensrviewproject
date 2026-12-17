@@ -34,7 +34,7 @@ _MARK_KEY = "tensorquill/scoped/{}"
 _exchanges = itertools.count()
 
 
-def _generation(world: int) -> int | None:
+def restart_generation(world: int) -> int | None:
     """Which start of a torchrun job this is, where every rank of the start reads the same number and
     no earlier start of the same store read it: `TORCHELASTIC_RESTART_COUNT`, when it is 1 or more,
     only when `GROUP_WORLD_SIZE` is 1 and `WORLD_SIZE` is the process group's size; else None.
@@ -373,7 +373,7 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
     and never waits for it. A rank that did not get rank 0's run ID, or found no launch, has a
     null launch.
 
-    L25: in generation g >= 1 of a torchrun job with one agent (`_generation`), rank 0 also sets
+    L25: in generation g >= 1 of a torchrun job with one agent (`restart_generation`), rank 0 also sets
     both entries under keys of that generation (`_SCOPED_KEY`, `_SCOPED_LAUNCH_KEY`), first, after
     a mark (`_MARK_KEY`), and the other ranks wait for the scoped entry, so a restarted rank that
     arrives before its rank 0 never takes the earlier start's entry left under today's key. A
@@ -382,7 +382,7 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
     n = next(_exchanges)
     key, launch_key = _KEY.format(n), _LAUNCH_KEY.format(n)
     world = dist.get_world_size()
-    generation = _generation(world)
+    generation = restart_generation(world)
     scoped = None if generation is None else (_SCOPED_KEY.format(generation, n),
                                               _SCOPED_LAUNCH_KEY.format(generation, n))
     mark = _MARK_KEY.format(n)
@@ -416,7 +416,7 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
                 return err
 
             try:
-                failed = _call_bounded(_publish, wait)
+                failed = call_bounded(_publish, wait)
             except Exception as error:  # noqa: BLE001  said below
                 failed = error
         if failed is not None:
@@ -457,7 +457,7 @@ def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
             return got_id, got_source, chosen_key, chosen_launch
 
         try:
-            shared_id, source, key, launch_key = _call_bounded(_fetch, wait)
+            shared_id, source, key, launch_key = call_bounded(_fetch, wait)
         finally:
             stop.set()
         if not shared_id or not isinstance(source, str):
@@ -497,7 +497,7 @@ def _store_wait_seconds(store: Any | None = None) -> float:
     return wait
 
 
-def _call_bounded(fn: Any, timeout: float) -> Any:
+def call_bounded(fn: Any, timeout: float) -> Any:
     """Run a potentially blocking store RPC on a daemon thread, raising TimeoutError if it exceeds `timeout`."""
     outcome: list[Any] = []
 

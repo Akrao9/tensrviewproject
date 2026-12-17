@@ -297,11 +297,11 @@ def test_f11_manifest_and_settings_paths_reject_traversal(tmp_path):
 
 
 def test_f14_tracker_store_wait_bounds_hung_rpc(monkeypatch):
-    """A hung TCPStore RPC cannot block tracker._call_bounded past the configured timeout."""
+    """A hung TCPStore RPC cannot block tracker.call_bounded past the configured timeout."""
     gate = threading.Event()
     started = time.monotonic()
     with pytest.raises(TimeoutError):
-        tracker._call_bounded(lambda: gate.wait(30.0), timeout=0.05)
+        tracker.call_bounded(lambda: gate.wait(30.0), timeout=0.05)
     elapsed = time.monotonic() - started
     gate.set()
     assert elapsed < 1.0

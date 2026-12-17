@@ -319,7 +319,7 @@ def test_sigterm_with_the_default_handling_or_a_handler_that_raises(tmp_path, mo
 def test_restart_keys_are_scoped_under_one_agent_only(monkeypatch, env, scoped):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    assert tracker._generation(2) == scoped
+    assert tracker.restart_generation(2) == scoped
 
 
 def test_torchruns_stop_delay_is_30_seconds_and_a_close_can_wait_60():
