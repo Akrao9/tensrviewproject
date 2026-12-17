@@ -413,6 +413,7 @@ class _StepAccount:
         self.shares_lead: weakref.WeakKeyDictionary[Any, tuple[Any, bool]] = weakref.WeakKeyDictionary()
         self.followers = False
         self.newest_stepped: frozenset[int] = frozenset()
+        self.grads_cut = False
         self.recheck = False
         self.probe_owed = False
 
@@ -1045,8 +1046,10 @@ class _StepAccount:
         microbatches: int | None = None,
         skip_flag_not_read: str | None = None,
     ) -> None:
-        """End one optimizer step manually (`auto_step=False`)."""
+        """End one optimizer step manually (`auto_step=False`). The gradients are not read when `record_step` has just
+        ended an open `not_a_step()` marker (`grads_cut`): they are what ran inside it."""
         s = self.session
+        cut, self.grads_cut = self.grads_cut, False
         if s._closed_call("step()"):
             if not s.auto_step and (s._probe_ranks or not s._closed):
                 self.end_unrecorded(s._step_ends, _counted_step(step))
@@ -1070,7 +1073,7 @@ class _StepAccount:
             s._say_numbering(step, stacklevel=4)
         ticks = s._step_ends
         try:
-            if not s._grads_recorded and s._should_record_grads():
+            if not s._grads_recorded and not cut and s._should_record_grads():
                 s.record_grads()
             if rates is not None:
                 self.pending_lr = rates
@@ -1136,6 +1139,7 @@ class _StepAccount:
         try:
             if s._not_a_step is not None:
                 s._not_a_step.cut_by_step(s._next_step if step is None else step, self._warn, 3 + self.wrapped)
+                self.grads_cut = True
             if grad_norm is not None:
                 s.record_grad_norm(grad_norm)
             if converted:
@@ -1148,6 +1152,7 @@ class _StepAccount:
                     s._write_scalars(converted)
             s.step(step=step, lr=rates, skipped=skipped_val, microbatches=microbatches)
         except BaseException:
+            self.grads_cut = False
             self.take_back_step(self.wrapped)
             raise
 

@@ -257,6 +257,30 @@ def test_record_step_inside_an_open_marker_keeps_the_norm_and_the_loss_it_is_giv
     assert len(said) == 1 and said[0].filename == __file__
 
 
+@pytest.mark.parametrize("call", ["step", "record_step"])
+def test_a_backward_inside_an_open_marker_is_not_on_the_record_of_the_step_that_ends_it(call):
+    """A backward runs inside a marker still open when the step ends, by `step()` or by `record_step()`: the gradients
+    it left are read at the step's end and are not on the record (no total, no parameter's norm), as the warning says; what `record_step` is given, the norm and the loss, is."""
+    model = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3))
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", auto_step=False, heartbeat_seconds=None, quiet=True,
+                               every=2)
+    session.not_a_step()
+    model(torch.ones(2, 4)).sum().backward()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if call == "step":
+            session.step()
+        else:
+            session.record_step(loss=1.0, grad_norm=2.0)
+    session.close()
+    [record] = [r for r in sink.records if "step" in r and r.get("seq") is None]
+    assert record.get("grad_norm") is None and not record.get("grad_norms")
+    given = {"clip_grad_norm": 2.0, "scalars": {"train/loss": 1.0}} if call == "record_step" else {}
+    assert {key: record.get(key) for key in ("clip_grad_norm", "scalars") if key in record} == given
+    assert len([w for w in caught if "not_a_step" in str(w.message)]) == 1
+
+
 def test_a_marker_opened_between_two_microbatches_keeps_the_first():
     """The step in progress holds again at the marker's end what it held at its start: a forward inside it, made
     without gradients in training mode (which capture reads as training), between the first and the second
