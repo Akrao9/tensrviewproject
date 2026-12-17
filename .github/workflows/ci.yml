@@ -638,6 +638,7 @@ jobs:
             tests/test_olmo_core_callback.py::test_a_fit_that_fails_at_its_checkpoint_load_opens_no_session
             tests/test_olmo_core_callback.py::test_the_run_is_bit_for_bit_the_same_with_and_without_the_callback[adamw]
             tests/test_olmo_core_callback.py::test_the_run_is_bit_for_bit_the_same_with_and_without_the_callback[skip_step_adamw]
+            tests/test_olmo_core_callback.py::test_the_run_is_bit_for_bit_the_same_with_and_without_the_callback[skip_step_adamw-updates]
             tests/test_olmo_core_callback.py::test_the_callback_is_added_to_the_built_trainer_and_leaves_its_config_as_it_was
             tests/test_olmo_core_callback.py::test_capture_starts_in_pre_train_before_any_evaluator_and_the_checkpointer
             tests/test_olmo_core_callback.py::test_a_clean_end_writes_the_end_file
@@ -654,9 +655,12 @@ jobs:
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[step-warnings-as-errors]
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[close-warnings]
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[close-warnings-as-errors]
+            tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[record_updates-warnings]
+            tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[record_updates-warnings-as-errors]
             tests/test_olmo_core_callback.py::test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session[record_grads]
             tests/test_olmo_core_callback.py::test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session[record_grad_norm]
             tests/test_olmo_core_callback.py::test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session[get_metric]
+            tests/test_olmo_core_callback.py::test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session[record_updates]
             tests/test_olmo_core_callback.py::test_a_callback_method_missing_from_another_olmo_core_leaves_capture_off_with_one_warning
             tests/test_olmo_core_callback.py::test_a_trainer_attribute_missing_from_another_olmo_core_stops_capture_with_one_warning
             tests/test_olmo_core_callback.py::test_one_session_per_trainer_however_many_times_the_callback_is_added[two-callbacks]

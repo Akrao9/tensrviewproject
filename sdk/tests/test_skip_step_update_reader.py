@@ -31,8 +31,10 @@ class FactorSkipBase(torch.optim.Optimizer):
         return self._step_skipped if self._step_skipped is not None else torch.tensor(0.0)
 
     def _factor(self) -> torch.Tensor:
-        device = self.param_groups[0]["params"][0].device
-        factor = torch.tensor(self.factors[self.calls] if self.calls < len(self.factors) else 1.0, device=device)
+        if self.calls == 0:
+            device = self.param_groups[0]["params"][0].device
+            self.planned = torch.tensor([*self.factors, 1.0], device=device)
+        factor = self.planned[min(self.calls, len(self.factors))]
         self.calls += 1
         self._step_skipped = 1 - factor
         return factor
@@ -252,6 +254,33 @@ def test_on_another_device_than_the_cpu_the_applied_sizes_are_the_weights_change
     for i in (0, 2, 3):
         assert records[i]["update_rms"] == pytest.approx(truths[i], rel=1e-3), i
     assert all("update_not_read" not in r for r in records)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the sync check needs CUDA")
+def test_on_cuda_reading_the_update_sizes_makes_no_sync():
+    """CUDA's sync-debug mode is "error" around the optimizer's step and `record_updates` from the second update on
+    (the first read of a set of positions copies a few integers to the device, which the mode counts), over applied
+    and skipped updates; a sync there would leave a parameter without its size."""
+    model = _model().float().cuda()
+    optim = FactorAdamW(model.parameters(), factors=[1.0, 1.0, 0.0, 1.0, 1.0])
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=8, auto_step=False, updates=True,
+                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+    x = torch.randn(5, 4, device="cuda")
+    for update in range(5):
+        model(x).square().mean().backward()
+        torch.cuda.set_sync_debug_mode("error" if update else 0)
+        try:
+            optim.step()
+            session.record_updates(optim)
+        finally:
+            torch.cuda.set_sync_debug_mode(0)
+        optim.zero_grad()
+        session.step(skipped=optim.step_skipped)
+    session.close()
+    names = [name for name, _ in model.named_parameters()]
+    assert [list(r.get("update_rms", {})) for r in sink.records] == [names, names, [], names, names]
+    assert all("update_not_read" not in r for r in sink.records)
 
 
 def test_the_reader_makes_no_host_read():

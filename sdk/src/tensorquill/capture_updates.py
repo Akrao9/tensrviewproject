@@ -518,9 +518,10 @@ class SkipStepAdamWReader(UpdateReader):
 
     A skipped update is never given a size: the value is divided by `step_skipped == 0` on the device, so a skipped
     step, or a factor that is neither 0 nor 1, gives a value that is not finite, which the session refuses on the
-    device and says once. Give the optimizer's `step_skipped` to `session.step(skipped=...)` as well, as the
-    OLMo-core callback does: the record then says the update was skipped by the optimizer, its sizes are left out
-    and nothing is said. An optimizer without a 0-d `step_skipped` tensor or a `stepfix` bool, a group without
+    device and says once; the evidence then lists the update size under `not_checked` and reads `update_spike`
+    unavailable, the run degraded, since nothing told it the update was skipped. Give the optimizer's `step_skipped`
+    to `session.step(skipped=...)` as well, as the OLMo-core callback does: the record then says the update was
+    skipped by the optimizer, its sizes are left out and nothing is said. An optimizer without a 0-d `step_skipped` tensor or a `stepfix` bool, a group without
     `lr`, `betas` or `eps`, and a state without `exp_avg`, `exp_avg_sq` and a 0-d `step` tensor are not read,
     with the reason; nothing is read on the host. The work is the built-in Adam reading's, all on the device: one
     float32 temporary the size of each parameter's moments (two for moments kept in a lower precision), elementwise

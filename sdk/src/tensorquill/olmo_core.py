@@ -131,7 +131,7 @@ class TensorQuillCallback(Callback):
     def _read_updates(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """After each step of the trainer's optimizer, before OLMo-core clears the gradients, read the sizes of the
         update just applied (`record_updates`), as a plain loop calls it right after `optimizer.step()`."""
-        if self.session is not None and not self._off:
+        if self.session is not None:
             self._guarded("record_updates", lambda: self.session.record_updates(optimizer))
 
     def pre_optim_step(self) -> None:

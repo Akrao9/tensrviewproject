@@ -193,13 +193,15 @@ def _parameters(trainer):
     return {name: p.detach().clone() for name, p in trainer.train_module.model.named_parameters()}
 
 
-@pytest.mark.parametrize("optim", ["adamw", "skip_step_adamw"])
+@pytest.mark.parametrize("optim", ["adamw", "skip_step_adamw", "skip_step_adamw-updates"])
 def test_the_run_is_bit_for_bit_the_same_with_and_without_the_callback(tmp_path, out, optim):
+    """`-updates`: with update sizes read, from a step post-hook on the optimizer."""
+    optim, _, updates = optim.partition("-")
     ends = []
     for with_callback in (False, True):
         trainer = _build(_configs(tmp_path / str(with_callback), optim=optim), save_interval=5)
         if with_callback:
-            trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, every=1))
+            trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, every=1, updates=bool(updates)))
         trainer.fit()
         ends.append(_parameters(trainer))
     assert ends[0].keys() == ends[1].keys()
@@ -284,7 +286,7 @@ def test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record(
     assert {k: _end(out)[k] for k in ("outcome", "exception")} == {"outcome": "raised", "exception": "_Planted"}
 
 
-CORE_CALLS = ["init", "record_grads", "record_grad_norm", "step", "close"]
+CORE_CALLS = ["init", "record_grads", "record_grad_norm", "step", "close", "record_updates"]
 
 
 def _break(monkeypatch, call):
@@ -313,7 +315,7 @@ def test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_fin
     reference = _build(_configs(tmp_path / "reference"))
     reference.fit()
     trainer = _build(_configs(tmp_path / "broken"))
-    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=call == "record_updates"))
     _break(monkeypatch, call)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -327,11 +329,11 @@ def test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_fin
     assert len(said) == 1, said
     assert f"{call} planted" in said[0]
     assert _end(out) is None
-    if call in ("record_grads", "record_grad_norm", "step"):
+    if call in ("record_grads", "record_grad_norm", "step", "record_updates"):
         assert (out / f"{RUN}.rank0.stop.json").exists()
 
 
-@pytest.mark.parametrize("call", ["record_grads", "record_grad_norm", "get_metric"])
+@pytest.mark.parametrize("call", ["record_grads", "record_grad_norm", "get_metric", "record_updates"])
 def test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_stopped_session(tmp_path, out,
                                                                                                monkeypatch, call):
     """Each core call the callback makes before ending an update, or the trainer's metric it reads, raises from the
@@ -358,7 +360,7 @@ def test_after_an_error_of_its_own_the_callback_still_ends_every_update_on_the_s
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(owner, call, raises)
-    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=call == "record_updates"))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         trainer.fit()
