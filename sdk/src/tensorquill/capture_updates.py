@@ -25,8 +25,9 @@ The session (`capture.Session`) keeps a flag beside each staged value: `MEASURED
 tensor given on an earlier step, unwritten since) and `SHARED` (a parameter two optimizers stepped on one step, one of
 them read by a reader). Only `MEASURED` reaches `update_rms`; the others are said under `update_not_read` when the
 record is built (any other value is no flag the session writes and reads as not measured, with nothing said,
-whatever the rest of the block holds), except on a record whose step the GradScaler skipped for that optimizer, where
-nothing was applied and nothing is said. Each optimizer class says each kind of reason once, at most
+whatever the rest of the block holds), except on a record whose step the GradScaler skipped for that optimizer, or
+whose step the optimizer's own flag given to `session.step(skipped=)` says it skipped, where nothing was applied and
+nothing is said. Each optimizer class says each kind of reason once, at most
 `REASONS_PER_OPTIMIZER` kinds a session: a later kind is written on the record of the step it was found at, joined to
 the earlier ones with that step ("R1; and from step S: R2"), so which record says it does not depend on how far the
 writer lags; a reason found on an unrecorded step goes on the last pending record at close.
@@ -490,6 +491,88 @@ class SGDReader(UpdateReader):
                     size = self._size(self._real(optimizer.state[p]["momentum_buffer"]), p)
                 out[p] = (size * lr).float().detach()
         return out
+
+
+SKIP_STEP_REASONS: dict[str, str] = {
+    "optimizer": ("SkipStepAdamWReader reads an optimizer with a 0-d step_skipped tensor and a stepfix bool, as "
+                  "OLMo-core's SkipStepAdamW has; this one has {what}"),
+    "group": "SkipStepAdamWReader reads SkipStepAdamW's groups; this group has no {key}",
+    "state": ("SkipStepAdamWReader reads SkipStepAdamW's state (exp_avg, exp_avg_sq and a 0-d step tensor); a "
+              "parameter's state here holds {keys}"),
+}
+
+
+class SkipStepAdamWReader(UpdateReader):
+    """The update size of OLMo-core's SkipStepAdamW (read against OLMo-core 2.6.0, its for-loop and its foreach step),
+    and of any optimizer that steps as it does: AdamW whose decay, both moments, update and, with `stepfix`, step
+    count are multiplied by a factor of 0 or 1 that it decides on the device, keeping `step_skipped = 1 - factor`.
+
+    Read after the step, from the optimizer's own state, by Adam's formula: `lr / (1 - beta1**t) * ||m / (sqrt(v) /
+    sqrt(1 - beta2**t) + eps)|| / sqrt(n)`, in float32 or wider, with `t` the optimizer's own step count as its
+    step used it: `state["step"]` after the step with `stepfix` (it does not move on a skipped step, so after a skip
+    it is behind the session's numbering), `state["step"] + 1` without it (the count never moves). The decoupled
+    decay is left out, as AdamW's is. Under FSDP2 the moments are the rank's shard and, as with the built-in Adam
+    reading, the size is the shard's, not the whole parameter's this module's measurement asks for.
+
+    A skipped update is never given a size: the value is divided by `step_skipped == 0` on the device, so a skipped
+    step, or a factor that is neither 0 nor 1, gives a value that is not finite, which the session refuses on the
+    device and says once. Give the optimizer's `step_skipped` to `session.step(skipped=...)` as well, as the
+    OLMo-core callback does: the record then says the update was skipped by the optimizer, its sizes are left out
+    and nothing is said. An optimizer without a 0-d `step_skipped` tensor or a `stepfix` bool, a group without
+    `lr`, `betas` or `eps`, and a state without `exp_avg`, `exp_avg_sq` and a 0-d `step` tensor are not read,
+    with the reason; nothing is read on the host. The work is the built-in Adam reading's, all on the device: one
+    float32 temporary the size of each parameter's moments (two for moments kept in a lower precision), elementwise
+    operations and one norm a parameter.
+
+    Register it for that class: `init(..., updates=True, update_adapters={SkipStepAdamW: SkipStepAdamWReader()})`; the
+    OLMo-core callback does so when given `updates=True`. Another optimizer on OLMo-core's skip-step base (SkipStepLion)
+    is not read by it and is named as not read. Checked against the weights' change in
+    `tests/test_skip_step_update_reader.py` on an optimizer written there to step as SkipStepAdamW 2.6.0 does, and in
+    `tests/test_olmo_core_callback.py` on SkipStepAdamW itself (CPU, PyTorch 2.11.0, OLMo-core 2.6.0, Dec 16,
+    2026); not on a GPU."""
+
+    @torch.no_grad()
+    def after(self, optimizer: Any, before: Any) -> dict[torch.Tensor, Any]:
+        out: dict[torch.Tensor, Any] = {}
+        flag, stepfix = getattr(optimizer, "step_skipped", None), getattr(optimizer, "stepfix", None)
+        why = None
+        if not isinstance(flag, torch.Tensor) or flag.dim() != 0:
+            why = SKIP_STEP_REASONS["optimizer"].format(what="no 0-d step_skipped tensor")
+        elif not isinstance(stepfix, bool):
+            why = SKIP_STEP_REASONS["optimizer"].format(what="no stepfix bool")
+        for group in optimizer.param_groups:
+            group_why = why or next(
+                (SKIP_STEP_REASONS["group"].format(key=key) for key in ("lr", "betas", "eps") if key not in group), None)
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                if group_why is not None:
+                    out[p] = group_why
+                    continue
+                state = optimizer.state.get(p)
+                if not state:
+                    out[p] = None
+                    continue
+                first, second, steps = state.get("exp_avg"), state.get("exp_avg_sq"), state.get("step")
+                if not (isinstance(first, torch.Tensor) and isinstance(second, torch.Tensor)
+                        and isinstance(steps, torch.Tensor) and steps.dim() == 0):
+                    out[p] = SKIP_STEP_REASONS["state"].format(keys=", ".join(sorted(map(str, state))))
+                    continue
+                first, second = (unwrap_local(x) if type(x) is not torch.Tensor else x for x in (first, second))
+                dtype = torch.promote_types(first.dtype, torch.float32)
+                first, second = first.to(dtype), second.to(dtype)
+                beta1, beta2 = group["betas"]
+                t = steps.detach().to(torch.float32 if steps.device.type == "mps" else torch.float64)
+                t = t if stepfix else t + 1
+                update = torch.sqrt(second)
+                update.div_(torch.sqrt(1 - beta2**t).to(dtype)).add_(group["eps"])
+                torch.div(first, update, out=update)
+                size = torch.linalg.vector_norm(update) * (group["lr"] / (1 - beta1**t)).to(dtype)
+                out[p] = (size / math.sqrt(update.numel()) / (flag.detach() == 0)).float()
+        return out
+
+
+_BY_OPTIMIZER = ("optimizer", "scaler_and_optimizer")
 
 
 class UpdateTracker:
@@ -1004,6 +1087,9 @@ class UpdateTracker:
                         record["update_rms"] = kept
                     else:
                         del record["update_rms"]
+            if record.get("step_skipped_by") in _BY_OPTIMIZER:
+                gone = set(names)
+                record.pop("update_rms", None)
             if flagged or self._reasons:
                 self._say_flagged(record, flagged, gone, names, steps[i])
             if not record.get("update_rms", True):

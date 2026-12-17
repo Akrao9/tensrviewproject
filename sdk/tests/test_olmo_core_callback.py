@@ -43,7 +43,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from olmo_core.data import NumpyDataLoaderConfig, NumpyFSLDatasetConfig, TokenizerConfig  # noqa: E402
 from olmo_core.nn.transformer import TransformerConfig  # noqa: E402
-from olmo_core.optim import AdamWConfig, SkipStepAdamWConfig  # noqa: E402
+from olmo_core.optim import AdamWConfig, SkipStepAdamWConfig, SkipStepLionConfig  # noqa: E402
 from olmo_core.train import Duration, LoadStrategy, TrainerConfig  # noqa: E402
 from olmo_core.train.callbacks import Callback, CheckpointerCallback, EvaluatorCallback  # noqa: E402
 from olmo_core.train.train_module import TransformerTrainModuleConfig  # noqa: E402
@@ -58,13 +58,14 @@ STEPS = 24
 LR = 1e-3
 
 
-def _configs(tmp_path, *, optim="adamw", steps=STEPS, save_interval=1000, max_grad_norm=1e-3):
+def _configs(tmp_path, *, optim="adamw", steps=STEPS, save_interval=1000, max_grad_norm=1e-3, **skip):
     tokens = np.random.default_rng(7).integers(2, VOCAB, size=SEQ * 4 * (max(steps, STEPS) + 8), dtype=np.uint8)
     data = tmp_path / "tokens.npy"
     if not data.exists():
         tmp_path.mkdir(parents=True, exist_ok=True)
         tokens.tofile(data)
-    optimizer = AdamWConfig(lr=LR) if optim == "adamw" else SkipStepAdamWConfig(lr=LR)
+    optimizer = {"adamw": AdamWConfig, "skip_step_adamw": SkipStepAdamWConfig,
+                 "skip_step_lion": SkipStepLionConfig}[optim](lr=LR, **skip)
     return {
         "model": TransformerConfig.llama_like(d_model=16, vocab_size=VOCAB, n_layers=2, n_heads=2,
                                               hidden_size_multiple_of=16),
@@ -545,11 +546,12 @@ class _SkipSpy(Callback):
 
     priority = 50
 
-    def __init__(self) -> None:
+    def __init__(self, at: int = SPIKE_AT) -> None:
         self.skipped: dict[int, float] = {}
+        self.at = at
 
     def pre_optim_step(self) -> None:
-        if self.trainer.global_step == SPIKE_AT:
+        if self.trainer.global_step == self.at:
             optim = self.trainer.train_module.optim
             optim._losses[-1] = optim._losses[-1] * 1000
 
@@ -596,3 +598,154 @@ def test_with_skip_step_adamw_the_records_have_the_keys_of_the_plain_loop_with_i
     olmo_keys = {frozenset(r) for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1 and "step_skipped" in next(iter(olmo_keys))
+
+
+class _UpdateSpy(_SkipSpy):
+    """As `_SkipSpy`, and keeps each parameter's change over each update as an RMS (`sizes`), from the weights before
+    the optimizer's step (`pre_optim_step`) and after it (`post_train_batch`)."""
+
+    def __init__(self, at: int) -> None:
+        super().__init__(at)
+        self.sizes: dict[int, dict[str, float]] = {}
+
+    def pre_optim_step(self) -> None:
+        super().pre_optim_step()
+        self.before = {n: p.detach().double().clone() for n, p in self.trainer.train_module.model.named_parameters()}
+
+    def post_train_batch(self) -> None:
+        if self.trainer.get_metric("optim/step skipped") is not None:
+            super().post_train_batch()
+        self.sizes[self.trainer.global_step] = {
+            n: ((p.detach().double() - self.before[n]).norm() / p.numel() ** 0.5).item()
+            for n, p in self.trainer.train_module.model.named_parameters()}
+
+
+UPDATE_SPIKE_AT = 10
+
+
+@pytest.mark.parametrize("foreach", [True, False], ids=["foreach", "for-loop"])
+@pytest.mark.parametrize("stepfix", [True, False], ids=["stepfix", "no-stepfix"])
+def test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_update_has_none(tmp_path, out, foreach,
+                                                                                            stepfix):
+    """With `updates=True` the callback registers `SkipStepAdamWReader` for SkipStepAdamW and reads the sizes after each
+    step. With a rolling window of 8 losses SkipStepAdamW decides from update 5 on, and skips the update with the loss
+    spike planted at update 10: that record has no size and nothing is said; every other update's size is the
+    weights' change (weight decay 0), after the skip as before it, when the optimizer's step count is behind the
+    trainer's numbering (with its step increment fix) or never moves (without it). The tolerance, a relative 5e-4,
+    covers the rounding of the float32 weights the change is taken from (at most 6.3e-5 measured on Dec 16, 2026);
+    reading by the trainer's numbering instead is off by 5% or more after the skip."""
+    trainer = _build(_configs(tmp_path, optim="skip_step_adamw", weight_decay=0.0, rolling_interval_length=8,
+                              foreach=foreach, step_increment_bugfix=stepfix))
+    spy = _UpdateSpy(UPDATE_SPIKE_AT)
+    trainer.add_callback("spy", spy)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=True))
+    trainer.fit()
+    records = _records(out)
+    assert [s for s, v in spy.skipped.items() if v] == [UPDATE_SPIKE_AT]
+    assert [r["step"] for r in records if "update_rms" not in r] == [UPDATE_SPIKE_AT]
+    for record in records:
+        if record["step"] != UPDATE_SPIKE_AT:
+            assert record["update_rms"] == pytest.approx(spy.sizes[record["step"]], rel=5e-4), record["step"]
+    assert all("update_not_read" not in r for r in records)
+
+
+def test_with_updates_a_reader_given_for_skip_step_adamw_wins_over_the_callbacks(tmp_path, out):
+    from olmo_core.optim import SkipStepAdamW
+
+    from tensorquill.capture_updates import UpdateReader
+
+    class Refuses(UpdateReader):
+        def after(self, optimizer, before):
+            return {p: "the caller's own reader" for g in optimizer.param_groups for p in g["params"]}
+
+    trainer = _build(_configs(tmp_path, optim="skip_step_adamw"))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=True,
+                                                            update_adapters={SkipStepAdamW: Refuses()}))
+    trainer.fit()
+    records = _records(out)
+    assert all("update_rms" not in r for r in records)
+    said = [r["update_not_read"] for r in records if "update_not_read" in r]
+    assert len(said) == 1 and said[0]["SkipStepAdamW"] == "the caller's own reader"
+
+
+def test_with_updates_adamw_is_read_after_each_step(tmp_path, out):
+    trainer = _build(_configs(tmp_path))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=True))
+    trainer.fit()
+    records = _records(out)
+    assert len(records) == STEPS
+    assert all(r["update_rms"].keys() == {n for n, _ in trainer.train_module.model.named_parameters()}
+               for r in records)
+    assert all("update_not_read" not in r for r in records)
+
+
+def test_with_updates_skip_step_lion_is_named_as_not_read(tmp_path, out):
+    trainer = _build(_configs(tmp_path, optim="skip_step_lion"))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=True))
+    trainer.fit()
+    records = _records(out)
+    assert len(records) == STEPS and all("update_rms" not in r for r in records)
+    said = [r["update_not_read"] for r in records if "update_not_read" in r]
+    assert len(said) == 1 and said[0]["SkipStepLion"].startswith("SkipStepLion is not Adam or AdamW")
+
+
+class _ReadsTheOptimizerStateFirst(Callback):
+    """Reads the optimizer's state through `torch.distributed.checkpoint` once before the first update, after capture
+    has started, as a checkpoint save there would: PyTorch steps the optimizer at a rate of 0 to create its state."""
+
+    priority = 50
+
+    def pre_train(self) -> None:
+        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+
+        train_module = self.trainer.train_module
+        get_optimizer_state_dict(train_module.model, train_module.optim)
+
+
+@pytest.mark.parametrize("optim", ["adamw", "skip_step_adamw"])
+def test_with_updates_pytorchs_step_that_creates_the_optimizer_state_is_no_update_read(tmp_path, out, optim):
+    """The step post-hook also runs at that step and reads it; the first update's read replaces it before the update
+    is ended, so every record's sizes are its own update's (SkipStepAdamW's count of steps then starts at 1, and its
+    reader reads by that count)."""
+    trainer = _build(_configs(tmp_path, optim=optim, weight_decay=0.0))
+    spy = _UpdateSpy(at=0)
+    trainer.add_callback("spy", spy)
+    trainer.add_callback("state", _ReadsTheOptimizerStateFirst())
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=True))
+    trainer.fit()
+    records = _records(out)
+    assert [r["step"] for r in records] == list(range(1, STEPS + 1))
+    for record in records:
+        assert record["update_rms"] == pytest.approx(spy.sizes[record["step"]], rel=5e-4), record["step"]
+    assert all("update_not_read" not in r for r in records)
+
+
+def test_reading_skip_step_adamws_update_sizes_adds_no_host_read(tmp_path, monkeypatch):
+    """Every read of a tensor's value on the host while the trainer runs, OLMo-core's own and the flush at the end
+    included, is counted; the count is the same with update sizes on as off (402 each on Dec 16, 2026)."""
+    from test_optimizer_skip_flag import _Syncs
+
+    monkeypatch.setenv("TENSORQUILL_QUIET", "1")
+    counts = {}
+    for updates in (False, True):
+        monkeypatch.setenv("TENSORQUILL_DIR", str(tmp_path / f"records-{updates}"))
+        trainer = _build(_configs(tmp_path / str(updates), optim="skip_step_adamw", rolling_interval_length=8))
+        trainer.add_callback("spy", _SkipSpy(UPDATE_SPIKE_AT))
+        trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=updates, every=64))
+        with _Syncs() as syncs:
+            trainer.fit()
+        counts[updates] = syncs.count
+    assert counts[True] == counts[False] > 0
+
+
+def test_with_update_sizes_the_records_have_the_keys_of_the_plain_loop_reading_them(tmp_path, out):
+    from test_plain_loop_makes_the_olmo_core_callbacks_calls import plain_loop, records
+
+    trainer = _build(_configs(tmp_path, optim="skip_step_adamw"))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=True))
+    trainer.fit()
+    (tmp_path / "plain").mkdir()
+    plain_loop(tmp_path / "plain", skip_at=set(), updates=True)
+    olmo_keys = {frozenset(r) for r in _records(out)}
+    plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
+    assert olmo_keys == plain_keys and len(olmo_keys) == 1 and "update_rms" in next(iter(olmo_keys))

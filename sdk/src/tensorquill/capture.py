@@ -2095,7 +2095,8 @@ class Session:
 
         Under a `GradScaler` given to `init`, the sizes of an optimizer the scaler skipped on a step
         are left out of that step's record, whether this is called before or after `scaler.update()`
-        (the verdicts it took are kept as device scalars until `session.step()`). When `session.step()`
+        (the verdicts it took are kept as device scalars until `session.step()`). So are those of a step whose
+        `session.step(skipped=)` was given the optimizer's own flag and it reads skipped. When `session.step()`
         comes before `scaler.update()`, they are taken off the step just ended while it is still in
         memory; a `flush()` or `close()` between the two hands it to the writer first, and its
         record keeps the sizes read.

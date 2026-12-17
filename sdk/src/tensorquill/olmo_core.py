@@ -16,8 +16,13 @@ try:
     from olmo_core.utils import cuda_sync_debug_mode
 except ImportError:  # an OLMo-core without it: CUDA's sync-debug mode is left as it is
     from contextlib import nullcontext as cuda_sync_debug_mode  # type: ignore[assignment]
+try:
+    from olmo_core.optim import SkipStepAdamW
+except ImportError:  # an OLMo-core without it: no reader is registered for it
+    SkipStepAdamW = None
 
 from .capture import init
+from .capture_updates import SkipStepAdamWReader
 from .tracker import _brief, _say
 
 READ_AGAINST = "2.6.0"
@@ -54,6 +59,11 @@ class TensorQuillCallback(Callback):
       gives it to `session.step(skipped=...)` at each update, so an update it skipped reads skipped by the optimizer
       (`step_skipped_by: "optimizer"`) and every other one applied, as OLMo-core's own "optim/step skipped" says.
       It is read at the flush, never here. An optimizer without such an attribute gives nothing.
+    - **Update sizes.** With `updates=True`, the sizes of each update (`update_rms`) are read after the optimizer's step,
+      before OLMo-core clears the gradients, by an optimizer step post-hook that calls `session.record_updates`.
+      SkipStepAdamW is read by `capture_updates.SkipStepAdamWReader`, registered for it under any `update_adapters`
+      given (a reader given for SkipStepAdamW wins); an update it skipped has no size. Another optimizer on OLMo-core's
+      skip-step base (SkipStepLion) is named as not read.
     - **No host read.** Device values are passed on as tensors; the callback makes no `.item()`, `.cpu()` or
       `bool()` of one.
     - **Sync-debug mode.** After its first metrics collection OLMo-core sets CUDA's sync-debug mode to "warn" for
@@ -74,7 +84,7 @@ class TensorQuillCallback(Callback):
       same one added under a second name, records nothing, said once.
 
     Not yet carried: the dry-run batch left out of the first step, the trainer's metrics,
-    evaluation phases, checkpoint saves and loads, update sizes for SkipStepAdamW and the microbatch count.
+    evaluation phases, checkpoint saves and loads and the microbatch count.
     """
 
     priority: ClassVar[int] = 100
@@ -112,7 +122,17 @@ class TensorQuillCallback(Callback):
                  "it records once.", stacklevel=4)
         kwargs = dict(self.init_kwargs)
         kwargs.setdefault("start_step", self.trainer.global_step)
+        if kwargs.get("updates") and SkipStepAdamW is not None:
+            kwargs["update_adapters"] = {SkipStepAdamW: SkipStepAdamWReader(), **dict(kwargs.get("update_adapters") or {})}
         self.session = init(self.trainer.train_module.model, auto_step=False, **kwargs)
+        if self.session.updates:
+            self.trainer.train_module.optim.register_step_post_hook(self._read_updates)
+
+    def _read_updates(self, optimizer: Any, args: Any, kwargs: Any) -> None:
+        """After each step of the trainer's optimizer, before OLMo-core clears the gradients, read the sizes of the
+        update just applied (`record_updates`), as a plain loop calls it right after `optimizer.step()`."""
+        if self.session is not None and not self._off:
+            self._guarded("record_updates", lambda: self.session.record_updates(optimizer))
 
     def pre_optim_step(self) -> None:
         if self.session is None:

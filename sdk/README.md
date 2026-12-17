@@ -76,7 +76,7 @@ What a record can hold:
 - **`step_skipped`** and **`grad_scale`** with `init(..., scaler=)`: whether the loss scaler skipped this optimizer step on Inf or NaN gradients, and the loss scale used. `step_skipped` is also written when `session.step(skipped=)` is given, and a skipped step's `step_skipped_by` says who reported it: `caller`, `scaler`, `both`, or for an optimizer's own flag `optimizer` or `scaler_and_optimizer`.
 - **`clip_grad_norm`**: the total gradient norm before clipping, in any capture mode, when your training clips gradients with `torch.nn.utils.clip_grad_norm_`. Code that computes the norm elsewhere can call `session.record_grad_norm(norm)`. `clip_norm=False` turns the automatic recording off.
 - **`moe`**, **`moe_stats`** and **`moe_top_k`**: tokens routed to each expert, plus router entropy, diversity (`exp(H)/N`), and dead-expert count and fraction, for every router you name.
-- **`update_rms`** with `init(..., updates=True)`: the RMS of Adam's or AdamW's update to each parameter.
+- **`update_rms`** with `init(..., updates=True)`: the RMS of Adam's or AdamW's update to each parameter. An AdamW that skips its update by a factor it decides on the device, OLMo-core's SkipStepAdamW, is read by `SkipStepAdamWReader` (`from tensorquill.capture_updates import SkipStepAdamWReader`, given as `init(..., update_adapters={SkipStepAdamW: SkipStepAdamWReader()})`) with the optimizer's own step count; an update it skipped has no size. Tested on the CPU only, with OLMo-core 2.6.0 (`VERIFICATION.md`).
 - **`scalars`**: values you pass to `session.log`.
 - **`attempt`**: when the `tensorquill.init` that wrote the record started, in Unix milliseconds. A job that resumes from an earlier checkpoint under the same run ID writes some step numbers again; the attempt tells the new records from the ones they replace.
 - **`schema_version`** and **`ts`**: the record format's version, and when the step ended, in Unix seconds.
@@ -425,10 +425,11 @@ What it carries now, each through a call a plain PyTorch loop makes the same way
 - One record per optimizer update (`auto_step=False`), numbered with OLMo-core's `global_step` (from 1), with every parameter group's learning rate.
 - Each parameter's gradient norm before clipping (read in `pre_optim_step`), and the total norm OLMo-core clipped with as `clip_grad_norm`, for any optimizer, checkpoint steps included. Without `max_grad_norm` there is no total.
 - SkipStepAdamW's skip flag, or any optimizer's tensor `step_skipped`, on each update's record (`session.step(skipped=...)`): an update it skipped reads `step_skipped_by: "optimizer"`.
+- With `TensorQuillCallback(updates=True)`, each update's size per parameter (`update_rms`), read by an optimizer step post-hook after the step and before OLMo-core clears the gradients; SkipStepAdamW through `SkipStepAdamWReader`, registered for it unless `update_adapters` gives a reader of its own, so an update it skipped has no size. SkipStepLion is named as not read.
 - No host read of a tensor in the callback. The calls that can flush run inside OLMo-core's `cuda_sync_debug_mode(0)`, since OLMo-core turns CUDA's sync-debug warnings on after its first metrics.
 - A clean fit writes the end file; a fit that raises closes the session with the exception. An error of the callback's own stops capture with one warning (`session.stop(error)`) and never reaches training; the callback still ends each update on the stopped session, so on a model sharded across ranks that rank runs the probe at the same steps as the others. One callback per trainer records.
 
-Not carried yet: the dry-run batch OLMo-core runs before training left out of the first step's statistics (it is in them now), the trainer's metrics as scalar rows, OLMo-core's evaluators marked as an evaluation phase, checkpoint saves and loads on the record, update sizes for SkipStepAdamW, and how many microbatches an update covered.
+Not carried yet: the dry-run batch OLMo-core runs before training left out of the first step's statistics (it is in them now), the trainer's metrics as scalar rows, OLMo-core's evaluators marked as an evaluation phase, checkpoint saves and loads on the record, and how many microbatches an update covered.
 
 ## Things to know
 

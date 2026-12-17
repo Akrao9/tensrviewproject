@@ -1,0 +1,279 @@
+"""The update size of an AdamW that skips by a factor (OLMo-core's SkipStepAdamW), read by `SkipStepAdamWReader`
+registered through `init(update_adapters=...)`. These run in the plain CI jobs on `FactorAdamW`, written here to step
+as SkipStepAdamW 2.6.0's for-loop step does, so no OLMo-core is needed; the OLMo-core job runs the reader on
+SkipStepAdamW itself (`test_olmo_core_callback.py`).
+
+Each applied update's size is compared with the weights' own change (float64, weight decay 0), never with the
+reader's formula."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+import tensorquill
+from tensorquill.capture_updates import SkipStepAdamWReader
+
+
+class FactorSkipBase(torch.optim.Optimizer):
+    """A base for optimizers that decide on the device whether to apply their update, as OLMo-core's skip-step base:
+    `step_skipped` is `1 - factor` of the last step, a CPU 0 before the first. The factor of the i-th step is
+    planted: `factors[i]`, 1 past the list."""
+
+    def __init__(self, params, defaults, factors=()):
+        super().__init__(params, defaults)
+        self.factors, self.calls, self._step_skipped = list(factors), 0, None
+
+    @property
+    def step_skipped(self) -> torch.Tensor:
+        return self._step_skipped if self._step_skipped is not None else torch.tensor(0.0)
+
+    def _factor(self) -> torch.Tensor:
+        device = self.param_groups[0]["params"][0].device
+        factor = torch.tensor(self.factors[self.calls] if self.calls < len(self.factors) else 1.0, device=device)
+        self.calls += 1
+        self._step_skipped = 1 - factor
+        return factor
+
+
+class FactorAdamW(FactorSkipBase):
+    """SkipStepAdamW's step (OLMo-core 2.6.0, `adamw_step`), written out: the decay, both moments, the update and,
+    with `stepfix`, the step count multiplied by the factor; the bias corrections from the step count before it
+    moves (`step + 1`)."""
+
+    def __init__(self, params, lr=1e-2, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0, factors=(), stepfix=True):
+        super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay), factors)
+        self.stepfix = stepfix
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        factor = self._factor()
+        for group in self.param_groups:
+            beta1, beta2 = group["betas"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                state = self.state[p]
+                if not state:
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=p.device)
+                    state["exp_avg"] = torch.zeros_like(p)
+                    state["exp_avg_sq"] = torch.zeros_like(p)
+                m, v, step, grad = state["exp_avg"], state["exp_avg_sq"], state["step"], p.grad
+                p.mul_(1 - factor * (group["lr"] * group["weight_decay"]))
+                m.lerp_(grad.type_as(m), (factor * (1 - beta1)).type_as(m))
+                v.mul_(1 - factor * (1 - beta2))
+                v.add_(factor * grad * grad, alpha=1 - beta2)
+                bias1, bias2 = 1 - beta1 ** (step + 1), 1 - beta2 ** (step + 1)
+                denom = (v.sqrt() / bias2.sqrt()).add_(group["eps"])
+                update = -(group["lr"] / bias1) * torch.div(m, denom)
+                update.mul_(factor)
+                p.add_(update)
+                if self.stepfix:
+                    step.add_(factor)
+
+
+class FactorSign(FactorSkipBase):
+    """Another optimizer on the same base (a sign step, as Lion's), with no reader of its own."""
+
+    def __init__(self, params, lr=1e-2, factors=()):
+        super().__init__(params, dict(lr=lr), factors)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        factor = self._factor()
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    p.add_(p.grad.sign() * factor, alpha=-group["lr"])
+
+
+class OwnStepAdamW(FactorAdamW):
+    @torch.no_grad()
+    def step(self, closure=None):
+        return super().step(closure)
+
+
+SKIPS = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+
+
+def _model() -> torch.nn.Module:
+    torch.manual_seed(0)
+    return torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Tanh(), torch.nn.Linear(8, 3)).double()
+
+
+def _train(factors=SKIPS, *, flag=True, auto=False, optimizer=FactorAdamW, adapters=None, between=None, **opt):
+    """Train `len(factors)` updates; returns the records and, for each update, each parameter's true update size
+    (`||after - before|| / sqrt(n)`). With `auto` the optimizer hooks read the updates and end the steps, so no
+    skip flag reaches the record; else the loop calls `record_updates` after the step and gives the flag when `flag`.
+    `between(optimizer)` runs between the step and `record_updates`."""
+    model = _model()
+    optim = optimizer(model.parameters(), factors=factors, **opt)
+    sink = tensorquill.MemorySink()
+    adapters = {FactorAdamW: SkipStepAdamWReader()} if adapters is None else adapters
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, auto_step=auto, updates=True,
+                               update_adapters=adapters, run_id="factor")
+    truths = []
+    for i in range(len(factors)):
+        before = {name: p.detach().clone() for name, p in model.named_parameters()}
+        model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
+        optim.step()
+        if not auto:
+            if between is not None:
+                between(optim)
+            session.record_updates(optim)
+        optim.zero_grad()
+        if not auto:
+            session.step(skipped=optim.step_skipped if flag else None)
+        truths.append({name: ((p.detach() - before[name]).norm() / math.sqrt(p.numel())).item()
+                       for name, p in model.named_parameters()})
+    session.close()
+    return sink.records, truths
+
+
+@pytest.mark.parametrize("stepfix", [True, False], ids=["stepfix", "no-stepfix"])
+@pytest.mark.parametrize("auto", [False, True], ids=["manual", "auto"])
+def test_each_applied_update_is_the_weights_change_also_after_skips(stepfix, auto):
+    """Applied updates before and after the skips equal the weights' change. With `stepfix` the optimizer's step
+    count stops at a skip, so after one it is behind the session's numbering; without it the count never moves and
+    the bias corrections stay those of the first step."""
+    records, truths = _train(stepfix=stepfix, auto=auto)
+    applied = [i for i, f in enumerate(SKIPS) if f == 1.0]
+    assert [r["step"] for r in records if "update_rms" in r] == [records[i]["step"] for i in applied]
+    for i in applied:
+        sizes = records[i]["update_rms"]
+        assert sizes.keys() == truths[i].keys()
+        for name, size in sizes.items():
+            assert size == pytest.approx(truths[i][name], rel=1e-6), (i, name)
+    said = [r["update_not_read"] for r in records if "update_not_read" in r]
+    if auto:  # no flag reaches the record: the first skipped update's value is refused and said, once
+        assert len(said) == 1 and "not a finite number of 0 or more" in said[0]["FactorAdamW"]
+    else:
+        assert said == []
+
+
+def test_with_the_flag_given_a_skipped_update_has_no_size_and_nothing_is_said():
+    records, _ = _train()
+    skipped = [r for r, f in zip(records, SKIPS) if f == 0.0]
+    assert [r["step_skipped_by"] for r in skipped] == ["optimizer"] * 3
+    assert all("update_rms" not in r for r in skipped)
+    assert all("update_not_read" not in r for r in records)
+
+
+def test_with_no_flag_on_the_record_a_skipped_update_still_has_no_size():
+    """The optimizer hooks end the steps (`auto_step`), so nothing tells the record the update was skipped: the reader
+    gives a value that is not finite for a skipped update, the session refuses it on the device and says so once,
+    and no size is recorded, never a size of 0 or the moments' size of an update that was not applied."""
+    records, truths = _train(auto=True)
+    skipped = [i for i, f in enumerate(SKIPS) if f == 0.0]
+    assert all("update_rms" not in records[i] for i in skipped)
+    assert all(truths[i][name] == 0.0 for i in skipped for name in truths[i])
+    said = [r["update_not_read"] for r in records if "update_not_read" in r]
+    assert len(said) == 1 and "not a finite number of 0 or more" in said[0]["FactorAdamW"]
+
+
+@pytest.mark.parametrize("flag", [True, False], ids=["flag", "no-flag"])
+def test_a_factor_neither_0_nor_1_is_not_read_and_says_why(flag):
+    records, _ = _train([1.0, 0.5, 1.0], flag=flag)
+    assert "update_rms" in records[0] and "update_rms" in records[2] and "update_rms" not in records[1]
+    if flag:
+        assert records[1]["step_skipped"] is True and "neither 0 nor 1" in records[1]["step_skipped_not_read"]
+    else:
+        assert "not a finite number of 0 or more" in records[1]["update_not_read"]["FactorAdamW"]
+
+
+def _unknown(what):
+    """Makes the optimizer look like another version's, between its step and `record_updates`."""
+    def between(optim):
+        if what == "a moment under another name":
+            for state in optim.state.values():
+                state["exp_avg_sq2"] = state.pop("exp_avg_sq")
+        elif what == "no step_skipped":
+            optim._step_skipped = 0.0
+        else:
+            del optim.stepfix
+    return between
+
+
+@pytest.mark.parametrize("what, words", [
+    ("a moment under another name", "exp_avg, exp_avg_sq2, step"),
+    ("no step_skipped", "no 0-d step_skipped tensor"),
+    ("no stepfix", "no stepfix bool"),
+])
+def test_a_state_it_does_not_know_is_not_checked_with_the_reason(what, words):
+    """Another version's state is not read and is never recorded as 0: the class is named with what was found."""
+    records, _ = _train([1.0], between=_unknown(what), flag=False)
+    assert all("update_rms" not in r for r in records)
+    said = [r["update_not_read"]["FactorAdamW"] for r in records if "update_not_read" in r]
+    assert len(said) == 1 and "SkipStepAdamWReader" in said[0] and words in said[0]
+
+
+def test_another_optimizer_on_the_same_base_is_not_checked_by_name():
+    records, _ = _train([1.0, 0.0, 1.0], optimizer=FactorSign)
+    assert all("update_rms" not in r for r in records)
+    said = [r["update_not_read"]["FactorSign"] for r in records if "FactorSign" in r.get("update_not_read", {})]
+    assert said == ["FactorSign is not Adam or AdamW: the update size is worked out from the two moments Adam keeps "
+                    "(exp_avg and exp_avg_sq), which this optimizer does not have"]
+
+
+def test_a_subclass_that_changes_the_step_is_not_read_with_the_registered_reader():
+    records, _ = _train([1.0, 1.0], optimizer=OwnStepAdamW)
+    assert all("update_rms" not in r for r in records)
+    said = [r["update_not_read"]["OwnStepAdamW"] for r in records if "OwnStepAdamW" in r.get("update_not_read", {})]
+    assert said == ["OwnStepAdamW changes the step of FactorAdamW, whose reader was given: give a reader for "
+                    "OwnStepAdamW itself"]
+
+
+def test_on_another_device_than_the_cpu_the_applied_sizes_are_the_weights_change():
+    """On CUDA or Apple MPS (float32: MPS has no float64), in float32 the sizes are the weights' change within a
+    relative 1e-3, the rounding of the float32 weights it is taken from, and the update skipped has no size."""
+    from test_optimizer_skip_flag import _second_device
+
+    device = _second_device()
+    model = _model().float().to(device)
+    optim = FactorAdamW(model.parameters(), factors=[1.0, 0.0, 1.0, 1.0])
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=2, auto_step=False, updates=True,
+                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+    truths = []
+    for _ in range(4):
+        before = {name: p.detach().clone() for name, p in model.named_parameters()}
+        model(torch.randn(5, 4, device=device)).square().mean().backward()
+        optim.step()
+        session.record_updates(optim)
+        optim.zero_grad()
+        session.step(skipped=optim.step_skipped)
+        truths.append({name: ((p.detach() - before[name]).cpu().double().norm() / math.sqrt(p.numel())).item()
+                       for name, p in model.named_parameters()})
+    session.close()
+    records = sink.records
+    assert "update_rms" not in records[1] and records[1]["step_skipped_by"] == "optimizer"
+    for i in (0, 2, 3):
+        assert records[i]["update_rms"] == pytest.approx(truths[i], rel=1e-3), i
+    assert all("update_not_read" not in r for r in records)
+
+
+def test_the_reader_makes_no_host_read():
+    """Reading the update sizes adds no read of a tensor's value on the host to the loop (the session's flush makes
+    its reads either way; with a flush every 16 steps none falls inside the counted steps)."""
+    from test_optimizer_skip_flag import _Syncs
+
+    counts = {}
+    for updates in (False, True):
+        model = _model()
+        optim = FactorAdamW(model.parameters(), factors=SKIPS)
+        session = tensorquill.init(model, sink=tensorquill.MemorySink(), capture="full", every=16, auto_step=False,
+                                   updates=updates, run_id="factor",
+                                   **({"update_adapters": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}))
+        with _Syncs() as syncs:
+            for _ in range(len(SKIPS)):
+                model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
+                optim.step()
+                if updates:
+                    session.record_updates(optim)
+                optim.zero_grad()
+                session.step(skipped=optim.step_skipped)
+        counts[updates] = syncs.count
+        session.close()
+    assert counts[True] == counts[False]

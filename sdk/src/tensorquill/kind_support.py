@@ -55,9 +55,10 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "update_spike": (
         "gpu",
-        "seeded_failures.py exits 1 unless the incident is at the seeded step on the seeded parameter; on an A100 its update-spike line exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026). The rule changed after those runs: since Dec 13, 2026 a history with no spread (a baseline within float32's spacing of the update before) is judged against 20 times its level, where it had no limit, and the seeded update-spike case has not run on a GPU since that change",
+        "seeded_failures.py exits 1 unless the incident is at the seeded step on the seeded parameter; on an A100 its update-spike line exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026). The rule changed after those runs: since Dec 13, 2026 a history with no spread (a baseline within float32's spacing of the update before) is judged against 20 times its level, where it had no limit, and the seeded update-spike case has not run on a GPU since that change. The update sizes of OLMo-core's SkipStepAdamW (SkipStepAdamWReader) are tested against the weights' change on the CPU only, on Dec 16, 2026; the rule has not run on them against a planted spike",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == UPDATE), None)"),
+            ("sdk/VERIFICATION.md", "each applied update's size for each parameter is the weights' change within a relative 5e-4 (weight decay 0), before and after an update SkipStepAdamW skipped"),
             ("sdk/VERIFICATION.md", "Run on a GPU: the six SmolLM2 lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
             ("sdk/VERIFICATION.md", "| Cell 5 at `89a1884` | 17 of 17 lines exit 0."),
             ("sdk/VERIFICATION.md", "the gradient spike, the stalled weights and the update spike, each of which exits 1 unless its incident names the seeded parameter near the seeded step, exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and again at `89a1884` (Dec 2, 2026)"),

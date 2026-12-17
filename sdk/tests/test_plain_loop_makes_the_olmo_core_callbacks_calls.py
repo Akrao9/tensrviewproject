@@ -24,6 +24,8 @@ import torch
 from torch import nn
 
 import tensorquill
+from tensorquill.capture_updates import SkipStepAdamWReader
+from test_skip_step_update_reader import FactorAdamW
 
 RUN = "plain-loop"
 DIM, BATCH, MICRO = 8, 4, 2
@@ -78,18 +80,26 @@ class SkipBySGD(torch.optim.Optimizer):
                     p.add_(p.grad * factor, alpha=-group["lr"])
 
 
-def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=None, model=None, skip_at=None):
+def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=None, model=None, skip_at=None,
+               updates=False):
     """Train `steps` updates numbered `start + 1` on, recording into `folder`; returns what the loop itself read
-    of each update before clipping, `{step: {"grad_norms": {...}, "total": ..., "moved": ...}}` (`moved`: whether
-    the update changed any weight), and the model. With `skip_at` the optimizer is `SkipBySGD` skipping the
-    updates numbered there, and its flag is given to `step` as the OLMo-core callback gives SkipStepAdamW's."""
+    of each update before clipping, `{step: {"grad_norms": {...}, "total": ..., "moved": ..., "sizes": ...}}`
+    (`moved`: whether the update changed any weight; `sizes`: each parameter's change as an RMS), and the model.
+    With `skip_at` the optimizer is `SkipBySGD` skipping the updates numbered there, and its flag is given to `step`
+    as the OLMo-core callback gives SkipStepAdamW's. With `updates` it is `FactorAdamW` (skipping at `skip_at`),
+    whose reader is registered and read after each step, as the callback does for SkipStepAdamW."""
     torch.manual_seed(0)
     model = Model() if model is None else model
     groups = [{"params": list(model.blocks.parameters()), "lr": RATES[0]},
               {"params": list(model.head.parameters()), "lr": RATES[1]}]
-    optimizer = torch.optim.AdamW(groups) if skip_at is None else SkipBySGD(groups, skip_at)
+    if updates:
+        optimizer = FactorAdamW(groups, factors=[0.0 if n in (skip_at or ()) else 1.0 for n in range(1, steps + 1)])
+    else:
+        optimizer = torch.optim.AdamW(groups) if skip_at is None else SkipBySGD(groups, skip_at)
+    reading = {"updates": True, "update_adapters": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}
     session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(folder / f"{RUN}.rank0.jsonl")),
-                               auto_step=False, start_step=start, every=2, heartbeat_seconds=None, quiet=True)
+                               auto_step=False, start_step=start, every=2, heartbeat_seconds=None, quiet=True,
+                               **reading)
     seen = {}
     try:
         for step in range(start + 1, start + steps + 1):
@@ -114,13 +124,17 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
                 p.grad.mul_(coefficient)
             before = [p.detach().clone() for p in model.parameters()]
             optimizer.step()
+            if updates:
+                session.record_updates(optimizer)
             optimizer.zero_grad(set_to_none=True)
             session.record_grad_norm(total)
             flag = getattr(optimizer, "step_skipped", None)
             session.step(step=step, lr=[group["lr"] for group in optimizer.param_groups],
                          **({"skipped": flag} if isinstance(flag, torch.Tensor) else {}))
             seen[step] = {"grad_norms": norms, "total": sum(n * n for n in norms.values()) ** 0.5,
-                          "moved": any(not torch.equal(b, p) for b, p in zip(before, model.parameters()))}
+                          "moved": any(not torch.equal(b, p) for b, p in zip(before, model.parameters())),
+                          "sizes": {name: ((p.detach() - b).double().norm() / p.numel() ** 0.5).item()
+                                    for b, (name, p) in zip(before, model.named_parameters())}}
     except BaseException as error:
         session.__exit__(type(error), error, error.__traceback__)
         raise
@@ -201,6 +215,19 @@ def test_stop_on_a_closed_or_stopped_session_does_nothing_and_a_disabled_session
         tensorquill.init(Model(), enabled=False, quiet=True).stop(Planted("disabled"))
     assert [str(w.message) for w in caught if "TensorQuill" in str(w.message)] == []
     assert end(tmp_path)["outcome"] == "closed"
+
+
+def test_with_update_sizes_each_applied_update_has_its_size_and_a_skipped_one_has_none(tmp_path):
+    """The loop reads the update sizes after each step, before it clears the gradients, as the OLMo-core callback does
+    from its optimizer step post-hook; the update the optimizer skipped has no size and nothing is said of it."""
+    seen, _ = plain_loop(tmp_path, steps=6, skip_at={4}, updates=True)
+    got = records(tmp_path)
+    assert [r["step"] for r in got if "update_rms" not in r] == [4] and got[3]["step_skipped_by"] == "optimizer"
+    for record in got:
+        if record["step"] != 4:
+            truth = seen[record["step"]]["sizes"]
+            assert record["update_rms"] == pytest.approx(truth, rel=5e-4)
+    assert all("update_not_read" not in r for r in got)
 
 
 def test_a_skip_planted_in_an_optimizer_that_skips_by_a_factor_is_on_its_step_and_on_no_other(tmp_path):

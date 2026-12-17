@@ -676,6 +676,18 @@ jobs:
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_an_error_in_the_loops_own_code_stops_capture_with_one_warning_and_training_goes_on[warnings-as-errors]
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_stop_on_a_closed_or_stopped_session_does_nothing_and_a_disabled_session_has_it
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_skip_planted_in_an_optimizer_that_skips_by_a_factor_is_on_its_step_and_on_no_other
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_with_update_sizes_each_applied_update_has_its_size_and_a_skipped_one_has_none
+            tests/test_olmo_core_callback.py::test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_update_has_none[stepfix-foreach]
+            tests/test_olmo_core_callback.py::test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_update_has_none[stepfix-for-loop]
+            tests/test_olmo_core_callback.py::test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_update_has_none[no-stepfix-foreach]
+            tests/test_olmo_core_callback.py::test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_update_has_none[no-stepfix-for-loop]
+            tests/test_olmo_core_callback.py::test_with_updates_a_reader_given_for_skip_step_adamw_wins_over_the_callbacks
+            tests/test_olmo_core_callback.py::test_with_updates_adamw_is_read_after_each_step
+            tests/test_olmo_core_callback.py::test_with_updates_skip_step_lion_is_named_as_not_read
+            tests/test_olmo_core_callback.py::test_with_updates_pytorchs_step_that_creates_the_optimizer_state_is_no_update_read[adamw]
+            tests/test_olmo_core_callback.py::test_with_updates_pytorchs_step_that_creates_the_optimizer_state_is_no_update_read[skip_step_adamw]
+            tests/test_olmo_core_callback.py::test_reading_skip_step_adamws_update_sizes_adds_no_host_read
+            tests/test_olmo_core_callback.py::test_with_update_sizes_the_records_have_the_keys_of_the_plain_loop_reading_them
             tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it
         run: |
           pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it
