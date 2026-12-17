@@ -305,10 +305,29 @@ def test_an_optimizer_that_holds_none_of_the_models_parameters_is_said_once_the_
             session.step()
     records = sink.records
     assert len(records) == 4 and all("update_rms" not in r for r in records)
-    assert [list(r.get("update_not_read", {})) for r in records] == [["auto_step=False"], [], [], []]
+    assert [list(r.get("update_not_read", {})) for r in records] == [["no optimizer"], [], [], []]
     evidence = tensorquill.build_evidence(records)
-    assert entry(evidence)["reason"].startswith("auto_step=False: the optimizer hooks are off, so call session.record_updates")
+    assert entry(evidence)["reason"].startswith("no optimizer: no optimizer that has stepped holds this model's parameters")
     assert evidence["kind_checks"]["update_spike"]["value"] == "unavailable"
+
+
+@pytest.mark.parametrize("handed", [True, False], ids=["handed-over", "not-handed-over"])
+def test_with_the_hooks_off_an_optimizer_handed_over_and_not_read_is_named_alone(handed):
+    """With `auto_step=False` an SGD handed to `record_updates` after each step is named with its own reason and
+    nothing else: the hooks being off is no reason here, since the loop hands it over. A loop that never hands it over
+    is told to (`auto_step=False`)."""
+    model = nn.Linear(4, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, capture="full", auto_step=False, updates=True, every=2) as session:
+        for _ in range(3):
+            model(torch.randn(2, 4)).sum().backward()
+            optimizer.step()
+            if handed:
+                session.record_updates(optimizer)
+            session.step()
+    said = [r["update_not_read"] for r in sink.records if "update_not_read" in r]
+    assert [sorted(entry) for entry in said] == [["SGD"] if handed else ["auto_step=False"]]
 
 
 def test_with_the_hooks_off_the_optimizer_is_read_when_it_is_handed_over():

@@ -763,6 +763,7 @@ class Session:
         self._update = torch.zeros(n_params if self.updates else 0, 2, **f32)
         self._ring_update = torch.zeros(every, *self._update.shape, **f32)
         self._update_recorded = False
+        self._updates_handed: str | None = None
         self._reader_skipped: torch.Tensor | None = None
         self._ring_update_seen: list[bool] = []
         this = weakref.ref(self)
@@ -2102,7 +2103,9 @@ class Session:
 
         Called automatically after every `optimizer.step()` with `auto_step`. Call it yourself
         after the step with `auto_step=False`. An optimizer that is not Adam or AdamW is not
-        read, and the record says why once (`update_not_read`). It never raises.
+        read, and the record says why once (`update_not_read`). It never raises. With `auto_step=False`
+        a step ended without this call says once that it should be made (`auto_step=False`); one whose calls
+        were given only optimizers holding none of this model's parameters says that (`no optimizer`).
 
         Under a `GradScaler` given to `init`, the sizes of an optimizer the scaler skipped on a step
         are left out of that step's record, whether this is called before or after `scaler.update()`
@@ -2118,6 +2121,8 @@ class Session:
             raise RuntimeError("pass updates=True to tensorquill.init to record update sizes")
         if self._updates_tracker.read_step(optimizer, self._update, self._next_step, manual=True):
             self._update_recorded = True
+        held = self._updates_handed == "held" or self._update_recorded or self._updates_tracker.holds_any(optimizer)
+        self._updates_handed = "held" if held else "unheld"
         self._step_account.take_reader_skipped()
 
     @torch.no_grad()
@@ -3662,6 +3667,7 @@ class Session:
             self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
             self._clip_whole = None
             self._reader_skipped = None
+            self._updates_handed = None
             lost = sorted(self._pending_scalars) + [
                 f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})" for _ in [0]
                 if self._pending_checkpoint]

@@ -558,3 +558,24 @@ def test_the_heartbeat_and_the_system_readings_go_on_during_the_warm_up(tmp_path
     without, _ = train(CAPTURE["default"], warm_up=False, session_options={"system": True})
     assert without_wall_clock(marked) == without_wall_clock(without)
     assert [("system" in r) for r in marked] == [("system" in r) for r in without]
+
+
+def test_a_record_updates_call_inside_the_marker_does_not_count_for_the_next_step():
+    """With `auto_step=False` and update sizes on, a warm-up update inside `not_a_step()` handed to
+    `record_updates` is the marker's: the first step after it, ended without the call, is still told to make it
+    (`update_not_read` under `auto_step=False`), beside the SGD's own reason, which holds for the run."""
+    model = nn.Linear(4, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", auto_step=False, updates=True, every=2,
+                               heartbeat_seconds=None)
+    with session.not_a_step():
+        model(torch.randn(2, 4)).sum().backward()
+        optimizer.step()
+        session.record_updates(optimizer)
+    optimizer.zero_grad()
+    model(torch.randn(2, 4)).sum().backward()
+    optimizer.step()
+    session.step()
+    session.close()
+    assert [sorted(r.get("update_not_read", {})) for r in sink.records] == [["SGD", "auto_step=False"]]

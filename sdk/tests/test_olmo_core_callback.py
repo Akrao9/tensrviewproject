@@ -777,7 +777,8 @@ def test_with_updates_skip_step_lion_is_named_as_not_read(tmp_path, out):
     records = _records(out)
     assert len(records) == STEPS and all("update_rms" not in r for r in records)
     said = [r["update_not_read"] for r in records if "update_not_read" in r]
-    assert len(said) == 1 and said[0]["SkipStepLion"].startswith("SkipStepLion is not Adam or AdamW")
+    assert len(said) == 1 and list(said[0]) == ["SkipStepLion"]
+    assert said[0]["SkipStepLion"].startswith("SkipStepLion is not Adam or AdamW")
 
 
 class _ReadsTheOptimizerStateFirst(Callback):

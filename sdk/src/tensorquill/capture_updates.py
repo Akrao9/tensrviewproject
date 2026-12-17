@@ -676,6 +676,13 @@ class UpdateTracker:
         self._last.clear()
         self._owners_now.clear()
 
+    def holds_any(self, optimizer: Any) -> bool:
+        """Whether `optimizer`'s groups hold any parameter of this model (read on the host, never raises)."""
+        try:
+            return any(id(p) in self._param_index for group in optimizer.param_groups for p in group["params"])
+        except Exception:  # noqa: BLE001  an optimizer of any shape
+            return False
+
     def note_no_optimizer(self, name: str, why: str, *, late: bool = False) -> None:
         target = self._why_late if late else self._why
         target.setdefault(name, why)

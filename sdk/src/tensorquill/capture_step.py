@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 
 from .data import DataStep, optimizer_entries, optimizer_step_value
-from .capture_updates import _UPDATE_ROWS, _UPDATE_SKIPPED, UPDATES_HOOKS_OFF
+from .capture_updates import _NO_OPTIMIZER_WHY, _UPDATE_ROWS, _UPDATE_SKIPPED, UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER
 from .capture_stats import _restore_versions, _short
 from .capture_options import _counted_step, _explicit_step
 
@@ -278,7 +278,7 @@ def _learning_rates(optimizer: Any) -> list[float] | None:
 NOT_A_STEP_PHASE = "not_a_step"
 _KEPT_BUFFERS = ("_grad", "_clip", "_update", "_spread")
 _KEPT_FLAGS = ("_grads_recorded", "_grads_partial", "_read_all", "_by_hand", "_clip_recorded", "_clip_unread",
-               "_clip_step_calls", "_clip_whole", "_update_recorded", "_reader_skipped", "_spread_recorded", "_spread_scope",
+               "_clip_step_calls", "_clip_whole", "_update_recorded", "_updates_handed", "_reader_skipped", "_spread_recorded", "_spread_scope",
                "_pending_data_wait")
 
 
@@ -1295,15 +1295,19 @@ class _StepAccount:
                 s._ring_update[row].copy_(s._update)
                 s._update.zero_()
             elif not s.auto_step:
-                s._updates_tracker.note_no_optimizer(
-                    UPDATES_HOOKS_OFF,
-                    "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
-                )
+                if s._updates_handed is None:
+                    s._updates_tracker.note_no_optimizer(
+                        UPDATES_HOOKS_OFF,
+                        "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
+                    )
+                elif s._updates_handed == "unheld":
+                    s._updates_tracker.note_no_optimizer(UPDATES_NO_OPTIMIZER, _NO_OPTIMIZER_WHY)
             elif self.lead is None:
                 no_optimizer = True
             s._ring_no_optimizer.append(no_optimizer)
             s._ring_update_seen.append(s._update_recorded)
             s._update_recorded = False
+            s._updates_handed = None
             if self.skip_found:
                 self.note_read_after_update()
             s._updates_tracker.on_commit(
