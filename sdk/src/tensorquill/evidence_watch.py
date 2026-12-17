@@ -511,6 +511,7 @@ def watch_all_ranks(
     """
     if _ev_all_ranks._records_run(Path(source)) is not None:
         _ev_all_ranks._records_options({**build_options, **({"recompute": True} if not server_reports else {})})
+        check_interval(interval)
         return _watch_records(Path(source), output, interval=interval, polls=polls, on_update=on_update,
                               compact_window=compact_window, trigger=trigger)
     source = _ev_all_ranks._all_ranks_source(source)
