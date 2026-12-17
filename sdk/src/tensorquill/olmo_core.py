@@ -94,7 +94,9 @@ class TensorQuillCallback(Callback):
     - **Skip flag.** An optimizer whose `step_skipped` is a tensor (SkipStepAdamW's, `1 - factor` on the device)
       gives it to `session.step(skipped=...)` at each update, so an update it skipped reads skipped by the optimizer
       (`step_skipped_by: "optimizer"`) and every other one applied, as OLMo-core's own "optim/step skipped" says.
-      It is read at the flush, never here. An optimizer without such an attribute gives nothing.
+      It is read at the flush, never here. An optimizer without such an attribute gives nothing. A `step_skipped`
+      tensor that is not 0-d is not given: the step call is told why instead (`skip_flag_not_read`), so each update
+      reads skipped by the optimizer with that reason and the evidence lists it as not checked; capture goes on.
     - **Update sizes.** With `updates=True`, the sizes of each update (`update_rms`) are read after the optimizer's step,
       before OLMo-core clears the gradients, by an optimizer step post-hook that calls `session.record_updates`.
       SkipStepAdamW is read by `capture_updates.SkipStepAdamWReader`, registered for it under any `update_adapters`
@@ -369,7 +371,7 @@ class TensorQuillCallback(Callback):
         """End the update `step` on the session, with its total norm and rates while capture is on. After capture
         stopped, or when reading them raises (which stops it), the update is still ended: a stopped session goes on
         counting its step ends, which keep its probe at its peers' steps on a model sharded across ranks."""
-        rates = skipped = microbatches = None
+        rates = skipped = unread = microbatches = None
         if self._microbatches is not None and self._microbatches[0] == step:
             microbatches = self._microbatches[1]
         if not self._off:
@@ -380,11 +382,16 @@ class TensorQuillCallback(Callback):
                 optim = self.trainer.train_module.optim
                 rates = [group["lr"] for group in optim.param_groups]
                 flag = getattr(optim, "step_skipped", None)
-                skipped = flag if isinstance(flag, torch.Tensor) else None
+                if isinstance(flag, torch.Tensor):
+                    if flag.dim() == 0:
+                        skipped = flag
+                    else:
+                        unread = (f"the optimizer's step_skipped is a tensor of shape {tuple(flag.shape)}, not 0-d, so "
+                                  "whether its update was applied is not known; it is read as skipped")
             except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
                 self._stop(error)
         with cuda_sync_debug_mode(0):
-            self.session.step(step=step, lr=rates, skipped=skipped, microbatches=microbatches)
+            self.session.step(step=step, lr=rates, skipped=skipped, microbatches=microbatches, skip_flag_not_read=unread)
 
     def log_metrics(self, step: int, metrics: dict[str, float]) -> None:
         """Forward the metrics OLMo-core hands over for `step` as scalar rows on that step (`session.log(values,

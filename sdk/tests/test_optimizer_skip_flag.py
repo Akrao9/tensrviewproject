@@ -308,6 +308,38 @@ def test_a_flag_a_skipping_scaler_left_as_it_was_is_not_credited_to_the_optimize
                                                                          "optimizer": 1}
 
 
+def test_a_flag_told_as_not_read_reads_skipped_by_the_optimizer_with_the_reason_given():
+    """`skip_flag_not_read` stands for a flag that cannot be given as `skipped`: the update reads skipped by the
+    optimizer with the sentence given, as a flag that is not finite at the flush does, and the evidence lists the steps
+    under `not_checked`; on an update the scaler skipped it is the scaler's alone, as with any flag. A value that is
+    not a str, or one given with `skipped`, is refused before anything of the step is recorded."""
+    model = _model()
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    amp = torch.amp.GradScaler("cpu", init_scale=1024.0)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=2, auto_step=False, run_id="flag", scaler=amp)
+    for update in range(3):
+        opt.zero_grad()
+        amp.scale(model(torch.ones(2, 4)).sum()).backward()
+        if update == 1:
+            model.weight.grad[0, 0] = float("inf")
+        amp.step(opt)
+        amp.update()
+        if update == 2:
+            with pytest.raises(TypeError, match="skip_flag_not_read must be a str or None, not int"):
+                session.step(skip_flag_not_read=3)
+            with pytest.raises(ValueError, match="pass skipped= or skip_flag_not_read=, not both"):
+                session.step(skipped=False, skip_flag_not_read="one flag per group")
+        session.step(skip_flag_not_read="one flag per group")
+    session.close()
+    keys = ("step", "step_skipped", "step_skipped_by", "step_skipped_not_read", "scaler_applied")
+    assert [[r.get(k) for k in keys] for r in sink.records] == [
+        [0, True, "optimizer", "one flag per group", True], [1, True, "scaler", None, None],
+        [2, True, "optimizer", "one flag per group", True]]
+    assert [c for c in tensorquill.build_evidence(sink.records)["not_checked"] if c.get("check") == "skip_flag"] == [
+        {"check": "skip_flag", "steps": 2, "first_step": 0, "reason": "one flag per group"}]
+
+
 class AmpFactorSGD(FactorSGD):
     """FactorSGD that takes the loss scaler's verdict itself, as an optimizer that sets `_step_supports_amp_scaling`
     does: GradScaler calls its `step()` on every update with `grad_scale` and `found_inf` set on it, and it skips

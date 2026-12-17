@@ -164,6 +164,7 @@ from .capture_step import (
     _MICROBATCHES,
     _MICROBATCHES_NOTED,
     _OPTIMIZER_SKIPPED,
+    _FLAG_NOT_READ,
     _SKIP_FLAG_NOT_READ,
     SKIP_APPLIED,
     SKIP_NOT_FINITE,
@@ -3379,6 +3380,7 @@ class Session:
         lr: float | Sequence[float] | None = None,
         skipped: bool | torch.Tensor | None = None,
         microbatches: int | None = None,
+        skip_flag_not_read: str | None = None,
     ) -> None:
         """Mark the end of one optimizer step. Only for `auto_step=False`.
 
@@ -3412,7 +3414,11 @@ class Session:
         on such a device is; one on the CPU is not waited for. A flag that is not finite, or neither 0
         nor 1, is never read as applied: the record says the update was skipped and, unless the scaler
         skipped it anyway, why its flag could not be read (`step_skipped_not_read`), and the evidence
-        names those steps under `not_checked` (`skip_flag`), so the run reads degraded. A
+        names those steps under `not_checked` (`skip_flag`), so the run reads degraded. A flag that
+        cannot be given as `skipped` (an optimizer's that is not a 0-d tensor, say) is told instead by
+        `skip_flag_not_read`, a sentence saying why: the update reads the same way, with that sentence as
+        `step_skipped_not_read`. It takes a str alone (else `TypeError`) and not with `skipped`
+        (`ValueError`), checked with `skipped`. A
         weight check that falls on an update the optimizer skipped is made, since the skip is known only
         at the flush, and lists the weights it left unchanged; `stalled_weights` leaves a skipped update
         out, as it does a scaler's.
@@ -3448,7 +3454,8 @@ class Session:
         account = self._step_account
         account.wrapped += 1
         try:
-            account.manual_step(step=step, lr=lr, skipped=skipped, microbatches=microbatches)
+            account.manual_step(step=step, lr=lr, skipped=skipped, microbatches=microbatches,
+                                skip_flag_not_read=skip_flag_not_read)
         finally:
             account.wrapped -= 1
 
@@ -5415,7 +5422,8 @@ class Session:
                 if by_scaler or by_caller or by_optimizer:
                     record["step_skipped_by"] = _skipped_by(by_scaler, by_caller)
                 if by_optimizer and flag != SKIP_SKIPPED and not by_scaler:
-                    record["step_skipped_not_read"] = _SKIP_FLAG_NOT_READ[flag == SKIP_NOT_FINITE]
+                    why = amp.get(_FLAG_NOT_READ)
+                    record["step_skipped_not_read"] = why if why is not None else _SKIP_FLAG_NOT_READ[flag == SKIP_NOT_FINITE]
                 if by_scaler and _SCALED_OPTIMIZERS in amp:
                     of, part = amp[_SCALED_OPTIMIZERS], round(float(amp[_SKIPPED_OPTIMIZERS]))
                     if 0 < part < of:

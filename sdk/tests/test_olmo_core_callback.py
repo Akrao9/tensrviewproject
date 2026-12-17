@@ -591,6 +591,43 @@ def test_skip_step_adamws_own_skip_is_on_the_record_of_that_step_and_agrees_with
     assert evidence["kind_checks"]["loss_scale_trouble"]["value"] == "not_configured"
 
 
+@pytest.mark.parametrize("updates", [False, True], ids=["no-updates", "updates"])
+def test_a_skip_flag_that_is_not_0_d_is_listed_as_not_read_and_capture_goes_on(tmp_path, out, caplog, updates):
+    """A SkipStepAdamW whose `step_skipped` is a tensor of shape (1,) instead of 0-d: the step call takes only a 0-d
+    flag, so the callback gives it none and says why instead (`skip_flag_not_read`). Each update then reads skipped
+    by the optimizer with that reason, as a flag that cannot be read at the flush does, the evidence lists the steps
+    under `not_checked` (`skip_flag`), and capture goes on to the end with nothing said; the records have the keys of
+    the plain loop that does the same. Before, the step call's TypeError stopped capture for the rest of the run."""
+    from test_plain_loop_makes_the_olmo_core_callbacks_calls import WIDE_FLAG_WHY, plain_loop
+    from test_plain_loop_makes_the_olmo_core_callbacks_calls import records as plain_records
+
+    trainer = _build(_configs(tmp_path, optim="skip_step_adamw", steps=3))
+    optim = trainer.train_module.optim
+    optim.__class__ = type("WideFlagAdamW", (type(optim),), {"step_skipped": property(lambda self: torch.zeros(1))})
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=updates))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trainer.fit()
+    assert _said(caught, caplog.records) == []
+    assert _end(out)["outcome"] == "closed" and not (out / f"{RUN}.rank0.stop.json").exists()
+    records = _records(out)
+    assert [r["step"] for r in records] == [1, 2, 3]
+    for record in records:
+        assert [record.get(k) for k in ("step_skipped", "step_skipped_by", "step_skipped_not_read")] == [
+            True, "optimizer", WIDE_FLAG_WHY]
+        assert "update_rms" not in record
+    if updates:
+        assert records[0]["update_not_read"]["WideFlagAdamW"].endswith("this one has no 0-d step_skipped tensor")
+    evidence = tensorquill.build_evidence(_rows(out))
+    assert [c for c in evidence["not_checked"] if c.get("check") == "skip_flag"] == [
+        {"check": "skip_flag", "steps": 3, "first_step": 1, "reason": WIDE_FLAG_WHY}]
+    if not updates:
+        (tmp_path / "plain").mkdir()
+        plain_loop(tmp_path / "plain", steps=3, skip_at=set(), wide_flag=True)
+        olmo_keys = {frozenset(r) - {"system", "checkpoint"} for r in records}
+        assert olmo_keys == {frozenset(r) for r in plain_records(tmp_path / "plain")} and len(olmo_keys) == 1
+
+
 def test_with_an_optimizer_that_does_not_skip_no_record_says_anything_of_skipping(tmp_path, out):
     trainer = _build(_configs(tmp_path))
     trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))

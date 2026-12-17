@@ -22,6 +22,7 @@ from .capture_options import _counted_step, _explicit_step
 FOREIGN_STEPS_WARNING = 10
 _CALLER_SKIPPED = "caller_skipped"
 _OPTIMIZER_SKIPPED = "optimizer_skipped"
+_FLAG_NOT_READ = "flag_not_read"
 SKIP_APPLIED, SKIP_SKIPPED, SKIP_NOT_FINITE, SKIP_NEITHER = 0.0, 1.0, 2.0, 3.0
 _CLIP_CALLS = "clip_calls"
 _CLIP_WHOLE = "clip_grad_norm_whole"
@@ -1037,6 +1038,7 @@ class _StepAccount:
         lr: float | Sequence[float] | None = None,
         skipped: bool | torch.Tensor | None = None,
         microbatches: int | None = None,
+        skip_flag_not_read: str | None = None,
     ) -> None:
         """End one optimizer step manually (`auto_step=False`)."""
         s = self.session
@@ -1047,6 +1049,11 @@ class _StepAccount:
         if s.auto_step:
             raise RuntimeError("step() is called automatically; pass auto_step=False to call it yourself")
         _check_skipped(skipped)
+        if skip_flag_not_read is not None:
+            if not isinstance(skip_flag_not_read, str):
+                raise TypeError(f"skip_flag_not_read must be a str or None, not {type(skip_flag_not_read).__name__}")
+            if skipped is not None:
+                raise ValueError("pass skipped= or skip_flag_not_read=, not both")
         microbatches = _check_microbatches(microbatches)
         if step is not None:
             step = _explicit_step(step, "session.step(step=...): step")
@@ -1068,7 +1075,7 @@ class _StepAccount:
             if isinstance(skipped, torch.Tensor):
                 self.commit(step, optimizer_skipped=_kept_skip_flag(skipped), microbatches=microbatches)
             else:
-                self.commit(step, caller_skipped=skipped, microbatches=microbatches)
+                self.commit(step, caller_skipped=skipped, microbatches=microbatches, flag_not_read=skip_flag_not_read)
         except BaseException as error:
             self.take_back_step(self.wrapped)
             if not isinstance(error, Exception) or self._from_signal_handler(error):
@@ -1171,13 +1178,14 @@ class _StepAccount:
 
     @torch.no_grad()
     def commit(self, step: int | None, caller_skipped: bool | None = None,
-               optimizer_skipped: torch.Tensor | None = None, microbatches: int | None = None) -> None:
+               optimizer_skipped: torch.Tensor | None = None, microbatches: int | None = None,
+               flag_not_read: str | None = None) -> None:
         """Append the completed step into the on-device ring and update commit counters."""
         s = self.session
         if s._not_a_step is not None:
             s._not_a_step.cut_by_step(s._next_step if step is None else step, self._warn, 4 + self.wrapped)
         reader_skipped, s._reader_skipped = s._reader_skipped, None
-        if optimizer_skipped is None and caller_skipped is None:
+        if optimizer_skipped is None and caller_skipped is None and flag_not_read is None:
             optimizer_skipped = reader_skipped
         ticks = self.count_end()
         if s._said_later:
@@ -1343,6 +1351,8 @@ class _StepAccount:
             self.pending_amp = {**self.pending_amp, _CALLER_SKIPPED: caller_skipped}
         if optimizer_skipped is not None:
             self.pending_amp = {**self.pending_amp, _OPTIMIZER_SKIPPED: optimizer_skipped}
+        if flag_not_read is not None:
+            self.pending_amp = {**self.pending_amp, _OPTIMIZER_SKIPPED: SKIP_NEITHER, _FLAG_NOT_READ: flag_not_read}
         counted = s._data_step.trained if s._data_step is not None else 0
         notes = s._data_step.batches if s._data_step is not None else 0
         if microbatches is not None or counted:

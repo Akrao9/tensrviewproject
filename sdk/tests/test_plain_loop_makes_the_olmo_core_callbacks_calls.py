@@ -35,6 +35,8 @@ from tensorquill.capture_updates import SkipStepAdamWReader
 from test_skip_step_update_reader import FactorAdamW
 
 RUN = "plain-loop"
+WIDE_FLAG_WHY = ("the optimizer's step_skipped is a tensor of shape (1,), not 0-d, so whether its update was applied is"
+                 " not known; it is read as skipped")
 DIM, BATCH, MICRO = 8, 4, 2
 RATES = (1e-3, 5e-4)
 MAX_NORM = 1e-3
@@ -71,16 +73,16 @@ class SkipBySGD(torch.optim.Optimizer):
     apply its update, multiplies the whole update by that factor of 0 or 1 and keeps `step_skipped`, `1 - factor`,
     as a 0-d tensor. Here the skips are planted at the updates numbered in `skip_at`."""
 
-    def __init__(self, groups, skip_at) -> None:
+    def __init__(self, groups, skip_at, wide=False) -> None:
         super().__init__(groups, {})
-        self.skip_at, self.updates = set(skip_at), 0
+        self.skip_at, self.updates, self.wide = set(skip_at), 0, wide
         self.step_skipped = torch.tensor(0.0)
 
     @torch.no_grad()
     def step(self, closure=None):
         self.updates += 1
         factor = torch.tensor(0.0 if self.updates in self.skip_at else 1.0)
-        self.step_skipped = 1 - factor
+        self.step_skipped = (1 - factor).reshape(1) if self.wide else 1 - factor
         for group in self.param_groups:
             for p in group["params"]:
                 if p.grad is not None:
@@ -88,7 +90,7 @@ class SkipBySGD(torch.optim.Optimizer):
 
 
 def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=None, model=None, skip_at=None,
-               updates=False, warm_up="marked", microbatches=None):
+               updates=False, warm_up="marked", microbatches=None, wide_flag=False):
     """Train `steps` updates numbered `start + 1` on, recording into `folder`; returns what the loop itself read
     of each update before clipping, `{step: {"grad_norms": {...}, "total": ..., "moved": ..., "sizes": ...}}`
     (`moved`: whether the update changed any weight; `sizes`: each parameter's change as an RMS), and the model.
@@ -98,7 +100,9 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
     `"marked"` runs a warm-up forward and backward on other data (`_spiking`) inside `session.not_a_step()` before the
     first update, as the callback marks OLMo-core's dry run; `"unmarked"` the same outside it; None none.
     `microbatches`: how many microbatches each update runs, in order (`MICRO` each by default); the loop states the
-    count at the step call, as the callback states the number OLMo-core splits each batch into."""
+    count at the step call, as the callback states the number OLMo-core splits each batch into. `wide_flag`: the
+    optimizer's flag is a tensor of shape (1,), which `step` does not take, so the loop tells why instead, as the
+    callback does (`skip_flag_not_read`)."""
     torch.manual_seed(0)
     model = Model() if model is None else model
     groups = [{"params": list(model.blocks.parameters()), "lr": RATES[0]},
@@ -106,7 +110,7 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
     if updates:
         optimizer = FactorAdamW(groups, factors=[0.0 if n in (skip_at or ()) else 1.0 for n in range(1, steps + 1)])
     else:
-        optimizer = torch.optim.AdamW(groups) if skip_at is None else SkipBySGD(groups, skip_at)
+        optimizer = torch.optim.AdamW(groups) if skip_at is None else SkipBySGD(groups, skip_at, wide_flag)
     reading = {"updates": True, "update_adapters": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}
     session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(folder / f"{RUN}.rank0.jsonl")),
                                auto_step=False, start_step=start, every=2, heartbeat_seconds=None, quiet=True,
@@ -147,8 +151,10 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
             optimizer.zero_grad(set_to_none=True)
             session.record_grad_norm(total, whole=True)
             flag = getattr(optimizer, "step_skipped", None)
-            session.step(step=step, lr=[group["lr"] for group in optimizer.param_groups],
-                         **({"skipped": flag} if isinstance(flag, torch.Tensor) else {}), microbatches=micro)
+            told = {}
+            if isinstance(flag, torch.Tensor):
+                told = {"skipped": flag} if flag.dim() == 0 else {"skip_flag_not_read": WIDE_FLAG_WHY}
+            session.step(step=step, lr=[group["lr"] for group in optimizer.param_groups], **told, microbatches=micro)
             seen[step] = {"grad_norms": norms, "total": sum(n * n for n in norms.values()) ** 0.5,
                           "moved": any(not torch.equal(b, p) for b, p in zip(before, model.parameters())),
                           "sizes": {name: ((p.detach() - b).double().norm() / p.numel() ** 0.5).item()
@@ -287,6 +293,19 @@ def test_a_skip_planted_in_an_optimizer_that_skips_by_a_factor_is_on_its_step_an
     assert [(r["step"], r["step_skipped"], r.get("step_skipped_by")) for r in got] == [
         (step, not seen[step]["moved"], None if seen[step]["moved"] else "optimizer") for step in range(1, 7)]
     assert all(r["lr"] == list(RATES) for r in got)
+
+
+def test_a_skip_flag_that_is_not_0_d_is_told_as_not_read_and_capture_goes_on(tmp_path):
+    """The optimizer's flag is a tensor of shape (1,), which `step` does not take: the loop tells why instead
+    (`skip_flag_not_read`), as the callback does, and every update reads skipped by the optimizer with that reason,
+    the one the loop saw move no weight and the others alike; the file ends closed."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        seen, _ = plain_loop(tmp_path, steps=4, skip_at={2}, wide_flag=True)
+    assert [step for step, mine in seen.items() if not mine["moved"]] == [2]
+    assert [[r[k] for k in ("step", "step_skipped", "step_skipped_by", "step_skipped_not_read")] for r in records(tmp_path)
+            ] == [[step, True, "optimizer", WIDE_FLAG_WHY] for step in range(1, 5)]
+    assert end(tmp_path)["outcome"] == "closed"
 
 
 def test_a_warm_up_inside_not_a_step_before_the_first_update_leaves_the_records_of_a_loop_without_it(tmp_path):
