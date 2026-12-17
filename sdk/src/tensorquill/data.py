@@ -58,6 +58,7 @@ import re
 import stat
 import sys
 import threading
+import urllib.parse
 import warnings
 from array import array
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -1563,6 +1564,25 @@ def list_folder(text: str) -> tuple[list[str] | None, str | None]:
         return None, "missing"
     except OSError:
         return None, "unreadable"
+
+
+def folder_text(text: str) -> tuple[str, list[str] | None]:
+    """A checkpoint folder's text as a record holds it, and the names of the parts taken out of it: a URL without its
+    userinfo (a key, a user or a password before `@`), its query and its fragment (a signed token), each named
+    (`userinfo`, `query`, `fragment`) when there; a URL without them, and any other text, as given, with None. A
+    URL that cannot be split keeps its scheme alone (`unsplit`)."""
+    if not _URL.match(text):
+        return text, None
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return text.split("://", 1)[0] + "://", ["unsplit"]
+    before = text.split("#", 1)[0]
+    removed = [name for name, there in (("userinfo", "@" in parts.netloc), ("query", "?" in before),
+                                        ("fragment", "#" in text)) if there]
+    if not removed:
+        return text, None
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", "")), removed
 
 
 def files_manifest(names: Iterable[str]) -> dict[str, Any]:

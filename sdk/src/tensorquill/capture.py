@@ -55,6 +55,7 @@ from .data import (
     explicit_token_stats,
     files_manifest,
     folder_tensor_coverage,
+    folder_text,
     list_folder,
     load_manifest,
     optimizer_entries,
@@ -2943,7 +2944,8 @@ class Session:
         as an OLMo-core checkpoint folder). Nothing in the folder is opened then, and the readers list a resume judged
         from it under `not_checked`, never a component missing. With `record_folder=True` the folder is on the record
         as the text given too (`folder`: a path can hold a user's or a bucket's name, so it is written only when asked
-        for).
+        for), except a URL's userinfo, query and fragment, which can hold a key, a password or a signed token: they
+        are taken out, and `folder_removed` names them.
 
         `after_step=` names the step a save followed, for a save that completed in the background while later steps
         ran (OLMo-core's asynchronous checkpoint): it goes on that step's record while the step is in memory, else on
@@ -2969,7 +2971,9 @@ class Session:
         if why is not None:
             manifest["contents"] = {"state": "unavailable", "why": why}
         if record_folder:
-            manifest["folder"] = text
+            manifest["folder"], removed = folder_text(text)
+            if removed:
+                manifest["folder_removed"] = removed
         if event == "load":
             step = trainer_global_step(folder, names) if names is not None else None
             if step is not None:

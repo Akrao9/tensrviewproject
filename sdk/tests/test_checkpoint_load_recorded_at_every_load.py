@@ -161,6 +161,24 @@ def test_a_folder_whose_contents_are_not_read_is_recorded_with_why_also_without_
     assert "folder" not in save
 
 
+@pytest.mark.parametrize("given, kept, removed", [
+    ("s3://key:secret@bucket/run/step3", "s3://bucket/run/step3", ["userinfo"]),
+    ("https://user@host:8443/ckpt?sig=abc#x", "https://host:8443/ckpt", ["userinfo", "query", "fragment"]),
+    ("gs://bucket/run/step2", "gs://bucket/run/step2", None)])
+def test_a_urls_userinfo_query_and_fragment_are_taken_out_of_the_folder_on_the_record(given, kept, removed):
+    """`record_folder=True` writes a URL folder without its userinfo, query and fragment, which can hold a key, a
+    password or a signed token, and names what was taken out (`folder_removed`); a URL without them is written as
+    given."""
+    model = nn.Linear(4, 2)
+    sink, session = _session(model, auto_step=False)
+    session.checkpoint_files(given, event="save", record_folder=True)
+    session.step()
+    session.close()
+    save = sink.records[0]["checkpoint"]["save"]
+    assert (save["folder"], save.get("folder_removed")) == (kept, removed)
+    assert "secret" not in json.dumps(sink.records) and "sig=" not in json.dumps(sink.records)
+
+
 def test_a_load_after_the_last_step_that_cannot_be_kept_is_said_once():
     """No step in memory to carry it (none since an explicit flush), or a load already on that step: it is left out, as
     a save with no step is, and said once, never silently."""

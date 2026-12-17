@@ -373,6 +373,30 @@ def test_a_remote_or_missing_folder_is_recorded_as_text_and_nothing_raises_or_re
     assert marks[6]["load"]["contents"] == {"state": "unavailable", "why": "remote"}
 
 
+def test_a_remote_folders_credentials_query_and_fragment_never_reach_a_record(tmp_path, out):
+    """A save the trainer reports at an S3 URL holding a key and secret, and a load of a GCS URL with a signed query
+    and a fragment: each folder is on the record without them, the record names what was taken out
+    (`folder_removed`), and neither the secret nor the signature is anywhere in the records file."""
+
+    class Elsewhere(Callback):
+        def post_step(self) -> None:
+            ours = self.trainer.callbacks["tensorquill"]
+            if self.trainer.global_step == 3:
+                ours.post_checkpoint_saved("s3://AKIAKEY:s3cr3t@bucket/run/step3")
+            if self.trainer.global_step == 5:
+                ours.post_checkpoint_loaded("gs://bucket/run/step2?X-Goog-Signature=51gn3d#part")
+
+    trainer = _fit(tmp_path, ("elsewhere", Elsewhere()))
+    trainer.fit()
+    marks = {r["step"]: r["checkpoint"] for r in _rows(out) if "checkpoint" in r}
+    assert {k: marks[3]["save"][k] for k in ("folder", "folder_removed")} == {
+        "folder": "s3://bucket/run/step3", "folder_removed": ["userinfo"]}
+    assert {k: marks[6]["load"][k] for k in ("folder", "folder_removed")} == {
+        "folder": "gs://bucket/run/step2", "folder_removed": ["query", "fragment"]}
+    text = (out / f"{RUN}.rank0.jsonl").read_text()
+    assert all(secret not in text for secret in ("AKIAKEY", "s3cr3t", "51gn3d", "X-Goog", "#part"))
+
+
 @pytest.mark.parametrize("added", ["once", "under-two-names"])
 def test_a_folder_loaded_again_is_recorded_again_once_each_time(tmp_path, out, added):
     """The same folder loaded at update 5 and again at update 8, each load reported to every callback as OLMo-core's
