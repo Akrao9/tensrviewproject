@@ -510,6 +510,28 @@ def test_a_flag_that_cannot_be_read_is_named_in_the_evidence_and_its_summary_and
     assert f"Not checked (skip_flag): {reason}" in evidence.incident_summary(found)
 
 
+def test_the_all_ranks_view_names_the_rank_whose_flag_could_not_be_read(tmp_path, monkeypatch):
+    """Two ranks write their records files to one folder; rank 1's flag at its third update is not finite. The
+    all-ranks view reads `grad_spike` unavailable for the skip flag, rank 0 checked and rank 1 named as unavailable,
+    and the run degraded, as rank 1's own evidence does."""
+    from tensorquill import evidence
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    for rank in (0, 1):
+        monkeypatch.setenv("RANK", str(rank))
+        flags = [torch.tensor(float("nan") if rank == 1 and i == 2 else 0.0) for i in range(6)]
+        _run(flags, every=1, jsonl=True, heartbeat_seconds=None, stack_seconds=None, quiet=True)
+    folder = tmp_path / "tensorquill-out"
+    own = tensorquill.build_evidence(evidence.load_records(folder / "flag.rank1.jsonl"))
+    view = evidence.all_ranks_evidence(folder)
+    check = view["kind_checks"]["grad_spike"]
+    assert (check["value"], check["check"], check["ranks"]) == ("unavailable", "skip_flag", {"checked": [0], "unavailable": [1]})
+    assert own["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert view["run_state"]["state"] == own["run_state"]["state"] == "degraded"
+
+
 @pytest.mark.parametrize("sizes, norms", [(True, True), (False, True), (True, False)],
                          ids=["update-sizes", "no-update-sizes", "update-sizes-alone"])
 def test_a_flag_not_read_makes_the_spike_kinds_whose_input_the_run_carries_unavailable(sizes, norms):
