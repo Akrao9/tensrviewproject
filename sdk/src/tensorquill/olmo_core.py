@@ -321,8 +321,8 @@ class TensorQuillCallback(Callback):
         self._checkpoint(path, "load")
 
     def _checkpoint(self, path: Any, event: str) -> None:
-        """Record a save or a load of `path`, a save on the step in its folder's name (none when the name holds none, as
-        a `CHECKPOINT_DIR` without "{step}" names it). Nothing it raises reaches OLMo-core, on any thread: said once.
+        """Record a save or a load of `path` with the step in its folder's name (none when the name holds none, as a
+        `CHECKPOINT_DIR` without "{step}" names it): a save on that step, a load with it as `saved_after_step`. Nothing it raises reaches OLMo-core, on any thread: said once.
 
         OLMo-core reports a save or load to each of its callbacks in turn, on one thread; added under `n` names, this
         callback hears each report `n` times in a row there, and records the first of each `n` on that thread. Added
@@ -334,7 +334,7 @@ class TensorQuillCallback(Callback):
             if heard % self._copies:
                 return
         try:
-            step = _saved_step(self.trainer, path) if event == "save" else None
+            step = _saved_step(self.trainer, path)
             self.session.checkpoint_files(path, event=event, after_step=step, record_folder=True)
         except Exception as error:  # noqa: BLE001  nothing here may reach OLMo-core, on any thread
             if not self._said_checkpoint:

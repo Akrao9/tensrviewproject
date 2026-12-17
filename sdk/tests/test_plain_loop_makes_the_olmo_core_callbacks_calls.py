@@ -621,13 +621,14 @@ def test_a_checkpoint_folder_is_on_the_record_with_its_kind_step_and_folder_and_
     """`checkpoint_files(..., record_folder=True)` of a folder laid out as nothing TensorQuill reads: the save is on
     the record of the step it follows and the load on the first step after it, each with its folder as text and
     `contents` saying the folder's contents were not read and why; nothing in the folder is opened, and no component
-    is claimed."""
+    is claimed. The load given `after_step=0`, the step its checkpoint was saved after, carries it as
+    `saved_after_step`."""
     loaded, saved = _layout(tmp_path / "ckpt" / "step0"), _layout(tmp_path / "ckpt" / "step3")
     opened = []
 
     def calls(session, step):
         if step == 0:
-            session.checkpoint_files(loaded, event="load", record_folder=True)
+            session.checkpoint_files(loaded, event="load", after_step=0, record_folder=True)
         if step == 3:
             session.checkpoint_files(str(saved), event="save", record_folder=True)
 
@@ -650,8 +651,9 @@ def test_a_checkpoint_folder_is_on_the_record_with_its_kind_step_and_folder_and_
     not_read = {"state": "unavailable", "why": "layout"}
     assert marks[3]["save"] == {"components": {}, "contents": not_read, "folder": str(saved), "after_step": 3}
     load = marks[1]["load"]
-    assert {k: load[k] for k in ("components", "contents", "folder")} == {
-        "components": {}, "contents": not_read, "folder": str(loaded)}
+    assert {k: load[k] for k in ("components", "contents", "folder", "saved_after_step")} == {
+        "components": {}, "contents": not_read, "folder": str(loaded), "saved_after_step": 0}
+    assert "after_step" not in load
     assert load["tensors"] == {"state": "unavailable", "why": "folder"}
 
 

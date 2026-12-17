@@ -288,7 +288,7 @@ def test_every_save_and_the_resumes_load_are_on_the_record_and_raise_no_incident
     their folder and the step in its name: a synchronous one on that step's record, an asynchronous one completed
     two updates on (`_LateSaves`) on that step's record while it is in memory, else on the next; save 0 is on update
     1's. Flushed every 4 updates, the rows of steps 10, 15 and 20 are written before their saves complete, which go
-    on the next rows. A second attempt loads step 24: the load is on update 25's record with its folder. Nothing in a
+    on the next rows. A second attempt loads step 24: the load is on update 25's record with its folder and the step in its name (`saved_after_step`). Nothing in a
     folder is opened, nothing is claimed of its contents, no incident is raised, and the resume is listed as not
     checked, with why."""
     _watch_opens(monkeypatch)
@@ -308,7 +308,7 @@ def test_every_save_and_the_resumes_load_are_on_the_record_and_raise_no_incident
     second.fit()
     rows = _rows(out)
     [(at, load)] = [(r["step"], r["checkpoint"]["load"]) for r in rows if "load" in r.get("checkpoint", {})]
-    assert at == 25 and load["folder"] == str(tmp_path / "save" / "step24")
+    assert at == 25 and load["folder"] == str(tmp_path / "save" / "step24") and load["saved_after_step"] == 24
     assert load["contents"] == {"state": "unavailable", "why": "layout"} and load["components"] == {}
     assert not [name for name in _OPENED if str(tmp_path / "save") in name]
     evidence = tensorquill.build_evidence(rows)
@@ -369,7 +369,7 @@ def test_a_remote_or_missing_folder_is_recorded_as_text_and_nothing_raises_or_re
     assert marks[3]["save"] == {"components": {}, "contents": {"state": "unavailable", "why": "remote"},
                                 "folder": "s3://bucket/run/step3", "after_step": 3}
     assert marks[4]["save"]["contents"]["why"] == "missing" and marks[4]["save"]["after_step"] == 4
-    assert marks[6]["load"]["folder"] == "gs://bucket/run/step2"
+    assert marks[6]["load"]["folder"] == "gs://bucket/run/step2" and marks[6]["load"]["saved_after_step"] == 2
     assert marks[6]["load"]["contents"] == {"state": "unavailable", "why": "remote"}
 
 

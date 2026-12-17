@@ -2963,14 +2963,14 @@ class Session:
         earlier step completing after the last update); one with no step in memory at `close()` is left out, said
         once. A save from a thread other than the one that made the session is
         handed to that thread, which records it at its next step end, `flush()` or `close()`, as having followed the
-        step given, or the newest committed when the call was made. One made after `close()` is dropped. Run on
-        macOS with Python 3.12 and PyTorch 2.15.0, Dec 17, 2026."""
+        step given, or the newest committed when the call was made. One made after `close()` is dropped. For a load,
+        `after_step=` names the step the loaded checkpoint was saved after (the step OLMo-core's folder name holds),
+        written on the load as `saved_after_step`; the load is still on the first step after it. Run on macOS with
+        Python 3.12 and PyTorch 2.15.0, Dec 17, 2026."""
         if self._closed_call("checkpoint_files()"):
             return
         if after_step is not None and (type(after_step) is not int or after_step < 0):
-            raise TypeError(f"after_step= takes the step a save followed, a whole number from 0, not {after_step!r}")
-        if after_step is not None and event != "save":
-            raise ValueError("after_step= names the step a save followed; a load takes none")
+            raise TypeError(f"after_step= takes the step a checkpoint followed, a whole number from 0, not {after_step!r}")
         text = os.fspath(folder)
         text = text.decode(errors="replace") if isinstance(text, bytes) else text
         if record_folder:
@@ -2996,6 +2996,9 @@ class Session:
                                        else dict(FOLDER_TENSORS))
             except Exception:  # noqa: BLE001  nothing here may stop the training
                 manifest["tensors"] = {**FOLDER_TENSORS, "why": "error"}
+        if event == "load" and after_step is not None:
+            manifest["saved_after_step"] = after_step
+            after_step = None
         if resume_config is not None:
             self._resume_config(manifest, event, resume_config, folder, resume_allowed)
         self._record_manifest(manifest, event, after_step)
