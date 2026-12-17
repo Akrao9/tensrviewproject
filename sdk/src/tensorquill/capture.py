@@ -3488,14 +3488,12 @@ class Session:
         the coordinated pass, noted as run at this count of step ends and announced to the heartbeat."""
         devices = sorted({p.device for p in self._params}, key=str) or [self.device]
 
-        def run() -> dict[str, Any]:
-            return run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices,
-                             across_ranks=self._probe_ranks)
-
+        target = _probe_target(self._model)
         if not self._probe_ranks:
-            return run()
+            return run_probe(target, self._probe_fn, self._probe_state, devices)
         self._probe_passed_at = self._step_ends
-        return self._probe_held_phase(run)
+        return self._probe_held_phase(
+            lambda: run_probe(target, self._probe_fn, self._probe_state, devices, across_ranks=True))
 
     def _compare_not_run(self) -> dict[str, Any]:
         """The record's `replica_probe` when the activation compare is not made, with why."""
