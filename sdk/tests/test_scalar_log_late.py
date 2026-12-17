@@ -261,8 +261,12 @@ def test_step_as_a_keyword_writes_a_scalar_only_record_and_a_step_key_is_a_scala
 def test_the_package_passes_step_to_session_log_only_where_wave_al_put_it():
     """Searched when `step=` was refused (wave AK): no example, test or page passed it to `session.log`.
     Since wave AL two places in the package name the call: the Hugging Face callback's own, with no
-    step in memory, and the left-out warning's text, which shows it. No example passes it. The pages
-    (`README.md` and the guides) are not searched now: since wave AL they are meant to show the call."""
+    step in memory, and the left-out warning's text, which shows it. Since the OLMo-core callback (Dec 2026) a third
+    does: OLMo-core hands its callbacks' `log_metrics(step, metrics)` the step each metric belongs to, often an
+    update behind (collected every `metrics_collect_interval` updates, on its bookkeeping thread), so the callback
+    logs them on that step, in one call and, when `log` refuses one value, a call a value, and its docstring shows the
+    call. No example passes it. The pages (`README.md` and the guides) are not searched now: since wave AL they are
+    meant to show the call."""
     import re
 
     # A call with a value for `step` (the refusal's own words, `step=...)`, are not a call).
@@ -272,10 +276,14 @@ def test_the_package_passes_step_to_session_log_only_where_wave_al_put_it():
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if call.search(line):
                 found.append((path.name, line.strip()))
-    assert sorted(name for name, _ in found) == ["capture.py", "huggingface.py"]
+    assert sorted(name for name, _ in found) == ["capture.py", "huggingface.py", "olmo_core.py", "olmo_core.py",
+                                                 "olmo_core.py"]
     assert all("value}}, step={self._suggested_step()}" in line for name, line in found if name == "capture.py")
     assert all(line == "self.session.log(values, step=self.session._suggested_step())"
                for name, line in found if name == "huggingface.py")
+    assert sorted(line for name, line in found if name == "olmo_core.py") == [
+        "self.session.log(values, step=step, whole=whole)", "self.session.log({name: value}, step=step, whole=whole)",
+        "when it runs one) are logged with `session.log(values, step=step)`: scalar rows on the step OLMo-core names,"]
 
 
 # ---- what else the rule covers ----------------------------------------------------------------
