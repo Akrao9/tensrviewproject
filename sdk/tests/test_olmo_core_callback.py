@@ -277,13 +277,22 @@ def test_a_clean_end_writes_the_end_file(tmp_path, out):
     assert _end(out)["outcome"] == "closed"
 
 
-@pytest.mark.parametrize("call, recorded", [(1, 0), (2, 0), (6, 4)], ids=["dry-run", "first-step", "fifth-step"])
-def test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record(tmp_path, out, call, recorded):
+@pytest.mark.parametrize("call, recorded, left_out", [(1, 0, None), (2, 0, "0"), (6, 4, None)],
+                         ids=["dry-run", "first-step", "fifth-step"])
+def test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record(tmp_path, out, call, recorded, left_out):
+    """A fit that fails at its first step leaves OLMo-core's save of step 0, made before it, with no step in memory to
+    carry it: it is left out, said once, as a save is that no step follows (the kept decision of saves placed on a
+    step's record). Failing at the fifth, the save is on a record."""
     trainer = _build(_configs(tmp_path))
     trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
     _raise_at(trainer, call)
-    with pytest.raises(_Planted):
+    with warnings.catch_warnings(record=True) as caught, pytest.raises(_Planted):
+        warnings.simplefilter("always")
         trainer.fit()
+    said = [str(w.message) for w in caught if "TensorQuill" in str(w.message)]
+    assert said == ([] if left_out is None else [
+        f"TensorQuill: checkpoint saves recorded after the last step (after steps {left_out}) were left out of the "
+        "records: no step in memory to carry them"])
     assert len(_records(out)) == recorded
     assert {k: _end(out)[k] for k in ("outcome", "exception")} == {"outcome": "raised", "exception": "_Planted"}
 
@@ -907,12 +916,20 @@ def test_the_dry_run_batch_is_left_out_of_the_first_record(tmp_path, out, monkey
 
 def test_a_fit_with_nothing_left_to_train_ends_the_marker_at_its_close(tmp_path, out):
     """A second attempt that loads the last step runs no dry run and no epoch: the marker opened in `pre_train` is
-    ended by the session's close, which writes the end file, and the attempt records nothing."""
+    ended by the session's close, which writes the end file, and the attempt records nothing. Its load and the save
+    OLMo-core makes of step 3 again have no step in memory to carry them: each is left out, said once (the kept
+    decision of saves and loads placed on a step's record)."""
+    said = []
     for steps in (3, 3):
         trainer = _build(_configs(tmp_path, steps=steps), save_interval=3)
         trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
-        trainer.fit()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            trainer.fit()
+        said.append([str(w.message).split(":")[1].strip() for w in caught if "TensorQuill" in str(w.message)])
         assert trainer.global_step == 3
+    assert said == [[], ["checkpoint saves recorded after the last step (after steps 3) were left out of the records",
+                         "a checkpoint load recorded after the last step was left out of the records"]]
     assert [r["step"] for r in _records(out)] == [1, 2, 3]
     assert _end(out)["outcome"] == "closed"
 
