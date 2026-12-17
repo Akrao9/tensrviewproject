@@ -157,6 +157,7 @@ from .capture_step import (
     FOREIGN_STEPS_WARNING,
     _CALLER_SKIPPED,
     _CLIP_CALLS,
+    _CLIP_WHOLE,
     _CLOSURE_READER,
     _OPTIMIZER_SKIPPED,
     _SKIP_FLAG_NOT_READ,
@@ -751,6 +752,7 @@ class Session:
         self._foreign_steps = 0
         self._clip_calls: int | _ClipCall = 0
         self._clip_step_calls = 0
+        self._clip_whole: bool | None = None
         self._ring_clip_seen: list[bool] = []
         self.updates = bool(updates)
         self._update = torch.zeros(n_params if self.updates else 0, 2, **f32)
@@ -2109,7 +2111,7 @@ class Session:
             self._update_recorded = True
 
     @torch.no_grad()
-    def record_grad_norm(self, norm: torch.Tensor | float) -> None:
+    def record_grad_norm(self, norm: torch.Tensor | float, *, whole: bool = False) -> None:
         """Record the total gradient norm (L2, before clipping) computed this step.
 
         Called automatically with the value `torch.nn.utils.clip_grad_norm_` returns.
@@ -2118,6 +2120,11 @@ class Session:
         holds no values to read, judged from its device and layout alone (on `meta`, nested, sparse),
         is not read and never raises: the step it was given in has no `clip_grad_norm`, and the
         session says why once.
+
+        `whole=True` says the norm was already reduced across the job's ranks (OLMo-core's total is), so it is
+        the job's value, the same on every rank, and not this rank's slice of a sharded model: the step's record
+        then carries `clip_grad_norm_whole: true`, when every call of the step said so, and the readers call it
+        the job's. A call inside a compiled region never marks it. Nothing is reduced here.
         """
         if self._closed_call("record_grad_norm()"):
             return
@@ -2137,7 +2144,9 @@ class Session:
         self._clip_recorded = True
         if torch.compiler.is_compiling():
             self._clip_calls = _ClipCall()
+            self._clip_whole = False
         else:
+            self._clip_whole = bool(whole) and self._clip_whole is not False
             calls = self._clip_calls
             self._clip_calls = calls + 1 if type(calls) is int else 1
             self._clip_step_calls += 1
@@ -3467,6 +3476,7 @@ class Session:
             self._read_now.clear()
             self._clip_unread = None
             self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
+            self._clip_whole = None
             lost = sorted(self._pending_scalars) + [
                 f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})" for _ in [0]
                 if self._pending_checkpoint]
@@ -5141,6 +5151,8 @@ class Session:
                 record["clip_grad_norm"] = _norm_of_squares(float(clips[i][0]), float(clips[i][1]))
                 if amps is not None and amps[i] and _CLIP_CALLS in amps[i]:
                     record["clip_calls"] = amps[i][_CLIP_CALLS]
+                if amps is not None and amps[i] and amps[i].get(_CLIP_WHOLE):
+                    record["clip_grad_norm_whole"] = True
             if lrs[i] is not None:
                 record["lr"] = lrs[i]
             if amps is not None and amps[i]:

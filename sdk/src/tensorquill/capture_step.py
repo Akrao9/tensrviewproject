@@ -23,6 +23,7 @@ _CALLER_SKIPPED = "caller_skipped"
 _OPTIMIZER_SKIPPED = "optimizer_skipped"
 SKIP_APPLIED, SKIP_SKIPPED, SKIP_NOT_FINITE, SKIP_NEITHER = 0.0, 1.0, 2.0, 3.0
 _CLIP_CALLS = "clip_calls"
+_CLIP_WHOLE = "clip_grad_norm_whole"
 _SKIPPED_OPTIMIZERS = "scaler_skipped_optimizers"
 _SCALED_OPTIMIZERS = "scaler_optimizers"
 
@@ -1138,7 +1139,10 @@ class _StepAccount:
         s._ring_clip_seen.append(s._clip_recorded)
         if s._clip_step_calls > 1 and s._clip_recorded:
             self.pending_amp = {**self.pending_amp, _CLIP_CALLS: s._clip_step_calls}
+        if s._clip_whole and s._clip_recorded:
+            self.pending_amp = {**self.pending_amp, _CLIP_WHOLE: True}
         s._clip_step_calls = 0
+        s._clip_whole = None
         s._clip_recorded = False
         if s.updates:
             no_optimizer = False

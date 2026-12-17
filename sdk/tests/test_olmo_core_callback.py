@@ -155,6 +155,8 @@ def test_each_gradient_norm_and_the_total_are_read_before_clipping_also_on_check
         total = sum(n * n for n in expected.values()) ** 0.5
         assert total > 100 * 1e-3
         assert record["clip_grad_norm"] == pytest.approx(total, rel=1e-5)
+        # The trainer's total is reduced across ranks before the callback reads it: the job's value, not a slice's.
+        assert record["clip_grad_norm_whole"] is True
 
 
 @pytest.mark.parametrize("first, second", [(True, True), (False, True), (True, False)],

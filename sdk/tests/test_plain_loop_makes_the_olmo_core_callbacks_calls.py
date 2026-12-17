@@ -4,7 +4,8 @@ The loop accumulates two microbatches per update, steps by hand (`auto_step=Fals
 as OLMo-core's `global_step` does. As OLMo-core's train module does, it clips with a total norm it computes itself
 and never calls `torch.nn.utils.clip_grad_norm_`, so the total is TensorQuill's only through `record_grad_norm`.
 The calls, in order: `init(model, auto_step=False, start_step=...)`; each update, `record_grads()` after the last
-backward and before clipping, then after the optimizer's step `record_grad_norm(total)` and `step(step=n, lr=[...])`;
+backward and before clipping, then after the optimizer's step `record_grad_norm(total, whole=True)` (the total is the
+job's, as OLMo-core's is reduced across ranks) and `step(step=n, lr=[...])`;
 `close()` at a clean end, `with session:`'s exit with the exception when training raised, and `stop(error)` when
 the loop's own code around TensorQuill raised. Each value recorded is checked against the loop's own arithmetic.
 It imports no OLMo-core; the OLMo-core callback's tests compare their records' keys with this loop's.
@@ -127,7 +128,7 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
             if updates:
                 session.record_updates(optimizer)
             optimizer.zero_grad(set_to_none=True)
-            session.record_grad_norm(total)
+            session.record_grad_norm(total, whole=True)
             flag = getattr(optimizer, "step_skipped", None)
             session.step(step=step, lr=[group["lr"] for group in optimizer.param_groups],
                          **({"skipped": flag} if isinstance(flag, torch.Tensor) else {}))
@@ -163,9 +164,27 @@ def test_each_update_is_recorded_with_the_loops_numbers_norms_before_clipping_an
             assert record["grad_norms"][name] == pytest.approx(norm, rel=1e-5)
         assert mine["total"] > 100 * MAX_NORM
         assert record["clip_grad_norm"] == pytest.approx(mine["total"], rel=1e-5)
+        assert record["clip_grad_norm_whole"] is True
         assert record["lr"] == list(RATES)
         assert set(record["layers"]) == {"blocks.0", "blocks.1"}
     assert end(tmp_path)["outcome"] == "closed"
+
+
+def test_a_total_is_marked_the_jobs_only_when_every_call_of_its_update_says_so(tmp_path):
+    """A total reduced across ranks before it is recorded (`whole=True`) is the job's value, the same on every rank;
+    the record says so (`clip_grad_norm_whole`) only when every `record_grad_norm` of the update did."""
+    torch.manual_seed(0)
+    model = Model()
+    session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(tmp_path / f"{RUN}.rank0.jsonl")),
+                               auto_step=False, every=1, heartbeat_seconds=None, quiet=True)
+    for step, calls in enumerate([(True,), (True, True), (True, False), (False, True), (False,)], start=1):
+        model(torch.randn(BATCH, DIM)).pow(2).mean().backward()
+        for whole in calls:
+            session.record_grad_norm(torch.tensor(3.0), whole=whole)
+        session.step(step=step)
+    session.close()
+    marks = {r["step"]: r.get("clip_grad_norm_whole") for r in records(tmp_path)}
+    assert marks == {1: True, 2: True, 3: None, 4: None, 5: None}
 
 
 def test_a_resumed_loop_continues_its_numbering(tmp_path):

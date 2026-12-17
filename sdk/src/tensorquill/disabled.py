@@ -69,7 +69,7 @@ class DisabledSession:
     def record_updates(self, optimizer: Any) -> None:
         return None
 
-    def record_grad_norm(self, norm: Any) -> None:
+    def record_grad_norm(self, norm: Any, *, whole: bool = False) -> None:
         return None
 
     def log(self, values: Mapping[str, Any] | None = None, *, step: Any = None, **named: Any) -> None:

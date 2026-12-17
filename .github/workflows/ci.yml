@@ -674,6 +674,7 @@ jobs:
             tests/test_olmo_core_callback.py::test_with_an_optimizer_that_does_not_skip_no_record_says_anything_of_skipping
             tests/test_olmo_core_callback.py::test_with_skip_step_adamw_the_records_have_the_keys_of_the_plain_loop_with_its_skipping_optimizer
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_each_update_is_recorded_with_the_loops_numbers_norms_before_clipping_and_rates
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_total_is_marked_the_jobs_only_when_every_call_of_its_update_says_so
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_resumed_loop_continues_its_numbering
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_training_that_raises_closes_the_session_with_the_outcome
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_an_error_in_the_loops_own_code_stops_capture_with_one_warning_and_training_goes_on[warnings]
@@ -697,8 +698,10 @@ jobs:
             tests/test_olmo_core_callback.py::test_reading_skip_step_adamws_update_sizes_adds_no_host_read
             tests/test_olmo_core_callback.py::test_with_update_sizes_the_records_have_the_keys_of_the_plain_loop_reading_them
             tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it
+            tests/test_olmo_core_two_ranks.py::test_the_callbacks_records_from_two_fsdp2_ranks_combine_into_whole_values
+            tests/test_olmo_core_two_ranks.py::test_the_total_olmo_core_reduced_is_recorded_once_a_rank_and_said_to_be_the_jobs
         run: |
-          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it
+          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it tests/test_olmo_core_two_ranks.py
           python -c "$CASES_CHECK"
   server-binary:
     # The debug binary the SDK suite's shards (the server job) run against, built once and handed to them as an

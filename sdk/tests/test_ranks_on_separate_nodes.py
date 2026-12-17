@@ -315,3 +315,16 @@ def test_the_mcp_all_ranks_status_reads_a_shared_folder(tmp_path):
     assert answer["source"]["kind"] == "records_folder" and answer["source"]["run_id"] == "r"
     assert answer["whole_norms"] == _judges_block(records)
     assert [(row["rank"], row["judged"]) for row in answer["per_rank"]] == [(0, True), (1, True)]
+
+
+def test_a_total_norm_recorded_whole_by_the_caller_is_said_to_be_the_jobs_not_a_slices():
+    """OLMo-core reduces its total norm across ranks before the adapter records it (`record_grad_norm(whole=True)`);
+    capture's own norms on a sharded model are each rank's slices."""
+    whole = {(rank, step): {"clip_grad_norm": 5.4, "clip_grad_norm_whole": True} for rank in (0, 1) for step in range(2)}
+    block = ev.build_evidence(two_ranks(steps=range(2), extra=whole)[1])["slices"]
+    assert block["clip_grad_norm"] == "whole" and "clip_grad_norm is the job's total" in block["words"]
+    own = {(rank, step): {"clip_grad_norm": 4.0} for rank in (0, 1) for step in range(2)}
+    block = ev.build_evidence(two_ranks(steps=range(2), extra=own)[1])["slices"]
+    assert "clip_grad_norm" not in block and "clip_grad_norm" not in block["words"]
+    then_own = {**whole, **{(rank, 1): {"clip_grad_norm": 4.0} for rank in (0, 1)}}
+    assert "clip_grad_norm" not in ev.build_evidence(two_ranks(steps=range(2), extra=then_own)[1])["slices"]

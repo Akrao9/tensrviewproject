@@ -701,18 +701,23 @@ def not_sent(block: Mapping[str, Any]) -> dict[str, Any]:
 class SliceWords:
     """What one rank's evidence says of its slices (`slices`): the newest label among the records fed, as a block
     that names how many parameters' norms here are a slice's, the ranks whose slices make the whole, and that the
-    whole values are the all-ranks view's. The detectors still judge this rank on its slices; no rule reads it."""
+    whole values are the all-ranks view's; and, when the newest record with a `clip_grad_norm` marks it whole
+    (`clip_grad_norm_whole`, `record_grad_norm(whole=True)`), that it is the job's total and not a slice's. The
+    detectors still judge this rank on its slices; no rule reads it."""
 
-    __slots__ = ("label",)
+    __slots__ = ("label", "clip_whole")
 
     def __init__(self) -> None:
         self.label: dict[str, Any] | None = None
+        self.clip_whole = False
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> None:
         for record in records:
             found = label_of(record) if LABEL_KEY in record else None
             if found is not None:
                 self.label = found
+            if "clip_grad_norm" in record:
+                self.clip_whole = record.get("clip_grad_norm_whole") is True
 
     def result(self) -> dict[str, Any] | None:
         if self.label is None:
@@ -726,6 +731,9 @@ class SliceWords:
                         f" gradient norm is over this rank's slices; the whole values ({_ranks_said(ranks)}'s slices"
                         " combined) are the all-ranks view's (whole_norms)")
         said += not_combined_said(other)
+        if self.clip_whole:
+            said.append("clip_grad_norm is the job's total, reduced across ranks before it was recorded, the same on"
+                        " every rank and not this rank's slice")
         words = "; ".join(said) + "; the detectors judge this rank on its own values"
         return {"parameters": len(params), "ranks": ranks, **({"not_combined": dict(other)} if other else {}),
-                "words": words}
+                **({"clip_grad_norm": "whole"} if self.clip_whole else {}), "words": words}

@@ -54,7 +54,8 @@ class TensorQuillCallback(Callback):
       "optim/total grad norm" and given to `record_grad_norm` as the device tensor it is, for any optimizer; the
       callback runs before the checkpointer, which clears the step's metrics when it saves. With no
       `max_grad_norm` OLMo-core computes no total, and the records have no `clip_grad_norm`. Under FSDP2 the
-      per-parameter norms are each rank's slice and the total is the whole model's, as OLMo-core reduces it.
+      per-parameter norms are each rank's slice and the total is the whole model's, as OLMo-core reduces it: it is
+      given with `whole=True`, so each rank's record marks it the job's value (`clip_grad_norm_whole`).
     - **Skip flag.** An optimizer whose `step_skipped` is a tensor (SkipStepAdamW's, `1 - factor` on the device)
       gives it to `session.step(skipped=...)` at each update, so an update it skipped reads skipped by the optimizer
       (`step_skipped_by: "optimizer"`) and every other one applied, as OLMo-core's own "optim/step skipped" says.
@@ -160,7 +161,7 @@ class TensorQuillCallback(Callback):
             try:
                 norm = self.trainer.get_metric(_TOTAL_NORM)
                 if norm is not None:
-                    self.session.record_grad_norm(norm)
+                    self.session.record_grad_norm(norm, whole=True)
                 optim = self.trainer.train_module.optim
                 rates = [group["lr"] for group in optim.param_groups]
                 flag = getattr(optim, "step_skipped", None)
