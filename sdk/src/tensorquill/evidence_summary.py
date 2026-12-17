@@ -1189,6 +1189,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     others = [n for n in unknown if str(n) not in stopped]
     counted = sorted({*judged, *(evidence.get("judged_to_stop_ranks") or ())})
     not_counted = [n for n in unknown if n not in counted]
+    local = "records_folder" in evidence
+    current = "every rank is judged here from its records" if local else "every rank's report from tensorquill-server is current"
     span = evidence.get("last_step")
     through = (
         "" if not span else f" through step {span['max']}" if span["min"] == span["max"]
@@ -1200,15 +1202,12 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     elif not unknown and not stopped:
         if not groups:
             none = "No incidents in the ranks' step records" if evidence.get("run_incidents") else "No incidents detected"
-            lines.append(
-                f"{none} on any of the {total} rank{'s' if total != 1 else ''}: every rank's report from"
-                f" tensorquill-server is current{through}."
-            )
+            lines.append(f"{none} on any of the {total} rank{'s' if total != 1 else ''}: {current}{through}.")
         else:
             with_incidents = evidence.get("ranks_with_incidents", [])
             lines.append(
                 f"{len(groups)} distinct incident{'s' if len(groups) != 1 else ''} on {len(with_incidents)} of {total}"
-                f" rank{'s' if total != 1 else ''}; every rank's report from tensorquill-server is current{through}."
+                f" rank{'s' if total != 1 else ''}; {current}{through}."
             )
     else:
         many = len(unknown)
@@ -1223,8 +1222,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
                 tail += (f"; nothing is said about incidents on rank{'s' if len(not_counted) != 1 else ''}"
                          f" {_ev_common._rank_ranges(not_counted, 8)}")
         if judged or not counted:
-            lines.append(f"{len(judged)} of {total} ranks are judged from tensorquill-server's current reports{through};"
-                         f" {tail}.")
+            whence = "here from their records" if local else "from tensorquill-server's current reports"
+            lines.append(f"{len(judged)} of {total} ranks are judged {whence}{through}; {tail}.")
         else:
             lines.append(f"No rank's report is current: {_ev_status.capture_stopped_words(stopped)}; "
                          f"{_ev_status.judged_to_stop_words(evidence.get('judged_to_stop')) or 'nothing is judged'}"
@@ -1268,7 +1267,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     if not_counted:
         by_state = evidence.get("ranks_by_state", {})
         entries = {entry["rank"]: entry for entry in evidence.get("ranks", ())}
-        lines.append("Unknown (their reports are not current, so these ranks are not counted as having no incidents):")
+        lines.append("Unknown (their records are not read here, so these ranks are not counted as having no incidents):"
+                     if local else "Unknown (their reports are not current, so these ranks are not counted as having no incidents):")
         for state, ranks in by_state.items():
             if state in ("current", _ev_status.CAPTURE_STOPPED_LOOK) or not any(r in not_counted for r in ranks):
                 continue
@@ -1282,8 +1282,9 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
                 line += (f". Rank {rank}'s last report, through step {report['last_step']}, held {kinds}"
                          + (f" (and the same for {len(held) - 1} others)" if len(held) > 1 else ""))
             lines.append(line)
-        lines.append("  To judge one of them here, from its stored parts (slower, in proportion to the run's length):"
-                     " python -m tensorquill <run folder> --rank <n>")
+        if not local:
+            lines.append("  To judge one of them here, from its stored parts (slower, in proportion to the run's length):"
+                         " python -m tensorquill <run folder> --rank <n>")
     differing = evidence.get("thresholds_by_rank") or ()
     if len(differing) > 1:
         usual = differing[0]["thresholds"]

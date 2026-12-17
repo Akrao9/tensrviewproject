@@ -177,7 +177,13 @@ def slice_table(named: Iterable[tuple[str, Any]]) -> dict[str, Any] | None:
             not_combined[name] = "its layout could not be read"
     if not params and not not_combined:
         return None
-    return {"params": params, **({"not_combined": not_combined} if not_combined else {})}
+    out: dict[str, Any] = {"params": params, **({"not_combined": not_combined} if not_combined else {})}
+    try:
+        if dist.is_available() and dist.is_initialized():
+            out["rank"] = int(dist.get_rank())
+    except Exception:  # noqa: BLE001  a label without its rank is read as before
+        pass
+    return out
 
 
 @torch.no_grad()

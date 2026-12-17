@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from functools import cmp_to_key
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -73,7 +74,8 @@ def label_of(record: Mapping[str, Any]) -> dict[str, Any] | None:
     launch = found.get("launch")
     not_combined = found.get("not_combined")
     return {"launch": launch if isinstance(launch, str) and launch else None, "params": params,
-            "not_combined": {str(k): str(v) for k, v in not_combined.items()} if isinstance(not_combined, Mapping) else {}}
+            "not_combined": {str(k): str(v) for k, v in not_combined.items()} if isinstance(not_combined, Mapping) else {},
+            "rank": _count(found.get("rank"))}
 
 
 def _slim(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -266,7 +268,8 @@ def _group_total(group: tuple[int, ...], rows: Mapping[int, Mapping[str, Any]], 
             **({"unsharded_from_rank": lowest} if own else {})}
 
 
-MISSING_WHYS = ("no_records", "capture_stopped", "not_yet", "no_record", "other_launch")
+MISSING_WHYS = ("no_records", "capture_stopped", "not_yet", "no_record", "other_launch", "rank_not_global", "not_read",
+                "rank_collision", "other_run_id")
 """The entries that say a rank of a group has no record of the step: the group has no whole value then."""
 
 
@@ -302,18 +305,26 @@ def _launch_said(launch: Any) -> str:
 
 
 def _series(data: Mapping[int, tuple[Mapping[Any, Any], list[dict[str, Any]]]], *, stops: Mapping[int, Any],
-            ended: Iterable[int]) -> dict[str, Any]:
+            ended: Iterable[int], held_out: Mapping[int, tuple[str, str]] | None = None) -> dict[str, Any]:
     """`whole_series` from each rank's `(labels by attempt, slim records)`."""
     ended = set(ended)
+    held_out = dict(held_out or {})
+    data = {rank: found for rank, found in data.items() if rank not in held_out}
     if not any(label is not None for labels, _ in data.values() for label in labels.values()):
         return {"steps": [], "not_checked": [_entry("not_labelled", data, UNLABELLED_WORDS)], "not_combined": {}}
     index: dict[Any, dict[int, dict[int, dict[str, Any]]]] = {}
     starts: dict[Any, int] = {}
+    attempts: dict[Any, dict[int, set[int]]] = {}
+    refused: dict[tuple[Any, int], tuple[str, str]] = {}
+    not_global: dict[tuple[Any, int], dict[Any, Any]] = {}
     labelled: dict[tuple[Any, int], dict[str, Any]] = {}
-    run_entries: list[dict[str, Any]] = []
+    run_entries: list[dict[str, Any]] = [_entry(why, [rank], reason) for rank, (why, reason) in sorted(held_out.items())]
     not_combined: dict[str, str] = {}
     for rank in sorted(data):
         labels, rows = data[rank]
+        for attempt, found in labels.items():
+            if found is not None and found["launch"] is not None and found.get("rank") not in (None, rank):
+                not_global.setdefault((found["launch"], rank), {}).setdefault(attempt, [found["rank"], None, None])
         unlabelled: dict[Any, list[int]] = {}
         unknown: dict[Any, list[int]] = {}
         unread_label: set[Any] = set()
@@ -331,12 +342,19 @@ def _series(data: Mapping[int, tuple[Mapping[Any, Any], list[dict[str, Any]]]], 
                 held = unknown.setdefault(attempt, [row["step"], row["step"]])
                 held[0], held[1] = min(held[0], row["step"]), max(held[1], row["step"])
                 continue
+            if (launch, rank) in not_global:
+                held = not_global[(launch, rank)].get(attempt)
+                if held is not None:
+                    held[1] = row["step"] if held[1] is None else min(held[1], row["step"])
+                    held[2] = row["step"] if held[2] is None else max(held[2], row["step"])
+                continue
             not_combined.update(found["not_combined"])
             labelled[(launch, rank)] = found
             index.setdefault(launch, {}).setdefault(rank, {})[row["step"]] = row
             whole = _count(attempt)
             if whole is not None:
                 starts[launch] = min(starts.get(launch, whole), whole)
+                attempts.setdefault(launch, {}).setdefault(rank, set()).add(whole)
         for attempt, (first, last) in unlabelled.items():
             if attempt in unread_label:
                 run_entries.append(_entry("label_not_read", [rank], f"the store's reader could not read extra_json, where"
@@ -353,15 +371,34 @@ def _series(data: Mapping[int, tuple[Mapping[Any, Any], list[dict[str, Any]]]], 
                                       f" {last}) recorded no launch, so its slices cannot be shown to be of the same"
                                       " start as the other ranks' and are not combined", first_step=first,
                                       last_step=last, attempt=attempt))
+    for (launch, rank), by_attempt in sorted(not_global.items(), key=lambda item: (item[0][1], str(item[0][0]))):
+        for attempt, (other, first, last) in sorted(by_attempt.items(), key=lambda item: str(item[0])):
+            steps_said = f" (steps {first} to {last})" if first is not None else ""
+            reason = (f"rank {rank}'s records of attempt {attempt}{steps_said} were written by the process the job's"
+                      f" process group numbers rank {other}: the rank in the records is not the job's global rank (a"
+                      " local rank, say, on a node after the first), so the slices of rank"
+                      f" {rank} in this start ({_launch_said(launch)}) are refused and not combined")
+            refused[(launch, rank)] = ("rank_not_global", reason)
+            run_entries.append(_entry("rank_not_global", [rank], reason, label_rank=other, attempt=attempt,
+                                      **({"first_step": first, "last_step": last} if first is not None else {})))
+    for launch, rank in refused:
+        index.get(launch, {}).pop(rank, None)
+        attempts.get(launch, {}).pop(rank, None)
+    for launch in [launch for launch, held in index.items() if not held]:
+        del index[launch]
     recorded = {rank for rank, (_, rows) in data.items() if rows}
     steps: list[dict[str, Any]] = []
-    for launch in sorted(index, key=lambda launch: (starts.get(launch, 0), launch)):
+    for launch in _in_order(index, starts, attempts):
         held = index[launch]
 
         def missing(rank: int, step: int, launch: Any = launch, held: Any = held) -> tuple[str, str, dict[str, Any]]:
             stop = stops.get(rank)
+            if rank in held_out:
+                return (*held_out[rank], {})
             if rank not in recorded:
                 return ("no_records", f"rank {rank} has stored no records, so the slices it holds are missing", {})
+            if (launch, rank) in refused:
+                return (*refused[(launch, rank)], {})
             if isinstance(stop, int) and step >= stop:
                 return ("capture_stopped", f"rank {rank}'s capture stopped before step {stop}, so from that step on"
                         " the slices it holds are missing", {"from_step": stop})
@@ -385,16 +422,40 @@ def _series(data: Mapping[int, tuple[Mapping[Any, Any], list[dict[str, Any]]]], 
     return {"steps": steps, "not_checked": run_entries, "not_combined": not_combined}
 
 
+def _in_order(launches: Iterable[Any], starts: Mapping[Any, int],
+              attempts: Mapping[Any, Mapping[int, set[int]]]) -> list[Any]:
+    """The launches oldest first. Two launches with a rank in both are told apart by that rank's own attempts (the
+    lowest such rank's), each its `init`'s start on its own node's clock, so two nodes' clocks are never compared;
+    two with no rank in common by their lowest attempts, which is all their records say."""
+
+    def compare(one: Any, other: Any) -> int:
+        common = sorted(set(attempts.get(one, {})) & set(attempts.get(other, {})))
+        if common:
+            first, second = min(attempts[one][common[0]]), min(attempts[other][common[0]])
+        else:
+            first, second = starts.get(one, 0), starts.get(other, 0)
+        if first != second:
+            return -1 if first < second else 1
+        return (str(one) > str(other)) - (str(one) < str(other))
+
+    return sorted(launches, key=cmp_to_key(compare))
+
+
 def whole_series(records: Mapping[int, Iterable[Mapping[str, Any]]] | Iterable[Mapping[str, Any]], *,
-                 stops: Mapping[int, Any] | None = None, ended: Iterable[int] = ()) -> dict[str, Any]:
+                 stops: Mapping[int, Any] | None = None, ended: Iterable[int] = (),
+                 held_out: Mapping[int, tuple[str, str]] | None = None) -> dict[str, Any]:
     """Every step's whole values from every rank's records of one run (a mapping of rank to its records, every
     attempt, or the records of every rank together): `{"steps": [combine_step's entry, ...], "not_checked": [...],
     "not_combined": {parameter: reason}}`. Each rank's records are resolved across attempts as the detectors resolve
     them, and paired with the other ranks' by launch (the start every rank of one launch shares), never by attempt,
     which is each process's own clock: slices of different starts are never combined. `stops` gives each rank
     whose capture stopped the first step it did not record (`stops_from_status`), `ended` the ranks that wrote their last record (a rank behind the
-    others is otherwise `not_yet`). Records of several run IDs raise `ValueError`; a partly written line is not a
-    record (the readers leave it out), so a step it would have held reads as not yet written."""
+    others is otherwise `not_yet`), `held_out` the ranks whose records the reader kept out, each with the `(why, reason)`
+    its entries take (`not_read`: a file that could not be read just now; `rank_collision`: two processes wrote as
+    that rank; `other_run_id`: the rank's file holds records of another run). Records of several run IDs raise `ValueError`; a partly written line is not a record (the readers
+    leave it out), so a step it would have held reads as not yet written. A rank whose slice label names another rank
+    of the job's process group than its records do (`slices.rank`) is refused in that start, never combined
+    (`rank_not_global`); starts are ordered by each rank's own attempts (`_in_order`)."""
     if isinstance(records, Mapping):
         grouped = {int(rank): _training(rows) for rank, rows in records.items()}
     else:
@@ -402,7 +463,8 @@ def whole_series(records: Mapping[int, Iterable[Mapping[str, Any]]] | Iterable[M
         for record in _training(records):
             grouped.setdefault(int(record.get("rank", 0)), []).append(record)
     _ev_records.check_one_run([r for rows in grouped.values() for r in rows])
-    return _series({rank: _rank_data(rows) for rank, rows in grouped.items()}, stops=dict(stops or {}), ended=ended)
+    return _series({rank: _rank_data(rows) for rank, rows in grouped.items()}, stops=dict(stops or {}), ended=ended,
+                   held_out=held_out)
 
 
 class RankSlices:
@@ -431,7 +493,7 @@ def _of_group(entry: Mapping[str, Any], group: list[int]) -> bool:
 
 
 def newest_whole(ranks: Mapping[int, RankSlices], *, stops: Mapping[int, Any] | None = None,
-                 ended: Iterable[int] = ()) -> dict[str, Any] | None:
+                 ended: Iterable[int] = (), held_out: Mapping[int, tuple[str, str]] | None = None) -> dict[str, Any] | None:
     """The block the judge puts under `replica.whole_norms` in the run's cross-rank object, from each rank's
     `RankSlices` (a rank the labels name that has none has no records): for the newest start (the launch whose
     attempts began last), each shard group's newest step that every rank of the group wrote, with its whole
@@ -439,11 +501,11 @@ def newest_whole(ranks: Mapping[int, RankSlices], *, stops: Mapping[int, Any] | 
     `not_checked` what kept a value out, with the ranks named: those at that step, and the ranks missing from the
     newest step any rank of the group wrote. None when no rank's records label a slice. Bounded for the status:
     past `BY_RANK_MOST` slice values the ranks' values are left out, past `PARAMS_MOST` parameters the
-    parameters too (the total stays), each said."""
+    parameters too (the total stays), each said. `held_out` is `whole_series`'s."""
     data = {rank: (held.labels, _ev_records.resolve_attempts(list(held.rows))) for rank, held in ranks.items()}
     if not any(label is not None for labels, _ in data.values() for label in labels.values()):
         return None
-    series = _series(data, stops=dict(stops or {}), ended=ended)
+    series = _series(data, stops=dict(stops or {}), ended=ended, held_out=held_out)
     entries: list[dict[str, Any]] = []
     block: dict[str, Any] = {"v": WHOLE_VERSION, "launch": None, "groups": [], "not_checked": entries}
     if series["not_combined"]:
@@ -515,6 +577,40 @@ def ended_from_status(status: Mapping[str, Any] | None) -> set[int]:
     return {entry["rank"] for entry in (status or {}).get("ranks") or ()
             if isinstance(entry, Mapping) and isinstance(entry.get("rank"), int) and not isinstance(entry.get("rank"), bool)
             and entry.get("state") in ("finished", "capture_stopped")}
+
+
+def stops_from_ends(run_ends: Mapping[int, Any]) -> dict[int, int]:
+    """`stops_from_status` for a run kept as records files: each rank whose stop notice beside its file
+    (`sink.read_end_marker` reads `capture_stopped`) says its capture stopped, with the first step it did not
+    record."""
+    return stops_from_status({"ranks": [{"rank": rank, "capture_stopped": dict(end)} for rank, end in run_ends.items()
+                                        if isinstance(end, Mapping) and end.get("state") == "capture_stopped"]})
+
+
+def ended_from_ends(run_ends: Mapping[int, Any]) -> set[int]:
+    """The ranks whose file a session closed (its end marker reads `closed`) or whose capture stopped: none of them
+    writes a later step."""
+    return {rank for rank, end in run_ends.items()
+            if isinstance(end, Mapping) and end.get("state") in ("closed", "capture_stopped")}
+
+
+def said_elsewhere(entries: Iterable[dict[str, Any]], elsewhere: Mapping[int, Iterable[str]]) -> None:
+    """Say, on each entry of a rank with no records (`no_records`), the other run IDs the same folder or store holds
+    records of that rank under (`elsewhere`, by rank), as `other_run_ids`: a rank that did not get rank 0's run ID
+    at `init` (its process group's store could not be reached, or its wait ran out) writes under one of its own, and
+    records of two run IDs are never combined."""
+    for entry in entries:
+        if entry.get("why") != "no_records":
+            continue
+        found = sorted({str(run) for rank in entry.get("ranks") or () for run in elsewhere.get(rank, ())})
+        if not found:
+            continue
+        shown = ", ".join(found[:PARAMETERS_LISTED]) + (f" and {len(found) - PARAMETERS_LISTED} more"
+                                                         if len(found) > PARAMETERS_LISTED else "")
+        entry["other_run_ids"] = found[:PARAMETERS_LISTED]
+        entry["reason"] = (f"{entry['reason']}; records of {_ranks_said(entry.get('ranks') or ())} are here under"
+                           f" another run ID ({shown}): a rank that did not get rank 0's run ID at init writes under"
+                           " one of its own, and records of two run IDs are never combined")
 
 
 def whole_norms(source: str | Path) -> dict[str, Any]:

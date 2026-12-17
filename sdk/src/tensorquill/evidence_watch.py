@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 import warnings
 from pathlib import Path
@@ -507,6 +508,10 @@ def watch_all_ranks(
     Every rank's incidents come from its report, which the judge made (`python -m tensorquill serve`), and no
     detector runs here. Returns the evidence path, or None if nothing was written.
     """
+    if _ev_all_ranks._records_run(Path(source)) is not None:
+        _ev_all_ranks._records_options({**build_options, **({"recompute": True} if not server_reports else {})})
+        return _watch_records(Path(source), output, interval=interval, polls=polls, on_update=on_update,
+                              compact_window=compact_window, trigger=trigger)
     source = _ev_all_ranks._all_ranks_source(source)
     if not server_reports:
         raise ValueError(
@@ -554,6 +559,68 @@ def watch_all_ranks(
                 on_update(evidence, written)
             if trigger is not None:
                 trigger.look(evidence, written)
+    try:
+        run_looks()
+    except KeyboardInterrupt:
+        pass
+    return written
+
+
+def _folder_stamp(folder: Path) -> list[tuple[str, int, int]] | None:
+    try:
+        with os.scandir(folder) as entries:
+            found = []
+            for entry in entries:
+                try:
+                    if entry.is_file():
+                        stat = entry.stat()
+                        found.append((entry.name, stat.st_size, stat.st_mtime_ns))
+                except OSError:
+                    found.append((entry.name, -1, -1))
+            return sorted(found)
+    except OSError:
+        return None
+
+
+def _watch_records(source: Path, output: str | Path | None, *, interval: float, polls: int | None, on_update: Any,
+                   compact_window: int | None, trigger: Any) -> Path | None:
+    """`watch_all_ranks` for a folder of records files (`_records_view`). Each look lists the folder's
+    files; when one was added, grew or was changed (its size or modification time), or a rank's file could not be read
+    at the last look, every rank is judged again from all its records, and the evidence file is replaced only when the
+    view changed (its time of writing aside). A look costs what `compare` costs on the run, in proportion to its
+    length, so the interval should be seconds, not less."""
+    written: Path | None = None
+    done = 0
+    seen: Any = None
+    emitted: str | None = None
+    again = True
+
+    def run_looks() -> None:
+        nonlocal done, written, seen, emitted, again
+        while polls is None or done < polls:
+            if done:
+                time.sleep(interval)
+            done += 1
+            if trigger is not None:
+                trigger.tick()
+            stamp = _folder_stamp(source)
+            if stamp is not None and stamp == seen and not again:
+                continue
+            evidence = _ev_all_ranks._records_view(source)
+            if evidence is None:
+                continue
+            seen, again = stamp, "not_read" in evidence["ranks_by_state"]
+            key = json.dumps({k: v for k, v in evidence.items() if k != "written_at_ms"}, sort_keys=True, default=str)
+            if key == emitted:
+                continue
+            emitted = key
+            path = Path(output) if output else Path(f"{evidence['run_id']}.all-ranks.evidence.json")
+            written = _ev_records._write_output(evidence, path, output is not None, compact_window)
+            if on_update is not None:
+                on_update(evidence, written)
+            if trigger is not None:
+                trigger.look(evidence, written)
+
     try:
         run_looks()
     except KeyboardInterrupt:

@@ -747,3 +747,34 @@ def test_every_reader_of_the_whole_norms_names_the_stopped_rank_and_shows_no_val
             " the slices it holds are missing") in text, text
     answer = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})
     assert answer["whole_norms"] == block
+
+
+def test_the_all_ranks_view_of_a_records_folder_names_the_stopped_rank_as_every_reader_does(tmp_path, monkeypatch, capsys):
+    """The all-ranks view of a folder of records files every rank writes to (each rank judged here from its records)
+    reads rank 1's stop notice as the other readers do: rank 0 judged and clean, rank 1 unknown and named with its
+    stop, in the view's file, its printed lines and MCP's all-ranks status; the whole values through step 7 are
+    combined and from step 8 on are not checked, with rank 1 named."""
+    from tensorquill import sink
+
+    folder = tmp_path / "out"
+    folder.mkdir()
+    label = {"v": 1, "launch": "e" * 32}
+    for rank, last, local, value in ((0, 9, 8, 3.0), (1, 7, 4, 4.0)):
+        (folder / f"stopped.rank{rank}.jsonl").write_text("".join(json.dumps({
+            "schema_version": 1, "run_id": "stopped", "rank": rank, "attempt": 1, "step": step, "ts": float(step),
+            "grad_norms": {"w": value}, "grad_norm": value,
+            **({"slices": {**label, "params": {"w": {"local": local, "whole": 12, "ranks": [0, 1]}}}} if step == 0 else {}),
+        }) + "\n" for step in range(last + 1)))
+    assert sink.write_stop_notice(folder / "stopped.rank1.jsonl", run_id="stopped", rank=1, attempt=1,
+                                  reason="sink_error", step=7)
+    out = tmp_path / "all.json"
+    text = _command(monkeypatch, capsys, str(folder), "--rank", "all", "-o", str(out))
+    view = json.loads(out.read_text())
+    _counts(view["judged_ranks"], view["unknown_ranks"], view["clean_ranks"])
+    _stop(view["capture_stopped"])
+    assert view["run_state"]["state"] == "unknown" and STOPPED_WORDS in text, text
+    block = view["whole_norms"]
+    assert block["groups"][0]["step"] == 7 and block["groups"][0]["params"]["w"]["grad_norm"]["whole"] == 5.0
+    assert [(e["why"], e["ranks"], e["from_step"]) for e in block["not_checked"]] == [("capture_stopped", [1], 8)]
+    answer = mcp_server.get_all_ranks_status(mcp_server.Source(folder), {})
+    assert answer["whole_norms"] == block and answer["run_state"]["state"] == "unknown"

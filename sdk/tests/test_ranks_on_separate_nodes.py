@@ -1,0 +1,317 @@
+"""Ranks on separate nodes, on built records: what the readers of every rank's records do with the faults of a job
+on several nodes. Each node has its own clock, so a rank's `attempt` (its `init`'s start in Unix milliseconds) and `ts`
+are its node's; slices are paired by launch and step, and starts are ordered by each rank's own attempts.
+
+Every row builds its records by hand, so it needs neither torch.distributed nor pyarrow nor the server binary, and runs
+on every floor. The worked values are those of `test_whole_norms.py`: slices of 3 and 4 make 5.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+
+import pytest
+
+from tensorquill import evidence as ev
+from tensorquill import evidence_whole
+
+from test_whole_norms import LATER, LAUNCH, two_ranks, whole
+
+HOURS = 3 * 3600 * 1000
+EPOCH = 1_797_000_000_000
+"""An `init` of Dec 2026 in Unix milliseconds, added to every built attempt (two_ranks numbers them from 100)."""
+
+
+def _dated(records):
+    for rows in records.values():
+        for row in rows:
+            row["attempt"] += EPOCH
+    return records
+
+
+def _shifted(records, rank, by):
+    """Rank `rank`'s records as its node would write them with a clock `by` milliseconds off: its attempt and ts."""
+    for row in records[rank]:
+        row["attempt"] += by
+        row["ts"] = row.get("ts", 0.0) + by / 1000.0
+    return records
+
+
+def _restart(first, second):
+    """Records of two starts of one run: `first` and `second` as two_ranks gives them, the second under LATER with
+    each rank's attempt one hour after its first."""
+    out = {}
+    for rank in (0, 1):
+        later = copy.deepcopy(second.get(rank, []))
+        for row in later:
+            row["attempt"] += 3600 * 1000
+        out[rank] = [*first.get(rank, []), *later]
+    return out
+
+
+def test_slices_are_paired_by_step_whatever_each_nodes_clock_says():
+    straight = ev.whole_series(_dated(two_ranks(steps=range(4))))
+    for by in (HOURS, -HOURS):
+        skewed = ev.whole_series(_shifted(_dated(two_ranks(steps=range(4))), 1, by))
+        assert skewed == straight
+
+
+def test_the_newest_start_is_told_by_each_ranks_own_attempts_not_by_the_clocks_of_two_nodes():
+    """Rank 1's records of the first start never arrived (its sender was down); the job started again from a checkpoint
+    at step 3, and rank 1's node runs three hours behind rank 0's. Rank 0 is in both starts, and its own attempts say
+    the second is newer."""
+    first = _dated(two_ranks(steps=range(3)))
+    del first[1]
+    second = _shifted(_dated(two_ranks(steps=range(3, 8), launch=LATER)), 1, -HOURS)
+    records = _restart(first, second)
+    series = ev.whole_series(records)
+    assert [e["launch"] for e in series["steps"]][-1] == LATER
+    held = {}
+    for rank, rows in records.items():
+        held[rank] = evidence_whole.RankSlices(rank)
+        held[rank].feed(rows)
+    block = evidence_whole.newest_whole(held)
+    assert block["launch"] == LATER
+    assert block["groups"][0]["step"] == 7 and block["groups"][0]["params"]["w"]["grad_norm"]["whole"] == 5.0
+
+
+def _two_writers_of_rank_0(records):
+    """Rank 0's records as two processes that both took rank 0 in one start would leave them in one file (a shared
+    folder whose file system takes no lock): the second, rank 1 by the job's process group, writes its own slice's
+    values (4) as rank 0, its lines between the first's."""
+    records[0][0]["slices"]["rank"] = 0
+    second = copy.deepcopy(records.pop(1))
+    for row in second:
+        row["rank"] = 0
+        row["attempt"] += 7
+    second[0]["slices"]["rank"] = 1
+    records[0] = [row for pair in zip(records[0], second) for row in pair]
+    return records
+
+
+def test_a_collision_of_rank_numbers_is_refused_by_name_and_never_combined():
+    """Two processes took rank 0 in one start and wrote into one file. Merged, the second's slice (4) would stand in for
+    rank 1's and the whole value would be made of one process's slice twice."""
+    records = _two_writers_of_rank_0(_dated(two_ranks(steps=range(4))))
+    series = ev.whole_series(records)
+    assert not any(group["params"] or "grad_norm" in group for entry in series["steps"] for group in entry["groups"])
+    (refused,) = [e for e in series["not_checked"] if e["why"] == "rank_not_global"]
+    assert refused["ranks"] == [0] and refused["label_rank"] == 1
+    assert "rank 0" in refused["reason"] and "rank 1" in refused["reason"]
+    held = {rank: evidence_whole.RankSlices(rank) for rank in records}
+    for rank, rows in records.items():
+        held[rank].feed(rows)
+    block = evidence_whole.newest_whole(held)
+    assert all(group["step"] is None for group in block["groups"])
+    assert "rank_not_global" in [e["why"] for e in block["not_checked"]]
+
+
+def test_the_local_rank_taken_as_the_rank_on_a_second_node_is_refused_by_name():
+    """What a job on two nodes of one process each would record if each process took its local rank, 0 on both: two
+    writers of rank 0, each in a start of its own, the second labelled by the process group as rank 1."""
+    records = _dated(two_ranks(steps=range(3)))
+    records[0][0]["slices"]["rank"] = 0
+    second = [{**copy.deepcopy(row), "rank": 0, "attempt": row["attempt"] + 5} for row in records.pop(1)]
+    second[0]["slices"]["launch"] = LATER
+    second[0]["slices"]["rank"] = 1
+    records[0] += second
+    series = ev.whole_series(records)
+    refused = [e for e in series["not_checked"] if e["why"] == "rank_not_global"]
+    assert [(e["ranks"], e["label_rank"]) for e in refused] == [([0], 1)]
+    assert "rank 0" in refused[0]["reason"] and "rank 1" in refused[0]["reason"]
+    assert all(entry["groups"][0]["params"] == {} for entry in series["steps"])
+
+
+def test_records_whose_rank_is_not_the_process_groups_are_refused_by_name():
+    """The label carries the rank the job's process group gave the writer (`slices.rank`). A process that wrote its
+    records under another rank number, such as its local rank on a second node, is refused, never combined."""
+    records = _dated(two_ranks(steps=range(3)))
+    records[0][0]["slices"]["rank"] = 0
+    records[1][0]["slices"]["rank"] = 3
+    series = ev.whole_series(records)
+    refused = [e for e in series["not_checked"] if e["why"] == "rank_not_global"]
+    assert [(e["ranks"], e["label_rank"]) for e in refused] == [([1], 3)]
+    assert all(entry["groups"][0]["params"] == {} for entry in series["steps"])
+    assert {e["why"] for entry in series["steps"] for e in entry["not_checked"]} == {"rank_not_global"}
+
+
+def _folder(folder, records, run="r", torn=None):
+    """Each rank's records as `init` writes them in a shared folder: `<run>.rank<N>.jsonl`, one JSON line a record."""
+    for rank, rows in records.items():
+        with (folder / f"{run}.rank{rank}.jsonl").open("a", encoding="utf-8") as out:
+            for row in rows:
+                out.write(json.dumps({**row, "run_id": run}) + "\n")
+            if torn is not None and rank in torn:
+                out.write(torn[rank])
+    return folder
+
+
+def _judges_block(records, **said):
+    """The block the judge beside a server puts in the run's status for the same records (`judge.py`)."""
+    held = {}
+    for rank, rows in records.items():
+        held[rank] = evidence_whole.RankSlices(rank)
+        held[rank].feed(rows)
+    return evidence_whole.newest_whole(held, **said)
+
+
+def _entry(view, rank):
+    return next(e for e in view["ranks"] if e["rank"] == rank)
+
+
+def test_the_all_ranks_view_of_a_shared_folder_gives_the_judges_whole_values(tmp_path):
+    records = _dated(two_ranks(steps=range(4)))
+    _folder(tmp_path, records)
+    view = ev.all_ranks_evidence(tmp_path)
+    assert view["view"] == "all_ranks" and view["run_id"] == "r" and view["records_folder"] == str(tmp_path.resolve())
+    assert view["judged_ranks"] == [0, 1] and view["unknown_ranks"] == [] and view["ranks_by_state"] == {"current": [0, 1]}
+    assert view["whole_norms"] == _judges_block(records)
+    group = view["whole_norms"]["groups"][0]
+    assert group["step"] == 3 and group["params"]["w"]["grad_norm"]["whole"] == 5.0
+    summary = ev.incident_summary(view)
+    assert "slices combined): step 3, whole gradient norm" in summary and "tensorquill-server" not in summary
+
+
+def test_the_reader_looks_while_both_ranks_append_and_a_line_half_written_is_not_yet_a_record(tmp_path):
+    records = _dated(two_ranks(steps=range(4)))
+    late = {0: records[0], 1: records[1][:3]}
+    _folder(tmp_path, late, torn={1: json.dumps(records[1][3])[:40]})
+    view = ev.all_ranks_evidence(tmp_path)
+    assert view["read_from"]["unfinished_lines_left_out"] is True
+    group = view["whole_norms"]["groups"][0]
+    assert group["step"] == 2 and group["params"]["w"]["grad_norm"]["whole"] == 5.0
+    [behind] = [n for n in view["whole_norms"]["not_checked"] if n["ranks"] == [1]]
+    assert behind["why"] == "not_yet" and behind["step"] == 3
+
+
+def test_one_rank_closes_while_the_other_still_writes(tmp_path):
+    from tensorquill import sink
+
+    records = _dated(two_ranks(steps=range(5)))
+    early = {0: records[0][:3], 1: records[1]}
+    _folder(tmp_path, early)
+    open_view = ev.all_ranks_evidence(tmp_path)
+    assert [n["why"] for n in open_view["whole_norms"]["not_checked"] if n["ranks"] == [0]] == ["not_yet"]
+    assert sink.write_end_marker(tmp_path / "r.rank0.jsonl", run_id="r", rank=0, attempt=records[0][0]["attempt"])
+    view = ev.all_ranks_evidence(tmp_path)
+    [ended] = [n for n in view["whole_norms"]["not_checked"] if n["ranks"] == [0]]
+    assert ended["why"] == "no_record" and "rank 0 ended at step 2" in ended["reason"]
+    assert view["whole_norms"]["groups"][0]["step"] == 2
+    assert view["whole_norms"] == _judges_block(early, ended={0})
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="file modes keep neither root nor a Windows user from reading a file")
+def test_a_rank_whose_file_cannot_be_read_just_now_is_not_current_and_not_absent_for_good(tmp_path):
+    records = _dated(two_ranks(steps=range(3)))
+    _folder(tmp_path, records)
+    path = tmp_path / "r.rank1.jsonl"
+    path.chmod(0)
+    try:
+        view = ev.all_ranks_evidence(tmp_path)
+    finally:
+        path.chmod(0o644)
+    assert view["judged_ranks"] == [0] and view["unknown_ranks"] == [1] and view["ranks_by_state"]["not_read"] == [1]
+    assert "could not be read just now" in _entry(view, 1)["detection"]["reason"]
+    whys = {(tuple(n["ranks"]), n["why"]) for n in view["whole_norms"]["not_checked"]}
+    assert ((1,), "not_read") in whys and not any(why == "no_records" for _, why in whys)
+    assert "could not be read just now" in ev.incident_summary(view)
+    again = ev.all_ranks_evidence(tmp_path)
+    assert again["judged_ranks"] == [0, 1] and again["whole_norms"] == _judges_block(records)
+
+
+def test_two_jobs_in_one_shared_folder_are_told_apart_by_run_id(tmp_path):
+    first = _dated(two_ranks(steps=range(3)))
+    second = _dated(two_ranks(steps=range(2), launch=LATER, grads={0: {"w": 6.0, "b": 2.0}, 1: {"w": 8.0, "b": 2.0}}))
+    for rank in (0, 1):
+        _shifted(second, rank, 3600 * 1000)
+    _folder(tmp_path, first, run="first")
+    _folder(tmp_path, second, run="second")
+    newest = ev.all_ranks_evidence(tmp_path)
+    assert newest["run_id"] == "second" and newest["read_from"]["other_runs_here"] == ["first"]
+    assert newest["whole_norms"] == _judges_block(second)
+    assert newest["whole_norms"]["groups"][0]["params"]["w"]["grad_norm"]["whole"] == 10.0
+
+
+def test_a_rank_under_a_run_id_of_its_own_is_never_combined_and_the_reader_says_why(tmp_path):
+    """Rank 1 could not reach the process group's store at `init` and wrote under a run ID of its own."""
+    records = _shifted(_dated(two_ranks(steps=range(3))), 1, -HOURS)
+    _folder(tmp_path, {0: records[0]}, run="r")
+    _folder(tmp_path, {1: records[1]}, run="r-own")
+    view = ev.all_ranks_evidence(tmp_path)
+    assert view["run_id"] == "r" and view["judged_ranks"] == [0] and view["read_from"]["other_runs_here"] == ["r-own"]
+    assert all(group["step"] is None for group in view["whole_norms"]["groups"])
+    [missing] = [n for n in view["whole_norms"]["not_checked"] if n["ranks"] == [1]]
+    assert missing["why"] == "no_records" and missing["other_run_ids"] == ["r-own"]
+    assert "under another run ID (r-own)" in missing["reason"]
+
+
+def test_records_of_another_run_id_in_a_ranks_file_are_refused_by_name_never_combined(tmp_path):
+    """A file named as rank 1 of run r whose records are of run s (a file copied in from another job)."""
+    records = _dated(two_ranks(steps=range(3)))
+    _folder(tmp_path, {0: records[0]}, run="r")
+    with (tmp_path / "r.rank1.jsonl").open("w", encoding="utf-8") as out:
+        for row in records[1]:
+            out.write(json.dumps({**row, "run_id": "s"}) + "\n")
+    view = ev.all_ranks_evidence(tmp_path)
+    assert view["run_id"] == "r" and view["judged_ranks"] == [0] and view["unknown_ranks"] == [1]
+    assert "run s" in _entry(view, 1)["detection"]["reason"]
+    assert all(group["step"] is None for group in view["whole_norms"]["groups"])
+    assert {n["why"] for n in view["whole_norms"]["not_checked"] if n["ranks"] == [1]} == {"other_run_id"}
+
+
+def test_a_second_process_writing_as_one_rank_in_a_shared_folder_is_refused_by_name(tmp_path):
+    records = _dated(two_ranks(steps=range(3)))
+    _folder(tmp_path, records)
+    second = [{**row, "attempt": row["attempt"] + 7} for row in records[0]]
+    with (tmp_path / "r.rank0.4242.jsonl").open("w", encoding="utf-8") as out:
+        for row in second:
+            out.write(json.dumps(row) + "\n")
+    view = ev.all_ranks_evidence(tmp_path)
+    assert view["judged_ranks"] == [1] and view["unknown_ranks"] == [0]
+    reason = _entry(view, 0)["detection"]["reason"]
+    assert "r.rank0.4242.jsonl" in reason and "two processes" in reason
+    assert all(group["step"] is None for group in view["whole_norms"]["groups"])
+    assert {n["why"] for n in view["whole_norms"]["not_checked"] if n["ranks"] == [0]} == {"rank_collision"}
+
+
+def test_the_command_line_and_the_watcher_give_the_view_of_a_shared_folder(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    records = _dated(two_ranks(steps=range(4)))
+    _folder(folder, {0: records[0], 1: records[1][:2]})
+    looked = []
+
+    def appended(evidence, path):
+        looked.append(evidence[evidence_whole.WHOLE_CHECK]["groups"][0]["step"])
+        if len(looked) == 1:
+            _folder(folder, {1: records[1][2:]})
+
+    out = tmp_path / "view.json"
+    assert ev.watch(folder, out, rank="all", interval=0.0, polls=3, on_update=appended) == out
+    assert looked == [1, 3]
+    assert json.loads(out.read_text())[evidence_whole.WHOLE_CHECK] == _judges_block(records)
+    monkeypatch.setattr("sys.argv", ["tensorquill", str(folder), "--rank", "all", "-o", str(tmp_path / "cli.json")])
+    ev.main()
+    printed = capsys.readouterr().out
+    assert "Whole norms (ranks 0, 1, slices combined): step 3, whole gradient norm" in printed
+    assert json.loads((tmp_path / "cli.json").read_text())[evidence_whole.WHOLE_CHECK] == _judges_block(records)
+
+
+def test_thresholds_are_refused_for_a_shared_folder_whose_ranks_are_judged_with_the_defaults(tmp_path):
+    _folder(tmp_path, _dated(two_ranks(steps=range(2))))
+    with pytest.raises(ValueError, match="default thresholds"):
+        ev.all_ranks_evidence(tmp_path, overload_threshold=3.0)
+
+
+def test_the_mcp_all_ranks_status_reads_a_shared_folder(tmp_path):
+    from tensorquill import mcp_server
+
+    records = _dated(two_ranks(steps=range(3)))
+    _folder(tmp_path, records)
+    answer = mcp_server.get_all_ranks_status(mcp_server.Source(tmp_path), {})
+    assert answer["source"]["kind"] == "records_folder" and answer["source"]["run_id"] == "r"
+    assert answer["whole_norms"] == _judges_block(records)
+    assert [(row["rank"], row["judged"]) for row in answer["per_rank"]] == [(0, True), (1, True)]

@@ -1395,6 +1395,142 @@ def _all_ranks_freshness(evidence: Mapping[str, Any], looks: Mapping[int, Mappin
     return None
 
 
+RECORDS_STATES = ("not_read", "rank_collision", "other_run_id")
+"""The states of a rank the all-ranks view of a records folder keeps out, beside `current`, the capture-stopped look and
+`nothing_stored`: a file that could not be read just now, two processes that wrote as the rank, records of another
+run ID in the rank's file."""
+
+
+def _records_run(source: Path) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """The run the all-ranks view reads at a folder of records files, the run written to last
+    (`runs.records_folder_runs`), and the folder's runs. None for anything else: a file, a server's store."""
+    from .runs_find import records_folder_runs
+
+    runs = records_folder_runs(source)
+    return (runs[0], runs) if runs else None
+
+
+def _records_options(found: Mapping[str, Any]) -> None:
+    """`ValueError` for a threshold or another source given to the view of a records folder, whose ranks are judged
+    here with the default thresholds and nothing else."""
+    given = sorted(name for name, value in found.items() if value is not None)
+    if given:
+        raise ValueError(f"{', '.join(given)} cannot be applied to the all-ranks view of a folder of records files: its"
+                         " ranks are judged here with the default thresholds; judge one rank with them, by its file and"
+                         " --rank N")
+
+
+def _records_view(source: Path) -> dict[str, Any] | None:
+    """The all-ranks view of a run kept as records files in one folder all ranks write to (`_records_run`; the other
+    runs there are named in `read_from.other_runs_here`, never read with it): each rank
+    judged here from its records by `build_evidence` and the ranks put together by `combine_rank_evidence`, as
+    `compare` reads such a run, with the whole values the judge gives for the same records (`newest_whole` over
+    each rank's `RankSlices`, the ends and stops from the markers beside the files) under `whole_norms`. Unlike the
+    view of a store, the incidents are worked out here, from every record, at every look.
+
+    A rank is kept out, unknown with why and named in the whole values' `not_checked`, when its file cannot be read
+    just now (`not_read`: read again at the next look), when two processes wrote as it (`rank_collision`: the second
+    writer's `<run_id>.rank<N>.<pid>.jsonl`), or when its file holds records of another run ID (`other_run_id`):
+    records of two run IDs are never combined. A rank the labels name with no file of this run is `no_records`,
+    and the other run IDs this folder holds records of that rank under are said. None when `source` is not a
+    folder of records files."""
+    from . import compare as _compare
+
+    found = _records_run(source)
+    if found is None:
+        return None
+    run, runs = found
+    run_id = run["run_id"]
+    files = dict(run["files"])
+    held_out: dict[int, tuple[str, str]] = {}
+    for number, paths in sorted((run.get("other_writers") or {}).items()):
+        names = ", ".join(p.name for p in ([files[number]] if number in files else []) + list(paths))
+        held_out[number] = ("rank_collision", (
+            f"rank {number} was written by two processes at once, each in a file of its own ({names}): its records"
+            " are not one rank's, so they are refused and not combined. Give each process its own rank (the"
+            " launcher's RANK and WORLD_SIZE, never a node's LOCAL_RANK) or its own run ID"))
+        files.pop(number, None)
+    opened: dict[str, Any] | None = None
+    held: dict[str, Any] = {}
+    while files:
+        first = files[min(files)]
+        try:
+            records, unfinished = _compare._read_local(first)
+        except OSError as error:
+            said = " ".join(f"{type(error).__name__}: {error}".split())[:300]
+            held_out[min(files)] = ("not_read", f"not read: its file {first.name} could not be read just now ({said}),"
+                                                " so it is not current; the next look reads it again")
+            files.pop(min(files))
+            continue
+        try:
+            opened = _compare._open_local_all_ranks(run, files, first, records, unfinished, held=held,
+                                                    unknown_ranks={n: why for n, (_, why) in held_out.items()})
+        except _compare._runs_find.RunLookupError:
+            opened = None
+        others = {n: ids for n, rows in (held.get("rank_records") or {}).items()
+                  if (ids := sorted({str(r.get("run_id")) for r in rows})) != [run_id]}
+        if not others:
+            break
+        for number, ids in others.items():
+            held_out[number] = ("other_run_id", (
+                f"its file {files[number].name if number in files else ''} holds records of run {', '.join(ids)}, not"
+                f" of run {run_id}: records of two run IDs are never combined"))
+            files.pop(number, None)
+        held = {}
+        opened = None
+    held_out.update((n, ("not_read", why)) for n, why in (held.get("unread_ranks") or {}).items())
+    by_rank = held.get("rank_records") or {}
+    ends = held.get("run_ends") or {}
+    if opened is not None:
+        combined = {k: v for k, v in opened["evidence"].items() if k != "incidents"}
+        read_from = dict(opened["read_from"])
+    else:
+        combined = combine_rank_evidence({}, unknown_ranks={n: why for n, (_, why) in held_out.items()})
+        read_from = {"path": str(source), "kind": "local records", "rank": None, "all_ranks": True}
+    slices = {}
+    for number, rows in by_rank.items():
+        slices[number] = _ev_whole.RankSlices(number)
+        slices[number].feed(rows)
+    for number in held_out:
+        slices.pop(number, None)
+    block = _ev_whole.newest_whole(slices, stops=_ev_whole.stops_from_ends(ends), ended=_ev_whole.ended_from_ends(ends),
+                                   held_out=held_out)
+    if block is not None:
+        _ev_whole.said_elsewhere(block["not_checked"], {
+            n: [other["run_id"] for other in runs if other is not run and n in other["files"]]
+            for n in {r for entry in block["not_checked"] for r in entry.get("ranks") or ()}})
+    judged, unknown = combined.get("judged_ranks") or [], combined.get("unknown_ranks") or []
+    stopped = set(combined.get("capture_stopped_ranks") or ())
+    why = {**(read_from.get("unknown_why") or {}), **{n: said for n, (_, said) in held_out.items()}}
+    states: dict[str, list[int]] = {}
+    entries = []
+    for number in sorted({*judged, *unknown}):
+        state = ("current" if number in judged else held_out[number][0] if number in held_out
+                 else _ev_status.CAPTURE_STOPPED_LOOK if number in stopped else "nothing_stored")
+        states.setdefault(state, []).append(number)
+        detection: dict[str, Any] = {"state": state, "judged": number in judged, "source": "records"}
+        if number not in judged:
+            detection["reason"] = why.get(number) or "no record of this rank is read here"
+        entries.append({"rank": number, "detection": detection})
+    others = [other["run_id"] for other in runs if other is not run]
+    evidence = {
+        "view": _ev_common.ALL_RANKS_VIEW,
+        "view_version": ALL_RANKS_VIEW_VERSION,
+        "run_id": run_id,
+        "run": _manifest.run_block(run_id, run.get("manifest")),
+        "records_folder": str(source.resolve()),
+        "written_at_ms": int(time.time() * 1000),
+        **combined,
+        "clean_ranks": [n for n in judged if n not in (combined.get("ranks_with_incidents") or ())],
+        "ranks_by_state": states,
+        "ranks": entries,
+        "read_from": {**read_from, **({"other_runs_here": others} if others else {})},
+    }
+    if block is not None:
+        evidence[_ev_whole.WHOLE_CHECK] = block
+    return evidence
+
+
 def all_ranks_evidence(
     source: str | Path,
     *,
@@ -1412,8 +1548,10 @@ def all_ranks_evidence(
     """One look at every rank of a run: the evidence `watch(source, rank="all")` writes on its
     first look, returned and not written.
 
-    `source` is a run folder in a server's store (`runs/<run_id>`, holding `rank=<n>` folders);
-    a file or one rank's folder raises `ValueError`. The look reads each rank's
+    `source` is a run folder in a server's store (`runs/<run_id>`, holding `rank=<n>` folders),
+    or a folder of records files every rank writes to (`_records_view`: its run written to last, the detectors
+    run here on every rank's records); a file or one rank's folder raises `ValueError`. The look
+    at a store reads each rank's
     `incidents.json`, the name of its newest part and the run's `watchdog.json` (`watchdog`
     names another status file). No detector runs, so the server binary is not needed, and no
     part is opened but for one case shared with the watcher: when `flight_recorder` finds a
@@ -1435,6 +1573,11 @@ def all_ranks_evidence(
         "update_window": update_window, "below_precision": below_precision,
     }
     _ev_thresholds.check_thresholds(**given)
+    if _records_run(Path(source)) is not None:
+        _records_options({**given, "watchdog": watchdog, "traincheck": traincheck, "flight_recorder": flight_recorder,
+                          "flight_recorder_prefix": flight_recorder_prefix})
+        if (view := _records_view(Path(source))) is not None:
+            return view
     source = _all_ranks_source(source)
     status = _ev_status.read_status_once(_all_ranks_status_file(source, watchdog))
     thresholds = _ev_thresholds._given_thresholds(given)

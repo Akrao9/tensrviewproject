@@ -141,6 +141,9 @@ def test_two_ranks_of_a_real_fully_shard_label_their_slices_and_share_one_launch
     assert labels[1]["params"]["0.weight"] == {"local": 4, "whole": 12, "ranks": [0, 1]}
     assert (labels[0]["params"]["1.bias"]["local"], labels[1]["params"]["1.bias"]["local"]) == (1, 0)
     assert labels[0]["launch"] == labels[1]["launch"] and len(labels[0]["launch"]) == 32
+    # Each label names its writer's rank in the process group, the rank its records carry.
+    assert [labels[rank]["rank"] for rank in (0, 1)] == [0, 1]
+    assert all(r["rank"] == rank for rank in (0, 1) for r in every[rank])
 
 
 def _entry(index: int, out: Path, arm: str) -> None:

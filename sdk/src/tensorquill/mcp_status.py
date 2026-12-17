@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from .evidence_common import ALL_RANKS_VIEW
-from .mcp_source import ToolError, _ranges, Source, _integer
+from .mcp_source import ToolError, _ranges, Source, _integer, records_folder_view
 from .mcp_render import (
     PER_RANK_ROWS,
     _entries,
@@ -45,9 +45,10 @@ def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[s
         raise ToolError(
             f"{source.path} is one rank's {'capture' if kind == 'capture' else 'evidence file'}, so it has no all-ranks"
             " status: nothing is known here about the job's other ranks. list_incidents gives this rank's run state."
-            " For every rank, start the server on the run folder in the server's store (runs/<run_id>)."
+            " For every rank, start the server on the run folder in the server's store (runs/<run_id>), or on the"
+            " folder of records files every rank writes to."
         )
-    opened = source.open(None)
+    opened = (records_folder_view(where) if kind == "store" else None) or source.open(None)
     evidence = opened["evidence"]
     entries = _entries(opened)
     answer: dict[str, Any] = {"source": opened["source"]}
