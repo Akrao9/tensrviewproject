@@ -198,3 +198,16 @@ def test_the_mcp_source_finds_a_records_folder_through_the_module_that_defines_t
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(evidence_all_ranks, "_records_run", lambda source: None)
         assert mcp_source.records_folder_view(where) is None
+
+
+@pytest.mark.parametrize("given", [{"overload_threshold": 2.0}, {"traincheck": "checks.json"},
+                                   {"flight_recorder": "dumps"}, {"watchdog": "watchdog.json"}],
+                         ids=["threshold", "traincheck", "flight-recorder", "watchdog"])
+def test_the_all_ranks_view_of_a_records_folder_refuses_what_it_would_not_apply_by_name(folder, given):
+    """The view of a folder of records files judges its ranks here with the default thresholds and nothing else, so a
+    threshold or another source given to it raises `ValueError` naming it, never left unapplied."""
+    from tensorquill import evidence_all_ranks
+
+    _run("refused")
+    with pytest.raises(ValueError, match=f"{next(iter(given))} cannot be applied to the all-ranks view"):
+        evidence_all_ranks.all_ranks_evidence(folder / "tensorquill-out", **given)
