@@ -717,8 +717,10 @@ jobs:
             tests/test_olmo_core_two_ranks.py::test_the_callbacks_records_from_two_fsdp2_ranks_combine_into_whole_values
             tests/test_olmo_core_two_ranks.py::test_the_total_olmo_core_reduced_is_recorded_once_a_rank_and_said_to_be_the_jobs
             tests/test_olmo_core_two_ranks.py::test_both_ranks_record_skip_step_adamws_skip_on_the_same_update_as_olmo_core_says
+            tests/test_olmo_core_two_ranks.py::test_under_skip_step_adamw_the_metrics_olmo_core_reduced_before_recording_them_are_said_to_be_the_jobs
             tests/test_olmo_core_two_ranks.py::test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_said_to_be_the_jobs
             tests/test_olmo_core_metrics.py::test_by_default_every_metric_is_a_scalar_row_on_the_step_olmo_core_recorded_it_at
+            tests/test_olmo_core_metrics.py::test_an_olmo_core_evaluators_values_are_marked_the_jobs_and_its_eval_time_is_not
             tests/test_olmo_core_metrics.py::test_forwarded_rows_are_never_steps_and_leave_the_evidence_as_it_is_without_them
             tests/test_olmo_core_metrics.py::test_the_metrics_handed_over_at_a_checkpoint_save_and_at_the_end_are_in_the_file
             tests/test_olmo_core_metrics.py::test_values_that_are_not_plain_numbers_are_taken_as_log_takes_them_and_nothing_raises

@@ -105,12 +105,20 @@ def test_the_total_olmo_core_reduced_is_recorded_once_a_rank_and_said_to_be_the_
         assert "clip_grad_norm is the job's total" in words and "over this rank's slice" in words
 
 
-def test_both_ranks_record_skip_step_adamws_skip_on_the_same_update_as_olmo_core_says(tmp_path):
+@pytest.fixture(scope="module")
+def skip_run(tmp_path_factory):
+    """Both ranks' records and the folder of what each rank wrote, after a fit of 72 updates on SkipStepAdamW with a
+    loss spike planted at update 68 on each rank (the worker's `skip` case)."""
+    tmp = tmp_path_factory.mktemp("olmo-two-ranks-skip")
+    return _fit(tmp, "skip"), tmp
+
+
+def test_both_ranks_record_skip_step_adamws_skip_on_the_same_update_as_olmo_core_says(skip_run):
     """SkipStepAdamW decides from the loss reduced across ranks and the total norm, so a spike in the job's loss is
     skipped on every rank at once: over 72 updates with the spike planted at update 68 on each rank, both ranks'
     records read that update skipped by the optimizer and every other one applied, as each rank's own
     "optim/step skipped" says."""
-    folder = _fit(tmp_path, "skip")
+    folder, tmp_path = skip_run
     run = _run(folder)
     decided = {}
     for rank in (0, 1):
@@ -123,6 +131,29 @@ def test_both_ranks_record_skip_step_adamws_skip_on_the_same_update_as_olmo_core
             assert record.get("step_skipped_by") == ("optimizer" if record["step_skipped"] else None)
         decided[rank] = [(r["step"], r["step_skipped"], r.get("step_skipped_by")) for r in records]
     assert decided[0] == decided[1]
+
+
+def test_under_skip_step_adamw_the_metrics_olmo_core_reduced_before_recording_them_are_said_to_be_the_jobs(skip_run):
+    """Under a skip-step optimizer OLMo-core all-reduces the loss itself and records it with no reduce type; its total
+    norm is reduced by the clipping, the perplexity is worked out from the reduced loss, and the skip flag from both.
+    Each of those rows is marked the job's value on both ranks and equal on both; a rank's own metric recorded with no
+    reduction (`experiment/rank`) is unmarked and differs."""
+    folder, _ = skip_run
+    run = _run(folder)
+    reduced = ("train/CE loss", "train/PPL", "optim/total grad norm", "optim/step skipped")
+    rows = {}
+    for rank in (0, 1):
+        got = {}
+        for line in (folder / f"{run}.rank{rank}.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            if row.get("seq") is not None:
+                got.update({(row["step"], name): (value, row.get("whole")) for name, value in row["scalars"].items()})
+        for step in range(1, 73):
+            for name in reduced:
+                assert got[step, name][1] is True, (rank, step, name)
+            assert got[step, "experiment/rank"] == (float(rank), None)
+        rows[rank] = got
+    assert all(rows[0][step, name] == rows[1][step, name] for step in range(1, 73) for name in reduced)
 
 
 def test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_said_to_be_the_jobs(tmp_path):

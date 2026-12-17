@@ -3,8 +3,8 @@
 started with the environment of a node of its own (RANK, WORLD_SIZE 2, LOCAL_RANK 0, LOCAL_WORLD_SIZE 1), with
 TensorQuill's callback given no run ID and both ranks writing to one folder (`TENSORQUILL_DIR`). With `skip`, the
 optimizer is SkipStepAdamW, trained 72 updates with the loss spike of `test_olmo_core_callback.py` planted on every
-rank at its update 68, and each rank writes OLMo-core's own "optim/step skipped" of every update to
-`<tmp>/skips<rank>.json`. With `metrics`, OLMo-core's bookkeeping runs on its own thread (`async_bookkeeping`) and
+rank at its update 68, each rank records a metric of its own, `experiment/rank`, and writes OLMo-core's own
+"optim/step skipped" of every update to `<tmp>/skips<rank>.json`. With `metrics`, OLMo-core's bookkeeping runs on its own thread (`async_bookkeeping`) and
 collects its metrics every 3 updates; each rank records a metric of its own, `experiment/rank`, and writes what its
 callbacks were handed and on which threads to `<tmp>/metrics<rank>.json`. Not a test module."""
 
@@ -52,8 +52,14 @@ def main(tmp: Path, case: str | None) -> None:
 
             metrics = Metrics()
             trainer.add_callback("spy", metrics)
-        spy = base._SkipSpy() if skip else None
-        if spy is not None:
+        spy = None
+        if skip:
+            class SkipSpy(base._SkipSpy):
+                def post_train_batch(self) -> None:
+                    super().post_train_batch()
+                    self.trainer.record_metric("experiment/rank", float(rank))
+
+            spy = SkipSpy()
             trainer.add_callback("spy", spy)
         trainer.add_callback("tensorquill", TensorQuillCallback())
         trainer.fit()

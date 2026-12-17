@@ -42,6 +42,7 @@ _OURS = {"auto_step": ("False", "the callback ends each update itself, numbered 
          "mirror_scalars": ("False", "the callback forwards OLMo-core's metrics on the steps they belong to, and the "
                                      "mirror would record W&B's copy of them again on the step in progress")}
 _TOTAL_NORM = "optim/total grad norm"
+_REDUCED_UNMARKED = (_TOTAL_NORM, "optim/step skipped", "train/CE loss", "train/PPL")
 
 
 def _saved_step(trainer: Any, path: Any) -> int | None:
@@ -120,8 +121,15 @@ class TensorQuillCallback(Callback):
       `metrics_collect_interval` updates, at a checkpoint save and at the end; on OLMo-core's bookkeeping thread
       when it runs one) are logged with `session.log(values, step=step)`: scalar rows on the step OLMo-core names,
       never a step, the losses, evaluators' values and other callbacks' metrics alike. A metric OLMo-core reduced
-      across ranks before handing it over (one recorded with a reduce type, as the loss is) is logged with
-      `whole=True`, so its row says it is the job's value; one recorded with none is the rank's own and unmarked.
+      across ranks before handing it over is logged with `whole=True`, so its row says it is the job's value: one
+      recorded with a reduce type, and those 2.6.0 reduces before it records them with none (read in its source):
+      the total norm (`optim/total grad norm`), the loss under a skip-step optimizer (`train/CE loss`, all-reduced
+      first), the perplexity worked out from the reduced loss (`train/PPL`), the skip flag worked out from both
+      (`optim/step skipped`), and the values OLMo-core's own `EvaluatorCallback.perform_eval` records for each
+      evaluator (`<prefix>/<evaluator name>/...`), which its `Evaluator` base asks `compute_metrics()` to return
+      reduced (`LMEvaluator`'s mean is all-reduced). Any other row is unmarked, which says nothing of where its
+      value came from: a callback's own metric, the evaluation time, the learning rates, and what a subclass that
+      overrides `perform_eval` records.
       `metrics=` narrows forwarding to a list of exact names and of prefixes ending with "/" (`["train/CE loss",
       "eval/"]`); `metrics=False` forwards nothing. OLMo-core's tokens per second and MFU (`LEFT_OUT`, the
       speed monitor's names in 2.6.0) are never forwarded, so that the throughput and MFU on TensorQuill's
@@ -172,6 +180,7 @@ class TensorQuillCallback(Callback):
         self._stepped_at: int | None = None
         self._dry_run: Any = None
         self._microbatches: tuple[int, int] | None = None
+        self._evaluated: tuple[str, ...] = ()
 
     def pre_train(self) -> None:
         if self._started or self._off:
@@ -243,8 +252,13 @@ class TensorQuillCallback(Callback):
         interrupted after it, also when it raises: "train", or "not_a_step" for an evaluation at start-up, which
         OLMo-core runs before its dry-run batch. What it raises goes on to OLMo-core unchanged."""
 
+        callback = getattr(perform, "__self__", None)
+        own = type(callback).perform_eval is EvaluatorCallback.perform_eval
+
         @functools.wraps(perform)
         def perform_eval(*args: Any, **kwargs: Any) -> Any:
+            if own:
+                self._evaluating_names(callback, args[0] if args else kwargs.get("prefix", "eval"))
             marked = self._marked("eval")
             try:
                 return perform(*args, **kwargs)
@@ -253,6 +267,15 @@ class TensorQuillCallback(Callback):
                     self._guarded("perform_eval", lambda: marked.__exit__(None, None, None))
 
         return perform_eval
+
+    def _evaluating_names(self, callback: Any, prefix: Any) -> None:
+        """Keep the names OLMo-core's own `perform_eval` records its evaluators' values under,
+        `<prefix>/<evaluator>/`, which `log_metrics` marks the job's."""
+        try:
+            names = tuple(f"{prefix}/{evaluator.name}/" for evaluator in callback.evaluators)
+        except Exception:  # noqa: BLE001  a name not worked out is a value left unmarked
+            return
+        self._evaluated = tuple(dict.fromkeys(self._evaluated + names))
 
     def _ticking(self, evaluate: Callable[..., Any]) -> Callable[..., Any]:
         """The train module's `eval_batch`, which ticks the session before each batch (`Session.tick`, a count)."""
@@ -361,7 +384,8 @@ class TensorQuillCallback(Callback):
         try:
             reduced = getattr(self.trainer, "_metrics_reduce_type", None) or {}
             kept = {name: value for name, value in metrics.items() if self._forwards(name)}
-            whole = {name: value for name, value in kept.items() if reduced.get(name) is not None}
+            whole = {name: value for name, value in kept.items() if reduced.get(name) is not None
+                     or name in _REDUCED_UNMARKED or name.startswith(self._evaluated)}
             own = {name: value for name, value in kept.items() if name not in whole}
             for values, mark in ((whole, True), (own, False)):
                 if values:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import threading
+import types
 
 import pytest
 
@@ -88,16 +89,52 @@ def test_by_default_every_metric_is_a_scalar_row_on_the_step_olmo_core_recorded_
     on its own step, the evaluator's and another callback's too, and only OLMo-core's tokens-per-second and MFU
     metrics are left out."""
     spy = _Metrics()
-    _fit(tmp_path, ("spy", spy), ("eval", _Evaluation(eval_interval=6)))
+    named = types.SimpleNamespace(name="tiny")  # an evaluator under the name the override records its values with
+    _fit(tmp_path, ("spy", spy), ("eval", _Evaluation(evaluators=[named], eval_interval=6)))
     assert set(range(1, STEPS + 1)) <= set(spy.given)
     assert {"experiment/own", "train/CE loss"} <= set(spy.given[7]) and "eval/tiny/CE loss" in spy.given[6]
     assert set(LEFT_OUT) <= set(spy.given[7])
     assert _forwarded(out) == {step: {k: v for k, v in given.items() if k not in LEFT_OUT}
                                for step, given in spy.given.items()}
     whole = {(r["step"], name): r.get("whole") for r in _rows(out) if r.get("seq") is not None for name in r["scalars"]}
-    # Reduced across ranks by OLMo-core (a reduce type on record_metric): the job's; the rest said nothing of.
+    # Reduced across ranks by OLMo-core, with a reduce type on record_metric or before it records them with none (its
+    # total norm, and the perplexity it works out from the reduced loss): the job's. The rest are said nothing of: a
+    # callback's own value, and an evaluation another perform_eval records, here a rank's own mean.
     assert whole[7, "train/CE loss"] is True and whole[7, "throughput/device/data loading (s)"] is True
-    assert whole[7, "experiment/own"] is None and whole[7, "train/PPL"] is None and whole[7, "optim/total grad norm"] is None
+    assert whole[7, "train/PPL"] is True and whole[7, "optim/total grad norm"] is True
+    assert whole[7, "experiment/own"] is None and whole[6, "eval/tiny/CE loss"] is None
+
+
+class _Batches:
+    """Batches for OLMo-core's `LMEvaluator`: the same two token batches on each pass, each a fresh dict (the train
+    module's `eval_batch` pops `input_ids`), every sequence labelled "tiny"."""
+
+    def __init__(self) -> None:
+        generator = torch.Generator().manual_seed(3)
+        self.ids = [torch.randint(2, 32, (4, 16), generator=generator) for _ in range(2)]
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __iter__(self):
+        for ids in self.ids:
+            yield {"input_ids": ids.clone(), "metadata": [{"label": "tiny"}] * len(ids)}
+
+
+def test_an_olmo_core_evaluators_values_are_marked_the_jobs_and_its_eval_time_is_not(tmp_path, out):
+    """OLMo-core's own `EvaluatorCallback.perform_eval` records each evaluator's `compute_metrics()`, which its
+    `Evaluator` base asks to be reduced already (`LMEvaluator`'s mean is all-reduced over the process group): those
+    rows are marked the job's. The evaluation time it records beside them is the rank's own and is not."""
+    from olmo_core.eval.lm_evaluator import LMEvaluator
+
+    evaluator = LMEvaluator(name="lm", batches=_Batches(), labels=["tiny"], device=torch.device("cpu"))
+    spy = _Metrics()
+    _fit(tmp_path, ("spy", spy), ("lm", EvaluatorCallback(evaluators=[evaluator], eval_interval=6)))
+    assert {"eval/lm/tiny/CE loss", "eval/lm/tiny/PPL", "throughput/in-loop eval time (s)"} <= set(spy.given[6])
+    whole = {(r["step"], name): r.get("whole") for r in _rows(out) if r.get("seq") is not None for name in r["scalars"]}
+    for step in (6, 12, 18, 24):
+        assert whole[step, "eval/lm/tiny/CE loss"] is True and whole[step, "eval/lm/tiny/PPL"] is True
+        assert whole[step, "throughput/in-loop eval time (s)"] is None
 
 
 def test_forwarded_rows_are_never_steps_and_leave_the_evidence_as_it_is_without_them(tmp_path, monkeypatch):
