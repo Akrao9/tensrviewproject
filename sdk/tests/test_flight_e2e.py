@@ -468,6 +468,38 @@ def test_evaluation_is_paused_and_measured_but_a_quiet_training_phase_is_a_suspe
         assert server.terminate() == 0
 
 
+def test_a_warm_up_inside_not_a_step_reads_as_starting_then_as_a_pause_never_as_a_hang(tmp_path, toy_moe, monkeypatch):
+    """`session.not_a_step()` tells the heartbeat `not_a_step`: before the first step the rank reads `starting` past
+    the silence floor, and between two steps `paused`, with no incident either time; after it the phase is `train`."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TENSORQUILL_TOKEN", raising=False)
+    server = Server(tmp_path / "store", 0, "--silent-seconds", "1", "--silent-factor", "0", "--critical-seconds", "3",
+                    "--watchdog-seconds", "0.1", "--flush-seconds", "0.2")
+    run_dir = tmp_path / "store" / "runs" / "warm-up"
+    try:
+        session = tensorquill.init(toy_moe, run_id="warm-up", every=10, routers={"router": 4},
+                                   endpoint=server.endpoint, heartbeat_seconds=0.2)
+        with session.not_a_step():
+            toy_moe(torch.randn(16, 8)).pow(2).mean().backward()
+            _wait_for(run_dir, lambda s: s["ranks"][0]["phase"] == "not_a_step")
+            time.sleep(1.5)
+            status = _status_of(run_dir)
+            assert status["ranks"][0]["state"] == "starting" and status["ranks"][0]["severity"] is None
+            assert same_incidents_as_python(status) == []
+        toy_moe.zero_grad(set_to_none=True)
+        train(toy_moe, session, 30)
+        with session.not_a_step():
+            status = _wait_for(run_dir, lambda s: s["ranks"][0]["phase"] == "not_a_step"
+                               and s["ranks"][0]["state"] == "paused")
+            assert status["summary"] == "active" and status["ranks"][0]["severity"] is None
+            assert same_incidents_as_python(status) == []
+        _wait_for(run_dir, lambda s: s["ranks"][0]["phase"] == "train")
+        session.close()
+        _wait_for(run_dir, lambda s: s["summary"] == "finished")
+    finally:
+        assert server.terminate() == 0
+
+
 _FREEZES = """
 import os, signal, sys, time
 import torch, tensorquill

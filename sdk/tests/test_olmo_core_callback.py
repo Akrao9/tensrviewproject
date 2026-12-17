@@ -795,3 +795,75 @@ def test_with_update_sizes_the_records_have_the_keys_of_the_plain_loop_reading_t
     olmo_keys = {frozenset(r) for r in _records(out)}
     plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
     assert olmo_keys == plain_keys and len(olmo_keys) == 1 and "update_rms" in next(iter(olmo_keys))
+
+
+WALL_CLOCK = ("ts", "attempt", "data_wait", "step_time", "system")
+
+
+def _without_wall_clock(records):
+    return [{k: v for k, v in r.items() if k not in WALL_CLOCK} for r in records]
+
+
+@pytest.mark.parametrize("marked", [True, False], ids=["marked", "not-marked"])
+def test_the_dry_run_batch_is_left_out_of_the_first_record(tmp_path, out, monkeypatch, marked):
+    """Every record, the first included, equals that of a reference run in which the test replaces OLMo-core's dry run
+    with nothing and the marker with one that marks nothing (its mock batch is drawn from a generator of its own, so the
+    global stream is the same either way). The test runs the dry run with the embeddings scaled by 100 and puts them back exactly after it, so the dry run's
+    activations are larger than any step's and its largest magnitude would be kept as the first step's.
+    `not-marked`: with `Session.not_a_step` made to mark nothing, the first record differs, so the test can fail."""
+    if not marked:
+        from tensorquill.capture import Session
+        from tensorquill.capture_step import NotAStep
+
+        monkeypatch.setattr(Session, "not_a_step", lambda self: NotAStep())
+    trainer = _build(_configs(tmp_path / "run", steps=6))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    dry_runs = []
+    real = trainer.train_module.train_batch
+    embeddings = trainer.train_module.model.embeddings.weight
+
+    def train_batch(batch, dry_run=False):
+        dry_runs.append(dry_run)
+        if not dry_run:
+            return real(batch, dry_run)
+        kept = embeddings.detach().clone()
+        with torch.no_grad():
+            embeddings.mul_(100.0)
+        try:
+            return real(batch, dry_run)
+        finally:
+            with torch.no_grad():
+                embeddings.copy_(kept)
+
+    trainer.train_module.train_batch = train_batch
+    trainer.fit()
+    assert dry_runs[0] is True and dry_runs.count(True) == 1
+    reference_out = tmp_path / "reference-records"
+    with pytest.MonkeyPatch.context() as patch:
+        from tensorquill.capture import Session
+        from tensorquill.capture_step import NotAStep
+
+        patch.setenv("TENSORQUILL_DIR", str(reference_out))
+        patch.setattr(Session, "not_a_step", lambda self: NotAStep())
+        reference = _build(_configs(tmp_path / "reference", steps=6))
+        reference.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+        reference._dry_run_batch = lambda: None
+        reference.fit()
+    got, expected = _without_wall_clock(_records(out)), _without_wall_clock(_records(reference_out))
+    assert [r["step"] for r in got] == list(range(1, 7))
+    if marked:
+        assert got == expected
+    else:
+        assert got[0]["layers"] != expected[0]["layers"] and got[1:] == expected[1:]
+
+
+def test_a_fit_with_nothing_left_to_train_ends_the_marker_at_its_close(tmp_path, out):
+    """A second attempt that loads the last step runs no dry run and no epoch: the marker opened in `pre_train` is
+    ended by the session's close, which writes the end file, and the attempt records nothing."""
+    for steps in (3, 3):
+        trainer = _build(_configs(tmp_path, steps=steps), save_interval=3)
+        trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+        trainer.fit()
+        assert trainer.global_step == 3
+    assert [r["step"] for r in _records(out)] == [1, 2, 3]
+    assert _end(out)["outcome"] == "closed"

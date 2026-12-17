@@ -255,6 +255,101 @@ def _learning_rates(optimizer: Any) -> list[float] | None:
     return rates
 
 
+NOT_A_STEP_PHASE = "not_a_step"
+_KEPT_BUFFERS = ("_grad", "_clip", "_update", "_spread")
+_KEPT_FLAGS = ("_grads_recorded", "_grads_partial", "_read_all", "_by_hand", "_clip_recorded", "_clip_unread",
+               "_clip_step_calls", "_update_recorded", "_spread_recorded", "_spread_scope", "_pending_data_wait")
+
+
+class NotAStep:
+    """What `Session.not_a_step()` returns: the open marker, ended by `end()` or at the end of a `with` block.
+    One made inert (for a closed or stopped session, or while another marker is open) does nothing.
+
+    At its start it keeps what the step in progress holds (`_begin`): a copy on the device of the hooks' buffers and
+    of the gradient, total-norm, update-size and spread sums, the host flags that say which of them were read, the
+    data note (set aside, so `data()` inside starts a new one) and the held forwards' counts. At its end it puts them
+    all back (`_put_back`), so nothing gathered in between reaches a record."""
+
+    __slots__ = ("_session", "_phase", "_hooked", "_others", "_flags", "_read_now", "_held", "_data_step")
+
+    def __init__(self, session: Any = None) -> None:
+        self._session = session
+
+    def __enter__(self) -> "NotAStep":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.end()
+
+    def _begin(self) -> None:
+        s = self._session
+        with torch.no_grad():
+            self._hooked = [(b, b.clone()) for b in (s._act, *s._counts_list, *s._entropy_list) if b.numel() > 0]
+            self._others = []
+            for name in _KEPT_BUFFERS:
+                buf = getattr(s, name, None)
+                if isinstance(buf, torch.Tensor) and buf.numel() > 0:
+                    self._others.append((name, buf, buf.clone()))
+        self._flags = {name: getattr(s, name) for name in _KEPT_FLAGS}
+        self._read_now = set(s._read_now)
+        self._held = [held.n for held in s._held_forwards]
+        self._data_step, s._data_step = s._data_step, None
+        self._phase = s._phase
+        if s._phase == "train":
+            s.set_phase(NOT_A_STEP_PHASE)
+
+    def end(self) -> None:
+        """End the marker: the step in progress holds again what it held at its start, and the phase is what it was.
+        A second call, or one on an inert marker, does nothing. Never raises: an error of its own stops capture with
+        one warning."""
+        s, self._session = self._session, None
+        if s is None:
+            return
+        if s._not_a_step is self:
+            s._not_a_step = None
+        try:
+            self._put_back(s)
+        except Exception as error:  # noqa: BLE001  never into training
+            if not s._closed and not s._stopped:
+                s._stop(error, f"ending session.not_a_step() raised {_short(error)}")
+        finally:
+            if s._phase == NOT_A_STEP_PHASE:
+                s.set_phase(self._phase)
+
+    @torch.no_grad()
+    def _put_back(self, s: Any) -> None:
+        hooked = [b for b, _ in self._hooked]
+        versions = [b._version for b in hooked]
+        for buf, kept in self._hooked:
+            buf.copy_(kept)
+        if hooked:
+            _restore_versions(hooked, versions)
+        for name, buf, kept in self._others:
+            current = getattr(s, name)
+            if current is not buf:
+                current.zero_()
+            current[: kept.shape[0]].copy_(kept)
+        for name, value in self._flags.items():
+            setattr(s, name, value)
+        s._read_now.clear()
+        s._read_now.update(self._read_now)
+        for held, n in zip(s._held_forwards, self._held):
+            held.n = n
+        s._data_step = self._data_step
+
+    def cut_by_step(self, step: int, warn: Callable[..., None], stacklevel: int) -> None:
+        """A step ended while the marker was open: end it first, with one warning, so the step's record holds only
+        what was gathered before it opened."""
+        self.end()
+        warn(
+            f"TensorQuill: step {step} ended inside session.not_a_step(), which was still open; the marker is ended "
+            "there, and nothing that ran inside it is on that step's record (its layer statistics, router counts, "
+            "data notes and the gradients read inside it are left out). End the marker before the step's own "
+            "forwards.",
+            stacklevel=stacklevel,
+        )
+
+
 class _StepAccount:
     """Single owner of a session's step boundaries, optimizer leadership, closure/scaler/follower hooks,
     step commit, and signal-safe step rollback."""
@@ -1042,6 +1137,8 @@ class _StepAccount:
                optimizer_skipped: torch.Tensor | None = None) -> None:
         """Append the completed step into the on-device ring and update commit counters."""
         s = self.session
+        if s._not_a_step is not None:
+            s._not_a_step.cut_by_step(s._next_step if step is None else step, self._warn, 4 + self.wrapped)
         ticks = self.count_end()
         if s._said_later:
             s._say_later()

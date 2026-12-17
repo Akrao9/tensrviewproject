@@ -3,9 +3,11 @@
 The loop accumulates two microbatches per update, steps by hand (`auto_step=False`) and numbers its updates from 1
 as OLMo-core's `global_step` does. As OLMo-core's train module does, it clips with a total norm it computes itself
 and never calls `torch.nn.utils.clip_grad_norm_`, so the total is TensorQuill's only through `record_grad_norm`.
-The calls, in order: `init(model, auto_step=False, start_step=...)`; each update, `record_grads()` after the last
-backward and before clipping, then after the optimizer's step `record_grad_norm(total, whole=True)` (the total is the
-job's, as OLMo-core's is reduced across ranks) and `step(step=n, lr=[...])`;
+The calls, in order: `init(model, auto_step=False, start_step=...)`; `not_a_step()` around a warm-up forward and
+backward on other data before the first update (OLMo-core's dry-run batch), ended before the first update, whose
+gradients are then cleared; each update, `record_grads()` after the last backward and before clipping, then after
+the optimizer's step `record_grad_norm(total, whole=True)` (the total is the job's, as OLMo-core's is reduced across
+ranks) and `step(step=n, lr=[...])`;
 `close()` at a clean end, `with session:`'s exit with the exception when training raised, and `stop(error)` when
 the loop's own code around TensorQuill raised. Each value recorded is checked against the loop's own arithmetic.
 It imports no OLMo-core; the OLMo-core callback's tests compare their records' keys with this loop's.
@@ -82,13 +84,15 @@ class SkipBySGD(torch.optim.Optimizer):
 
 
 def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=None, model=None, skip_at=None,
-               updates=False):
+               updates=False, warm_up="marked"):
     """Train `steps` updates numbered `start + 1` on, recording into `folder`; returns what the loop itself read
     of each update before clipping, `{step: {"grad_norms": {...}, "total": ..., "moved": ..., "sizes": ...}}`
     (`moved`: whether the update changed any weight; `sizes`: each parameter's change as an RMS), and the model.
     With `skip_at` the optimizer is `SkipBySGD` skipping the updates numbered there, and its flag is given to `step`
     as the OLMo-core callback gives SkipStepAdamW's. With `updates` it is `FactorAdamW` (skipping at `skip_at`),
-    whose reader is registered and read after each step, as the callback does for SkipStepAdamW."""
+    whose reader is registered and read after each step, as the callback does for SkipStepAdamW. `warm_up`:
+    `"marked"` runs a warm-up forward and backward on other data (`_spiking`) inside `session.not_a_step()` before the
+    first update, as the callback marks OLMo-core's dry run; `"unmarked"` the same outside it; None none."""
     torch.manual_seed(0)
     model = Model() if model is None else model
     groups = [{"params": list(model.blocks.parameters()), "lr": RATES[0]},
@@ -103,6 +107,12 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
                                **reading)
     seen = {}
     try:
+        if warm_up is not None:
+            marker = session.not_a_step() if warm_up == "marked" else None
+            model(_spiking(model).expand(BATCH, DIM)).pow(2).mean().backward()
+            if marker is not None:
+                marker.end()
+            optimizer.zero_grad(set_to_none=True)
         for step in range(start + 1, start + steps + 1):
             if step == raise_at:
                 raise Planted("training raised")
@@ -141,6 +151,18 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
         raise
     session.close()
     return seen, model
+
+
+@torch.no_grad()
+def _spiking(model):
+    """An input on which the first block's linear layer gives one large value and zeros after its ReLU, so the
+    block's LayerNorm output reaches the largest magnitude a LayerNorm of `DIM` features gives, sqrt(DIM - 1), above
+    what the loop's own data reach: a warm-up on it leaves a mark on the first record's largest magnitude unless it
+    is left out. Draws from no stream."""
+    linear = model.blocks[0].linear
+    target = torch.zeros(DIM)
+    target[0] = 100.0
+    return torch.linalg.solve(linear.weight, target - linear.bias)
 
 
 def records(folder):
@@ -258,3 +280,19 @@ def test_a_skip_planted_in_an_optimizer_that_skips_by_a_factor_is_on_its_step_an
     assert [(r["step"], r["step_skipped"], r.get("step_skipped_by")) for r in got] == [
         (step, not seen[step]["moved"], None if seen[step]["moved"] else "optimizer") for step in range(1, 7)]
     assert all(r["lr"] == list(RATES) for r in got)
+
+
+def test_a_warm_up_inside_not_a_step_before_the_first_update_leaves_the_records_of_a_loop_without_it(tmp_path):
+    """The warm-up's forward and backward (`_spiking`) before the first update and inside the marker, as the callback
+    marks OLMo-core's dry run: every record equals that of the loop with no warm-up; outside the marker the first
+    record keeps the warm-up's largest magnitude, so the comparison can fail."""
+    kept = ("ts", "attempt", "data_wait", "step_time", "system")
+    runs = {}
+    for warm_up in ("marked", "unmarked", None):
+        folder = tmp_path / str(warm_up)
+        folder.mkdir()
+        plain_loop(folder, steps=4, warm_up=warm_up)
+        runs[warm_up] = [{k: v for k, v in r.items() if k not in kept} for r in records(folder)]
+    assert [r["step"] for r in runs["marked"]] == [1, 2, 3, 4]
+    assert runs["marked"] == runs[None]
+    assert runs["unmarked"][0]["layers"] != runs[None][0]["layers"] and runs["unmarked"][1:] == runs[None][1:]

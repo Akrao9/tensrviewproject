@@ -35,6 +35,19 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 from .tracker import RunInfo
 
 
+class _NoMarker:
+    """What `DisabledSession.not_a_step()` returns: `end()` and `with` do nothing."""
+
+    def end(self) -> None:
+        return None
+
+    def __enter__(self) -> "_NoMarker":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+
 class DisabledSession:
     """A session that records nothing. Made by `tensorquill.init` when capture is off; see the module."""
 
@@ -178,6 +191,10 @@ class DisabledSession:
     @contextlib.contextmanager
     def phase(self, name: str) -> Iterator[None]:
         yield
+
+    def not_a_step(self) -> "_NoMarker":
+        """A marker that marks nothing: `with` it, or call its `end()`."""
+        return _NoMarker()
 
     def stop(self, error: BaseException) -> None:
         return None

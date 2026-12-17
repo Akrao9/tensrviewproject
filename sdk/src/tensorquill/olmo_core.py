@@ -27,7 +27,7 @@ from .tracker import _brief, _say
 
 READ_AGAINST = "2.6.0"
 
-_METHODS = ("pre_train", "pre_optim_step", "post_train_batch", "on_error", "close")
+_METHODS = ("pre_train", "pre_epoch", "pre_optim_step", "post_train_batch", "on_error", "close")
 _TOTAL_NORM = "optim/total grad norm"
 
 
@@ -44,6 +44,11 @@ class TensorQuillCallback(Callback):
       is above every OLMo-core callback's (evaluators 0, the checkpointer 1, the model merger 2), so the hooks are
       on before an evaluator's `eval_on_startup` forward. A fit that fails while it loads its checkpoint, before
       `pre_train`, opens no session.
+    - **Dry run.** OLMo-core's dry-run batch, a forward and backward on random token ids between `pre_train` and
+      the first epoch, is the model's first call, so on a compiled model the hooks are traced in it; it is no step.
+      `pre_train` opens `session.not_a_step()` after `init` and the first `pre_epoch` ends it, so nothing of the
+      dry run (an `eval_on_startup` evaluation's forwards included) reaches the first record. A fit that ends before
+      any epoch (an error in the dry run, or nothing left to train) ends it when the session closes.
     - **Steps.** One record per optimizer update (`auto_step=False`), numbered with OLMo-core's `global_step`, which
       counts from 1, with the learning rate of every parameter group as the group holds it after OLMo-core's
       scheduler set it. A step OLMo-core skips on purpose (`steps_to_skip`), which runs no batch and no update,
@@ -84,8 +89,7 @@ class TensorQuillCallback(Callback):
     - **Once per trainer.** The first TensorQuill callback in the trainer's order records; another one, or the
       same one added under a second name, records nothing, said once.
 
-    Not yet carried: the dry-run batch left out of the first step, the trainer's metrics,
-    evaluation phases, checkpoint saves and loads and the microbatch count.
+    Not yet carried: the trainer's metrics, evaluation phases, checkpoint saves and loads and the microbatch count.
     """
 
     priority: ClassVar[int] = 100
@@ -97,6 +101,7 @@ class TensorQuillCallback(Callback):
         self._started = False
         self._grads_at: int | None = None
         self._stepped_at: int | None = None
+        self._dry_run: Any = None
 
     def pre_train(self) -> None:
         if self._started or self._off:
@@ -128,6 +133,13 @@ class TensorQuillCallback(Callback):
         self.session = init(self.trainer.train_module.model, auto_step=False, **kwargs)
         if self.session.updates:
             self.trainer.train_module.optim.register_step_post_hook(self._read_updates)
+        self._dry_run = self.session.not_a_step()
+
+    def pre_epoch(self) -> None:
+        """End the marker `pre_train` opened around OLMo-core's dry-run batch: the first epoch starts after it."""
+        if self._dry_run is not None:
+            dry_run, self._dry_run = self._dry_run, None
+            self._guarded("pre_epoch", dry_run.end)
 
     def _read_updates(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """After each step of the trainer's optimizer, before OLMo-core clears the gradients, read the sizes of the

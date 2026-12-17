@@ -155,6 +155,7 @@ from .capture_options import (
 )
 from .capture_step import (
     FOREIGN_STEPS_WARNING,
+    NotAStep,
     _CALLER_SKIPPED,
     _CLIP_CALLS,
     _CLIP_WHOLE,
@@ -921,6 +922,7 @@ class Session:
         self._closed = False
         self._pid = os.getpid()
         self._phase = "train"
+        self._not_a_step: NotAStep | None = None
         self._ticks = 0
         self._error: BaseException | None = None
         self._error_said: tuple[str, str] | None = None
@@ -4607,6 +4609,49 @@ class Session:
             if not self._closed:
                 self.set_phase(previous)
 
+    def not_a_step(self) -> NotAStep:
+        """Mark what runs from this call until the marker's `end()` as no step: a forward and backward that trains
+        nothing, such as the warm-up batch a trainer runs before its first step to compile the model (OLMo-core's
+        dry run). `with session.not_a_step(): ...` ends it at the block's end, also when the block raises;
+        `marker = session.not_a_step()` and later `marker.end()` fit where no block does (a framework's callbacks).
+
+        The hooks run inside it as anywhere, so a model compiled in place is traced with them at its first call
+        there, and nothing they or this session's calls gather inside it reaches a record: the layer statistics
+        (their largest magnitude too), the router counts and token entropy, the token and batch statistics noted
+        with `data()` (so also by `watch_loader`), the gradient norms `record_grads()` reads, a total given to
+        `record_grad_norm()`, the update sizes `record_updates()` reads and the replica spread. At its end the step
+        in progress holds again what it held when the marker opened, so a marker opened between two microbatches
+        keeps the first. The step count does not move. While it is open the phase is `"not_a_step"` (when it was
+        `"train"`; another phase is left as it is): a fetch inside it is no `data_wait`, its time is left out of
+        the next step's `step_time`, and the heartbeat and the beat file say `not_a_step`, which the server reads
+        as a pause, not a hang. Not left out: a value given to `log()` without `step=`, which goes on the next
+        step's record as one logged before that step's forwards does (give `step=` for a value of the warm-up
+        itself), a checkpoint noted with `checkpoint()`, and what is said once of a layer, a router or a parameter
+        that cannot be read.
+
+        A step that ends while it is open (`step()`, `record_step()`, or with automatic steps `optimizer.step()`
+        or `scaler.update()`) ends it first, with one warning: nothing that ran inside it is on that step's
+        record, which holds what was gathered before the marker opened, and the step is numbered and recorded as
+        any other. `close()` ends it too. A second `not_a_step()` while one is open marks nothing (the first one's
+        end decides), nor does one on a closed session or one whose capture has stopped. Nothing of its own is
+        raised into training: an error in it stops capture with one warning, and an exception raised inside a
+        `with` block comes out unchanged, after the marker has ended.
+
+        Its cost: at its start a copy on the device of the step's buffers (the layer statistics, router counts and
+        the gradient, total-norm and update-size sums), at its end one copy back; nothing in a hook, and no wait for
+        the device."""
+        if self._closed_call("not_a_step()") or self._not_a_step is not None:
+            return NotAStep()
+        marker = NotAStep(self)
+        try:
+            marker._begin()
+        except Exception as error:  # noqa: BLE001  never into training
+            marker._session = None
+            self._stop(error, f"session.not_a_step() raised {_short(error)}")
+            return NotAStep()
+        self._not_a_step = marker
+        return marker
+
     def _closed_call(self, what: str) -> bool:
         """Whether the session is closed, so the public call `what` must do nothing. A closed
         session's writer thread has stopped: a step or flush queued for it would fill the writer's
@@ -4716,6 +4761,8 @@ class Session:
         once: a fork is no rank of the job."""
         if self._closed and not self._close_owed:
             return
+        if self._not_a_step is not None:
+            self._not_a_step.end()
         try:
             self._closed, self._close_owed = True, False
             self._step_account.clear_on_close()

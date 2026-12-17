@@ -47,6 +47,7 @@ the same day. Nothing here has run on a GPU."""
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import importlib.util
@@ -148,6 +149,10 @@ def _attempt(capture, steps_by, execution, case, device, out, start, stop, saved
     data = torch.randn(SAMPLES, DIM).to(device)
     order = torch.randperm(SAMPLES).to(device)
     microbatches = 2 if case == "accumulation" else 1
+    if case == "warm_up" and start == 0:
+        with session.not_a_step() if session is not None else contextlib.nullcontext():
+            runner(data[:BATCH] * 3).float().pow(2).mean().backward()
+        optimizer.zero_grad()
     for step in range(start, stop):
         optimizer.zero_grad()
         for micro in range(microbatches):
@@ -291,6 +296,16 @@ def test_capture_leaves_parameters_gradients_and_streams_as_the_uncaptured_run_h
 def test_capture_leaves_the_run_unchanged_in_each_way_a_loop_drives_it(case, steps_by):
     run = _run(CAPTURE["default"], steps_by=steps_by, case=case)
     assert _differences(run, _reference(case=case)) == []
+
+
+@pytest.mark.parametrize("execution", EXECUTIONS)
+@pytest.mark.parametrize("steps_by", ["auto", "manual"])
+@pytest.mark.parametrize("capture", ["default", "full", "routers"])
+def test_a_warm_up_inside_not_a_step_leaves_the_run_unchanged(capture, steps_by, execution):
+    """A forward and backward before the first step, inside `session.not_a_step()` (the first compiled call where the
+    model is compiled), then its gradients cleared: the run is the uncaptured run that makes the same warm-up."""
+    run = _run(CAPTURE[capture], steps_by=steps_by, execution=execution, case="warm_up")
+    assert _differences(run, _reference(execution, case="warm_up")) == []
 
 
 PROBE_BATCH = torch.randn(BATCH, DIM, generator=torch.Generator().manual_seed(11))
