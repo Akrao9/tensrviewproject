@@ -218,8 +218,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
             " refused with the IDs, as list_incidents refuses them: a series is of one run. A router's series carries"
             " `moe_source` and `moe_source_words` where the capture said how it read the routing: \"the dispatched"
             " assignments\" only when `point` is dispatched. A sharded parameter's own values on a rank are its slice's;"
-            " `whole` gives the whole parameter's from a run folder's ranks, per replica group, and names each step"
-            " where a rank's slice was missing and why, with no value made from fewer ranks."
+            " `whole` gives the whole parameter's from the ranks of a run folder in a store or of a folder of records"
+            " files every rank writes to, per replica group, and names each step where a rank's slice was missing and"
+            " why, with no value made from fewer ranks."
         ),
         "inputSchema": {
             "type": "object",
@@ -238,7 +239,8 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 "rank": _RANK,
                 "whole": {"type": "boolean",
                           "description": "For a sharded parameter, or grad_norm for the whole model's total, of a run"
-                                         " folder in a store: the whole values combined from every rank's slices,"
+                                         " folder in a store or a folder of records files every rank writes to: the"
+                                         " whole values combined from every rank's slices,"
                                          " with each rank's own and the steps where one was not made, and why."},
             },
             "required": ["name"],
