@@ -11,7 +11,9 @@ left on fails 2 (the W&B case and the options case); the left-out names forwarde
 metrics: with the train module's `train_batch` left unwrapped, 7 fail here (and the two-rank metrics case); with
 records from every thread noted, 4 (and the two-rank case); with the noting unguarded, the 2 error rows; with the
 namespace not joined, the 2 rows of the planted name; with the names left out on every step, 5 (and the two-rank
-case).
+case). The names read through the signature of what is in the place of the trainer's `record_metric`, as before,
+fail 2 (the pass-through rows); the namespace given fourth not read, 3; a name that cannot be read taken as an error,
+which turns forwarding off, 1.
 """
 
 from __future__ import annotations
@@ -545,6 +547,69 @@ def test_an_error_while_noting_the_dry_runs_metrics_forwards_none_said_once_and_
     assert DRY_RUN in spy.given[0]
     assert _forwarded(out) == {} and len(_records(out)) == STEPS
     assert _end(out)["outcome"] == "closed"
+
+
+def _passing_through(trainer, by_metric: bool) -> None:
+    """Another tool's pass-through on the trainer's `record_metric`, `(*args, **kwargs)`; with `by_metric`, one that
+    also takes the name as `metric=`, which OLMo-core's `Trainer.record_metric` does not."""
+    real = trainer.record_metric
+    if by_metric:
+        def record_metric(*args, metric=None, **kwargs):
+            return real(*args, **kwargs) if metric is None else real(metric, *args, **kwargs)
+    else:
+        def record_metric(*args, **kwargs):
+            return real(*args, **kwargs)
+    trainer.record_metric = record_metric
+
+
+UNREAD = "train/planted under metric="
+
+
+@pytest.mark.parametrize("wrapped", ["olmo-cores-own", "a-pass-through", "a-name-not-read"])
+def test_the_dry_runs_names_are_read_in_olmo_cores_order_whatever_is_in_place_of_record_metric(tmp_path, out, caplog,
+                                                                                            wrapped):
+    """The dry run records through the trainer's `record_metric` as it is when the dry run runs: OLMo-core's own, or
+    another tool's `(*args, **kwargs)` pass-through put on it before the fit. Each name is read as OLMo-core's
+    `Trainer.record_metric(name, value, reduce_type, namespace, ...)` takes it, the namespace given fourth or as
+    `namespace=`, so each is left out on step 0 and every other value is forwarded, with nothing said. A name given
+    as nothing OLMo-core takes (`metric=`, which the pass-through knows) cannot be read: that value is forwarded and
+    said once, and every other name of the dry run is still left out. The pass-through is on the trainer after the
+    fit."""
+    import warnings
+
+    spy = _Metrics()
+    trainer = _fit(tmp_path, ("spy", spy), interval=1, start=False)
+    if wrapped != "olmo-cores-own":
+        _passing_through(trainer, by_metric=wrapped == "a-name-not-read")
+    in_place = trainer.record_metric
+    module, real = trainer.train_module, trainer.train_module.train_batch
+
+    def train_batch(batch, dry_run=False):
+        if dry_run:
+            trainer.record_metric("planted fourth", 0.25, None, "train")
+            trainer.record_metric(name="planted by name", value=0.5, namespace="train")
+            if wrapped == "a-name-not-read":
+                trainer.record_metric(metric=UNREAD, value=0.75)
+        return real(batch, dry_run=dry_run)
+
+    module.train_batch = train_batch
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trainer.fit()
+    assert trainer.global_step == STEPS
+    planted = {DRY_RUN, "train/planted fourth", "train/planted by name"}
+    assert planted <= set(spy.given[0])
+    kept = {step: {name: value for name, value in values.items()
+                   if name not in LEFT_OUT and not (step == 0 and name in planted)}
+            for step, values in spy.given.items()}
+    assert _forwarded(out) == {step: values for step, values in kept.items() if values}
+    said = _said(caught, caplog.records)
+    if wrapped == "a-name-not-read":
+        assert _forwarded(out)[0][UNREAD] == 0.75
+        assert len(said) == 1 and "dry-run batch" in said[0] and "step 0" in said[0], said
+    else:
+        assert said == []
+    assert trainer.record_metric == in_place
 
 
 def test_forwarded_rows_go_through_the_real_server_as_scalar_rows_with_their_marks(tmp_path, monkeypatch):

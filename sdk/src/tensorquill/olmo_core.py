@@ -84,7 +84,11 @@ class TensorQuillCallback(Callback):
       other value of that step is forwarded: the duration of the save before training or of the load, an
       `eval_on_startup` evaluation, another callback's values, one recorded on another thread meanwhile (an
       asynchronous save completing). OLMo-core and the other callbacks are still handed them. A value recorded on
-      that step under one of those names before or after the dry run is left out with it.
+      that step under one of those names before or after the dry run is left out with it. Each name is read from the
+      call as OLMo-core's `Trainer.record_metric(name, value, reduce_type, namespace, ...)` takes it, the name first or
+      `name=` and the namespace fourth or `namespace=`, whatever is in that method's place (a subclass's, another
+      tool's `(*args, **kwargs)` pass-through); a value whose name is given otherwise cannot be told apart, is
+      forwarded, and is said once.
     - **Steps.** One record per optimizer update (`auto_step=False`), numbered with OLMo-core's `global_step`, which
       counts from 1, with the learning rate of every parameter group as the group holds it after OLMo-core's
       scheduler set it. A step OLMo-core skips on purpose (`steps_to_skip`), which runs no batch and no update,
@@ -323,10 +327,11 @@ class TensorQuillCallback(Callback):
         """Put a pass-through on the trainer's `record_metric` that notes the name of each metric recorded on this
         thread, and return what takes it off again and keeps the names, with the step they were recorded on, for
         `log_metrics` to leave out. Values recorded on another thread meanwhile (an asynchronous save completing)
-        are not noted. Any error here turns forwarding off, said once, and never reaches OLMo-core."""
+        are not noted. A name `_recorded_name` cannot read is not noted and is said once when the dry run ends. Any
+        error here turns forwarding off, said once, and never reaches OLMo-core."""
         what = "tell the metrics of OLMo-core's dry-run batch apart"
         try:
-            trainer, names, thread = self.trainer, set(), threading.get_ident()
+            trainer, names, unread, thread = self.trainer, set(), [0], threading.get_ident()
             recorded = trainer.record_metric
             own = vars(trainer).get("record_metric")
 
@@ -334,7 +339,11 @@ class TensorQuillCallback(Callback):
                 result = recorded(*given, **named)
                 if threading.get_ident() == thread:
                     try:
-                        names.add(_recorded_name(recorded, given, named))
+                        name = _recorded_name(given, named)
+                        if name is None:
+                            unread[0] += 1
+                        else:
+                            names.add(name)
                     except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
                         self._forward_none(error, what)
                 return result
@@ -351,6 +360,11 @@ class TensorQuillCallback(Callback):
                 else:
                     trainer.record_metric = own
                 self._dry_run_metrics = (trainer.global_step, frozenset(names))
+                if unread[0] and self.metrics is not False:
+                    _say(f"TensorQuill's OLMo-core callback could not read the name of {unread[0]} metric(s) recorded "
+                         "in OLMo-core's dry-run batch (given neither first nor as name= to the trainer's "
+                         "record_metric), so they are not left out of the forwarded values of step "
+                         f"{trainer.global_step}; forwarding goes on.", stacklevel=4)
             except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
                 self._forward_none(error, what)
 
@@ -545,11 +559,16 @@ class TensorQuillCallback(Callback):
             pass
 
 
-def _recorded_name(record_metric: Callable[..., Any], args: Any, kwargs: Any) -> str:
-    """The name `Trainer.record_metric(name, value, reduce_type, namespace, ...)` records a value under: `name`, or
-    `<namespace>/<name>` with one slash between them, as OLMo-core 2.6.0 joins them."""
-    given = inspect.signature(record_metric).bind(*args, **kwargs).arguments
-    name, namespace = given["name"], given.get("namespace")
+def _recorded_name(args: Any, kwargs: Any) -> str | None:
+    """The name a call of the trainer's `record_metric` records a value under, read from the call's arguments as
+    OLMo-core 2.6.0's `Trainer.record_metric(name, value, reduce_type, namespace, ...)` takes them, whatever is in
+    its place (a subclass's method, another tool's `(*args, **kwargs)` pass-through): the name first or `name=`,
+    the namespace fourth or `namespace=`, joined as OLMo-core joins them, `<namespace>/<name>` with one slash
+    between. None when the name is not text there or the namespace is neither None nor text."""
+    name = kwargs["name"] if "name" in kwargs else args[0] if args else None
+    namespace = kwargs["namespace"] if "namespace" in kwargs else args[3] if len(args) > 3 else None
+    if not isinstance(name, str) or not (namespace is None or isinstance(namespace, str)):
+        return None
     return name if namespace is None else f"{namespace.rstrip('/')}/{name.lstrip('/')}"
 
 

@@ -745,6 +745,9 @@ jobs:
             tests/test_olmo_core_metrics.py::test_a_value_recorded_on_another_thread_while_the_dry_run_runs_is_forwarded
             tests/test_olmo_core_metrics.py::test_an_error_while_noting_the_dry_runs_metrics_forwards_none_said_once_and_training_goes_on[warnings]
             tests/test_olmo_core_metrics.py::test_an_error_while_noting_the_dry_runs_metrics_forwards_none_said_once_and_training_goes_on[warnings-as-errors]
+            tests/test_olmo_core_metrics.py::test_the_dry_runs_names_are_read_in_olmo_cores_order_whatever_is_in_place_of_record_metric[olmo-cores-own]
+            tests/test_olmo_core_metrics.py::test_the_dry_runs_names_are_read_in_olmo_cores_order_whatever_is_in_place_of_record_metric[a-pass-through]
+            tests/test_olmo_core_metrics.py::test_the_dry_runs_names_are_read_in_olmo_cores_order_whatever_is_in_place_of_record_metric[a-name-not-read]
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_values_logged_late_for_past_steps_are_scalar_rows_on_those_steps_marked_whole_when_told
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_second_thread_logging_past_steps_while_training_steps_flushes_and_closes_loses_nothing
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_values_logged_after_capture_stopped_or_closed_are_dropped_and_change_nothing[stopped]
