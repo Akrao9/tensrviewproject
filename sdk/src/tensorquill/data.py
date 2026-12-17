@@ -1552,6 +1552,7 @@ def trainer_global_step(folder: Any, names: Iterable[str]) -> int | None:
 
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _CONTROL_OR_SPACE = "".join(map(chr, range(0x21)))
+_TAB_AND_LINE_BREAKS = str.maketrans("", "", "\t\r\n")
 
 
 def list_folder(text: str) -> tuple[list[str] | None, str | None]:
@@ -1580,14 +1581,14 @@ def folder_text(text: str) -> tuple[str, list[str] | None]:
     past a `?` or a `#`, neither what comes before it (a secret's first part) nor what follows (a query's signature)
     is safe, and the scheme alone is kept (`unsplit`).
 
-    Any text that holds `://` is read as a URL, from its first character that is no space or control character (a
-    URL parser leaves those out, and tabs and line breaks anywhere): what comes before the first `://` is its scheme.
-    A scheme no URL parser takes (one in quotes, or after a byte-order mark) leaves the URL no authority, so an `@`
-    past the `://` takes out all before it, as `userinfo_or_path`. A text taken apart is written from that first
-    character; one with nothing taken out is written as given."""
-    if "://" not in text:
+    Any text that holds `://` once its tabs and line breaks are left out is read as a URL, from its first character
+    that is no space or control character (a URL parser leaves out both): what comes before the first `://` is its
+    scheme. A scheme no URL parser takes (one in quotes, or after a byte-order mark) leaves the URL no authority, so
+    an `@` past the `://` takes out all before it, as `userinfo_or_path`. A text taken apart is written from that
+    first character, without its tabs and line breaks; one with nothing taken out is written as given."""
+    url = text.translate(_TAB_AND_LINE_BREAKS).lstrip(_CONTROL_OR_SPACE)
+    if "://" not in url:
         return text, None
-    url = text.lstrip(_CONTROL_OR_SPACE)
     scheme, rest = url.split("://", 1)
     try:
         parts = urllib.parse.urlsplit(url)

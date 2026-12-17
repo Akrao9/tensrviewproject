@@ -181,10 +181,12 @@ def test_a_folder_whose_contents_are_not_read_is_recorded_with_why_also_without_
     ("s\n3://key:secret@bucket/run", "s3://bucket/run", ["userinfo"], ["key", "secret"]),
     ("\ufeffs3://key:secret@bucket/run", "\ufeffs3://bucket/run", ["userinfo_or_path"], ["key", "secret"]),
     ("'s3://key:secret@bucket/run'", "'s3://bucket/run'", ["userinfo_or_path"], ["key", "secret"]),
+    ("s3:\n//key:secret@bucket/run", "s3://bucket/run", ["userinfo"], ["key", "secret"]),
+    ("s3:/\t/key:secret@bucket/run", "s3://bucket/run", ["userinfo"], ["key", "secret"]),
 ], ids=["userinfo", "all-three", "none", "at-and-colon-in-the-secret", "percent-encoded", "slash-in-the-secret",
         "question-mark-in-the-secret", "hash-in-the-secret", "at-in-the-path", "at-in-the-query", "at-in-the-fragment",
         "a-space-first", "a-newline-first", "a-tab-and-a-control-character-first", "a-newline-in-the-scheme",
-        "a-byte-order-mark-first", "in-quotes"])
+        "a-byte-order-mark-first", "in-quotes", "a-newline-in-the-separator", "a-tab-in-the-separator"])
 def test_a_urls_userinfo_query_and_fragment_are_taken_out_of_the_folder_on_the_record(given, kept, removed, hidden):
     """`record_folder=True` writes a URL folder without its userinfo, query and fragment, which can hold a key, a
     password or a signed token, and names what was taken out (`folder_removed`); a URL without them is written as
