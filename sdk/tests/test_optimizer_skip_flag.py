@@ -510,19 +510,22 @@ def test_a_flag_that_cannot_be_read_is_named_in_the_evidence_and_its_summary_and
     assert f"Not checked (skip_flag): {reason}" in evidence.incident_summary(found)
 
 
-@pytest.mark.parametrize("sizes", [True, False], ids=["update-sizes", "no-update-sizes"])
-def test_a_flag_not_read_makes_the_spike_kinds_whose_input_the_run_carries_unavailable(sizes):
+@pytest.mark.parametrize("sizes, norms", [(True, True), (False, True), (True, False)],
+                         ids=["update-sizes", "no-update-sizes", "update-sizes-alone"])
+def test_a_flag_not_read_makes_the_spike_kinds_whose_input_the_run_carries_unavailable(sizes, norms):
     """A step whose flag could not be read is left out whole by the gradient-spike and update-spike rules, so each reads
-    `unavailable` once the run carries its input, as for a gradient that was not read. A run with no update sizes keeps
-    `update_spike` not configured. `stalled_weights` and `non_finite` judge the steps around it and its activations,
-    and stay checked."""
-    rows = [{"step": s, "grad_norm": 1.0, "grad_norms": {"w": 1.0}, "weights_unchanged": [],
+    `unavailable` once the run carries its input, as for a gradient that was not read: a total gradient norm for the
+    one, update sizes for the other, each whatever the run carries of the other's. A run with no update sizes keeps
+    `update_spike` not configured, one with no gradient norm `grad_spike` (and `stalled_weights`, which needs the
+    gradients). `stalled_weights` and `non_finite` judge the steps around it and its activations, and stay checked."""
+    rows = [{"step": s, **({"grad_norm": 1.0, "grad_norms": {"w": 1.0}} if norms else {}), "weights_unchanged": [],
              **({"update_rms": {"w": 1e-3}} if sizes else {}), "layers": {"fc": {"mean": 0.0, "abs_max": 1.0}}}
             for s in range(6)]
     rows[3].update(step_skipped=True, step_skipped_by="optimizer", step_skipped_not_read="not finite")
     found = tensorquill.build_evidence(rows)
-    kinds = ["grad_spike", "update_spike"] if sizes else ["grad_spike"]
+    kinds = [kind for kind, carried in (("grad_spike", norms), ("update_spike", sizes)) if carried]
     assert [c.get("kinds") for c in found["not_checked"] if c.get("check") == "skip_flag"] == [kinds]
     values = {kind: found["kind_checks"][kind]["value"] for kind in ("grad_spike", "update_spike", "stalled_weights", "non_finite")}
-    assert values == {"grad_spike": "unavailable", "update_spike": "unavailable" if sizes else "not_configured",
-                      "stalled_weights": "checked", "non_finite": "checked"}
+    assert values == {"grad_spike": "unavailable" if norms else "not_configured",
+                      "update_spike": "unavailable" if sizes else "not_configured",
+                      "stalled_weights": "checked" if norms else "not_configured", "non_finite": "checked"}

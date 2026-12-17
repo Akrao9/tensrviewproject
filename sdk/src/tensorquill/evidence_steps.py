@@ -430,9 +430,9 @@ class _SkippedUpdates:
         counts, inputs = self.counts, self.inputs
         for record in records:
             self.keyed = self.keyed or "step_skipped_by" in record
-            if len(inputs) < len(SKIP_FLAG_KINDS) and (
-                    _ev_common._carried(record.get("grad_norm")) or _ev_common._carried(record.get("clip_grad_norm"))):
-                inputs.add("grad_spike")
+            if len(inputs) < len(SKIP_FLAG_KINDS):
+                if _ev_common._carried(record.get("grad_norm")) or _ev_common._carried(record.get("clip_grad_norm")):
+                    inputs.add("grad_spike")
                 if _ev_common._held_update_sizes(record) and not record.get("step_skipped"):
                     inputs.add("update_spike")
             by = skipped_by(record)

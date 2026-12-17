@@ -162,6 +162,13 @@ cases = {
     {"incident_kinds_absent": ["grad_spike"], "kind_values": {"grad_spike": "unavailable", "update_spike": "not_configured"},
      "not_checked": [{"check": "skip_flag", "kinds": ["grad_spike"], "steps": 1, "first_step": 40, "reason": NOT_READ}], "run_state": "degraded",
      "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}}}),
+ "an_unread_skip_flag_in_a_run_of_update_sizes_with_no_gradient_norm": new(1, "Forty-six steps with update sizes and no total gradient norm, one of them a step whose optimizer's skip flag could not be read (its record holds no update size, as capture leaves out the sizes of a skipped update). The update-spike rule left the step out whole, so it reads unavailable and the check is listed with that kind alone; the gradient-spike rule had no gradient norm and stays not configured.",
+    {"records": [{"step": s, "update_rms": {"blk.weight": 0.01 + 0.0001 * (s % 3)}} if s != 40 else
+                 {"step": s, "step_skipped": True, "step_skipped_by": "optimizer", "step_skipped_not_read": NOT_READ}
+                 for s in range(46)]},
+    {"incident_kinds_absent": ["update_spike"], "kind_values": {"update_spike": "unavailable", "grad_spike": "not_configured"},
+     "not_checked": [{"check": "skip_flag", "kinds": ["update_spike"], "steps": 1, "first_step": 40, "reason": NOT_READ}], "run_state": "degraded",
+     "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}}}),
  "caller_skips_inside_a_run_of_scaler_skips": new(1, "Two applied steps, five skips the scaler reported, three only the caller reported, five more the scaler reported. The caller's are passed over: they neither add to the streak nor end it, and are in neither count. Ten in a row are reached at the last step.",
     {"records": skips(5, "scaler", before=2) + [{"step": 7 + k, "step_skipped": True, "step_skipped_by": "caller"} for k in range(3)]
                 + [{"step": 10 + k, "step_skipped": True, "step_skipped_by": "scaler"} for k in range(5)]},

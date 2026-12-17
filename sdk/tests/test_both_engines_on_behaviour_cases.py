@@ -139,6 +139,10 @@ VERDICTS = {
         [], "degraded", ["skip_flag"], ["grad_spike"],
         ["non_finite", "repeated_steps"],
         {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}),
+    "an_unread_skip_flag_in_a_run_of_update_sizes_with_no_gradient_norm": (
+        [], "degraded", ["skip_flag"], ["update_spike"],
+        ["repeated_steps"],
+        {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}),
     "caller_skips_inside_a_run_of_scaler_skips": (
         [("loss_scale_trouble", 14)], "unhealthy", [], [],
         ["loss_scale_trouble", "repeated_steps"],
@@ -211,7 +215,7 @@ VERDICTS = {
 
 
 def test_the_cases_over_records_are_all_here():
-    assert len(_OVER_RECORDS) == 40
+    assert len(_OVER_RECORDS) == 41
     assert [name for name, _ in _OVER_RECORDS] == list(VERDICTS)
 
 
