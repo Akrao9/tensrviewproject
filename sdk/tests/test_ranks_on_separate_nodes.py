@@ -2,8 +2,9 @@
 on several nodes. Each node has its own clock, so a rank's `attempt` (its `init`'s start in Unix milliseconds) and `ts`
 are its node's; slices are paired by launch and step, and starts are ordered by each rank's own attempts.
 
-Every row builds its records by hand, so it needs neither torch.distributed nor pyarrow nor the server binary, and runs
-on every floor. The worked values are those of `test_whole_norms.py`: slices of 3 and 4 make 5.
+Every row builds its records by hand, so it needs no torch.distributed and runs on every floor; the rows that send
+them through a server need the server binary and pyarrow, and run in CI's server job. The worked values are those of
+`test_whole_norms.py`: slices of 3 and 4 make 5.
 """
 
 from __future__ import annotations
@@ -11,12 +12,16 @@ from __future__ import annotations
 import copy
 import json
 import os
+import subprocess
+import sys
+import time
 
 import pytest
 
 from tensorquill import evidence as ev
 from tensorquill import evidence_whole
 
+from _judge_harness import HAS_BINARY, HAS_PYARROW
 from test_whole_norms import LATER, LAUNCH, two_ranks, whole
 
 HOURS = 3 * 3600 * 1000
@@ -336,7 +341,7 @@ def test_the_mcp_whole_series_of_a_shared_folder_gives_every_steps_values_and_na
         for row in records[1]:
             out.write(json.dumps({**row, "attempt": row["attempt"] + 7}) + "\n")
     kept = mcp_server.get_series(mcp_server.Source(tmp_path), {"name": "w", "whole": True})
-    assert all(value is None for group in kept["groups"] for value in group["values"]["grad_norm"])
+    assert kept["groups"] == []
     assert {(n["why"], tuple(n["ranks"])) for n in kept["not_checked"]} == {("rank_collision", (1,))}
 
 def test_a_total_norm_recorded_whole_by_the_caller_is_said_to_be_the_jobs_not_a_slices():
@@ -350,3 +355,118 @@ def test_a_total_norm_recorded_whole_by_the_caller_is_said_to_be_the_jobs_not_a_
     assert "clip_grad_norm" not in block and "clip_grad_norm" not in block["words"]
     then_own = {**whole, **{(rank, 1): {"clip_grad_norm": 4.0} for rank in (0, 1)}}
     assert "clip_grad_norm" not in ev.build_evidence(two_ranks(steps=range(2), extra=then_own)[1])["slices"]
+
+
+def _sent_to_one_server(tmp_path, first, second, ready):
+    """Rank 0's records of two processes, each in a folder of its own node, sent to one server with
+    `python -m tensorquill send`, the first node's before the second's: the store's run folder, its all-ranks view
+    once `ready(view)`, and the two sends."""
+    from _judge_harness import JudgedServer
+
+    nodes = [tmp_path / "node0", tmp_path / "node1"]
+    for node, rows in zip(nodes, (first, second)):
+        node.mkdir()
+        _folder(node, {0: [{**row, "ts": float(row["step"])} for row in rows]})
+    folder = tmp_path / "store" / "runs" / "r"
+    server = JudgedServer(tmp_path / "store")
+    try:
+        sent = [subprocess.run([sys.executable, "-m", "tensorquill", "send", str(node), "--endpoint", server.endpoint],
+                               capture_output=True, text=True, timeout=120) for node in nodes]
+        deadline = time.monotonic() + 60
+        while True:
+            view = ev.all_ranks_evidence(folder) if folder.is_dir() else None
+            if view is not None and ready(view):
+                break
+            assert time.monotonic() < deadline, f"the store's view never got there: {view}"
+            time.sleep(0.3)
+    finally:
+        assert server.terminate() == 0
+    return folder, view, sent
+
+
+def _rank_0_twice(attempt_apart=True, labelled=True):
+    """The two processes of `_two_writers_of_rank_0`, each one's rows apart."""
+    records = _two_writers_of_rank_0(_dated(two_ranks(steps=range(3))))
+    first = [row for row in records[0] if row["attempt"] == records[0][0]["attempt"]]
+    second = [row for row in records[0] if row["attempt"] != records[0][0]["attempt"]]
+    if not attempt_apart:
+        second = [{**row, "attempt": first[0]["attempt"]} for row in second]
+    if not labelled:
+        first, second = ([{k: v for k, v in row.items() if k != "slices"} for row in rows] for rows in (first, second))
+    return first, second
+
+
+def _stored_attempts(folder):
+    return sorted(int(p.name.split("=")[1]) for p in (folder / "rank=0").glob("attempt=*"))
+
+
+def _refused(view):
+    return any(e["why"] == "rank_not_global" for e in (view.get(evidence_whole.WHOLE_CHECK) or {}).get("not_checked") or ())
+
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")
+@pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
+def test_two_nodes_sending_to_one_server_as_one_rank_are_refused_by_name_when_their_labels_say_so(tmp_path):
+    """Ranks 0 and 1 of one start's process group both write as rank 0, each on a node of its own, and each node's
+    folder is sent to one server. Each process took its own attempt, so the store keeps two attempts of rank 0 and
+    judges rank 0 from the one claimed last. Each writer's label names its process-group rank, so the store's view
+    and `whole_norms` refuse rank 0's slices by name (`rank_not_global`) and combine nothing."""
+    first, second = _rank_0_twice()
+    folder, view, sent = _sent_to_one_server(tmp_path, first, second, _refused)
+    assert [s.returncode for s in sent] == [0, 0]
+    assert _stored_attempts(folder) == [first[0]["attempt"], second[0]["attempt"]]
+    assert not (folder / "rank=1").exists()
+    block = view[evidence_whole.WHOLE_CHECK]
+    assert block["groups"] == []
+    assert [(e["why"], e["ranks"], e["label_rank"], e["attempt"]) for e in block["not_checked"]] == [
+        ("rank_not_global", [0], 1, second[0]["attempt"])]
+    series = evidence_whole.whole_norms(folder)
+    assert series["steps"] == [] and [(e["why"], e["ranks"]) for e in series["not_checked"]] == [("rank_not_global", [0])]
+    detection = _entry(view, 0)["detection"]
+    assert detection["judged"] and detection["stored_attempt"] == second[0]["attempt"]
+    assert view["judged_ranks"] == [0] and view["unknown_ranks"] == []
+
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")
+@pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
+def test_two_nodes_sending_to_one_server_as_one_rank_in_one_attempt_are_refused_by_the_server(tmp_path):
+    """The same two processes took the same attempt (one clock, one millisecond, as after a process group's barrier).
+    The server keeps the first rows it is sent and answers the second sender that the store's copy is not its file's
+    (a conflict, said by name; `send` exits 1). The store's view reads rank 0 from the first sender's rows and
+    rank 1, which the label names, as `no_records`: nothing is combined."""
+    first, second = _rank_0_twice(attempt_apart=False)
+    folder, view, sent = _sent_to_one_server(
+        tmp_path, first, second,
+        lambda view: (view.get(evidence_whole.WHOLE_CHECK) or {}).get("not_checked") and _entry(view, 0)["detection"]["judged"])
+    assert [s.returncode for s in sent] == [0, 1]
+    said = sent[1].stdout + sent[1].stderr
+    assert "(conflict)" in said and "the store's copy is not this file's" in said
+    assert _stored_attempts(folder) == [first[0]["attempt"]]
+    block = view[evidence_whole.WHOLE_CHECK]
+    assert not any(group["params"] or "grad_norm" in group for group in block["groups"])
+    assert [(e["why"], e["ranks"]) for e in block["not_checked"]] == [("no_records", [1])]
+    series = evidence_whole.whole_norms(folder)
+    assert [entry["step"] for entry in series["steps"]] == [0, 1, 2]
+    assert all([(e["why"], e["ranks"]) for e in entry["not_checked"]] == [("no_records", [1])]
+               and not any(group["params"] or "grad_norm" in group for group in entry["groups"])
+               for entry in series["steps"])
+    assert _entry(view, 0)["detection"]["stored_attempt"] == first[0]["attempt"]
+
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")
+@pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
+def test_two_nodes_sending_to_one_server_as_one_rank_without_a_label_are_not_told_apart(tmp_path):
+    """Without the slices label (no sharded parameter) and with an attempt each, the two processes' rows are what a
+    rank started twice gives: the store keeps two attempts of rank 0, judged from the one claimed last, and no reader
+    names the collision. Only the server sees two senders claim one rank at once, and it says nothing of it in this
+    version."""
+    first, second = _rank_0_twice(labelled=False)
+    folder, view, sent = _sent_to_one_server(
+        tmp_path, first, second,
+        lambda view: _entry(view, 0)["detection"].get("report_attempt") == second[0]["attempt"])
+    assert [s.returncode for s in sent] == [0, 0]
+    assert _stored_attempts(folder) == [first[0]["attempt"], second[0]["attempt"]]
+    assert view.get(evidence_whole.WHOLE_CHECK) is None
+    assert view["judged_ranks"] == [0] and view["unknown_ranks"] == [] and view["ranks_by_state"] == {"current": [0]}
+    assert [(i["kind"], i["step"]) for i in _entry(view, 0)["incidents"]] == [("repeated_steps", 0)]
+    assert "collision" not in json.dumps(view)
