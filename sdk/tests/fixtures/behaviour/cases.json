@@ -984,10 +984,10 @@
     ]
    }
   },
-  "a_skip_the_scaler_and_the_optimizer_reported": {
+  "a_skip_the_scaler_reported_with_an_optimizer_flag_of_1": {
    "section": 1,
    "status": "new",
-   "says": "The scaler skipped the update and the optimizer's flag says skipped too.",
+   "says": "The scaler skipped the update and the optimizer's flag given reads 1. A GradScaler that skips does not call the optimizer's step(), so the flag is the previous update's (or, for an optimizer that sets _step_supports_amp_scaling, cannot tell its own skip from the scaler's): the skip is the scaler's.",
    "given": {
     "init": {
      "auto_step": false,
@@ -1001,7 +1001,7 @@
     "records_carry": [
      {
       "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
+      "step_skipped_by": "scaler"
      }
     ],
     "records_lack": [
@@ -1248,53 +1248,6 @@
       "step": 2,
       "step_skipped": true,
       "step_skipped_by": "optimizer",
-      "weights_unchanged": [
-       "blk.weight"
-      ],
-      "grad_norms": {
-       "blk.weight": 0.5
-      }
-     }
-    ]
-   },
-   "expected": {
-    "incident_kinds_absent": [
-     "stalled_weights"
-    ]
-   }
-  },
-  "weights_unchanged_across_skips_the_scaler_and_the_optimizer_reported": {
-   "section": 1,
-   "status": "new",
-   "says": "The same three steps, skipped updates that the scaler and the optimizer both reported. Not a stall, whoever reported them.",
-   "given": {
-    "records": [
-     {
-      "step": 0,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer",
-      "weights_unchanged": [
-       "blk.weight"
-      ],
-      "grad_norms": {
-       "blk.weight": 0.5
-      }
-     },
-     {
-      "step": 1,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer",
-      "weights_unchanged": [
-       "blk.weight"
-      ],
-      "grad_norms": {
-       "blk.weight": 0.5
-      }
-     },
-     {
-      "step": 2,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer",
       "weights_unchanged": [
        "blk.weight"
       ],
@@ -1712,103 +1665,6 @@
       "scaler": 0,
       "both": 0,
       "optimizer": 10
-     }
-    }
-   }
-  },
-  "ten_skips_the_scaler_and_the_optimizer_reported": {
-   "section": 1,
-   "status": "new",
-   "says": "Ten skipped updates in a row that the scaler and the optimizer both reported. The scaler confirmed each, so the streak is raised.",
-   "given": {
-    "records": [
-     {
-      "step": 0,
-      "step_skipped": false
-     },
-     {
-      "step": 1,
-      "step_skipped": false
-     },
-     {
-      "step": 2,
-      "step_skipped": false
-     },
-     {
-      "step": 3,
-      "step_skipped": false
-     },
-     {
-      "step": 4,
-      "step_skipped": false
-     },
-     {
-      "step": 5,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 6,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 7,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 8,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 9,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 10,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 11,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 12,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 13,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     },
-     {
-      "step": 14,
-      "step_skipped": true,
-      "step_skipped_by": "scaler_and_optimizer"
-     }
-    ]
-   },
-   "expected": {
-    "incident_kinds_present": [
-     "loss_scale_trouble"
-    ],
-    "incident_carries": {
-     "step": 14,
-     "reason": "skips",
-     "consecutive_skips": 10
-    },
-    "evidence_carries": {
-     "skipped_updates": {
-      "caller": 0,
-      "scaler": 0,
-      "both": 0,
-      "scaler_and_optimizer": 10
      }
     }
    }
@@ -3100,37 +2956,6 @@
      "grad_norm": "nan",
      "step_skipped": true,
      "step_skipped_by": "optimizer",
-     "layers": {
-      "blk": {
-       "mean": "nan",
-       "std": 1.0,
-       "abs_max": 1.0
-      }
-     }
-    }
-   ],
-   "expected": {
-    "fires": true,
-    "kind": "non_finite",
-    "step": 3,
-    "layers": [
-     "blk"
-    ],
-    "gradients": []
-   }
-  },
-  "an_activation_not_finite_on_a_skip_the_scaler_and_the_optimizer_reported": {
-   "section": 1,
-   "status": "pin",
-   "says": "A layer statistic is not finite on a skip that the scaler and the optimizer both reported. Raised for the layer, with no gradient named.",
-   "detector": "build_evidence",
-   "kind": "non_finite",
-   "records": [
-    {
-     "step": 3,
-     "grad_norm": "nan",
-     "step_skipped": true,
-     "step_skipped_by": "scaler_and_optimizer",
      "layers": {
       "blk": {
        "mean": "nan",

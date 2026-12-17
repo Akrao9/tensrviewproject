@@ -2,8 +2,8 @@
 a 0-d tensor, as an optimizer that skips by a factor of 0 or 1 on the device (OLMo-core's SkipStepAdamW) holds it.
 
 The tensor is kept on its device and read at the flush, where a loss scaler's verdict is read; the record says the
-update was skipped and `step_skipped_by` says the optimizer said so (`"optimizer"`, or `"scaler_and_optimizer"`
-with a loss scaler's skip on the same step).
+update was skipped and `step_skipped_by` says the optimizer said so (`"optimizer"`), unless a loss scaler skipped the
+same update, which is then the scaler's alone.
 """
 
 from __future__ import annotations
@@ -144,13 +144,13 @@ def test_the_flag_is_not_read_at_the_call_and_each_step_keeps_its_own_value():
 
 def test_with_a_loss_scaler_each_combination_says_who_skipped():
     """Scaler applied and flag 0: applied. Scaler applied and flag 1: the optimizer's skip, which the scaler was seen
-    to apply (`scaler_applied`, as for a caller's skip). Scaler skipped and flag 0: the scaler's. Both: `scaler_and_optimizer`,
-    which a loss-scale rule counts as the scaler's skip."""
+    to apply (`scaler_applied`, as for a caller's skip). Scaler skipped: the scaler's, whatever the flag reads, since
+    a GradScaler that skips does not call this optimizer's `step()` and its flag is not of this update."""
     for every in (1, 2, 3):
         records = _run([torch.tensor(0.0), torch.tensor(1.0), torch.tensor(0.0), torch.tensor(1.0)],
                        scaler=["applied", "applied", "skipped", "skipped"], every=every)
         assert [r["step_skipped"] for r in records] == [False, True, True, True]
-        assert [r.get("step_skipped_by", "-") for r in records] == ["-", "optimizer", "scaler", "scaler_and_optimizer"]
+        assert [r.get("step_skipped_by", "-") for r in records] == ["-", "optimizer", "scaler", "scaler"]
         assert [r.get("scaler_applied", "-") for r in records] == ["-", True, "-", "-"]
         assert all("grad_scale" in r for r in records)
 
@@ -216,7 +216,7 @@ def _scaled_flags(**init) -> list[dict]:
     return _run(FLAGS, scaler=scaler, **init)
 
 
-WANT_BY = ["optimizer", "-", "scaler_and_optimizer", "optimizer", "optimizer"]
+WANT_BY = ["optimizer", "-", "scaler", "optimizer", "optimizer"]
 
 
 def test_the_new_values_travel_in_extra_json_and_come_back_unchanged(tmp_path, monkeypatch):
@@ -280,6 +280,76 @@ class FactorSGD(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.grad is not None:
                     p.add_(p.grad * factor, alpha=-group["lr"])
+
+
+def test_a_flag_a_skipping_scaler_left_as_it_was_is_not_credited_to_the_optimizer():
+    """GradScaler (torch/amp/grad_scaler.py, `_maybe_opt_step`, read in PyTorch 2.15.0) calls the optimizer's `step()`
+    only when it found no Inf or NaN (an optimizer that sets `_step_supports_amp_scaling` is the next test's), so
+    on a step the scaler skipped, this optimizer's flag is the previous update's. Here the optimizer skips update 1
+    itself (its flag 1), and the scaler skips update 2 with that flag never refreshed: update 1 reads skipped by the
+    optimizer, update 2 by the scaler alone, update 3 applied."""
+    model = _model()
+    opt = FactorSGD(model.parameters(), lr=0.1, skip_at={1})
+    amp = torch.amp.GradScaler("cpu", init_scale=1024.0)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=2, auto_step=False, run_id="flag", scaler=amp)
+    for update in range(4):
+        opt.zero_grad()
+        amp.scale(model(torch.ones(2, 4)).sum()).backward()
+        if update == 2:
+            model.weight.grad[0, 0] = float("inf")
+        amp.step(opt)
+        amp.update()
+        session.step(skipped=opt.step_skipped)
+    session.close()
+    assert opt.count == 3 and float(opt.step_skipped) == 0.0
+    assert [r.get("step_skipped_by", "-") for r in sink.records] == ["-", "optimizer", "scaler", "-"]
+    assert tensorquill.build_evidence(sink.records)["skipped_updates"] == {"caller": 0, "scaler": 1, "both": 0,
+                                                                         "optimizer": 1}
+
+
+class AmpFactorSGD(FactorSGD):
+    """FactorSGD that takes the loss scaler's verdict itself, as an optimizer that sets `_step_supports_amp_scaling`
+    does: GradScaler calls its `step()` on every update with `grad_scale` and `found_inf` set on it, and it skips
+    an update with Inf or NaN gradients (its flag 1) as well as its own planted skips."""
+
+    _step_supports_amp_scaling = True
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        skip = self.count in self.skip_at or bool(self.found_inf)
+        self.count += 1
+        self.step_skipped = torch.tensor(1.0 if skip else 0.0)
+        if not skip:
+            for group in self.param_groups:
+                for p in group["params"]:
+                    if p.grad is not None:
+                        p.add_(p.grad / self.grad_scale, alpha=-group["lr"])
+
+
+def test_an_optimizer_handed_the_scalers_verdict_reads_the_scalers_skip_on_an_inf_and_its_own_elsewhere():
+    """With `_step_supports_amp_scaling` GradScaler steps the optimizer on every update and hands it `found_inf`
+    (torch/amp/grad_scaler.py, `step`, read in PyTorch 2.15.0 and 2.11.0), so its flag is this update's but cannot
+    tell a skip of its own from the scaler's on a step with Inf or NaN gradients. Update 1, its own skip with no Inf,
+    reads the optimizer's; update 2, Inf gradients, reads the scaler's (as it would whatever the optimizer did);
+    update 3 applied."""
+    model = _model()
+    opt = AmpFactorSGD(model.parameters(), lr=0.1, skip_at={1})
+    amp = torch.amp.GradScaler("cpu", init_scale=1024.0)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=2, auto_step=False, run_id="flag", scaler=amp)
+    for update in range(4):
+        opt.zero_grad()
+        amp.scale(model(torch.ones(2, 4)).sum()).backward()
+        if update == 2:
+            model.weight.grad[0, 0] = float("inf")
+        amp.step(opt)
+        amp.update()
+        session.step(skipped=opt.step_skipped)
+    session.close()
+    assert opt.count == 4
+    assert [r.get("step_skipped_by", "-") for r in sink.records] == ["-", "optimizer", "scaler", "-"]
+    assert [r.get("scaler_applied", "-") for r in sink.records] == ["-", True, "-", "-"]
 
 
 def test_a_weight_check_on_a_step_the_optimizer_skipped_lists_every_weight_and_no_stall_is_raised():

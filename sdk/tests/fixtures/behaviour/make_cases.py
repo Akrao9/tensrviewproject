@@ -31,11 +31,9 @@ def today(detector, fires, **more):
     """What today's Python detector answers on a `new` case's records: not the target."""
     return {"detector": detector, "fires": fires, **more}
 
-BY = {"the_caller": "caller", "the_scaler": "scaler", "both": "both", "the_optimizer": "optimizer",
-      "the_scaler_and_the_optimizer": "scaler_and_optimizer"}
+BY = {"the_caller": "caller", "the_scaler": "scaler", "both": "both", "the_optimizer": "optimizer"}
 WHO = {"caller": "only the caller reported", "scaler": "only the scaler reported", "both": "the caller and the scaler both reported",
-       "optimizer": "only the optimizer reported (its own skip flag, given to `session.step` as a tensor)",
-       "scaler_and_optimizer": "the scaler and the optimizer both reported"}
+       "optimizer": "only the optimizer reported (its own skip flag, given to `session.step` as a tensor)"}
 NOT_READ = "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not known; it is read as skipped"
 
 def skips(n, by, before=5):
@@ -107,9 +105,9 @@ cases = {
  "an_optimizer_skip_the_scaler_applied": new(1, "The optimizer's flag says it skipped the update; the SDK observed the scaler given to `init` apply it. The record says the optimizer's skip, and that the scaler applied the update.",
     {"init": {"auto_step": False, "scaler": "a GradScaler that applied this step"}, "calls": ["session.step(skipped=torch.tensor(1.0))"]},
     {"records_carry": [{"step_skipped": True, "step_skipped_by": "optimizer", "scaler_applied": True}]}),
- "a_skip_the_scaler_and_the_optimizer_reported": new(1, "The scaler skipped the update and the optimizer's flag says skipped too.",
+ "a_skip_the_scaler_reported_with_an_optimizer_flag_of_1": new(1, "The scaler skipped the update and the optimizer's flag given reads 1. A GradScaler that skips does not call the optimizer's step(), so the flag is the previous update's (or, for an optimizer that sets _step_supports_amp_scaling, cannot tell its own skip from the scaler's): the skip is the scaler's.",
     {"init": {"auto_step": False, "scaler": "a GradScaler that skipped this step"}, "calls": ["session.step(skipped=torch.tensor(1.0))"]},
-    {"records_carry": [{"step_skipped": True, "step_skipped_by": "scaler_and_optimizer"}], "records_lack": ["scaler_applied"]}),
+    {"records_carry": [{"step_skipped": True, "step_skipped_by": "scaler"}], "records_lack": ["scaler_applied"]}),
  "an_optimizer_flag_that_cannot_be_read": new(1, "The optimizer's flag is NaN at the flush. Whether the update was applied is not known, so it is not read as applied: the record says skipped, by the optimizer, and why the flag was not read.",
     {"init": {"auto_step": False}, "calls": ["session.step(skipped=torch.tensor(nan))"]},
     {"records_carry": [{"step_skipped": True, "step_skipped_by": "optimizer", "step_skipped_not_read": NOT_READ}]}),
@@ -131,10 +129,6 @@ cases = {
     {"records": skips(10, "optimizer")},
     {"incident_kinds_absent": ["loss_scale_trouble"],
      "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 10}}}),
- "ten_skips_the_scaler_and_the_optimizer_reported": new(1, "Ten skipped updates in a row that the scaler and the optimizer both reported. The scaler confirmed each, so the streak is raised.",
-    {"records": skips(10, "scaler_and_optimizer")},
-    {"incident_kinds_present": ["loss_scale_trouble"], "incident_carries": {"step": 14, "reason": "skips", "consecutive_skips": 10},
-     "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 10}}}),
  "optimizer_skips_inside_a_run_of_scaler_skips": new(1, "Two applied steps, five skips the scaler reported, three only the optimizer reported, five more the scaler reported. The optimizer's are passed over as a caller's are: they neither add to the streak nor end it. Ten in a row are reached at the last step.",
     {"records": skips(5, "scaler", before=2) + [{"step": 7 + k, "step_skipped": True, "step_skipped_by": "optimizer"} for k in range(3)]
                 + [{"step": 10 + k, "step_skipped": True, "step_skipped_by": "scaler"} for k in range(5)]},

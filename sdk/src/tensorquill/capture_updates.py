@@ -585,7 +585,7 @@ class SkipStepAdamWReader(UpdateReader):
         return flag if isinstance(flag, torch.Tensor) and flag.dim() == 0 else None
 
 
-_BY_OPTIMIZER = ("optimizer", "scaler_and_optimizer")
+_BY_OPTIMIZER = ("optimizer",)
 
 
 class UpdateTracker:

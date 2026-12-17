@@ -3419,7 +3419,10 @@ class Session:
 
         The record's `step_skipped` is then true when you, the optimizer's flag or the scaler given to
         `init` says so, and `step_skipped_by` says who: `"caller"`, `"scaler"` or `"both"` for a
-        bool, `"optimizer"` or `"scaler_and_optimizer"` for a tensor. A caller's or an optimizer's skip
+        bool, `"optimizer"` for a tensor; on an update the scaler skipped it says `"scaler"` whatever the flag
+        reads: a GradScaler that skips does not call the optimizer's `step()`, so the flag is the previous
+        update's, unless the optimizer sets `_step_supports_amp_scaling`, when it is handed the scaler's
+        `found_inf` and its flag cannot tell a skip of its own from the scaler's. A caller's or an optimizer's skip
         on an update the scaler was seen to apply (a completed `scaler.step` with no Inf or NaN,
         even when `scaler.update()` will run later) also carries
         `scaler_applied: true`; with no such verdict for this update there is no key. Left out,
@@ -5410,7 +5413,7 @@ class Session:
                 if "grad_scale" in amp:
                     record["grad_scale"] = amp["grad_scale"]
                 if by_scaler or by_caller or by_optimizer:
-                    record["step_skipped_by"] = _skipped_by(by_scaler, by_caller, flag == SKIP_SKIPPED)
+                    record["step_skipped_by"] = _skipped_by(by_scaler, by_caller)
                 if by_optimizer and flag != SKIP_SKIPPED and not by_scaler:
                     record["step_skipped_not_read"] = _SKIP_FLAG_NOT_READ[flag == SKIP_NOT_FINITE]
                 if by_scaler and _SCALED_OPTIMIZERS in amp:
@@ -6092,8 +6095,8 @@ def init(
             scale used (`grad_scale`), and with `auto_step` the step ends at
             `scaler.update()`, so skipped steps are counted too. A skipped step's record
             also says who reported it (`step_skipped_by`): `"scaler"`, or `"caller"` or
-            `"both"` when `session.step(skipped=True)` said so, or `"optimizer"` or
-            `"scaler_and_optimizer"` when an optimizer's flag given as `session.step(skipped=t)` did,
+            `"both"` when `session.step(skipped=True)` said so, or `"optimizer"` when an optimizer's flag
+            given as `session.step(skipped=t)` did on an update the scaler applied,
             and a caller's or an optimizer's skip that the scaler was seen to apply says
             `scaler_applied: true`. With several optimizers through
             the scaler, a step on which it skipped some and applied the others also says how many

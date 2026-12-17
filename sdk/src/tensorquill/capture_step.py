@@ -93,12 +93,15 @@ def _check_microbatches(microbatches: Any) -> int | None:
     return count
 
 
-def _skipped_by(by_scaler: bool, by_caller: bool, by_optimizer: bool) -> str:
+def _skipped_by(by_scaler: bool, by_caller: bool) -> str:
     """The record's `step_skipped_by` for a skipped step: `both` for the scaler and a caller's bool, `scaler`,
-    `scaler_and_optimizer` for the scaler and an optimizer's flag of 1, `caller`, else `optimizer` (a flag of 1,
-    or one that could not be read)."""
+    `caller`, else `optimizer` (a flag of 1, or one that could not be read). On a step the scaler skipped the
+    optimizer's flag is not read: GradScaler (`step` and `_maybe_opt_step`, read in PyTorch 2.15.0 and 2.11.0) calls
+    the optimizer's `step()` only when it found no Inf or NaN, so its flag is the previous update's, unless the
+    optimizer sets `_step_supports_amp_scaling`, when it is stepped every time with the scaler's `found_inf` and its
+    flag cannot tell a skip of its own from the scaler's."""
     if by_scaler:
-        return "both" if by_caller else "scaler_and_optimizer" if by_optimizer else "scaler"
+        return "both" if by_caller else "scaler"
     return "caller" if by_caller else "optimizer"
 
 

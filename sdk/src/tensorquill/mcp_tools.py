@@ -38,7 +38,7 @@ _NOT_NEWER_WORDS = (
 
 _SKIPS_WORDS = (
     "`skipped_updates`, only where a step record says who skipped an update: the updates skipped by who"
-    " reported them (`caller`, `scaler`, `both`, and `optimizer` and `scaler_and_optimizer` for an optimizer's own flag, each of those two only when above zero), with `partial`, only when above zero, for the steps on which the scaler skipped some optimizers and applied others (counted there and under no other name; an update occurred on such a step) and, under `non_finite_gradients` (`steps`, `first_step`,"
+    " reported them (`caller`, `scaler`, `both`, and `optimizer` for an optimizer's own flag on an update the scaler did not skip, only when above zero), with `partial`, only when above zero, for the steps on which the scaler skipped some optimizers and applied others (counted there and under no other name; an update occurred on such a step) and, under `non_finite_gradients` (`steps`, `first_step`,"
     " `gradients`), the steps where a skip the caller or the optimizer reported had a gradient that was not finite. Such a"
     " gradient raises no incident (a skipped update is not judged on its gradient), so this is the only place it"
     " shows. With no key, no record says who skipped an update: none was skipped, or the capture was written"

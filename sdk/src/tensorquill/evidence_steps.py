@@ -18,7 +18,7 @@ from . import evidence_common as _ev_common
 
 
 SKIPPED_BY = ("caller", "scaler", "both")
-OPTIMIZER_SKIPPED_BY = ("optimizer", "scaler_and_optimizer")
+OPTIMIZER_SKIPPED_BY = ("optimizer",)
 NOT_THE_SCALERS = ("caller", "optimizer")
 SKIP_FLAG_CHECK = "skip_flag"
 
@@ -26,11 +26,12 @@ SKIP_FLAG_CHECK = "skip_flag"
 def skipped_by(record: Mapping[str, Any]) -> str | None:
     """Who reported that a record's update was skipped (STEP_AND_EVIDENCE_CONTRACT.md, section 1):
     `caller` (`session.step(skipped=True)`), `scaler` (the loss scaler given to `init`),
-    `both`, `optimizer` (the optimizer's own flag, a tensor given as `session.step(skipped=t)`)
-    or `scaler_and_optimizer`; None when the update was not skipped. A skipped record without
+    `both` or `optimizer` (the optimizer's own flag, a tensor given as `session.step(skipped=t)`, on an
+    update the scaler did not skip); None when the update was not skipped. A skipped record without
     `step_skipped_by` was written before the key, when only a scaler could write it, and is read as
-    `scaler`; so is a value that is not one of the five. A TensorQuill older than the optimizer's
-    values reads them as `scaler` too."""
+    `scaler`; so is a value that is not one of the four, as `scaler_and_optimizer`, which builds before 0.1.0
+    wrote for a scaler's skip with an optimizer's flag of 1 (a flag that does not tell such a skip: `_skipped_by`).
+    A TensorQuill older than the optimizer's value reads it as `scaler` too."""
     if not record.get("step_skipped"):
         return None
     by = record.get("step_skipped_by")
@@ -51,7 +52,7 @@ def partial_step(record: Mapping[str, Any]) -> bool:
     0 < n < m. The key is the scaler's verdict, so on a skip only the caller reported, and on an
     applied step, it says nothing; a key that states no mixed outcome (every optimizer skipped,
     none, or not two counts) leaves the record a full skip."""
-    if skipped_by(record) not in ("scaler", "both", "scaler_and_optimizer"):
+    if skipped_by(record) not in ("scaler", "both"):
         return False
     part = record.get("step_skipped_part")
     if not isinstance(part, Mapping):
@@ -85,9 +86,8 @@ def _loss_scale_judged(records: list[dict[str, Any]]) -> tuple[dict[str, Any] | 
     that fell below SCALE_FLOOR from a higher one recorded earlier, a resume's included, raises as before,
     with reason `scale`; so does a fall while already below it (0.5 to 0.25).
 
-    Only a skip the scaler confirmed counts (`step_skipped_by` `scaler`, `both` or
-    `scaler_and_optimizer`, or no such key: STEP_AND_EVIDENCE_CONTRACT.md, section 1, as the author
-    amended it). A skip only the caller reported never adds a skip, and one only the optimizer
+    Only a skip the scaler confirmed counts (`step_skipped_by` `scaler` or `both`, or no such key:
+    STEP_AND_EVIDENCE_CONTRACT.md, section 1, as the author amended it). A skip only the caller reported never adds a skip, and one only the optimizer
     reported (`optimizer`) is read as a caller's in all that follows. With the scaler's outcome unknown (no `scaler_applied`)
     it is passed over: it neither adds to the streak nor ends it, and is in neither
     `skipped_steps` nor `recorded_steps`, so a streak can span more training steps than it
@@ -396,9 +396,8 @@ def _non_finite_gradients(record: Mapping[str, Any]) -> list[str]:
 
 def skipped_updates(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
     """One rank's skipped updates by who reported them (STEP_AND_EVIDENCE_CONTRACT.md, section 1),
-    the evidence's `skipped_updates`: `{"caller", "scaler", "both"}` counts, then `optimizer` and
-    `scaler_and_optimizer`, each only when above zero (so the evidence of a capture with no optimizer's
-    flag is what it was), then `partial`, the
+    the evidence's `skipped_updates`: `{"caller", "scaler", "both"}` counts, then `optimizer`, only when
+    above zero (so the evidence of a capture with no optimizer's flag is what it was), then `partial`, the
     steps on which the scaler skipped some optimizers and applied others (`partial_step`,
     WAVE_AE_CONTRACT.md, section 4), counted there and under no other name and only when above
     zero, with

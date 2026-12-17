@@ -91,10 +91,6 @@ VERDICTS = {
         [], "healthy", [], [],
         ["non_finite", "repeated_steps", "stalled_weights"],
         {"caller": 0, "scaler": 0, "both": 0, "optimizer": 3}),
-    "weights_unchanged_across_skips_the_scaler_and_the_optimizer_reported": (
-        [], "healthy", [], [],
-        ["loss_scale_trouble", "non_finite", "repeated_steps", "stalled_weights"],
-        {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 3}),
     "a_stall_across_a_skipped_step": (
         [("stalled_weights", 3)], "unhealthy", [], [],
         ["loss_scale_trouble", "non_finite", "repeated_steps", "stalled_weights"],
@@ -115,10 +111,6 @@ VERDICTS = {
         [], "healthy", [], [],
         ["loss_scale_trouble", "repeated_steps"],
         {"caller": 0, "scaler": 0, "both": 0, "optimizer": 10}),
-    "ten_skips_the_scaler_and_the_optimizer_reported": (
-        [("loss_scale_trouble", 14)], "unhealthy", [], [],
-        ["loss_scale_trouble", "repeated_steps"],
-        {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 10}),
     "optimizer_skips_inside_a_run_of_scaler_skips": (
         [("loss_scale_trouble", 14)], "unhealthy", [], [],
         ["loss_scale_trouble", "repeated_steps"],
@@ -171,10 +163,6 @@ VERDICTS = {
         [("non_finite", 3)], "unhealthy", [], [],
         ["activation_drift", "activation_spike", "dead_activations", "grad_spike", "non_finite", "repeated_steps"],
         {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1, "non_finite_gradients": {"steps": 1, "first_step": 3, "gradients": ["<total>"]}}),
-    "an_activation_not_finite_on_a_skip_the_scaler_and_the_optimizer_reported": (
-        [("non_finite", 3)], "unhealthy", [], [],
-        ["activation_drift", "activation_spike", "dead_activations", "grad_spike", "loss_scale_trouble", "non_finite", "repeated_steps"],
-        {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 1, "non_finite_gradients": {"steps": 1, "first_step": 3, "gradients": ["<total>"]}}),
     "a_gradient_not_finite_on_a_skip_the_caller_reported": (
         [], "healthy", [], [],
         ["grad_spike", "non_finite", "repeated_steps"],
@@ -223,7 +211,7 @@ VERDICTS = {
 
 
 def test_the_cases_over_records_are_all_here():
-    assert len(_OVER_RECORDS) == 43
+    assert len(_OVER_RECORDS) == 40
     assert [name for name, _ in _OVER_RECORDS] == list(VERDICTS)
 
 

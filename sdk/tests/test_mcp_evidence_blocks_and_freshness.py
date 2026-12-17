@@ -179,10 +179,10 @@ def test_an_optimizers_own_skips_reach_the_answers_under_their_own_name(tmp_path
     assert call(write_capture(tmp_path / "r1.rank0.jsonl", rows), "list_incidents")["skipped_updates"] == expected
     with_data = ev.kind_checks({**dict.fromkeys(ev.INPUT_NEEDS, 0), "steps": 10}, [])
     folder = store(tmp_path, "run", {0: {"skipped_updates": expected, "kind_checks": with_data},
-                                     1: {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 2},
+                                     1: {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 2},
                                          "kind_checks": with_data}})
     by_rank = [{"rank": 0, "skipped_updates": expected},
-               {"rank": 1, "skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 2}}]
+               {"rank": 1, "skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 2}}]
     assert ev.all_ranks_evidence(folder)["skipped_updates_by_rank"] == by_rank
     assert call(folder, "get_all_ranks_status")["skipped_updates_by_rank"] == by_rank
 

@@ -47,7 +47,7 @@ TABLE = (
     "an_update_the_optimizer_skipped",
     "an_update_the_optimizer_applied",
     "an_optimizer_skip_the_scaler_applied",
-    "a_skip_the_scaler_and_the_optimizer_reported",
+    "a_skip_the_scaler_reported_with_an_optimizer_flag_of_1",
     "an_optimizer_flag_that_cannot_be_read",
 )
 
