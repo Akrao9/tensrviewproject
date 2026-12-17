@@ -7,7 +7,11 @@ OLMo-core hands its callbacks' `log_metrics(step, metrics)` the metrics of each 
 
 Deliberate breaks, made in `olmo_core.py` and taken out again (Dec 17, 2026, macOS, Python 3.12, PyTorch 2.11.0,
 OLMo-core 2.6.0): the metrics logged on the step in progress (`global_step`) fail 5 tests here; the tracker mirror
-left on fails 2 (the W&B case and the options case); the left-out names forwarded fail 5.
+left on fails 2 (the W&B case and the options case); the left-out names forwarded fail 5. The dry-run batch's
+metrics: with the train module's `train_batch` left unwrapped, 7 fail here (and the two-rank metrics case); with
+records from every thread noted, 4 (and the two-rank case); with the noting unguarded, the 2 error rows; with the
+namespace not joined, the 2 rows of the planted name; with the names left out on every step, 5 (and the two-rank
+case).
 """
 
 from __future__ import annotations
@@ -26,9 +30,11 @@ from olmo_core.train.callbacks import Callback, EvaluatorCallback  # noqa: E402
 
 import tensorquill  # noqa: E402
 from tensorquill.olmo_core import LEFT_OUT, TensorQuillCallback  # noqa: E402
-from test_olmo_core_callback import RUN, STEPS, _build, _configs, _records, _rows, out  # noqa: E402,F401
+from test_olmo_core_callback import (RUN, STEPS, _build, _configs, _end, _parameters, _records, _rows,  # noqa: E402
+                                     _said, out)  # noqa: F401
 
 INTERVAL = 5
+DRY_RUN = "train/masked labels (%)"  # what OLMo-core 2.6.0's dry-run batch records, on the step training starts from
 
 
 class _Metrics(Callback):
@@ -73,28 +79,30 @@ def _forwarded(folder) -> dict[int, dict[str, float]]:
     return got
 
 
-def _fit(tmp_path, *callbacks, interval=INTERVAL, save_interval=1000, **options):
+def _fit(tmp_path, *callbacks, interval=INTERVAL, save_interval=1000, start=True, **options):
     configs = _configs(tmp_path)
     configs["trainer"].metrics_collect_interval = interval
     trainer = _build(configs, save_interval=save_interval)
     for name, callback in callbacks:
         trainer.add_callback(name, callback)
     trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, **options))
-    trainer.fit()
+    if start:
+        trainer.fit()
     return trainer
 
 
 def test_by_default_every_metric_is_a_scalar_row_on_the_step_olmo_core_recorded_it_at(tmp_path, out):
     """With a collection interval of 5, OLMo-core hands each step's metrics over up to 4 updates late; each is a row
     on its own step, the evaluator's and another callback's too, and only OLMo-core's tokens-per-second and MFU
-    metrics are left out."""
+    metrics are left out, and the metric of OLMo-core's dry-run batch on step 0."""
     spy = _Metrics()
     named = types.SimpleNamespace(name="tiny")  # an evaluator under the name the override records its values with
     _fit(tmp_path, ("spy", spy), ("eval", _Evaluation(evaluators=[named], eval_interval=6)))
     assert set(range(1, STEPS + 1)) <= set(spy.given)
     assert {"experiment/own", "train/CE loss"} <= set(spy.given[7]) and "eval/tiny/CE loss" in spy.given[6]
     assert set(LEFT_OUT) <= set(spy.given[7])
-    assert _forwarded(out) == {step: {k: v for k, v in given.items() if k not in LEFT_OUT}
+    assert _forwarded(out) == {step: {k: v for k, v in given.items() if k not in LEFT_OUT
+                                      and not (step == 0 and k == DRY_RUN)}
                                for step, given in spy.given.items()}
     whole = {(r["step"], name): r.get("whole") for r in _rows(out) if r.get("seq") is not None for name in r["scalars"]}
     # Reduced across ranks by OLMo-core, with a reduce type on record_metric or before it records them with none (its
@@ -227,7 +235,8 @@ class _StandInWandb:
 
 def test_with_olmo_cores_wandb_callback_on_each_value_is_recorded_once_on_olmo_cores_step(tmp_path, out, monkeypatch):
     """The tracker mirror is off under the callback: W&B is given each step's metrics with OLMo-core's step, and
-    TensorQuill records them once, as forwarded rows on that step, and no step record carries a mirrored value."""
+    TensorQuill records them once, as forwarded rows on that step (the dry-run batch's metric on step 0 left out), and
+    no step record carries a mirrored value."""
     import socket
     import sys
 
@@ -245,7 +254,8 @@ def test_with_olmo_cores_wandb_callback_on_each_value_is_recorded_once_on_olmo_c
         tracked.setdefault(step, {}).update(given)
     assert tracked == spy.given
     assert all("scalars" not in r for r in _records(out))
-    assert _forwarded(out) == {step: {k: v for k, v in given.items() if k not in LEFT_OUT}
+    assert _forwarded(out) == {step: {k: v for k, v in given.items() if k not in LEFT_OUT
+                                      and not (step == 0 and k == DRY_RUN)}
                                for step, given in spy.given.items()}
     assert connected == []
 
@@ -337,6 +347,198 @@ def test_rows_forwarded_in_a_resumed_attempt_carry_that_attempt(tmp_path, out):
     for attempt, given in zip((first, second), handed):
         rows = [r for r in _rows(out) if r.get("seq") is not None and r["attempt"] == attempt]
         assert sorted({r["step"] for r in rows}) == sorted(given)
+
+
+PLANTED = "train/planted in the dry run"
+
+
+class _StartValues(Callback):
+    """Values of a callback's own on the step training starts from: before OLMo-core's dry run (`pre_train`) and after
+    it (`pre_epoch`, and the first `pre_load_batch`, which comes before OLMo-core moves to the first update)."""
+
+    priority = -10
+
+    def __init__(self) -> None:
+        self.loads = 0
+
+    def pre_train(self) -> None:
+        self.trainer.record_metric("experiment/before the dry run", 1.0)
+
+    def pre_epoch(self) -> None:
+        self.trainer.record_metric("experiment/after the dry run", 2.0)
+
+    def pre_load_batch(self) -> None:
+        if not self.loads:
+            self.trainer.record_metric("experiment/first batch load", 3.0)
+        self.loads += 1
+
+
+def _recording_in_the_dry_run(trainer) -> None:
+    """The train module's `train_batch` records a value under a name of its own in the dry run, beside OLMo-core's,
+    through the train module's `record_metric` under a namespace, as any train module may."""
+    module = trainer.train_module
+    real = module.train_batch
+
+    def train_batch(batch, dry_run=False):
+        if dry_run:
+            module.record_metric("planted in the dry run", 0.25, namespace="train")
+        return real(batch, dry_run=dry_run)
+
+    module.train_batch = train_batch
+
+
+def _forwarded_by_attempt(folder) -> list[dict[int, dict[str, float]]]:
+    got: dict[str, dict[int, dict[str, float]]] = {}
+    for row in _rows(folder):
+        if row.get("seq") is not None:
+            got.setdefault(row["attempt"], {}).setdefault(row["step"], {}).update(row["scalars"])
+    return list(got.values())
+
+
+@pytest.mark.parametrize("attempt", ["fresh", "resumed"])
+def test_no_value_recorded_in_the_dry_run_is_forwarded_and_every_other_value_of_its_step_is(tmp_path, monkeypatch,
+                                                                                            attempt):
+    """OLMo-core's dry-run batch records its metrics on the step training starts from: 0 in a fresh attempt, the
+    loaded step (3) in a resumed one, where the first attempt has already forwarded that step's real values. None of
+    the dry run's is forwarded: OLMo-core's own (`train/masked labels (%)` in 2.6.0) and a name the train module
+    records there under a namespace. Every other value of that step is, as OLMo-core hands it over: the duration of
+    the save it makes before training (fresh; synchronous here, so the step it is recorded on does not depend on
+    timing) or of the load (resumed), an evaluation at start-up and its time, and a callback's own values from before
+    and after the dry run. The names left out are those a run whose dry run is
+    replaced by nothing does not have. OLMo-core and the other callbacks are still handed the dry run's values, and
+    the trainer is left as it was."""
+    from olmo_core.eval.lm_evaluator import LMEvaluator
+
+    handed, forwarded, trainers = {}, {}, []
+    for dry_run in (True, False):
+        folder = tmp_path / f"records-{dry_run}"
+        monkeypatch.setenv("TENSORQUILL_DIR", str(folder))
+        monkeypatch.setenv("TENSORQUILL_QUIET", "1")
+        handed[dry_run] = []
+        for steps in ((3, 6) if attempt == "resumed" else (3,)):
+            trainer = _build(_configs(tmp_path / f"run-{dry_run}", steps=steps), save_interval=3)
+            trainer.callbacks["checkpointer"].save_async = False
+            spy = _Metrics()
+            trainer.add_callback("spy", spy)
+            trainer.add_callback("start", _StartValues())
+            evaluator = LMEvaluator(name="lm", batches=_Batches(), labels=["tiny"], device=torch.device("cpu"))
+            trainer.add_callback("lm", EvaluatorCallback(evaluators=[evaluator], eval_on_startup=True,
+                                                         eval_interval=1000))
+            trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+            if dry_run:
+                _recording_in_the_dry_run(trainer)
+            else:
+                trainer._dry_run_batch = lambda: None
+            trainer.fit()
+            handed[dry_run].append(spy.given)
+            trainers.append(trainer)
+        forwarded[dry_run] = _forwarded_by_attempt(folder)
+    starts = [0] if attempt == "fresh" else [0, 3]
+    start = starts[-1]
+    for theirs, without, first in zip(handed[True], handed[False], starts):
+        assert set(theirs[first]) - set(without[first]) == {DRY_RUN, PLANTED}
+    for ours, theirs, first in zip(forwarded[True], handed[True], starts):
+        assert ours == {step: {name: value for name, value in values.items() if name not in LEFT_OUT
+                               and not (step == first and name in (DRY_RUN, PLANTED))}
+                        for step, values in theirs.items()}
+    kept = {"experiment/before the dry run", "experiment/after the dry run", "experiment/first batch load",
+            "eval/lm/tiny/CE loss", "throughput/in-loop eval time (s)",
+            "checkpoint/save_duration_s" if attempt == "fresh" else "checkpoint/load_duration_s"}
+    assert kept <= set(forwarded[True][-1][start])
+    if attempt == "resumed":
+        assert forwarded[True][0][start][DRY_RUN] == handed[True][0][start][DRY_RUN]
+    assert all("record_metric" not in vars(trainer) for trainer in trainers)
+
+
+class _Reported(_Metrics):
+    """`_Metrics`, which also says when OLMo-core has reported a completed save to the callbacks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reported = threading.Event()
+
+    def post_checkpoint_saved(self, path) -> None:
+        self.reported.set()
+
+
+def test_a_value_recorded_on_another_thread_while_the_dry_run_runs_is_forwarded(tmp_path, out):
+    """OLMo-core's asynchronous save before training records its duration on the thread that completes it, on the
+    step in progress. Here the save is held until the dry run has started, and the dry run waits until OLMo-core has
+    reported it, so its duration is recorded on step 0 while the dry run runs, on another thread. It is no value of
+    the dry run and is forwarded on step 0; the dry run's own is not."""
+    from concurrent.futures import Future
+
+    trainer = _build(_configs(tmp_path, steps=3))
+    trainer.callbacks["checkpointer"].save_async = True
+    spy, release = _Reported(), threading.Event()
+    trainer.add_callback("spy", spy)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    save_async = trainer.checkpointer.save_async
+
+    def held(*args, **kwargs):
+        inner, outer = save_async(*args, **kwargs), Future()
+
+        def finish():
+            try:
+                inner.result()
+                release.wait(30)
+                outer.set_result(None)
+            except BaseException as error:  # noqa: BLE001
+                outer.set_exception(error)
+
+        threading.Thread(target=finish).start()
+        return outer
+
+    trainer.checkpointer.save_async = held
+    module = trainer.train_module
+    real = module.train_batch
+
+    def train_batch(batch, dry_run=False):
+        if dry_run:
+            release.set()
+            assert spy.reported.wait(30)
+        return real(batch, dry_run=dry_run)
+
+    module.train_batch = train_batch
+    trainer.fit()
+    assert {DRY_RUN, "checkpoint/save_async_duration_s"} <= set(spy.given[0])
+    got, saved = _forwarded(out)[0], "checkpoint/save_async_duration_s"
+    assert DRY_RUN not in got and got[saved] == spy.given[0][saved]
+
+
+@pytest.mark.parametrize("as_errors", [False, True], ids=["warnings", "warnings-as-errors"])
+def test_an_error_while_noting_the_dry_runs_metrics_forwards_none_said_once_and_training_goes_on(tmp_path, out,
+                                                                                                monkeypatch, caplog,
+                                                                                                as_errors):
+    """Working out the name of a metric the dry run records raises: nothing raises into OLMo-core, which records its
+    metric as before, forwarding is off from there on, said once, and capture and training go on to the end file
+    with the parameters of a run without TensorQuill. Under `as_errors` TensorQuill's warnings are errors, as under
+    `python -W error`: the warning is then logged instead."""
+    import warnings
+
+    import tensorquill.olmo_core as adapter
+
+    def raises(*args, **kwargs):
+        raise _Planted("name planted")
+
+    reference = _build(_configs(tmp_path / "reference"))
+    reference.fit()
+    spy = _Metrics()
+    trainer = _fit(tmp_path / "broken", ("spy", spy), interval=1, start=False)
+    monkeypatch.setattr(adapter, "_recorded_name", raises)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if as_errors:
+            warnings.filterwarnings("error", message="TensorQuill")
+        trainer.fit()
+    assert trainer.global_step == STEPS
+    for name, value in _parameters(reference).items():
+        assert torch.equal(value, _parameters(trainer)[name]), name
+    said = _said(caught, caplog.records)
+    assert len(said) == 1 and "dry-run batch" in said[0] and "name planted" in said[0], said
+    assert DRY_RUN in spy.given[0]
+    assert _forwarded(out) == {} and len(_records(out)) == STEPS
+    assert _end(out)["outcome"] == "closed"
 
 
 def test_forwarded_rows_go_through_the_real_server_as_scalar_rows_with_their_marks(tmp_path, monkeypatch):

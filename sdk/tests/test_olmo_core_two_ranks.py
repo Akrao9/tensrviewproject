@@ -158,9 +158,10 @@ def test_under_skip_step_adamw_the_metrics_olmo_core_reduced_before_recording_th
 
 def test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_said_to_be_the_jobs(tmp_path):
     """OLMo-core's bookkeeping runs on its own thread and hands its callbacks each step's metrics every 3 updates.
-    On each rank every metric is a scalar row on its step, once, as OLMo-core handed it to that rank; those OLMo-core
-    reduced across ranks (the loss, the data loading time) are the same on both ranks and marked the job's value
-    (`"whole": true`), and a rank's own (`experiment/rank`, recorded with no reduction) is unmarked and differs."""
+    On each rank every metric is a scalar row on its step, once, as OLMo-core handed it to that rank, but the one its
+    dry-run batch records on step 0; those OLMo-core reduced across ranks (the loss, the data loading time) are the
+    same on both ranks and marked the job's value (`"whole": true`), and a rank's own (`experiment/rank`, recorded
+    with no reduction) is unmarked and differs."""
     from tensorquill.olmo_core import LEFT_OUT
 
     folder = _fit(tmp_path, "metrics")
@@ -179,7 +180,7 @@ def test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_sa
                     assert (row["step"], name) not in got
                     got[row["step"], name], marks[row["step"], name] = value, row.get("whole")
         assert got == {(step, name): value for step, values in given.items() for name, value in values.items()
-                       if name not in LEFT_OUT}
+                       if name not in LEFT_OUT and not (step == 0 and name == "train/masked labels (%)")}
         assert all(marks[step, "train/CE loss"] is True and marks[step, "experiment/rank"] is None
                    and got[step, "experiment/rank"] == float(rank) for step in range(1, STEPS + 1))
         forwarded[rank] = got, marks

@@ -77,7 +77,14 @@ class TensorQuillCallback(Callback):
       the first epoch, is the model's first call, so on a compiled model the hooks are traced in it; it is no step.
       `pre_train` opens `session.not_a_step()` after `init` and the first `pre_epoch` ends it, so nothing of the
       dry run (an `eval_on_startup` evaluation's forwards included) reaches the first record. A fit that ends before
-      any epoch (an error in the dry run, or nothing left to train) ends it when the session closes.
+      any epoch (an error in the dry run, or nothing left to train) ends it when the session closes. Its metrics are
+      not forwarded either: each metric recorded on the training thread inside the train module's
+      `train_batch(..., dry_run=True)` (OLMo-core 2.6.0's "train/masked labels (%)", or any name a train module or
+      model records there) is left out on the step it was recorded on, 0 or a resumed attempt's loaded step. Every
+      other value of that step is forwarded: the duration of the save before training or of the load, an
+      `eval_on_startup` evaluation, another callback's values, one recorded on another thread meanwhile (an
+      asynchronous save completing). OLMo-core and the other callbacks are still handed them. A value recorded on
+      that step under one of those names before or after the dry run is left out with it.
     - **Steps.** One record per optimizer update (`auto_step=False`), numbered with OLMo-core's `global_step`, which
       counts from 1, with the learning rate of every parameter group as the group holds it after OLMo-core's
       scheduler set it. A step OLMo-core skips on purpose (`steps_to_skip`), which runs no batch and no update,
@@ -123,9 +130,10 @@ class TensorQuillCallback(Callback):
     - **Metrics.** The metrics OLMo-core hands its callbacks' `log_metrics(step, metrics)` (every
       `metrics_collect_interval` updates, at a checkpoint save and at the end; on OLMo-core's bookkeeping thread
       when it runs one) are logged with `session.log(values, step=step)`: scalar rows on the step OLMo-core names,
-      never a step, the losses, evaluators' values and other callbacks' metrics alike. A metric OLMo-core reduced
-      across ranks before handing it over is logged with `whole=True`, so its row says it is the job's value: one
-      recorded with a reduce type, and those 2.6.0 reduces before it records them with none (read in its source):
+      never a step, the losses, evaluators' values and other callbacks' metrics alike; the dry run's are left out
+      (above). A metric OLMo-core reduced across ranks before handing it over is logged with `whole=True`, so its
+      row says it is the job's value: one recorded with a reduce type, and those 2.6.0 reduces before it records
+      them with none (read in its source):
       the total norm (`optim/total grad norm`), the loss under a skip-step optimizer (`train/CE loss`, all-reduced
       first), the perplexity worked out from the reduced loss (`train/PPL`), the skip flag worked out from both
       (`optim/step skipped`), and the values OLMo-core's own `EvaluatorCallback.perform_eval` records for each
@@ -183,6 +191,7 @@ class TensorQuillCallback(Callback):
         self._grads_at: int | None = None
         self._stepped_at: int | None = None
         self._dry_run: Any = None
+        self._dry_run_metrics: tuple[int, frozenset[str]] | None = None
         self._microbatches: tuple[int, int] | None = None
         self._evaluated: tuple[str, ...] = ()
 
@@ -227,6 +236,7 @@ class TensorQuillCallback(Callback):
         module = self.trainer.train_module
         if "eval_batch" not in vars(module):
             module.eval_batch = self._ticking(module.eval_batch)
+        module.train_batch = self._leaving_out_the_dry_run(module.train_batch)
 
         self._dry_run = self.session.not_a_step()
 
@@ -292,6 +302,59 @@ class TensorQuillCallback(Callback):
             return evaluate(*args, **kwargs)
 
         return eval_batch
+
+    def _leaving_out_the_dry_run(self, train_batch: Callable[..., Any]) -> Callable[..., Any]:
+        """The train module's `train_batch`, which, called with `dry_run=True` (OLMo-core's dry-run batch), notes the
+        metrics recorded while it runs (`_noting`). What `train_batch` raises goes on to OLMo-core unchanged."""
+
+        @functools.wraps(train_batch)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            dry_run = kwargs["dry_run"] if "dry_run" in kwargs else len(args) > 1 and args[1]
+            done = self._noting() if dry_run and self.session is not None else None
+            try:
+                return train_batch(*args, **kwargs)
+            finally:
+                if done is not None:
+                    done()
+
+        return wrapped
+
+    def _noting(self) -> Callable[[], None] | None:
+        """Put a pass-through on the trainer's `record_metric` that notes the name of each metric recorded on this
+        thread, and return what takes it off again and keeps the names, with the step they were recorded on, for
+        `log_metrics` to leave out. Values recorded on another thread meanwhile (an asynchronous save completing)
+        are not noted. Any error here turns forwarding off, said once, and never reaches OLMo-core."""
+        what = "tell the metrics of OLMo-core's dry-run batch apart"
+        try:
+            trainer, names, thread = self.trainer, set(), threading.get_ident()
+            recorded = trainer.record_metric
+            own = vars(trainer).get("record_metric")
+
+            def record_metric(*given: Any, **named: Any) -> Any:
+                result = recorded(*given, **named)
+                if threading.get_ident() == thread:
+                    try:
+                        names.add(_recorded_name(recorded, given, named))
+                    except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
+                        self._forward_none(error, what)
+                return result
+
+            trainer.record_metric = record_metric
+        except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
+            self._forward_none(error, what)
+            return None
+
+        def done() -> None:
+            try:
+                if own is None:
+                    vars(trainer).pop("record_metric", None)
+                else:
+                    trainer.record_metric = own
+                self._dry_run_metrics = (trainer.global_step, frozenset(names))
+            except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
+                self._forward_none(error, what)
+
+        return done
 
     def _marked(self, phase: str) -> Any:
         """`session.phase(phase)` entered, or None while capture is off or when entering it raised, which stops
@@ -403,7 +466,9 @@ class TensorQuillCallback(Callback):
         self._last_metrics = metrics
         try:
             reduced = getattr(self.trainer, "_metrics_reduce_type", None) or {}
-            kept = {name: value for name, value in metrics.items() if self._forwards(name)}
+            dry_run = self._dry_run_metrics
+            left_out = dry_run[1] if dry_run is not None and dry_run[0] == step else ()
+            kept = {name: value for name, value in metrics.items() if self._forwards(name) and name not in left_out}
             whole = {name: value for name, value in kept.items() if reduced.get(name) is not None
                      or name in _REDUCED_UNMARKED or name.startswith(self._evaluated)}
             own = {name: value for name, value in kept.items() if name not in whole}
@@ -411,9 +476,14 @@ class TensorQuillCallback(Callback):
                 if values:
                     self._log(step, values, mark)
         except Exception as error:  # noqa: BLE001  nothing here may reach OLMo-core's thread
+            self._forward_none(error, f"forward the metrics of step {step}")
+
+    def _forward_none(self, error: BaseException, what: str) -> None:
+        """Turn forwarding off for the rest of the run, said once; capture goes on."""
+        if self.metrics is not False:
             self.metrics = False
-            _say(f"TensorQuill's OLMo-core callback could not forward the metrics of step {step} ({_brief(error)}), "
-                 "so it forwards none from here on; capture goes on.", stacklevel=3)
+            _say(f"TensorQuill's OLMo-core callback could not {what} ({_brief(error)}), so it forwards none from here "
+                 "on; capture goes on.", stacklevel=4)
 
     def _log(self, step: int, values: dict[str, Any], whole: bool) -> None:
         """One `log` call for the values; when `log` refuses one of them (it refuses the whole call), one call a value,
@@ -473,6 +543,14 @@ class TensorQuillCallback(Callback):
             self.session.stop(error)
         except Exception:  # noqa: BLE001
             pass
+
+
+def _recorded_name(record_metric: Callable[..., Any], args: Any, kwargs: Any) -> str:
+    """The name `Trainer.record_metric(name, value, reduce_type, namespace, ...)` records a value under: `name`, or
+    `<namespace>/<name>` with one slash between them, as OLMo-core 2.6.0 joins them."""
+    given = inspect.signature(record_metric).bind(*args, **kwargs).arguments
+    name, namespace = given["name"], given.get("namespace")
+    return name if namespace is None else f"{namespace.rstrip('/')}/{name.lstrip('/')}"
 
 
 def _version() -> str:
