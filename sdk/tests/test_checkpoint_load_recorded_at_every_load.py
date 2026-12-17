@@ -161,14 +161,29 @@ def test_a_folder_whose_contents_are_not_read_is_recorded_with_why_also_without_
     assert "folder" not in save
 
 
-@pytest.mark.parametrize("given, kept, removed", [
-    ("s3://key:secret@bucket/run/step3", "s3://bucket/run/step3", ["userinfo"]),
-    ("https://user@host:8443/ckpt?sig=abc#x", "https://host:8443/ckpt", ["userinfo", "query", "fragment"]),
-    ("gs://bucket/run/step2", "gs://bucket/run/step2", None)])
-def test_a_urls_userinfo_query_and_fragment_are_taken_out_of_the_folder_on_the_record(given, kept, removed):
+@pytest.mark.parametrize("given, kept, removed, hidden", [
+    ("s3://key:secret@bucket/run/step3", "s3://bucket/run/step3", ["userinfo"], ["secret"]),
+    ("https://user@host:8443/ckpt?sig=abc#x", "https://host:8443/ckpt", ["userinfo", "query", "fragment"], ["sig="]),
+    ("gs://bucket/run/step2", "gs://bucket/run/step2", None, []),
+    ("s3://us@er:p@ss:w@bucket/run", "s3://bucket/run", ["userinfo"], ["us@er", "p@ss"]),
+    ("s3://user%40x:p%2Fsecret%3A@bucket/run", "s3://bucket/run", ["userinfo"], ["secret", "user%40x"]),
+    ("s3://AKIAKEY:wJal/secret/K7MD@bucket/run/step0", "s3://bucket/run/step0", ["userinfo_or_path"],
+     ["AKIAKEY", "wJal", "secret", "K7MD"]),
+    ("s3://user:se?cret@bucket/run", "s3://", ["unsplit"], ["user:se", "cret"]),
+    ("s3://user:se#cret@bucket/run", "s3://", ["unsplit"], ["user:se", "cret"]),
+    ("s3://bucket/run@v2/step0", "s3://v2/step0", ["userinfo_or_path"], ["bucket/run"]),
+    ("https://storage.googleapis.com/b/step3?GoogleAccessId=svc@proj.iam.gserviceaccount.com&Expires=1&Signature=S1G",
+     "https://", ["unsplit"], ["svc@", "proj.iam", "Signature", "S1G"]),
+    ("https://host/p#u5er@T0KEN", "https://", ["unsplit"], ["u5er", "T0KEN"]),
+], ids=["userinfo", "all-three", "none", "at-and-colon-in-the-secret", "percent-encoded", "slash-in-the-secret",
+        "question-mark-in-the-secret", "hash-in-the-secret", "at-in-the-path", "at-in-the-query", "at-in-the-fragment"])
+def test_a_urls_userinfo_query_and_fragment_are_taken_out_of_the_folder_on_the_record(given, kept, removed, hidden):
     """`record_folder=True` writes a URL folder without its userinfo, query and fragment, which can hold a key, a
     password or a signed token, and names what was taken out (`folder_removed`); a URL without them is written as
-    given."""
+    given. A secret may hold any character, `@`, `:`, `/`, `?`, `#` and percent-encoding included. Where the last `@`
+    is past the URL's authority and before its query and fragment, the text cannot be told from a path that holds
+    one, so all of it up to that `@` is taken out and named `userinfo_or_path`; where it is in the query or the fragment,
+    neither what comes before it nor what follows is safe, and the scheme alone is kept (`unsplit`)."""
     model = nn.Linear(4, 2)
     sink, session = _session(model, auto_step=False)
     session.checkpoint_files(given, event="save", record_folder=True)
@@ -176,7 +191,7 @@ def test_a_urls_userinfo_query_and_fragment_are_taken_out_of_the_folder_on_the_r
     session.close()
     save = sink.records[0]["checkpoint"]["save"]
     assert (save["folder"], save.get("folder_removed")) == (kept, removed)
-    assert "secret" not in json.dumps(sink.records) and "sig=" not in json.dumps(sink.records)
+    assert [piece for piece in hidden if piece in json.dumps(sink.records)] == []
 
 
 def test_a_load_after_the_last_step_that_cannot_be_kept_is_said_once():

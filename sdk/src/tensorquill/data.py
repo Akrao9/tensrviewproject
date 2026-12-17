@@ -1570,16 +1570,30 @@ def folder_text(text: str) -> tuple[str, list[str] | None]:
     """A checkpoint folder's text as a record holds it, and the names of the parts taken out of it: a URL without its
     userinfo (a key, a user or a password before `@`), its query and its fragment (a signed token), each named
     (`userinfo`, `query`, `fragment`) when there; a URL without them, and any other text, as given, with None. A
-    URL that cannot be split keeps its scheme alone (`unsplit`)."""
+    URL that cannot be split keeps its scheme alone (`unsplit`).
+
+    A secret may hold any character, `@`, `:`, `/`, `?`, `#` and percent-encoding included, and a URL ends its
+    authority at the first `/`, `?` or `#`. So where the text's last `@` is past the authority as the URL reads and
+    before its first `?` or `#`, the text cannot be told from a path that holds an `@`: everything from the scheme to
+    that `@` is taken out and named `userinfo_or_path`, and the rest is read as a URL of its own. Where that `@` is
+    past a `?` or a `#`, neither what comes before it (a secret's first part) nor what follows (a query's signature)
+    is safe, and the scheme alone is kept (`unsplit`)."""
     if not _URL.match(text):
         return text, None
+    scheme, rest = text.split("://", 1)
     try:
         parts = urllib.parse.urlsplit(text)
     except ValueError:
-        return text.split("://", 1)[0] + "://", ["unsplit"]
+        return scheme + "://", ["unsplit"]
+    at = rest.rfind("@")
+    if at >= len(parts.netloc):
+        if "?" in rest[:at] or "#" in rest[:at]:
+            return scheme + "://", ["unsplit"]
+        kept, removed = folder_text(f"{scheme}://{rest[at + 1:]}")
+        return kept, ["userinfo_or_path", *(removed or ())]
     before = text.split("#", 1)[0]
-    removed = [name for name, there in (("userinfo", "@" in parts.netloc), ("query", "?" in before),
-                                        ("fragment", "#" in text)) if there]
+    removed = [name for name, there in (("userinfo", at >= 0), ("query", "?" in before), ("fragment", "#" in text))
+               if there]
     if not removed:
         return text, None
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", "")), removed
