@@ -9,6 +9,7 @@ reader's formula."""
 from __future__ import annotations
 
 import math
+import warnings
 
 import pytest
 import torch
@@ -219,6 +220,66 @@ def test_a_skipped_given_at_the_step_call_is_the_verdict_and_the_readers_flag_is
     session.close()
     assert all(r["step_skipped"] is False and "step_skipped_by" not in r and "step_skipped_from" not in r
                for r in sink.records)
+
+
+def _beside_adamw(order, *, auto, every, given_flag=False):
+    """A plain AdamW on the first layer and a `FactorAdamW` that skips at SKIPS on the last, stepped in `order` ("af":
+    the AdamW first), for `len(SKIPS)` updates; with `auto` the optimizer hooks end the steps, else the loop reads each
+    optimizer's update with `record_updates` and calls `step()`, with the FactorAdamW's flag when `given_flag`. Returns
+    each record's skip fields and update-size names, and what TensorQuill said."""
+    model = _model()
+    plain = torch.optim.AdamW(model[0].parameters(), lr=1e-2)
+    factor = FactorAdamW(model[2].parameters(), factors=SKIPS)
+    optimizers = {"a": plain, "f": factor}
+    sink = tensorquill.MemorySink()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=sink, capture="full", every=every, auto_step=auto, updates=True,
+                                   update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="two")
+        for _ in SKIPS:
+            model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
+            for name in order:
+                optimizers[name].step()
+                if not auto:
+                    session.record_updates(optimizers[name])
+            if not auto:
+                session.step(skipped=factor.step_skipped if given_flag else None)
+            plain.zero_grad()
+            factor.zero_grad()
+        session.close()
+    records = [r for r in sink.records if r.get("seq") is None]
+    rows = [(r.get("step_skipped"), r.get("step_skipped_by"), r.get("step_skipped_part"), sorted(r.get("update_rms", {})))
+            for r in records]
+    return rows, records, [str(w.message) for w in caught if "TensorQuill" in str(w.message)]
+
+
+@pytest.mark.parametrize("every", [4, 1], ids=["every-4", "every-1"])
+@pytest.mark.parametrize("auto", [True, False], ids=["auto", "manual"])
+@pytest.mark.parametrize("order", ["fa", "af"], ids=["skipping-one-first", "skipping-one-second"])
+def test_beside_an_optimizer_that_applied_its_update_only_the_skipped_ones_sizes_are_left_out(order, auto, every):
+    """Two optimizers, one of them reading its own skip flag: on an update it skipped, the step reads skipped by the
+    optimizer, one optimizer of the two (`step_skipped_part`, as for a scaler that skipped some optimizers), and keeps
+    the sizes of the AdamW, which applied its update; only the skipping one's are left out, nothing is said, and the
+    update-spike rule is not made unavailable. The same in either stepping order, with the hooks or the loop ending the
+    steps, and with the skip in a block's middle (step 2) or at its end (steps 3 and 7; with `every=1` each step is a
+    block's last, so a later optimizer's flag reaches a step already handed to the writer)."""
+    rows, records, said = _beside_adamw(order, auto=auto, every=every)
+    applied = (False, None, None, ["0.bias", "0.weight", "2.bias", "2.weight"])
+    skipped = (True, "optimizer", {"skipped": 1, "of": 2}, ["0.bias", "0.weight"])
+    assert rows == [skipped if f == 0.0 else applied for f in SKIPS]
+    assert said == [] and [r for r in records if "update_not_read" in r] == []
+    evidence = tensorquill.build_evidence(records)
+    assert evidence["kind_checks"]["update_spike"]["value"] != "unavailable"
+    assert evidence["run_state"]["state"] != "degraded" and evidence["skipped_updates"]["optimizer"] == 3
+
+
+@pytest.mark.parametrize("order", ["fa", "af"], ids=["skipping-one-first", "skipping-one-second"])
+def test_a_flag_given_at_the_step_call_stays_the_whole_steps_verdict(order):
+    """The loop gives `step(skipped=)` the skipping optimizer's flag: that is the verdict of the whole step, as the caller
+    stated it, so a skipped step has no size of either optimizer and no part."""
+    rows, _, said = _beside_adamw(order, auto=False, every=4, given_flag=True)
+    applied = (False, None, None, ["0.bias", "0.weight", "2.bias", "2.weight"])
+    assert rows == [(True, "optimizer", None, []) if f == 0.0 else applied for f in SKIPS] and said == []
 
 
 @pytest.mark.parametrize("flag", [True, False], ids=["flag", "no-flag"])

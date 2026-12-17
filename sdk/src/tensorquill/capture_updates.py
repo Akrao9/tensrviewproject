@@ -77,6 +77,10 @@ _NO_OPTIMIZER_WHY = (
 _BY_READER = "\x00update reader"
 _UPDATE_ROWS = "update_rows_by_optimizer"
 _UPDATE_SKIPPED = "update_skipped_optimizer_"
+_READER_ROWS = "reader_rows_by_optimizer"
+_READER_SKIPPED = "reader_skipped_optimizer_"
+_READER_OF = "reader_optimizers"
+SKIP_APPLIED, SKIP_SKIPPED, SKIP_NOT_FINITE, SKIP_NEITHER = 0.0, 1.0, 2.0, 3.0
 
 REASONS: dict[str, str] = {
     "raised": "its update reader raised {error}",
@@ -950,7 +954,8 @@ class UpdateTracker:
                 values = reader(optimizer)
             if callable(getattr(reader, "skipped", None)):
                 flag = reader.skipped(optimizer)
-                self.reader_skipped = flag if isinstance(flag, torch.Tensor) and flag.dim() == 0 else None
+                self.reader_skipped = ((flag, self._rows_of(optimizer))
+                                       if isinstance(flag, torch.Tensor) and flag.dim() == 0 else None)
         except Exception as error:  # noqa: BLE001
             if self._from_signal_handler(error):
                 raise
@@ -971,6 +976,11 @@ class UpdateTracker:
             self._readers_off[optimizer] = True
             self._say_update(name, REASONS["unreadable"].format(error=_short(error)), "unreadable")
             return False
+
+    def _rows_of(self, optimizer: Any) -> tuple[int, ...]:
+        """The rows of this model's parameters `optimizer` holds, whose sizes its skip flag covers."""
+        return tuple(sorted({index for group in optimizer.param_groups for p in group["params"]
+                             if (index := self._param_index.get(id(p))) is not None and self._params[index] is p}))
 
     def _stage_from_reader(self, optimizer: Any, name: str, items: list[Any], buf: torch.Tensor) -> bool:
         group_ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
@@ -1111,7 +1121,16 @@ class UpdateTracker:
                         record["update_rms"] = kept
                     else:
                         del record["update_rms"]
-            if record.get("step_skipped_by") in _BY_OPTIMIZER:
+            if record.get("step_skipped_by") in _BY_OPTIMIZER and amp is not None and _READER_ROWS in amp:
+                gone = {
+                    names[index]
+                    for n, rows in enumerate(amp[_READER_ROWS])
+                    if amp.get(f"{_READER_SKIPPED}{n}") != SKIP_APPLIED
+                    for index in rows
+                }
+                if "update_rms" in record:
+                    record["update_rms"] = {name: size for name, size in record["update_rms"].items() if name not in gone}
+            elif record.get("step_skipped_by") in _BY_OPTIMIZER:
                 gone = set(names)
                 record.pop("update_rms", None)
             if flagged or self._reasons:

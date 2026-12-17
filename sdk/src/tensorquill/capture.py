@@ -119,8 +119,9 @@ from . import resume_config as _resume_config
 from . import router_registry as _router_registry
 from . import capture_updates as _updates
 from .capture_updates import (
-    UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER, _BY_READER, _NO_OPTIMIZER_WHY, _PROFILE_WRAPPER_CODE, _UPDATE_ROWS,
-    _UPDATE_SKIPPED, _bare_step, _keeps_moments, _not_adam, _own_step, _profile_wrapper_code,
+    UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER, _BY_READER, _NO_OPTIMIZER_WHY, _PROFILE_WRAPPER_CODE, _READER_OF,
+    _READER_ROWS, _READER_SKIPPED, _UPDATE_ROWS, _UPDATE_SKIPPED, _bare_step, _keeps_moments, _not_adam, _own_step,
+    _profile_wrapper_code,
 )
 from .identity import BOUNDS as _BOUNDS
 from .tracker import LaunchRead, RunInfo, _placement, _world_size, resolve_run, tracker_labels
@@ -765,7 +766,8 @@ class Session:
         self._ring_update = torch.zeros(every, *self._update.shape, **f32)
         self._update_recorded = False
         self._updates_handed: str | None = None
-        self._reader_skipped: torch.Tensor | None = None
+        self._reader_skipped: tuple[tuple[tuple[int, ...], torch.Tensor], ...] | None = None
+        self._optimizers_stepped: frozenset[int] = frozenset()
         self._ring_update_seen: list[bool] = []
         this = weakref.ref(self)
         self._updates_tracker = _updates.UpdateTracker(
@@ -2124,7 +2126,7 @@ class Session:
             self._update_recorded = True
         held = self._updates_handed == "held" or self._update_recorded or self._updates_tracker.holds_any(optimizer)
         self._updates_handed = "held" if held else "unheld"
-        self._step_account.take_reader_skipped()
+        self._step_account.take_reader_skipped(optimizer)
 
     @torch.no_grad()
     def record_grad_norm(self, norm: torch.Tensor | float, *, whole: bool = False) -> None:
@@ -3669,6 +3671,7 @@ class Session:
             self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
             self._clip_whole = None
             self._reader_skipped = None
+            self._optimizers_stepped = frozenset()
             self._updates_handed = None
             lost = sorted(self._pending_scalars) + [
                 f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})" for _ in [0]
@@ -4276,6 +4279,7 @@ class Session:
             "weight_seen": self._ring_weight_seen,
             "update_seen": self._ring_update_seen,
             "scalars": _scalars_gather(self._ring_scalars, moves) if "scalars" in dirty else None,
+            "amps": _scalars_gather(self._ring_amp, moves) if "amp" in dirty else None,
             "updates": moves.add(self._ring_update[:1]) if "update" in dirty else None,
             "grad": moves.add(self._ring_grad[0, :, 2:]) if "grad" in dirty and self._ring_grad is not None else None,
             "gradread": (moves.add(self._ring_grad[held["row"], :, :2])
@@ -4388,6 +4392,8 @@ class Session:
         held.update_seen = d["update_seen"]
         if d["scalars"] is not None:
             held.scalars = _scalars_settle(d["scalars"], values)
+        if d.get("amps") is not None:
+            held.amps = _scalars_settle(d["amps"], values)
         if d["updates"] is not None:
             held.updates = values[d["updates"]]
         if d["grad"] is not None and held.floats is not None:
@@ -5405,7 +5411,12 @@ class Session:
                 amp = amps[i]
                 by_scaler = "step_skipped" in amp and bool(amp["step_skipped"])
                 by_caller = bool(amp.get(_CALLER_SKIPPED))
-                flag = amp.get(_OPTIMIZER_SKIPPED)
+                flag, part_of = amp.get(_OPTIMIZER_SKIPPED), None
+                if flag is None and _READER_ROWS in amp:
+                    codes = [amp.get(f"{_READER_SKIPPED}{n}") for n in range(len(amp[_READER_ROWS]))]
+                    off = [code for code in codes if code != SKIP_APPLIED]
+                    flag = next((code for code in off if code != SKIP_SKIPPED), off[0] if off else SKIP_APPLIED)
+                    part_of = (len(off), int(amp.get(_READER_OF, len(codes))))
                 by_optimizer = flag is not None and flag != SKIP_APPLIED
                 if "step_skipped" in amp or _CALLER_SKIPPED in amp or flag is not None:
                     record["step_skipped"] = by_scaler or by_caller or by_optimizer
@@ -5421,6 +5432,8 @@ class Session:
                     of, part = amp[_SCALED_OPTIMIZERS], round(float(amp[_SKIPPED_OPTIMIZERS]))
                     if 0 < part < of:
                         record["step_skipped_part"] = {"skipped": part, "of": of}
+                elif by_optimizer and part_of is not None and 0 < part_of[0] < part_of[1]:
+                    record["step_skipped_part"] = {"skipped": part_of[0], "of": part_of[1]}
                 if (by_caller or by_optimizer) and not by_scaler and "step_skipped" in amp:
                     record["scaler_applied"] = True
                 if flag is not None and "step_skipped" not in amp and _CALLER_SKIPPED not in amp:
@@ -6107,7 +6120,9 @@ def init(
             and a caller's or an optimizer's skip that the scaler was seen to apply says
             `scaler_applied: true`. With several optimizers through
             the scaler, a step on which it skipped some and applied the others also says how many
-            (`step_skipped_part`: `{"skipped": n, "of": m}`), read at the flush with the rest.
+            (`step_skipped_part`: `{"skipped": n, "of": m}`), read at the flush with the rest; so does a step on which
+            the skip flags update readers handed over (`UpdateReader.skipped`, each covering its own optimizer's
+            parameters) skipped some of the optimizers that stepped and not others, with no scaler's skip.
         replica_params: which parameters the cross-GPU drift check compares across
             `replica_group`: every trainable parameter by default, as under data
             parallelism. Under tensor parallelism only some weights, such as LayerNorm, are

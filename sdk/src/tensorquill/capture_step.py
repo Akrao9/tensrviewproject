@@ -14,7 +14,10 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 
 from .data import DataStep, optimizer_entries, optimizer_step_value
-from .capture_updates import _NO_OPTIMIZER_WHY, _UPDATE_ROWS, _UPDATE_SKIPPED, UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER
+from .capture_updates import (
+    _NO_OPTIMIZER_WHY, _READER_OF, _READER_ROWS, _READER_SKIPPED, _UPDATE_ROWS, _UPDATE_SKIPPED, SKIP_APPLIED, SKIP_NEITHER,
+    SKIP_NOT_FINITE, SKIP_SKIPPED, UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER,
+)
 from .capture_stats import _restore_versions, _short
 from .capture_options import _counted_step, _explicit_step
 
@@ -23,7 +26,6 @@ FOREIGN_STEPS_WARNING = 10
 _CALLER_SKIPPED = "caller_skipped"
 _OPTIMIZER_SKIPPED = "optimizer_skipped"
 _FLAG_NOT_READ = "flag_not_read"
-SKIP_APPLIED, SKIP_SKIPPED, SKIP_NOT_FINITE, SKIP_NEITHER = 0.0, 1.0, 2.0, 3.0
 _CLIP_CALLS = "clip_calls"
 _CLIP_WHOLE = "clip_grad_norm_whole"
 _MICROBATCHES = "microbatches"
@@ -278,7 +280,7 @@ def _learning_rates(optimizer: Any) -> list[float] | None:
 NOT_A_STEP_PHASE = "not_a_step"
 _KEPT_BUFFERS = ("_grad", "_clip", "_update", "_spread")
 _KEPT_FLAGS = ("_grads_recorded", "_grads_partial", "_read_all", "_by_hand", "_clip_recorded", "_clip_unread",
-               "_clip_step_calls", "_clip_whole", "_update_recorded", "_updates_handed", "_reader_skipped", "_spread_recorded", "_spread_scope",
+               "_clip_step_calls", "_clip_whole", "_update_recorded", "_updates_handed", "_reader_skipped", "_optimizers_stepped", "_spread_recorded", "_spread_scope",
                "_pending_data_wait")
 
 
@@ -410,6 +412,7 @@ class _StepAccount:
         self.lead_mark_of: Callable[[], Any] = lambda: None
         self.shares_lead: weakref.WeakKeyDictionary[Any, tuple[Any, bool]] = weakref.WeakKeyDictionary()
         self.followers = False
+        self.newest_stepped: frozenset[int] = frozenset()
         self.recheck = False
         self.probe_owed = False
 
@@ -651,11 +654,11 @@ class _StepAccount:
                 stepped_with = callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
                 if follows and not s._update_recorded:
                     self.read_late_updates(optimizer, closure=stepped_with)
-                    s._updates_tracker.reader_skipped = None
+                    self.take_late_reader_skipped(optimizer)
                 else:
                     if s._updates_tracker.read_step(optimizer, s._update, s._next_step, closure=stepped_with):
                         s._update_recorded = True
-                    self.take_reader_skipped()
+                    self.take_reader_skipped(optimizer)
             if follows:
                 self.follow()
                 s._observe_again(optimizer)
@@ -730,6 +733,7 @@ class _StepAccount:
             "weight_seen": s._ring_weight_seen[-1] if s._ring_weight_seen else None,
             "obs_seen": obs_seen,
             "checkpoint": s._ring_checkpoint[-1] if s._ring_checkpoint else None,
+            "amp": s._ring_amp[-1] if s._ring_amp else None, "stepped": self.newest_stepped,
             "snapshot": (optimizer, each.get(id(optimizer))) if each is not None and id(optimizer) in each else None,
             "dirty": set(s._held["dirty"]) if s._held is not None else None,
         }
@@ -747,8 +751,9 @@ class _StepAccount:
             if kept["not_exact"] is not None:
                 s._weights_not_exact = kept["not_exact"]
             s._weight_dtypes, s._weight_16bit = kept["dtypes"], kept["sixteen"]
+            self.newest_stepped = kept["stepped"]
             for name, key in (("_ring_update_seen", "update_seen"), ("_ring_weight_seen", "weight_seen"),
-                              ("_ring_obs_seen", "obs_seen"), ("_ring_checkpoint", "checkpoint")):
+                              ("_ring_obs_seen", "obs_seen"), ("_ring_checkpoint", "checkpoint"), ("_ring_amp", "amp")):
                 rows = getattr(s, name)
                 if rows:
                     rows[-1] = kept[key]
@@ -1146,13 +1151,38 @@ class _StepAccount:
             self.take_back_step(self.wrapped)
             raise
 
-    def take_reader_skipped(self) -> None:
-        """Keep the skip flag an update reader handed over for the update it just read (`UpdateReader.skipped`) for this
-        step, as a step call's `skipped=` tensor is kept (`_kept_skip_flag`): device work alone, no read."""
+    def take_reader_skipped(self, optimizer: Any) -> None:
+        """Count `optimizer` among the optimizers of the step in progress, and keep the skip flag an update reader handed
+        over for the update it just read (`UpdateReader.skipped`), with the rows of the parameters that optimizer holds,
+        as a step call's `skipped=` tensor is kept (`_kept_skip_flag`): device work alone, no read. Each optimizer's
+        flag covers its own rows at the flush."""
         s = self.session
-        flag, s._updates_tracker.reader_skipped = s._updates_tracker.reader_skipped, None
-        if flag is not None:
-            s._reader_skipped = _kept_skip_flag(flag)
+        taken, s._updates_tracker.reader_skipped = s._updates_tracker.reader_skipped, None
+        s._optimizers_stepped = s._optimizers_stepped | {id(optimizer)}
+        if taken is not None:
+            flag, rows = taken
+            kept = tuple(entry for entry in s._reader_skipped or () if entry[0] != rows)
+            s._reader_skipped = (*kept, (rows, _kept_skip_flag(flag)))
+
+    def take_late_reader_skipped(self, optimizer: Any) -> None:
+        """`take_reader_skipped` for an optimizer that stepped after the lead ended the step: counted among that step's
+        optimizers, its flag added to the step's row (`_ring_amp`), which is marked changed for a step already handed
+        to the writer (`_mark_held`). Nothing is added to a step that carries no reader's flag and gets none."""
+        s = self.session
+        taken, s._updates_tracker.reader_skipped = s._updates_tracker.reader_skipped, None
+        self.newest_stepped = self.newest_stepped | {id(optimizer)}
+        row = s._ring_amp[-1] if s._ring_amp else None
+        if row is None or _CALLER_SKIPPED in row or _OPTIMIZER_SKIPPED in row:
+            return
+        rows = row.get(_READER_ROWS, ())
+        if taken is None and not rows:
+            return
+        added: dict[str, Any] = {}
+        if taken is not None:
+            added[f"{_READER_SKIPPED}{len(rows)}"] = _kept_skip_flag(taken[0])
+            rows = (*rows, taken[1])
+        s._ring_amp[-1] = {**row, **added, _READER_ROWS: rows, _READER_OF: max(len(self.newest_stepped), len(rows))}
+        s._mark_held("amp")
 
     def count_end(self) -> int:
         """Count one step end and give the count before it. The one place a session's step ends are counted, whatever
@@ -1184,9 +1214,8 @@ class _StepAccount:
         s = self.session
         if s._not_a_step is not None:
             s._not_a_step.cut_by_step(s._next_step if step is None else step, self._warn, 4 + self.wrapped)
-        reader_skipped, s._reader_skipped = s._reader_skipped, None
-        if optimizer_skipped is None and caller_skipped is None and flag_not_read is None:
-            optimizer_skipped = reader_skipped
+        readers, s._reader_skipped = s._reader_skipped, None
+        self.newest_stepped, s._optimizers_stepped = s._optimizers_stepped, frozenset()
         ticks = self.count_end()
         if s._said_later:
             s._say_later()
@@ -1355,6 +1384,11 @@ class _StepAccount:
             self.pending_amp = {**self.pending_amp, _CALLER_SKIPPED: caller_skipped}
         if optimizer_skipped is not None:
             self.pending_amp = {**self.pending_amp, _OPTIMIZER_SKIPPED: optimizer_skipped}
+        elif readers and caller_skipped is None and flag_not_read is None:
+            self.pending_amp = {
+                **self.pending_amp, **{f"{_READER_SKIPPED}{n}": code for n, (_, code) in enumerate(readers)},
+                _READER_ROWS: tuple(rows for rows, _ in readers), _READER_OF: max(len(self.newest_stepped), len(readers)),
+            }
         if flag_not_read is not None:
             self.pending_amp = {**self.pending_amp, _OPTIMIZER_SKIPPED: SKIP_NEITHER, _FLAG_NOT_READ: flag_not_read}
         counted = s._data_step.trained if s._data_step is not None else 0

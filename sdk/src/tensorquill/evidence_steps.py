@@ -51,8 +51,9 @@ def partial_step(record: Mapping[str, Any]) -> bool:
     (WAVE_AE_CONTRACT.md, section 4): a skip the scaler confirmed (`skipped_by` `scaler` or
     `both`) whose `step_skipped_part` is `{"skipped": n, "of": m}`, two whole numbers with
     0 < n < m. The key is the scaler's verdict, so on a skip only the caller reported, and on an
-    applied step, it says nothing; a key that states no mixed outcome (every optimizer skipped,
-    none, or not two counts) leaves the record a full skip."""
+    applied step, it says nothing; nor on a skip the optimizers' own flags reported (`optimizer`), where capture
+    writes it for the optimizers' outcome and the step is counted as the optimizer's skip. A key that states no mixed
+    outcome (every optimizer skipped, none, or not two counts) leaves the record a full skip."""
     if skipped_by(record) not in ("scaler", "both"):
         return False
     part = record.get("step_skipped_part")

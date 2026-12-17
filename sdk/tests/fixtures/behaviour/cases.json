@@ -2262,6 +2262,103 @@
     }
    }
   },
+  "an_optimizers_partial_skip_inside_a_run_of_scaler_skips": {
+   "section": 1,
+   "status": "new",
+   "says": "Two applied steps, five skips the scaler reported, one step on which the optimizers' own skip flags skipped one optimizer of two and no scaler stepped (`step_skipped_part` beside `step_skipped_by: optimizer` and `step_skipped_from: optimizer`, written since Dec 17, 2026), five more the scaler reported. The part key states the optimizers' outcome, not the scaler's: the step is no loss scaler's observation, so it neither ends the streak nor counts, and ten in a row are reached at the last step. `skipped_updates` counts it under `optimizer`, not under `partial`, which counts the scaler's mixed outcomes.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": false
+     },
+     {
+      "step": 1,
+      "step_skipped": false
+     },
+     {
+      "step": 2,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 3,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 4,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 5,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 6,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 7,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "step_skipped_part": {
+       "skipped": 1,
+       "of": 2
+      },
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 8,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 9,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 10,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 11,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 12,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_present": [
+     "loss_scale_trouble"
+    ],
+    "incident_carries": {
+     "step": 12,
+     "reason": "skips",
+     "consecutive_skips": 10,
+     "skipped_steps": 10,
+     "recorded_steps": 12
+    },
+    "evidence_carries": {
+     "skipped_updates": {
+      "caller": 0,
+      "scaler": 10,
+      "both": 0,
+      "optimizer": 1
+     }
+    }
+   }
+  },
   "the_same_steps_written_before_the_verdicts_source": {
    "section": 1,
    "status": "new",
