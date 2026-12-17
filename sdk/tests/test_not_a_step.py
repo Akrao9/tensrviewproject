@@ -172,6 +172,73 @@ def test_gradients_read_and_a_total_given_inside_the_marker_reach_no_record():
     assert leaked[0]["clip_grad_norm"] == pytest.approx(1e6, rel=1e-6)
 
 
+def _steps_with_totals(warm_up_total):
+    """Two updates of a plain loop with manual steps, each giving its total with `whole=True`; before them, with
+    `warm_up_total`, a warm-up inside the marker that gives its own total, not said to be the job's."""
+    model = nn.Linear(4, 4)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, auto_step=False, heartbeat_seconds=None, quiet=True, every=2)
+    if warm_up_total:
+        with session.not_a_step():
+            model(torch.randn(2, 4)).sum().backward()
+            session.record_grad_norm(torch.tensor(5.0))
+        model.zero_grad()
+    for total in (3.0, 4.0):
+        model(torch.randn(2, 4)).sum().backward()
+        session.record_grad_norm(torch.tensor(total), whole=True)
+        session.step()
+        model.zero_grad()
+    session.close()
+    return [(r["step"], r.get("clip_grad_norm"), r.get("clip_grad_norm_whole"))
+            for r in sink.records if "step" in r and r.get("seq") is None]
+
+
+def test_a_total_given_inside_the_marker_leaves_the_first_steps_whole_mark_as_it_was():
+    """A warm-up's own total, given inside the marker without `whole`, is dropped at its end with every other mark of
+    it: the first update's total, given with `whole=True` alone, is marked the job's, as in a run without the
+    warm-up."""
+    assert _steps_with_totals(True) == _steps_with_totals(False) == [(0, 3.0, True), (1, 4.0, True)]
+
+
+def test_every_host_field_a_step_resets_at_its_end_is_kept_by_the_marker():
+    """The fields of a session that hold what the step in progress gathered, found as those that differ in the middle
+    of a step from their value after the step before ended, and are back to that value after the step ends: each is
+    one the marker keeps and puts back (`capture_step._KEPT_FLAGS`, `_KEPT_BUFFERS`, the data note and the
+    gradients read now), so one added later and not kept fails here."""
+    from tensorquill import capture_step
+
+    model = nn.Linear(4, 4)
+    optimizer = torch.optim.AdamW(model.parameters())
+    session = tensorquill.init(model, sink=tensorquill.MemorySink(), auto_step=False, heartbeat_seconds=None,
+                               quiet=True, updates=True, data_wait=True, every=50)
+
+    def host(s):
+        return {name: (set(value) if isinstance(value, set) else value) for name, value in vars(s).items()
+                if isinstance(value, (bool, int, float, str, set, type(None)))}
+
+    def update(mid=None):
+        session.data(input_tokens=8, loss_tokens=8)
+        model(torch.randn(2, 4)).sum().backward()
+        session.record_grads()
+        session.record_grad_norm(torch.tensor(1.0), whole=True)
+        optimizer.step()
+        session.record_updates(optimizer)
+        if mid is not None:
+            mid.update(host(session))
+        session.step()
+        optimizer.zero_grad()
+
+    update()
+    before, mid = host(session), {}
+    update(mid)
+    after = host(session)
+    session.close()
+    per_step = {name for name in before if name in mid and mid[name] != before[name] and after.get(name) == before[name]}
+    assert {"_grads_recorded", "_clip_recorded", "_clip_whole", "_update_recorded"} <= per_step
+    kept = set(capture_step._KEPT_FLAGS) | set(capture_step._KEPT_BUFFERS) | {"_data_step", "_read_now"}
+    assert per_step - kept == set()
+
+
 def test_a_marker_opened_between_two_microbatches_keeps_the_first():
     """The step in progress holds again at the marker's end what it held at its start: a forward inside it, made
     without gradients in training mode (which capture reads as training), between the first and the second

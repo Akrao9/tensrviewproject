@@ -274,7 +274,8 @@ def _learning_rates(optimizer: Any) -> list[float] | None:
 NOT_A_STEP_PHASE = "not_a_step"
 _KEPT_BUFFERS = ("_grad", "_clip", "_update", "_spread")
 _KEPT_FLAGS = ("_grads_recorded", "_grads_partial", "_read_all", "_by_hand", "_clip_recorded", "_clip_unread",
-               "_clip_step_calls", "_update_recorded", "_spread_recorded", "_spread_scope", "_pending_data_wait")
+               "_clip_step_calls", "_clip_whole", "_update_recorded", "_spread_recorded", "_spread_scope",
+               "_pending_data_wait")
 
 
 class NotAStep:
