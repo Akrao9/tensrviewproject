@@ -216,9 +216,11 @@ def test_the_server_restarting_during_the_run_leaves_steps_not_stored_unchecked_
         tmp_path):
     """Both ranks send to one server, which is stopped once the judge has whole values for a step and started again on
     the same store and port a second later, while the ranks still train (a step every 1.5 s). While it is down the
-    store's whole values go no further than the newest step both ranks stored, before the last: the steps not stored
-    are not checked. Once it is up, each rank's sender delivers the rest, in order and none twice, and the whole values
-    reach the last step with nothing left not checked."""
+    store's whole values go no further than the newest step both ranks stored, before the last, and the store holds no
+    word of the steps not yet sent, so no rank can be named against them: what its view says of them is the run's
+    state, unknown because the server stopped (no new steps are stored). Once it is up, each rank's sender delivers
+    the rest, in order and none twice, the run no longer reads stopped, and the whole values reach the last step with
+    nothing left not checked."""
     from _judge_harness import JudgedServer
 
     store = tmp_path / "store"
@@ -254,6 +256,9 @@ def test_the_server_restarting_during_the_run_leaves_steps_not_stored_unchecked_
     newest = min(max(steps, default=-1) for steps in seen["stored"].values())
     assert all(steps == list(range(len(steps))) for steps in seen["stored"].values())
     assert seen["view"][evidence_whole.WHOLE_CHECK]["groups"][0]["step"] <= newest < STEPS - 1
+    assert seen["view"]["run_state"]["state"] == "unknown"
+    assert "server_stopped" in [reason["code"] for reason in seen["view"]["run_state"]["reasons"]]
+    assert "server_stopped" not in [reason["code"] for reason in later["run_state"]["reasons"]]
     assert later[evidence_whole.WHOLE_CHECK]["not_checked"] == []
     assert later[evidence_whole.WHOLE_CHECK]["groups"][0]["ranks"] == [0, 1]
     for rank in (0, 1):
