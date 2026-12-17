@@ -912,6 +912,125 @@
     ]
    }
   },
+  "an_update_the_optimizer_skipped": {
+   "section": 1,
+   "status": "new",
+   "says": "The optimizer's own skip flag, a 0-d tensor of 1 on its device, is given as `skipped`, and there is no scaler. It is read at the flush: the record says the update was skipped and that the optimizer said so.",
+   "given": {
+    "init": {
+     "auto_step": false
+    },
+    "calls": [
+     "session.step(skipped=torch.tensor(1.0))"
+    ]
+   },
+   "expected": {
+    "records_carry": [
+     {
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     }
+    ],
+    "records_lack": [
+     "scaler_applied",
+     "step_skipped_not_read"
+    ]
+   }
+  },
+  "an_update_the_optimizer_applied": {
+   "section": 1,
+   "status": "new",
+   "says": "The optimizer's skip flag is a 0-d tensor of 0: the update was applied.",
+   "given": {
+    "init": {
+     "auto_step": false
+    },
+    "calls": [
+     "session.step(skipped=torch.tensor(0.0))"
+    ]
+   },
+   "expected": {
+    "records_carry": [
+     {
+      "step_skipped": false
+     }
+    ],
+    "records_lack": [
+     "step_skipped_by",
+     "step_skipped_not_read"
+    ]
+   }
+  },
+  "an_optimizer_skip_the_scaler_applied": {
+   "section": 1,
+   "status": "new",
+   "says": "The optimizer's flag says it skipped the update; the SDK observed the scaler given to `init` apply it. The record says the optimizer's skip, and that the scaler applied the update.",
+   "given": {
+    "init": {
+     "auto_step": false,
+     "scaler": "a GradScaler that applied this step"
+    },
+    "calls": [
+     "session.step(skipped=torch.tensor(1.0))"
+    ]
+   },
+   "expected": {
+    "records_carry": [
+     {
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "scaler_applied": true
+     }
+    ]
+   }
+  },
+  "a_skip_the_scaler_and_the_optimizer_reported": {
+   "section": 1,
+   "status": "new",
+   "says": "The scaler skipped the update and the optimizer's flag says skipped too.",
+   "given": {
+    "init": {
+     "auto_step": false,
+     "scaler": "a GradScaler that skipped this step"
+    },
+    "calls": [
+     "session.step(skipped=torch.tensor(1.0))"
+    ]
+   },
+   "expected": {
+    "records_carry": [
+     {
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     }
+    ],
+    "records_lack": [
+     "scaler_applied"
+    ]
+   }
+  },
+  "an_optimizer_flag_that_cannot_be_read": {
+   "section": 1,
+   "status": "new",
+   "says": "The optimizer's flag is NaN at the flush. Whether the update was applied is not known, so it is not read as applied: the record says skipped, by the optimizer, and why the flag was not read.",
+   "given": {
+    "init": {
+     "auto_step": false
+    },
+    "calls": [
+     "session.step(skipped=torch.tensor(nan))"
+    ]
+   },
+   "expected": {
+    "records_carry": [
+     {
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "step_skipped_not_read": "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not known; it is read as skipped"
+     }
+    ]
+   }
+  },
   "weights_unchanged_across_skipped_steps": {
    "section": 1,
    "status": "new",
@@ -1082,6 +1201,100 @@
       "step": 2,
       "step_skipped": true,
       "step_skipped_by": "both",
+      "weights_unchanged": [
+       "blk.weight"
+      ],
+      "grad_norms": {
+       "blk.weight": 0.5
+      }
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_absent": [
+     "stalled_weights"
+    ]
+   }
+  },
+  "weights_unchanged_across_skips_the_optimizer_reported": {
+   "section": 1,
+   "status": "new",
+   "says": "The same three steps, skipped updates that only the optimizer reported (its own skip flag, given to `session.step` as a tensor). Not a stall, whoever reported them.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "weights_unchanged": [
+       "blk.weight"
+      ],
+      "grad_norms": {
+       "blk.weight": 0.5
+      }
+     },
+     {
+      "step": 1,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "weights_unchanged": [
+       "blk.weight"
+      ],
+      "grad_norms": {
+       "blk.weight": 0.5
+      }
+     },
+     {
+      "step": 2,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "weights_unchanged": [
+       "blk.weight"
+      ],
+      "grad_norms": {
+       "blk.weight": 0.5
+      }
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_absent": [
+     "stalled_weights"
+    ]
+   }
+  },
+  "weights_unchanged_across_skips_the_scaler_and_the_optimizer_reported": {
+   "section": 1,
+   "status": "new",
+   "says": "The same three steps, skipped updates that the scaler and the optimizer both reported. Not a stall, whoever reported them.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer",
+      "weights_unchanged": [
+       "blk.weight"
+      ],
+      "grad_norms": {
+       "blk.weight": 0.5
+      }
+     },
+     {
+      "step": 1,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer",
+      "weights_unchanged": [
+       "blk.weight"
+      ],
+      "grad_norms": {
+       "blk.weight": 0.5
+      }
+     },
+     {
+      "step": 2,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer",
       "weights_unchanged": [
        "blk.weight"
       ],
@@ -1411,6 +1624,623 @@
     "consecutive_skips": 10
    }
   },
+  "ten_skips_only_the_optimizer_reported": {
+   "section": 1,
+   "status": "new",
+   "says": "Ten skipped updates in a row that only the optimizer reported. They are not the loss scale's trouble, and nothing is raised; the evidence counts them under the optimizer.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": false
+     },
+     {
+      "step": 1,
+      "step_skipped": false
+     },
+     {
+      "step": 2,
+      "step_skipped": false
+     },
+     {
+      "step": 3,
+      "step_skipped": false
+     },
+     {
+      "step": 4,
+      "step_skipped": false
+     },
+     {
+      "step": 5,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 6,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 7,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 8,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 9,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 10,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 11,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 12,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 13,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 14,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_absent": [
+     "loss_scale_trouble"
+    ],
+    "evidence_carries": {
+     "skipped_updates": {
+      "caller": 0,
+      "scaler": 0,
+      "both": 0,
+      "optimizer": 10
+     }
+    }
+   }
+  },
+  "ten_skips_the_scaler_and_the_optimizer_reported": {
+   "section": 1,
+   "status": "new",
+   "says": "Ten skipped updates in a row that the scaler and the optimizer both reported. The scaler confirmed each, so the streak is raised.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": false
+     },
+     {
+      "step": 1,
+      "step_skipped": false
+     },
+     {
+      "step": 2,
+      "step_skipped": false
+     },
+     {
+      "step": 3,
+      "step_skipped": false
+     },
+     {
+      "step": 4,
+      "step_skipped": false
+     },
+     {
+      "step": 5,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 6,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 7,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 8,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 9,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 10,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 11,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 12,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 13,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 14,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_present": [
+     "loss_scale_trouble"
+    ],
+    "incident_carries": {
+     "step": 14,
+     "reason": "skips",
+     "consecutive_skips": 10
+    },
+    "evidence_carries": {
+     "skipped_updates": {
+      "caller": 0,
+      "scaler": 0,
+      "both": 0,
+      "scaler_and_optimizer": 10
+     }
+    }
+   }
+  },
+  "optimizer_skips_inside_a_run_of_scaler_skips": {
+   "section": 1,
+   "status": "new",
+   "says": "Two applied steps, five skips the scaler reported, three only the optimizer reported, five more the scaler reported. The optimizer's are passed over as a caller's are: they neither add to the streak nor end it. Ten in a row are reached at the last step.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": false
+     },
+     {
+      "step": 1,
+      "step_skipped": false
+     },
+     {
+      "step": 2,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 3,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 4,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 5,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 6,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 7,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 8,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 9,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 10,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 11,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 12,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 13,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 14,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_present": [
+     "loss_scale_trouble"
+    ],
+    "incident_carries": {
+     "step": 14,
+     "reason": "skips",
+     "consecutive_skips": 10,
+     "skipped_steps": 10,
+     "recorded_steps": 12
+    }
+   }
+  },
+  "an_optimizer_skip_the_scaler_applied_inside_scaler_skips": {
+   "section": 1,
+   "status": "new",
+   "says": "Five skips the scaler reported, one the optimizer reported on an update the SDK observed the scaler apply, five more the scaler reported. As for a caller's: the streak ends at five there: 11 recorded, 10 skipped, a streak of 5.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 1,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 2,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 3,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 4,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 5,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "scaler_applied": true
+     },
+     {
+      "step": 6,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 7,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 8,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 9,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 10,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_absent": [
+     "loss_scale_trouble"
+    ],
+    "counters_at_end": {
+     "recorded_steps": 11,
+     "skipped_steps": 10,
+     "streak": 5
+    }
+   }
+  },
+  "a_gradient_not_finite_on_a_skip_the_optimizer_reported": {
+   "section": 1,
+   "status": "new",
+   "says": "A parameter's gradient norm is not finite on a skip only the optimizer reported. No incident is raised from the gradient alone, and the evidence keeps it, as for a caller's skip.",
+   "given": {
+    "records": [
+     {
+      "step": 3,
+      "grad_norm": "nan",
+      "grad_norms": {
+       "blk.weight": "nan"
+      },
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_absent": [
+     "non_finite"
+    ],
+    "evidence_carries": {
+     "skipped_updates": {
+      "caller": 0,
+      "scaler": 0,
+      "both": 0,
+      "optimizer": 1,
+      "non_finite_gradients": {
+       "steps": 1,
+       "first_step": 3,
+       "gradients": [
+        "blk.weight"
+       ]
+      }
+     }
+    }
+   }
+  },
+  "a_spike_on_a_step_whose_skip_flag_was_not_read": {
+   "section": 1,
+   "status": "new",
+   "says": "The total gradient norm is fifty times its usual size on a step whose optimizer's skip flag could not be read. The step is not read as applied, so the spike is not judged; the check that could not be made is listed, and the run reads degraded.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 1,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 2,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 3,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 4,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 5,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 6,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 7,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 8,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 9,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 10,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 11,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 12,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 13,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 14,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 15,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 16,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 17,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 18,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 19,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 20,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 21,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 22,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 23,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 24,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 25,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 26,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 27,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 28,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 29,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 30,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 31,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 32,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 33,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 34,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 35,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 36,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 37,
+      "grad_norm": 1.01
+     },
+     {
+      "step": 38,
+      "grad_norm": 1.02
+     },
+     {
+      "step": 39,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 40,
+      "grad_norm": 50.0,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "step_skipped_not_read": "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not known; it is read as skipped"
+     },
+     {
+      "step": 41,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 42,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 43,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 44,
+      "grad_norm": 1.0
+     },
+     {
+      "step": 45,
+      "grad_norm": 1.0
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_absent": [
+     "grad_spike"
+    ],
+    "kind_values": {
+     "grad_spike": "checked"
+    },
+    "not_checked": [
+     {
+      "check": "skip_flag",
+      "steps": 1,
+      "first_step": 40,
+      "reason": "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not known; it is read as skipped"
+     }
+    ],
+    "run_state": "degraded",
+    "evidence_carries": {
+     "skipped_updates": {
+      "caller": 0,
+      "scaler": 0,
+      "both": 0,
+      "optimizer": 1
+     }
+    }
+   }
+  },
   "caller_skips_inside_a_run_of_scaler_skips": {
    "section": 1,
    "status": "new",
@@ -1605,6 +2435,68 @@
      "grad_norm": "nan",
      "step_skipped": true,
      "step_skipped_by": "both",
+     "layers": {
+      "blk": {
+       "mean": "nan",
+       "std": 1.0,
+       "abs_max": 1.0
+      }
+     }
+    }
+   ],
+   "expected": {
+    "fires": true,
+    "kind": "non_finite",
+    "step": 3,
+    "layers": [
+     "blk"
+    ],
+    "gradients": []
+   }
+  },
+  "an_activation_not_finite_on_a_skip_the_optimizer_reported": {
+   "section": 1,
+   "status": "pin",
+   "says": "A layer statistic is not finite on a skip that only the optimizer reported (its own skip flag, given to `session.step` as a tensor). Raised for the layer, with no gradient named.",
+   "detector": "build_evidence",
+   "kind": "non_finite",
+   "records": [
+    {
+     "step": 3,
+     "grad_norm": "nan",
+     "step_skipped": true,
+     "step_skipped_by": "optimizer",
+     "layers": {
+      "blk": {
+       "mean": "nan",
+       "std": 1.0,
+       "abs_max": 1.0
+      }
+     }
+    }
+   ],
+   "expected": {
+    "fires": true,
+    "kind": "non_finite",
+    "step": 3,
+    "layers": [
+     "blk"
+    ],
+    "gradients": []
+   }
+  },
+  "an_activation_not_finite_on_a_skip_the_scaler_and_the_optimizer_reported": {
+   "section": 1,
+   "status": "pin",
+   "says": "A layer statistic is not finite on a skip that the scaler and the optimizer both reported. Raised for the layer, with no gradient named.",
+   "detector": "build_evidence",
+   "kind": "non_finite",
+   "records": [
+    {
+     "step": 3,
+     "grad_norm": "nan",
+     "step_skipped": true,
+     "step_skipped_by": "scaler_and_optimizer",
      "layers": {
       "blk": {
        "mean": "nan",

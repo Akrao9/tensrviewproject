@@ -666,12 +666,16 @@ jobs:
             tests/test_olmo_core_callback.py::test_the_calls_that_can_flush_run_inside_olmo_cores_sync_debug_mode_0
             tests/test_olmo_core_callback.py::test_the_records_have_the_keys_of_the_plain_loop_that_makes_the_same_calls
             tests/test_olmo_core_callback.py::test_without_clipping_there_is_no_total_and_each_gradient_is_still_read
+            tests/test_olmo_core_callback.py::test_skip_step_adamws_own_skip_is_on_the_record_of_that_step_and_agrees_with_olmo_cores_metric
+            tests/test_olmo_core_callback.py::test_with_an_optimizer_that_does_not_skip_no_record_says_anything_of_skipping
+            tests/test_olmo_core_callback.py::test_with_skip_step_adamw_the_records_have_the_keys_of_the_plain_loop_with_its_skipping_optimizer
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_each_update_is_recorded_with_the_loops_numbers_norms_before_clipping_and_rates
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_resumed_loop_continues_its_numbering
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_training_that_raises_closes_the_session_with_the_outcome
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_an_error_in_the_loops_own_code_stops_capture_with_one_warning_and_training_goes_on[warnings]
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_an_error_in_the_loops_own_code_stops_capture_with_one_warning_and_training_goes_on[warnings-as-errors]
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_stop_on_a_closed_or_stopped_session_does_nothing_and_a_disabled_session_has_it
+            tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_skip_planted_in_an_optimizer_that_skips_by_a_factor_is_on_its_step_and_on_no_other
             tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it
         run: |
           pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it

@@ -59,7 +59,7 @@ LR = 1e-3
 
 
 def _configs(tmp_path, *, optim="adamw", steps=STEPS, save_interval=1000, max_grad_norm=1e-3):
-    tokens = np.random.default_rng(7).integers(2, VOCAB, size=SEQ * 4 * (STEPS + 8), dtype=np.uint8)
+    tokens = np.random.default_rng(7).integers(2, VOCAB, size=SEQ * 4 * (max(steps, STEPS) + 8), dtype=np.uint8)
     data = tmp_path / "tokens.npy"
     if not data.exists():
         tmp_path.mkdir(parents=True, exist_ok=True)
@@ -532,3 +532,67 @@ def test_without_clipping_there_is_no_total_and_each_gradient_is_still_read(tmp_
     for record in records:
         for name, norm in spy.norms[record["step"]].items():
             assert record["grad_norms"][name] == pytest.approx(norm, rel=1e-5)
+
+
+SPIKE_AT = 68
+
+
+class _SkipSpy(Callback):
+    """Plants a loss spike for SkipStepAdamW at update `SPIKE_AT` (its loss for that update, set by OLMo-core's train
+    module before `pre_optim_step`, is made a thousand times larger before the optimizer decides), and reads
+    OLMo-core's own metric "optim/step skipped" of every update in `post_train_batch`, after TensorQuill's callback and
+    before the checkpointer clears the metrics."""
+
+    priority = 50
+
+    def __init__(self) -> None:
+        self.skipped: dict[int, float] = {}
+
+    def pre_optim_step(self) -> None:
+        if self.trainer.global_step == SPIKE_AT:
+            optim = self.trainer.train_module.optim
+            optim._losses[-1] = optim._losses[-1] * 1000
+
+    def post_train_batch(self) -> None:
+        self.skipped[self.trainer.global_step] = self.trainer.get_metric("optim/step skipped").item()
+
+
+def test_skip_step_adamws_own_skip_is_on_the_record_of_that_step_and_agrees_with_olmo_cores_metric(tmp_path, out):
+    """SkipStepAdamW decides on the device, from the last 128 losses, whether to skip, and never skips before it holds
+    64. Over 72 updates with a loss spike planted at update 68, the update it skipped reads skipped by the optimizer and
+    every other update applied, as OLMo-core's own "optim/step skipped" says of each; the spike is planted once, since
+    the spiked loss stays in the optimizer's history and widens its spread for the updates after it."""
+    steps = 72
+    trainer = _build(_configs(tmp_path, optim="skip_step_adamw", steps=steps))
+    spy = _SkipSpy()
+    trainer.add_callback("spy", spy)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    records = _records(out)
+    assert [r["step"] for r in records] == list(range(1, steps + 1)) == sorted(spy.skipped)
+    assert [s for s, v in spy.skipped.items() if v] == [SPIKE_AT]
+    for record in records:
+        assert record["step_skipped"] is (spy.skipped[record["step"]] == 1.0)
+        assert record.get("step_skipped_by") == ("optimizer" if record["step_skipped"] else None)
+    evidence = tensorquill.build_evidence(_rows(out))
+    assert evidence["skipped_updates"] == {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}
+
+
+def test_with_an_optimizer_that_does_not_skip_no_record_says_anything_of_skipping(tmp_path, out):
+    trainer = _build(_configs(tmp_path))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    assert all("step_skipped" not in r for r in _records(out))
+
+
+def test_with_skip_step_adamw_the_records_have_the_keys_of_the_plain_loop_with_its_skipping_optimizer(tmp_path, out):
+    from test_plain_loop_makes_the_olmo_core_callbacks_calls import plain_loop, records
+
+    trainer = _build(_configs(tmp_path, optim="skip_step_adamw"))
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
+    trainer.fit()
+    (tmp_path / "plain").mkdir()
+    plain_loop(tmp_path / "plain", skip_at=set())
+    olmo_keys = {frozenset(r) for r in _records(out)}
+    plain_keys = {frozenset(r) for r in records(tmp_path / "plain")}
+    assert olmo_keys == plain_keys and len(olmo_keys) == 1 and "step_skipped" in next(iter(olmo_keys))

@@ -341,7 +341,7 @@ class _InputCounts:
             counts["update"] += total and _ev_common._held_update_sizes(record) and not record.get("step_skipped")
             counts["weight_check"] += _ev_common._unchanged_names(record) is not None and norms
             counts["loss_scale"] += record.get("step_skipped") is not None and (
-                _ev_steps.skipped_by(record) != "caller" or record.get("scaler_applied") is True)
+                _ev_steps.skipped_by(record) not in _ev_steps.NOT_THE_SCALERS or record.get("scaler_applied") is True)
             counts["lr"] += _ev_steps._lr_values(record) is not None
             data = record.get("data")
             counts["data"] += isinstance(data, Mapping)

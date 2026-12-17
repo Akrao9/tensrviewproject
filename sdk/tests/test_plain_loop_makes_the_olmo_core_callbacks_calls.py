@@ -57,14 +57,37 @@ class Planted(RuntimeError):
     pass
 
 
-def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=None, model=None):
+class SkipBySGD(torch.optim.Optimizer):
+    """An optimizer that skips by a factor, as OLMo-core's SkipStepAdamW does: it decides on the device whether to
+    apply its update, multiplies the whole update by that factor of 0 or 1 and keeps `step_skipped`, `1 - factor`,
+    as a 0-d tensor. Here the skips are planted at the updates numbered in `skip_at`."""
+
+    def __init__(self, groups, skip_at) -> None:
+        super().__init__(groups, {})
+        self.skip_at, self.updates = set(skip_at), 0
+        self.step_skipped = torch.tensor(0.0)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        self.updates += 1
+        factor = torch.tensor(0.0 if self.updates in self.skip_at else 1.0)
+        self.step_skipped = 1 - factor
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    p.add_(p.grad * factor, alpha=-group["lr"])
+
+
+def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=None, model=None, skip_at=None):
     """Train `steps` updates numbered `start + 1` on, recording into `folder`; returns what the loop itself read
-    of each update before clipping: `{step: {"grad_norms": {...}, "total": ...}}` and the model."""
+    of each update before clipping, `{step: {"grad_norms": {...}, "total": ..., "moved": ...}}` (`moved`: whether
+    the update changed any weight), and the model. With `skip_at` the optimizer is `SkipBySGD` skipping the
+    updates numbered there, and its flag is given to `step` as the OLMo-core callback gives SkipStepAdamW's."""
     torch.manual_seed(0)
     model = Model() if model is None else model
     groups = [{"params": list(model.blocks.parameters()), "lr": RATES[0]},
               {"params": list(model.head.parameters()), "lr": RATES[1]}]
-    optimizer = torch.optim.AdamW(groups)
+    optimizer = torch.optim.AdamW(groups) if skip_at is None else SkipBySGD(groups, skip_at)
     session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(folder / f"{RUN}.rank0.jsonl")),
                                auto_step=False, start_step=start, every=2, heartbeat_seconds=None, quiet=True)
     seen = {}
@@ -89,11 +112,15 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
             coefficient = torch.clamp(MAX_NORM / (total + 1e-6), max=1.0)
             for p in params:
                 p.grad.mul_(coefficient)
+            before = [p.detach().clone() for p in model.parameters()]
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             session.record_grad_norm(total)
-            session.step(step=step, lr=[group["lr"] for group in optimizer.param_groups])
-            seen[step] = {"grad_norms": norms, "total": sum(n * n for n in norms.values()) ** 0.5}
+            flag = getattr(optimizer, "step_skipped", None)
+            session.step(step=step, lr=[group["lr"] for group in optimizer.param_groups],
+                         **({"skipped": flag} if isinstance(flag, torch.Tensor) else {}))
+            seen[step] = {"grad_norms": norms, "total": sum(n * n for n in norms.values()) ** 0.5,
+                          "moved": any(not torch.equal(b, p) for b, p in zip(before, model.parameters()))}
     except BaseException as error:
         session.__exit__(type(error), error, error.__traceback__)
         raise
@@ -174,3 +201,14 @@ def test_stop_on_a_closed_or_stopped_session_does_nothing_and_a_disabled_session
         tensorquill.init(Model(), enabled=False, quiet=True).stop(Planted("disabled"))
     assert [str(w.message) for w in caught if "TensorQuill" in str(w.message)] == []
     assert end(tmp_path)["outcome"] == "closed"
+
+
+def test_a_skip_planted_in_an_optimizer_that_skips_by_a_factor_is_on_its_step_and_on_no_other(tmp_path):
+    """The optimizer's own flag goes to `step` as a tensor; the record of the update the loop saw move no weight says
+    skipped, by the optimizer, and every other record says applied."""
+    seen, _ = plain_loop(tmp_path, steps=6, skip_at={4})
+    assert [step for step, mine in seen.items() if not mine["moved"]] == [4]
+    got = records(tmp_path)
+    assert [(r["step"], r["step_skipped"], r.get("step_skipped_by")) for r in got] == [
+        (step, not seen[step]["moved"], None if seen[step]["moved"] else "optimizer") for step in range(1, 7)]
+    assert all(r["lr"] == list(RATES) for r in got)

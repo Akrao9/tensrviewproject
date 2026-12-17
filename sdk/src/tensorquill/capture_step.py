@@ -20,6 +20,8 @@ from .capture_options import _counted_step, _explicit_step
 
 FOREIGN_STEPS_WARNING = 10
 _CALLER_SKIPPED = "caller_skipped"
+_OPTIMIZER_SKIPPED = "optimizer_skipped"
+SKIP_APPLIED, SKIP_SKIPPED, SKIP_NOT_FINITE, SKIP_NEITHER = 0.0, 1.0, 2.0, 3.0
 _CLIP_CALLS = "clip_calls"
 _SKIPPED_OPTIMIZERS = "scaler_skipped_optimizers"
 _SCALED_OPTIMIZERS = "scaler_optimizers"
@@ -39,6 +41,48 @@ def _caller_frame(depth: int) -> Any:
     while frame is not None and frame.f_code.co_filename.startswith(_DYNAMO_DIR):
         frame = frame.f_back
     return frame
+
+
+def _check_skipped(skipped: Any) -> None:
+    """Refuse a `skipped` that is not True, False, None or a 0-d tensor, from its type and dimensions alone: no value
+    of a tensor is read."""
+    if skipped is None or isinstance(skipped, bool):
+        return
+    if isinstance(skipped, torch.Tensor):
+        if skipped.ndim == 0:
+            return
+        raise TypeError(f"skipped must be True, False or None, or a 0-d tensor, not a tensor of {skipped.ndim} dimensions")
+    raise TypeError(f"skipped must be True, False or None, or a 0-d tensor, not {type(skipped).__name__}")
+
+
+def _kept_skip_flag(flag: torch.Tensor) -> torch.Tensor:
+    """An optimizer's skip flag as the step keeps it until the flush: a new float32 0-d tensor on the flag's own
+    device, made with device work alone (no sync, nothing moved), so a flag the optimizer overwrites in place later
+    leaves it as it was. It holds SKIP_SKIPPED for a flag of 1 (the update was skipped), SKIP_APPLIED for 0,
+    SKIP_NOT_FINITE for a NaN or an infinity and SKIP_NEITHER for any other value; a bool tensor is read as 0 or 1.
+    Small whole numbers, so they come through the flush's stacking with any other value of the step whatever dtype
+    that is stacked to."""
+    value = flag.detach()
+    code = torch.where(torch.isfinite(value), SKIP_NEITHER, SKIP_NOT_FINITE).float()
+    code = torch.where(value == 1, SKIP_SKIPPED, code)
+    return torch.where(value == 0, SKIP_APPLIED, code)
+
+
+_SKIP_FLAG_NOT_READ = {
+    True: "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not known;"
+          " it is read as skipped",
+    False: "the optimizer's skip flag was neither 0 nor 1 at the flush, so whether its update was applied is not"
+           " known; it is read as skipped",
+}
+
+
+def _skipped_by(by_scaler: bool, by_caller: bool, by_optimizer: bool) -> str:
+    """The record's `step_skipped_by` for a skipped step: `both` for the scaler and a caller's bool, `scaler`,
+    `scaler_and_optimizer` for the scaler and an optimizer's flag of 1, `caller`, else `optimizer` (a flag of 1,
+    or one that could not be read)."""
+    if by_scaler:
+        return "both" if by_caller else "scaler_and_optimizer" if by_optimizer else "scaler"
+    return "caller" if by_caller else "optimizer"
 
 
 def _initialising_state(frame: Any, limit: int = 8) -> bool:
@@ -872,7 +916,7 @@ class _StepAccount:
         self,
         step: int | None = None,
         lr: float | Sequence[float] | None = None,
-        skipped: bool | None = None,
+        skipped: bool | torch.Tensor | None = None,
     ) -> None:
         """End one optimizer step manually (`auto_step=False`)."""
         s = self.session
@@ -882,8 +926,7 @@ class _StepAccount:
             return
         if s.auto_step:
             raise RuntimeError("step() is called automatically; pass auto_step=False to call it yourself")
-        if skipped is not None and not isinstance(skipped, bool):
-            raise TypeError(f"skipped must be True, False or None, not {type(skipped).__name__}")
+        _check_skipped(skipped)
         if step is not None:
             step = _explicit_step(step, "session.step(step=...): step")
         rates = _given_rates(lr)
@@ -901,7 +944,10 @@ class _StepAccount:
             if self.scaler is not None:
                 self.consumed_now = set()
                 self.record_scaler(self.scaler, manual=True)
-            self.commit(step, caller_skipped=skipped)
+            if isinstance(skipped, torch.Tensor):
+                self.commit(step, optimizer_skipped=_kept_skip_flag(skipped))
+            else:
+                self.commit(step, caller_skipped=skipped)
         except BaseException as error:
             self.take_back_step(self.wrapped)
             if not isinstance(error, Exception) or self._from_signal_handler(error):
@@ -917,7 +963,7 @@ class _StepAccount:
         grad_norm: Any = None,
         lr: float | Sequence[float] | None = None,
         update_successful: bool | None = None,
-        skipped: bool | None = None,
+        skipped: bool | torch.Tensor | None = None,
         loss_name: str = "train/loss",
         scalars: Mapping[str, Any] | None = None,
     ) -> None:
@@ -934,10 +980,9 @@ class _StepAccount:
         if update_successful is not None:
             if not isinstance(update_successful, bool):
                 raise TypeError(f"update_successful must be True, False or None, not {type(update_successful).__name__}")
-            skipped_val: bool | None = not update_successful
+            skipped_val: bool | torch.Tensor | None = not update_successful
         else:
-            if skipped is not None and not isinstance(skipped, bool):
-                raise TypeError(f"skipped must be True, False or None, not {type(skipped).__name__}")
+            _check_skipped(skipped)
             skipped_val = skipped
         if step is not None:
             step = _explicit_step(step, "session.record_step(step=...): step")
@@ -992,7 +1037,8 @@ class _StepAccount:
         s._probe_unrecorded()
 
     @torch.no_grad()
-    def commit(self, step: int | None, caller_skipped: bool | None = None) -> None:
+    def commit(self, step: int | None, caller_skipped: bool | None = None,
+               optimizer_skipped: torch.Tensor | None = None) -> None:
         """Append the completed step into the on-device ring and update commit counters."""
         s = self.session
         ticks = self.count_end()
@@ -1154,6 +1200,8 @@ class _StepAccount:
             self.pending_amp = s._frozen_watch.step_end(s._steps_committed + 1, current, self.pending_amp)
         if caller_skipped is not None:
             self.pending_amp = {**self.pending_amp, _CALLER_SKIPPED: caller_skipped}
+        if optimizer_skipped is not None:
+            self.pending_amp = {**self.pending_amp, _OPTIMIZER_SKIPPED: optimizer_skipped}
         s._ring_amp.append(self.pending_amp)
         if s._data_timing:
             clock = time.perf_counter()

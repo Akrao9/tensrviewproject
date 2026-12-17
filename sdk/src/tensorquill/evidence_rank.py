@@ -818,6 +818,9 @@ class RankJudge:
         zero_lr = self.stalled.zero_lr_entry()
         if zero_lr is not None:
             not_checked.append(zero_lr)
+        unread_flags = self.skipped.not_checked_entry()
+        if unread_flags is not None:
+            not_checked.append(unread_flags)
         grads_unread = _ev_gradients.grads_not_read_entry(self.said["grads_not_read"])
         if grads_unread is not None:
             not_checked.append(grads_unread)

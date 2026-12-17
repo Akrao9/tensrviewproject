@@ -44,6 +44,11 @@ TABLE = (
     "nothing_said_with_a_scaler",
     "nothing_said_without_a_scaler",
     "an_accumulation_microstep",
+    "an_update_the_optimizer_skipped",
+    "an_update_the_optimizer_applied",
+    "an_optimizer_skip_the_scaler_applied",
+    "a_skip_the_scaler_and_the_optimizer_reported",
+    "an_optimizer_flag_that_cannot_be_read",
 )
 
 
@@ -61,11 +66,14 @@ LEFT_OUT = object()  # `session.step()` with no `skipped`
 
 
 def _calls(calls: list[str]) -> tuple[int, object]:
-    """The fixture's calls as (backward passes before the step, the `skipped` given)."""
+    """The fixture's calls as (backward passes before the step, the `skipped` given): a bool, or an optimizer's
+    flag written `torch.tensor(x)`."""
     *microsteps, last = calls
     assert all(c == "(backward)" for c in microsteps), calls
-    found = re.fullmatch(r"session\.step\((?:skipped=(True|False))?\)", last)
+    found = re.fullmatch(r"session\.step\((?:skipped=(True|False|torch\.tensor\((1\.0|0\.0|nan)\)))?\)", last)
     assert found, last
+    if found.group(2) is not None:
+        return max(len(microsteps), 1), torch.tensor(float(found.group(2)))
     return max(len(microsteps), 1), LEFT_OUT if found.group(1) is None else found.group(1) == "True"
 
 
@@ -236,7 +244,7 @@ def test_the_argument_with_lr_and_a_step_number():
     assert [(r["step"], r["lr"], r["step_skipped"], r["step_skipped_by"]) for r in sink.records] == [(5, [0.25], True, "caller")]
 
 
-@pytest.mark.parametrize("wrong", [1, 0, "yes", "True", 1.0, torch.tensor(True), [True]])
+@pytest.mark.parametrize("wrong", [1, 0, "yes", "True", 1.0, torch.tensor([True]), [True]])
 def test_anything_but_true_false_or_none_is_refused_at_the_call(wrong):
     model = _model()
     sink = tensorquill.MemorySink()

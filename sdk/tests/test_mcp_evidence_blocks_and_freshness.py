@@ -168,6 +168,25 @@ def store(root: Path, run: str, reports: dict[int, dict[str, Any]], status: dict
     return folder
 
 
+def test_an_optimizers_own_skips_reach_the_answers_under_their_own_name(tmp_path):
+    """Skips an optimizer's flag reported are counted under `optimizer` in the evidence, and the agent sees that
+    count as the evidence has it, a gradient not finite on such a skip with it, and each rank's in the all-ranks
+    answers; a skip that only the optimizer reported is never counted as the scaler's."""
+    rows = behaviour_rows("a_gradient_not_finite_on_a_skip_the_optimizer_reported")
+    expected = ev.build_evidence(rows)["skipped_updates"]
+    assert expected == {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1,
+                        "non_finite_gradients": {"steps": 1, "first_step": 3, "gradients": ["blk.weight"]}}
+    assert call(write_capture(tmp_path / "r1.rank0.jsonl", rows), "list_incidents")["skipped_updates"] == expected
+    with_data = ev.kind_checks({**dict.fromkeys(ev.INPUT_NEEDS, 0), "steps": 10}, [])
+    folder = store(tmp_path, "run", {0: {"skipped_updates": expected, "kind_checks": with_data},
+                                     1: {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 2},
+                                         "kind_checks": with_data}})
+    by_rank = [{"rank": 0, "skipped_updates": expected},
+               {"rank": 1, "skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 2}}]
+    assert ev.all_ranks_evidence(folder)["skipped_updates_by_rank"] == by_rank
+    assert call(folder, "get_all_ranks_status")["skipped_updates_by_rank"] == by_rank
+
+
 def test_the_all_ranks_answers_carry_each_ranks_blocks_and_the_run_level_words(tmp_path):
     skips = {"caller": 1, "scaler": 0, "both": 0,
              "non_finite_gradients": {"steps": 1, "first_step": 3, "gradients": ["blk.weight"]}}

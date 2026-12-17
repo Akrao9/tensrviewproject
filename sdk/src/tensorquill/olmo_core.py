@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, ClassVar
 
+import torch
 from olmo_core.train.callbacks import Callback
 
 try:
@@ -49,6 +50,10 @@ class TensorQuillCallback(Callback):
       callback runs before the checkpointer, which clears the step's metrics when it saves. With no
       `max_grad_norm` OLMo-core computes no total, and the records have no `clip_grad_norm`. Under FSDP2 the
       per-parameter norms are each rank's slice and the total is the whole model's, as OLMo-core reduces it.
+    - **Skip flag.** An optimizer whose `step_skipped` is a tensor (SkipStepAdamW's, `1 - factor` on the device)
+      gives it to `session.step(skipped=...)` at each update, so an update it skipped reads skipped by the optimizer
+      (`step_skipped_by: "optimizer"`) and every other one applied, as OLMo-core's own "optim/step skipped" says.
+      It is read at the flush, never here. An optimizer without such an attribute gives nothing.
     - **No host read.** Device values are passed on as tensors; the callback makes no `.item()`, `.cpu()` or
       `bool()` of one.
     - **Sync-debug mode.** After its first metrics collection OLMo-core sets CUDA's sync-debug mode to "warn" for
@@ -68,7 +73,7 @@ class TensorQuillCallback(Callback):
     - **Once per trainer.** The first TensorQuill callback in the trainer's order records; another one, or the
       same one added under a second name, records nothing, said once.
 
-    Not yet carried: an optimizer's skip flag, the dry-run batch left out of the first step, the trainer's metrics,
+    Not yet carried: the dry-run batch left out of the first step, the trainer's metrics,
     evaluation phases, checkpoint saves and loads, update sizes for SkipStepAdamW and the microbatch count.
     """
 
@@ -130,17 +135,20 @@ class TensorQuillCallback(Callback):
         """End the update `step` on the session, with its total norm and rates while capture is on. After capture
         stopped, or when reading them raises (which stops it), the update is still ended: a stopped session goes on
         counting its step ends, which keep its probe at its peers' steps on a model sharded across ranks."""
-        rates = None
+        rates = skipped = None
         if not self._off:
             try:
                 norm = self.trainer.get_metric(_TOTAL_NORM)
                 if norm is not None:
                     self.session.record_grad_norm(norm)
-                rates = [group["lr"] for group in self.trainer.train_module.optim.param_groups]
+                optim = self.trainer.train_module.optim
+                rates = [group["lr"] for group in optim.param_groups]
+                flag = getattr(optim, "step_skipped", None)
+                skipped = flag if isinstance(flag, torch.Tensor) else None
             except Exception as error:  # noqa: BLE001  nothing here may stop the trainer
                 self._stop(error)
         with cuda_sync_debug_mode(0):
-            self.session.step(step=step, lr=rates)
+            self.session.step(step=step, lr=rates, skipped=skipped)
 
     def on_error(self, exc: BaseException) -> None:
         self._close("on_error", lambda: self.session.__exit__(type(exc), exc, exc.__traceback__))

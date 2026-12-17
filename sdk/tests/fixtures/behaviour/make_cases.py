@@ -31,8 +31,12 @@ def today(detector, fires, **more):
     """What today's Python detector answers on a `new` case's records: not the target."""
     return {"detector": detector, "fires": fires, **more}
 
-BY = {"the_caller": "caller", "the_scaler": "scaler", "both": "both"}
-WHO = {"caller": "only the caller reported", "scaler": "only the scaler reported", "both": "the caller and the scaler both reported"}
+BY = {"the_caller": "caller", "the_scaler": "scaler", "both": "both", "the_optimizer": "optimizer",
+      "the_scaler_and_the_optimizer": "scaler_and_optimizer"}
+WHO = {"caller": "only the caller reported", "scaler": "only the scaler reported", "both": "the caller and the scaler both reported",
+       "optimizer": "only the optimizer reported (its own skip flag, given to `session.step` as a tensor)",
+       "scaler_and_optimizer": "the scaler and the optimizer both reported"}
+NOT_READ = "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not known; it is read as skipped"
 
 def skips(n, by, before=5):
     """`before` applied steps, then `n` skipped ones reported by `by`."""
@@ -43,11 +47,11 @@ def unchanged(steps, by=None):
     return [{"step": s, "step_skipped": True, **({"step_skipped_by": by} if by else {}),
              "weights_unchanged": ["blk.weight"], "grad_norms": {"blk.weight": 0.5}} for s in range(steps)]
 
-def around_a_caller_skip(middle, after=5, before=0):
+def around_a_caller_skip(middle, after=5, before=0, by="caller"):
     """`before` applied steps, five skips the scaler reported, one only the caller reported (with
-    `middle` on it), then `after` more the scaler reported."""
+    `middle` on it; the optimizer with `by="optimizer"`), then `after` more the scaler reported."""
     return skips(5, "scaler", before=before) + \
-           [{"step": before + 5, "step_skipped": True, "step_skipped_by": "caller", **middle}] + \
+           [{"step": before + 5, "step_skipped": True, "step_skipped_by": by, **middle}] + \
            [{"step": before + 6 + k, "step_skipped": True, "step_skipped_by": "scaler"} for k in range(after)]
 
 NAN_LAYER = {"blk": {"mean": "nan", "std": 1.0, "abs_max": 1.0}}
@@ -94,6 +98,21 @@ cases = {
     {"records_carry": [{"step_skipped": True, "step_skipped_by": "scaler"}]}),
  "nothing_said_without_a_scaler": new(1, "The argument is left out and there is no scaler. The record has no such key, as today.",
     {"init": {"auto_step": False}, "calls": ["session.step()"]}, {"records_lack": ["step_skipped"]}),
+ "an_update_the_optimizer_skipped": new(1, "The optimizer's own skip flag, a 0-d tensor of 1 on its device, is given as `skipped`, and there is no scaler. It is read at the flush: the record says the update was skipped and that the optimizer said so.",
+    {"init": {"auto_step": False}, "calls": ["session.step(skipped=torch.tensor(1.0))"]},
+    {"records_carry": [{"step_skipped": True, "step_skipped_by": "optimizer"}], "records_lack": ["scaler_applied", "step_skipped_not_read"]}),
+ "an_update_the_optimizer_applied": new(1, "The optimizer's skip flag is a 0-d tensor of 0: the update was applied.",
+    {"init": {"auto_step": False}, "calls": ["session.step(skipped=torch.tensor(0.0))"]},
+    {"records_carry": [{"step_skipped": False}], "records_lack": ["step_skipped_by", "step_skipped_not_read"]}),
+ "an_optimizer_skip_the_scaler_applied": new(1, "The optimizer's flag says it skipped the update; the SDK observed the scaler given to `init` apply it. The record says the optimizer's skip, and that the scaler applied the update.",
+    {"init": {"auto_step": False, "scaler": "a GradScaler that applied this step"}, "calls": ["session.step(skipped=torch.tensor(1.0))"]},
+    {"records_carry": [{"step_skipped": True, "step_skipped_by": "optimizer", "scaler_applied": True}]}),
+ "a_skip_the_scaler_and_the_optimizer_reported": new(1, "The scaler skipped the update and the optimizer's flag says skipped too.",
+    {"init": {"auto_step": False, "scaler": "a GradScaler that skipped this step"}, "calls": ["session.step(skipped=torch.tensor(1.0))"]},
+    {"records_carry": [{"step_skipped": True, "step_skipped_by": "scaler_and_optimizer"}], "records_lack": ["scaler_applied"]}),
+ "an_optimizer_flag_that_cannot_be_read": new(1, "The optimizer's flag is NaN at the flush. Whether the update was applied is not known, so it is not read as applied: the record says skipped, by the optimizer, and why the flag was not read.",
+    {"init": {"auto_step": False}, "calls": ["session.step(skipped=torch.tensor(nan))"]},
+    {"records_carry": [{"step_skipped": True, "step_skipped_by": "optimizer", "step_skipped_not_read": NOT_READ}]}),
  "weights_unchanged_across_skipped_steps": new(1, "A parameter's norm is unchanged across three steps, and all three were skipped updates. That is not a stall: the weights were not meant to move.",
     {"records": unchanged(3)}, {"incident_kinds_absent": ["stalled_weights"]}),
  **{f"weights_unchanged_across_skips_{who}_reported": new(1, f"The same three steps, skipped updates that {WHO[by]}. Not a stall, whoever reported them.",
@@ -108,6 +127,33 @@ cases = {
     "build_evidence", skips(10, "scaler"), True, rule="loss_scale_trouble", kind="loss_scale_trouble", step=14, reason="skips", consecutive_skips=10),
  "ten_skips_both_reported": pin(1, "Ten skipped updates in a row that the caller and the scaler both reported. The scaler confirmed each, so the streak is raised.",
     "build_evidence", skips(10, "both"), True, rule="loss_scale_trouble", kind="loss_scale_trouble", step=14, reason="skips", consecutive_skips=10),
+ "ten_skips_only_the_optimizer_reported": new(1, "Ten skipped updates in a row that only the optimizer reported. They are not the loss scale's trouble, and nothing is raised; the evidence counts them under the optimizer.",
+    {"records": skips(10, "optimizer")},
+    {"incident_kinds_absent": ["loss_scale_trouble"],
+     "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 10}}}),
+ "ten_skips_the_scaler_and_the_optimizer_reported": new(1, "Ten skipped updates in a row that the scaler and the optimizer both reported. The scaler confirmed each, so the streak is raised.",
+    {"records": skips(10, "scaler_and_optimizer")},
+    {"incident_kinds_present": ["loss_scale_trouble"], "incident_carries": {"step": 14, "reason": "skips", "consecutive_skips": 10},
+     "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "scaler_and_optimizer": 10}}}),
+ "optimizer_skips_inside_a_run_of_scaler_skips": new(1, "Two applied steps, five skips the scaler reported, three only the optimizer reported, five more the scaler reported. The optimizer's are passed over as a caller's are: they neither add to the streak nor end it. Ten in a row are reached at the last step.",
+    {"records": skips(5, "scaler", before=2) + [{"step": 7 + k, "step_skipped": True, "step_skipped_by": "optimizer"} for k in range(3)]
+                + [{"step": 10 + k, "step_skipped": True, "step_skipped_by": "scaler"} for k in range(5)]},
+    {"incident_kinds_present": ["loss_scale_trouble"],
+     "incident_carries": {"step": 14, "reason": "skips", "consecutive_skips": 10, "skipped_steps": 10, "recorded_steps": 12}}),
+ "an_optimizer_skip_the_scaler_applied_inside_scaler_skips": new(1, "Five skips the scaler reported, one the optimizer reported on an update the SDK observed the scaler apply, five more the scaler reported. As for a caller's: the streak ends at five there: 11 recorded, 10 skipped, a streak of 5.",
+    {"records": around_a_caller_skip({"scaler_applied": True}, by="optimizer")},
+    {"incident_kinds_absent": ["loss_scale_trouble"],
+     "counters_at_end": {"recorded_steps": 11, "skipped_steps": 10, "streak": 5}}),
+ "a_gradient_not_finite_on_a_skip_the_optimizer_reported": new(1, "A parameter's gradient norm is not finite on a skip only the optimizer reported. No incident is raised from the gradient alone, and the evidence keeps it, as for a caller's skip.",
+    {"records": [{"step": 3, "grad_norm": "nan", "grad_norms": {"blk.weight": "nan"}, "step_skipped": True, "step_skipped_by": "optimizer"}]},
+    {"incident_kinds_absent": ["non_finite"],
+     "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1,
+                                              "non_finite_gradients": {"steps": 1, "first_step": 3, "gradients": ["blk.weight"]}}}}),
+ "a_spike_on_a_step_whose_skip_flag_was_not_read": new(1, "The total gradient norm is fifty times its usual size on a step whose optimizer's skip flag could not be read. The step is not read as applied, so the spike is not judged; the check that could not be made is listed, and the run reads degraded.",
+    {"records": steady(grad_norm=50.0, step_skipped=True, step_skipped_by="optimizer", step_skipped_not_read=NOT_READ)},
+    {"incident_kinds_absent": ["grad_spike"], "kind_values": {"grad_spike": "checked"},
+     "not_checked": [{"check": "skip_flag", "steps": 1, "first_step": 40, "reason": NOT_READ}], "run_state": "degraded",
+     "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}}}),
  "caller_skips_inside_a_run_of_scaler_skips": new(1, "Two applied steps, five skips the scaler reported, three only the caller reported, five more the scaler reported. The caller's are passed over: they neither add to the streak nor end it, and are in neither count. Ten in a row are reached at the last step.",
     {"records": skips(5, "scaler", before=2) + [{"step": 7 + k, "step_skipped": True, "step_skipped_by": "caller"} for k in range(3)]
                 + [{"step": 10 + k, "step_skipped": True, "step_skipped_by": "scaler"} for k in range(5)]},

@@ -41,7 +41,7 @@ def _loss_scale(rows: list[dict]) -> dict | None:
 
 
 def test_every_case_over_records_is_built_and_none_keeps_today():
-    assert len(OVER_RECORDS) == 18
+    assert len(OVER_RECORDS) == 26
     assert not [name for name, body in BEHAVIOUR.items() if "today" in body]
 
 
@@ -84,6 +84,9 @@ def test_each_new_case_over_records_is_what_the_evidence_gives(name, body):
     ({"step_skipped": True, "step_skipped_by": "both"}, "both"),
     ({"step_skipped": True, "step_skipped_by": "scaler"}, "scaler"),
     ({"step_skipped": True, "step_skipped_by": "someone"}, "scaler"),
+    ({"step_skipped": True, "step_skipped_by": "optimizer"}, "optimizer"),
+    ({"step_skipped": True, "step_skipped_by": "scaler_and_optimizer"}, "scaler_and_optimizer"),
+    ({"step_skipped": False, "step_skipped_by": "optimizer"}, None),
     ({"step_skipped": False, "step_skipped_by": "caller"}, None),
 ])
 def test_who_reported_a_skip(record, by):
@@ -114,6 +117,14 @@ def test_caller_skips_do_not_count_toward_loss_scale_trouble_but_their_scale_doe
 def test_a_caller_only_skip_is_no_loss_scale_input():
     counts = ev.input_counts(_rows([{"step": s, "step_skipped": True, "step_skipped_by": "caller"} for s in range(3)]
                                    + [{"step": 3, "step_skipped": True, "step_skipped_by": "both"}, {"step": 4, "step_skipped": False}]))
+    assert counts["loss_scale"] == 2
+
+
+def test_an_optimizer_only_skip_is_no_loss_scale_input_unless_the_scaler_was_seen_to_apply_it():
+    counts = ev.input_counts(_rows(
+        [{"step": s, "step_skipped": True, "step_skipped_by": "optimizer"} for s in range(3)]
+        + [{"step": 3, "step_skipped": True, "step_skipped_by": "optimizer", "scaler_applied": True},
+           {"step": 4, "step_skipped": True, "step_skipped_by": "scaler_and_optimizer"}]))
     assert counts["loss_scale"] == 2
 
 

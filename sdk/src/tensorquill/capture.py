@@ -158,6 +158,11 @@ from .capture_step import (
     _CALLER_SKIPPED,
     _CLIP_CALLS,
     _CLOSURE_READER,
+    _OPTIMIZER_SKIPPED,
+    _SKIP_FLAG_NOT_READ,
+    SKIP_APPLIED,
+    SKIP_NOT_FINITE,
+    SKIP_SKIPPED,
     _DYNAMO_DIR,
     _ON_A_DEVICE,
     _SCALED_OPTIMIZERS,
@@ -166,6 +171,7 @@ from .capture_step import (
     _StepAccount,
     _caller_frame,
     _closure_reader,
+    _skipped_by,
     _frame_key,
     _given_rates,
     _group_sizes,
@@ -3185,7 +3191,7 @@ class Session:
         self,
         step: int | None = None,
         lr: float | Sequence[float] | None = None,
-        skipped: bool | None = None,
+        skipped: bool | torch.Tensor | None = None,
     ) -> None:
         """Mark the end of one optimizer step. Only for `auto_step=False`.
 
@@ -3209,13 +3215,30 @@ class Session:
         Call it once per optimizer update that was due, not at an accumulation microstep: a
         microstep is not a step. Pass `skipped=True` when the update was due and did not happen
         (Megatron-LM's `skipped=not update_successful`), `skipped=False` when it was applied.
-        The record's `step_skipped` is then true when either you or the scaler given to `init`
-        says so, and `step_skipped_by` says who: `"caller"`, `"scaler"` or `"both"`. A caller's skip
+
+        An optimizer that decides on the device whether to apply its update (OLMo-core's SkipStepAdamW,
+        whose `step_skipped` is `1 - factor`) gives its flag as a 0-d tensor of any device and dtype:
+        1 means skipped, 0 applied. Nothing of it is read here: a copy is made on its own device (so the
+        optimizer may overwrite its flag in place) and read at the flush with the step's other device
+        values, so it adds no wait for the device. On the pinned path a flag on a GPU other than the
+        session's is copied to the host on the training thread at the flush, a blocking copy, as any value
+        on such a device is; one on the CPU is not waited for. A flag that is not finite, or neither 0
+        nor 1, is never read as applied: the record says the update was skipped and, unless the scaler
+        skipped it anyway, why its flag could not be read (`step_skipped_not_read`), and the evidence
+        names those steps under `not_checked` (`skip_flag`), so the run reads degraded. A
+        weight check that falls on an update the optimizer skipped is made, since the skip is known only
+        at the flush, and lists the weights it left unchanged; `stalled_weights` leaves a skipped update
+        out, as it does a scaler's.
+
+        The record's `step_skipped` is then true when you, the optimizer's flag or the scaler given to
+        `init` says so, and `step_skipped_by` says who: `"caller"`, `"scaler"` or `"both"` for a
+        bool, `"optimizer"` or `"scaler_and_optimizer"` for a tensor. A caller's or an optimizer's skip
         on an update the scaler was seen to apply (a completed `scaler.step` with no Inf or NaN,
         even when `scaler.update()` will run later) also carries
         `scaler_applied: true`; with no such verdict for this update there is no key. Left out,
         the record says what the scaler said, as before, and nothing without a scaler. `skipped`
-        takes only `True`, `False` or `None`; anything else raises `TypeError` here, before
+        takes only `True`, `False`, `None` or a 0-d tensor, told from its type and dimensions
+        alone; anything else, a tensor of one or more dimensions too, raises `TypeError` here, before
         anything of the step is recorded, on the sessions a wrong `lr` raises on: a closed session,
         or one whose capture has stopped, returns without raising for either.
 
@@ -3239,7 +3262,7 @@ class Session:
         grad_norm: Any = None,
         lr: float | Sequence[float] | None = None,
         update_successful: bool | None = None,
-        skipped: bool | None = None,
+        skipped: bool | torch.Tensor | None = None,
         loss_name: str = "train/loss",
         scalars: Mapping[str, Any] | None = None,
     ) -> None:
@@ -3250,6 +3273,8 @@ class Session:
         (detached if a tensor, under `loss_name`) and any extra `scalars`, then ends the step
         with `step()`, `lr=`, and `skipped=` (derived from `not update_successful` when
         `update_successful=` is given). Pass either `update_successful=` or `skipped=`, not both.
+        `skipped=` takes what `step()` takes, an optimizer's 0-d tensor flag too; `update_successful=`
+        only a bool.
 
         Every argument is checked before anything is recorded, so a bad `loss`, `scalars`,
         `grad_norm`, `lr`, `step`, `update_successful` or `skipped` raises without leaving a
@@ -5121,17 +5146,21 @@ class Session:
                 amp = amps[i]
                 by_scaler = "step_skipped" in amp and bool(amp["step_skipped"])
                 by_caller = bool(amp.get(_CALLER_SKIPPED))
-                if "step_skipped" in amp or _CALLER_SKIPPED in amp:
-                    record["step_skipped"] = by_scaler or by_caller
+                flag = amp.get(_OPTIMIZER_SKIPPED)
+                by_optimizer = flag is not None and flag != SKIP_APPLIED
+                if "step_skipped" in amp or _CALLER_SKIPPED in amp or flag is not None:
+                    record["step_skipped"] = by_scaler or by_caller or by_optimizer
                 if "grad_scale" in amp:
                     record["grad_scale"] = amp["grad_scale"]
-                if by_scaler or by_caller:
-                    record["step_skipped_by"] = "both" if by_scaler and by_caller else "scaler" if by_scaler else "caller"
+                if by_scaler or by_caller or by_optimizer:
+                    record["step_skipped_by"] = _skipped_by(by_scaler, by_caller, flag == SKIP_SKIPPED)
+                if by_optimizer and flag != SKIP_SKIPPED and not by_scaler:
+                    record["step_skipped_not_read"] = _SKIP_FLAG_NOT_READ[flag == SKIP_NOT_FINITE]
                 if by_scaler and _SCALED_OPTIMIZERS in amp:
                     of, part = amp[_SCALED_OPTIMIZERS], round(float(amp[_SKIPPED_OPTIMIZERS]))
                     if 0 < part < of:
                         record["step_skipped_part"] = {"skipped": part, "of": of}
-                if by_caller and not by_scaler and "step_skipped" in amp:
+                if (by_caller or by_optimizer) and not by_scaler and "step_skipped" in amp:
                     record["scaler_applied"] = True
                 if _FROZEN_META in amp:
                     record["frozen_weights"] = _frozen_record(amp)
@@ -5804,8 +5833,10 @@ def init(
             scale used (`grad_scale`), and with `auto_step` the step ends at
             `scaler.update()`, so skipped steps are counted too. A skipped step's record
             also says who reported it (`step_skipped_by`): `"scaler"`, or `"caller"` or
-            `"both"` when `session.step(skipped=True)` said so, and a caller's skip that the
-            scaler was seen to apply says `scaler_applied: true`. With several optimizers through
+            `"both"` when `session.step(skipped=True)` said so, or `"optimizer"` or
+            `"scaler_and_optimizer"` when an optimizer's flag given as `session.step(skipped=t)` did,
+            and a caller's or an optimizer's skip that the scaler was seen to apply says
+            `scaler_applied: true`. With several optimizers through
             the scaler, a step on which it skipped some and applied the others also says how many
             (`step_skipped_part`: `{"skipped": n, "of": m}`), read at the flush with the rest.
         replica_params: which parameters the cross-GPU drift check compares across
