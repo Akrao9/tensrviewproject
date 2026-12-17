@@ -2,13 +2,15 @@
 environment of a node of its own (local rank 0 on both), both writing to one folder (`olmo_core_two_ranks_worker.py`).
 
 OLMo-core 2.6.0 runs its tiny trainer with FSDP2 on two CPU ranks: tried on macOS, Python 3.12, PyTorch 2.11.0
-(Dec 16, 2026). The callback's records from both ranks combine into whole values, and the total norm OLMo-core reduced
-across ranks before the callback read it is recorded once a rank, the same on both, marked the job's value. Needs
+(Dec 16, 2026). The callback's records from both ranks combine into whole values, the total norm OLMo-core reduced
+across ranks before the callback read it is recorded once a rank, the same on both, marked the job's value, and both
+ranks record SkipStepAdamW's skip on the same update. Needs
 OLMo-core and runs in CI's olmo-core job; no server and no pyarrow. FSDP2 trains on the CPU from PyTorch 2.7 on.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -33,10 +35,8 @@ STEPS = 6
 TIMEOUT = 300
 
 
-@pytest.fixture(scope="module")
-def records_folder(tmp_path_factory):
-    """Both ranks' records, after a fit of `STEPS` updates on two ranks."""
-    tmp = tmp_path_factory.mktemp("olmo-two-ranks")
+def _fit(tmp: Path, *case: str) -> Path:
+    """Both ranks' folder of records after a fit on two ranks (`case`: the worker's)."""
     folder = tmp / "records"
     source = str(Path(tensorquill.__file__).resolve().parents[1])
 
@@ -48,13 +48,19 @@ def records_folder(tmp_path_factory):
                        MASTER_PORT=str(port), TENSORQUILL_DIR=str(folder), TENSORQUILL_QUIET="1",
                        PYTHONPATH=os.pathsep.join([source, str(HERE), *filter(None, [os.environ.get("PYTHONPATH")])]))
             env.setdefault("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
-            procs.append(subprocess.Popen([sys.executable, str(WORKER), str(tmp)], env=env, cwd=tmp, text=True,
+            procs.append(subprocess.Popen([sys.executable, str(WORKER), str(tmp), *case], env=env, cwd=tmp, text=True,
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
         said = communicate(procs, TIMEOUT)
         assert [proc.returncode for proc in procs] == [0, 0], "\n".join(said)
 
     with_a_port(attempt, folders=[folder])
     return folder
+
+
+@pytest.fixture(scope="module")
+def records_folder(tmp_path_factory):
+    """Both ranks' records, after a fit of `STEPS` updates on two ranks."""
+    return _fit(tmp_path_factory.mktemp("olmo-two-ranks"))
 
 
 def _run(folder: Path) -> str:
@@ -97,3 +103,23 @@ def test_the_total_olmo_core_reduced_is_recorded_once_a_rank_and_said_to_be_the_
         assert all(r["clip_grad_norm_whole"] is True for r in records)
         words = ev.build_evidence(records)["slices"]["words"]
         assert "clip_grad_norm is the job's total" in words and "over this rank's slice" in words
+
+
+def test_both_ranks_record_skip_step_adamws_skip_on_the_same_update_as_olmo_core_says(tmp_path):
+    """SkipStepAdamW decides from the loss reduced across ranks and the total norm, so a spike in the job's loss is
+    skipped on every rank at once: over 72 updates with the spike planted at update 68 on each rank, both ranks'
+    records read that update skipped by the optimizer and every other one applied, as each rank's own
+    "optim/step skipped" says."""
+    folder = _fit(tmp_path, "skip")
+    run = _run(folder)
+    decided = {}
+    for rank in (0, 1):
+        olmo = {int(step): value for step, value in json.loads((tmp_path / f"skips{rank}.json").read_text()).items()}
+        records = _records(folder, run, rank)
+        assert [r["step"] for r in records] == list(range(1, 73)) == sorted(olmo)
+        assert [s for s, v in olmo.items() if v] == [68]
+        for record in records:
+            assert record["step_skipped"] is (olmo[record["step"]] == 1.0)
+            assert record.get("step_skipped_by") == ("optimizer" if record["step_skipped"] else None)
+        decided[rank] = [(r["step"], r["step_skipped"], r.get("step_skipped_by")) for r in records]
+    assert decided[0] == decided[1]

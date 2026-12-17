@@ -700,6 +700,7 @@ jobs:
             tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it
             tests/test_olmo_core_two_ranks.py::test_the_callbacks_records_from_two_fsdp2_ranks_combine_into_whole_values
             tests/test_olmo_core_two_ranks.py::test_the_total_olmo_core_reduced_is_recorded_once_a_rank_and_said_to_be_the_jobs
+            tests/test_olmo_core_two_ranks.py::test_both_ranks_record_skip_step_adamws_skip_on_the_same_update_as_olmo_core_says
         run: |
           pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it tests/test_olmo_core_two_ranks.py
           python -c "$CASES_CHECK"
