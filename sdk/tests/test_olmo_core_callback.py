@@ -257,17 +257,56 @@ class _Planted(RuntimeError):
     pass
 
 
-def _raise_at(trainer, call):
-    """Make the train module's `train_batch` raise at its `call`-th call; the first is OLMo-core's dry run."""
+def _raise_at(trainer, call, after=None):
+    """Make the train module's `train_batch` raise at its `call`-th call; the first is OLMo-core's dry run. With
+    `after`, an event, the call waits for it before it raises."""
     real, calls = trainer.train_module.train_batch, [0]
 
     def train_batch(*args, **kwargs):
         calls[0] += 1
         if calls[0] == call:
+            if after is not None:
+                assert after.wait(30)
             raise _Planted("planted")
         return real(*args, **kwargs)
 
     trainer.train_module.train_batch = train_batch
+
+
+class _SaveReported(Callback):
+    """Says when OLMo-core has reported a completed save to the callbacks; below the TensorQuill callback's priority,
+    so after that callback has heard it."""
+
+    priority = -10
+
+    def __init__(self) -> None:
+        self.reported = threading.Event()
+
+    def post_checkpoint_saved(self, path) -> None:
+        self.reported.set()
+
+
+def _held(trainer, release):
+    """OLMo-core's asynchronous saves complete only once `release` is set."""
+    from concurrent.futures import Future
+
+    save_async = trainer.checkpointer.save_async
+
+    def held(*args, **kwargs):
+        inner, outer = save_async(*args, **kwargs), Future()
+
+        def finish():
+            try:
+                inner.result()
+                release.wait(30)
+                outer.set_result(None)
+            except BaseException as error:  # noqa: BLE001
+                outer.set_exception(error)
+
+        threading.Thread(target=finish).start()
+        return outer
+
+    trainer.checkpointer.save_async = held
 
 
 def test_a_clean_end_writes_the_end_file(tmp_path, out):
@@ -277,23 +316,39 @@ def test_a_clean_end_writes_the_end_file(tmp_path, out):
     assert _end(out)["outcome"] == "closed"
 
 
-@pytest.mark.parametrize("call, recorded, left_out", [(1, 0, None), (2, 0, "0"), (6, 4, None)],
-                         ids=["dry-run", "first-step", "fifth-step"])
-def test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record(tmp_path, out, call, recorded, left_out):
-    """A fit that fails at its first step leaves OLMo-core's save of step 0, made before it, with no step in memory to
-    carry it: it is left out, said once, as a save is that no step follows (the kept decision of saves placed on a
-    step's record). Failing at the fifth, the save is on a record."""
+@pytest.mark.parametrize("save", ["before-the-error", "after-the-close"])
+@pytest.mark.parametrize("call, recorded", [(1, 0), (2, 0), (6, 4)], ids=["dry-run", "first-step", "fifth-step"])
+def test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record(tmp_path, out, call, recorded, save):
+    """OLMo-core saves step 0 before training, asynchronously on one process, and reports the save to the callbacks
+    from the thread that completes it, so whether that comes before the error depends on the machine (on Linux in CI
+    the save of a fit failing at its first step has come after). Each row makes the order certain.
+    `before-the-error`: the failing call waits until the save is reported. A fit that fails in its dry run or at its
+    first step then has no step in memory to carry the save: it is left out, said once, as a save is that no step
+    follows (the kept decision of saves placed on a step's record); failing at the fifth, it is on a record.
+    `after-the-close`: the save completes only once the fit has raised and the session is closed; the closed session
+    records nothing of it and says nothing, whatever step the error came at."""
     trainer = _build(_configs(tmp_path))
     trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
-    _raise_at(trainer, call)
-    with warnings.catch_warnings(record=True) as caught, pytest.raises(_Planted):
+    spy, release = _SaveReported(), threading.Event()
+    trainer.add_callback("reported", spy)
+    if save == "after-the-close":
+        _held(trainer, release)
+        _raise_at(trainer, call)
+    else:
+        _raise_at(trainer, call, after=spy.reported)
+    with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        trainer.fit()
+        with pytest.raises(_Planted):
+            trainer.fit()
+        release.set()
+        assert spy.reported.wait(30)
     said = [str(w.message) for w in caught if "TensorQuill" in str(w.message)]
-    assert said == ([] if left_out is None else [
-        f"TensorQuill: checkpoint saves recorded after the last step (after steps {left_out}) were left out of the "
-        "records: no step in memory to carry them"])
+    assert said == ([
+        "TensorQuill: checkpoint saves recorded after the last step (after steps 0) were left out of the "
+        "records: no step in memory to carry them"] if save == "before-the-error" and not recorded else [])
     assert len(_records(out)) == recorded
+    saves = [r["checkpoint"]["save"]["after_step"] for r in _records(out) if "save" in r.get("checkpoint", {})]
+    assert saves == ([0] if save == "before-the-error" and recorded else [])
     assert {k: _end(out)[k] for k in ("outcome", "exception")} == {"outcome": "raised", "exception": "_Planted"}
 
 

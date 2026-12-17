@@ -79,6 +79,16 @@ def _forwarded(folder) -> dict[int, dict[str, float]]:
     return got
 
 
+def _expected(given: dict[int, dict[str, float]]) -> dict[int, dict[str, float]]:
+    """What the callback forwards of the metrics OLMo-core handed over in a fresh attempt: all but its tokens per
+    second and MFU and the dry run's metric on step 0, and no row for a step left with nothing. Step 0 holds more
+    than the dry run's metric only when OLMo-core's asynchronous save before training is reported before the first
+    update ends, which depends on the machine."""
+    kept = {step: {k: v for k, v in values.items() if k not in LEFT_OUT and not (step == 0 and k == DRY_RUN)}
+            for step, values in given.items()}
+    return {step: values for step, values in kept.items() if values}
+
+
 def _fit(tmp_path, *callbacks, interval=INTERVAL, save_interval=1000, start=True, **options):
     configs = _configs(tmp_path)
     configs["trainer"].metrics_collect_interval = interval
@@ -101,9 +111,7 @@ def test_by_default_every_metric_is_a_scalar_row_on_the_step_olmo_core_recorded_
     assert set(range(1, STEPS + 1)) <= set(spy.given)
     assert {"experiment/own", "train/CE loss"} <= set(spy.given[7]) and "eval/tiny/CE loss" in spy.given[6]
     assert set(LEFT_OUT) <= set(spy.given[7])
-    assert _forwarded(out) == {step: {k: v for k, v in given.items() if k not in LEFT_OUT
-                                      and not (step == 0 and k == DRY_RUN)}
-                               for step, given in spy.given.items()}
+    assert _forwarded(out) == _expected(spy.given)
     whole = {(r["step"], name): r.get("whole") for r in _rows(out) if r.get("seq") is not None for name in r["scalars"]}
     # Reduced across ranks by OLMo-core, with a reduce type on record_metric or before it records them with none (its
     # total norm, and the perplexity it works out from the reduced loss): the job's. The rest are said nothing of: a
@@ -254,9 +262,7 @@ def test_with_olmo_cores_wandb_callback_on_each_value_is_recorded_once_on_olmo_c
         tracked.setdefault(step, {}).update(given)
     assert tracked == spy.given
     assert all("scalars" not in r for r in _records(out))
-    assert _forwarded(out) == {step: {k: v for k, v in given.items() if k not in LEFT_OUT
-                                      and not (step == 0 and k == DRY_RUN)}
-                               for step, given in spy.given.items()}
+    assert _forwarded(out) == _expected(spy.given)
     assert connected == []
 
 
@@ -346,7 +352,7 @@ def test_rows_forwarded_in_a_resumed_attempt_carry_that_attempt(tmp_path, out):
     assert first != second and attempts == [first] * 12 + [second] * 12
     for attempt, given in zip((first, second), handed):
         rows = [r for r in _rows(out) if r.get("seq") is not None and r["attempt"] == attempt]
-        assert sorted({r["step"] for r in rows}) == sorted(given)
+        assert sorted({r["step"] for r in rows}) == sorted(_expected(given))
 
 
 PLANTED = "train/planted in the dry run"

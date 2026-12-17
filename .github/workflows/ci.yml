@@ -650,9 +650,12 @@ jobs:
             tests/test_olmo_core_callback.py::test_the_callback_is_added_to_the_built_trainer_and_leaves_its_config_as_it_was
             tests/test_olmo_core_callback.py::test_capture_starts_in_pre_train_before_any_evaluator_and_the_checkpointer
             tests/test_olmo_core_callback.py::test_a_clean_end_writes_the_end_file
-            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[dry-run]
-            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[first-step]
-            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[fifth-step]
+            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[dry-run-before-the-error]
+            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[dry-run-after-the-close]
+            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[first-step-before-the-error]
+            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[first-step-after-the-close]
+            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[fifth-step-before-the-error]
+            tests/test_olmo_core_callback.py::test_an_error_in_training_closes_the_session_with_the_outcome_on_the_record[fifth-step-after-the-close]
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[init-warnings]
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[init-warnings-as-errors]
             tests/test_olmo_core_callback.py::test_a_core_call_that_raises_stops_capture_with_one_warning_and_training_finishes[record_grads-warnings]
