@@ -337,7 +337,7 @@ def test_a_flag_told_as_not_read_reads_skipped_by_the_optimizer_with_the_reason_
         [0, True, "optimizer", "one flag per group", True], [1, True, "scaler", None, None],
         [2, True, "optimizer", "one flag per group", True]]
     assert [c for c in tensorquill.build_evidence(sink.records)["not_checked"] if c.get("check") == "skip_flag"] == [
-        {"check": "skip_flag", "steps": 2, "first_step": 0, "reason": "one flag per group"}]
+        {"check": "skip_flag", "kinds": ["grad_spike"], "steps": 2, "first_step": 0, "reason": "one flag per group"}]
 
 
 class AmpFactorSGD(FactorSGD):
@@ -502,7 +502,27 @@ def test_a_flag_that_cannot_be_read_is_named_in_the_evidence_and_its_summary_and
     assert [r.get("step_skipped_by") for r in records] == [None, "optimizer", "optimizer", "optimizer"]
     found = tensorquill.build_evidence(records)
     reason = records[1]["step_skipped_not_read"]
-    assert found["not_checked"] == [{"check": "skip_flag", "steps": 2, "first_step": records[1]["step"], "reason": reason}]
+    assert found["not_checked"] == [
+        {"check": "skip_flag", "kinds": ["grad_spike"], "steps": 2, "first_step": records[1]["step"], "reason": reason}]
+    assert found["kind_checks"]["grad_spike"]["value"] == "unavailable"
     assert found["run_state"]["state"] == "degraded"
     assert found["skipped_updates"] == {"caller": 0, "scaler": 0, "both": 0, "optimizer": 3}
     assert f"Not checked (skip_flag): {reason}" in evidence.incident_summary(found)
+
+
+@pytest.mark.parametrize("sizes", [True, False], ids=["update-sizes", "no-update-sizes"])
+def test_a_flag_not_read_makes_the_spike_kinds_whose_input_the_run_carries_unavailable(sizes):
+    """A step whose flag could not be read is left out whole by the gradient-spike and update-spike rules, so each reads
+    `unavailable` once the run carries its input, as for a gradient that was not read. A run with no update sizes keeps
+    `update_spike` not configured. `stalled_weights` and `non_finite` judge the steps around it and its activations,
+    and stay checked."""
+    rows = [{"step": s, "grad_norm": 1.0, "grad_norms": {"w": 1.0}, "weights_unchanged": [],
+             **({"update_rms": {"w": 1e-3}} if sizes else {}), "layers": {"fc": {"mean": 0.0, "abs_max": 1.0}}}
+            for s in range(6)]
+    rows[3].update(step_skipped=True, step_skipped_by="optimizer", step_skipped_not_read="not finite")
+    found = tensorquill.build_evidence(rows)
+    kinds = ["grad_spike", "update_spike"] if sizes else ["grad_spike"]
+    assert [c.get("kinds") for c in found["not_checked"] if c.get("check") == "skip_flag"] == [kinds]
+    values = {kind: found["kind_checks"][kind]["value"] for kind in ("grad_spike", "update_spike", "stalled_weights", "non_finite")}
+    assert values == {"grad_spike": "unavailable", "update_spike": "unavailable" if sizes else "not_configured",
+                      "stalled_weights": "checked", "non_finite": "checked"}

@@ -21,6 +21,7 @@ SKIPPED_BY = ("caller", "scaler", "both")
 OPTIMIZER_SKIPPED_BY = ("optimizer",)
 NOT_THE_SCALERS = ("caller", "optimizer")
 SKIP_FLAG_CHECK = "skip_flag"
+SKIP_FLAG_KINDS = ("grad_spike", "update_spike")
 
 
 def skipped_by(record: Mapping[str, Any]) -> str | None:
@@ -405,9 +406,9 @@ def skipped_updates(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | No
     `non_finite` names them) only when a skip the caller or the optimizer reported, alone or with the
     scaler, had a gradient norm that was not finite. A step whose optimizer's flag could not be read
     (`step_skipped_not_read`, written only when the scaler did not skip that update) is counted under
-    `optimizer` and named in `not_checked` (`not_checked_entry`). None unless a record carries `step_skipped_by`, so the
-    evidence of a capture written before the key is what it was; there, a skip without the key
-    counts as the scaler's (`skipped_by`). It raises nothing and changes no kind's verdict."""
+    `optimizer` and named in `not_checked` (`not_checked_entry`, which makes the spike kinds `unavailable`). None
+    unless a record carries `step_skipped_by`, so the evidence of a capture written before the key is what it was;
+    there, a skip without the key counts as the scaler's (`skipped_by`). It raises nothing."""
     listed = sorted((r for r in records if isinstance(r, Mapping)), key=lambda r: r["step"])
     return _SkippedUpdates().feed(listed).result()
 
@@ -415,7 +416,7 @@ def skipped_updates(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | No
 class _SkippedUpdates:
     """`skipped_updates`'s state, fed records in step order."""
 
-    __slots__ = ("keyed", "counts", "partial", "kept", "unread")
+    __slots__ = ("keyed", "counts", "partial", "kept", "unread", "inputs")
 
     def __init__(self) -> None:
         self.keyed = False
@@ -423,11 +424,17 @@ class _SkippedUpdates:
         self.partial = 0
         self.kept: dict[str, Any] | None = None
         self.unread: dict[str, Any] | None = None
+        self.inputs: set[str] = set()
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_SkippedUpdates":
-        counts = self.counts
+        counts, inputs = self.counts, self.inputs
         for record in records:
             self.keyed = self.keyed or "step_skipped_by" in record
+            if len(inputs) < len(SKIP_FLAG_KINDS) and (
+                    _ev_common._carried(record.get("grad_norm")) or _ev_common._carried(record.get("clip_grad_norm"))):
+                inputs.add("grad_spike")
+                if _ev_common._held_update_sizes(record) and not record.get("step_skipped"):
+                    inputs.add("update_spike")
             by = skipped_by(record)
             if by is None:
                 continue
@@ -457,10 +464,18 @@ class _SkippedUpdates:
 
     def not_checked_entry(self) -> dict[str, Any] | None:
         """The `skip_flag` entry of `not_checked`: the steps whose optimizer's skip flag could not be read at the
-        flush (not finite, or neither 0 nor 1), how many, the first and its reason. Each such record says its update
-        was skipped, so every rule that leaves a skipped update out left it out, and nothing was judged of it as an
-        applied update; no kind is made unavailable by it, and the run reads degraded. None when there is none."""
-        return dict(self.unread) if self.unread is not None else None
+        flush (not finite, or neither 0 nor 1, or told as not read), how many, the first and its reason. Each such
+        record says its update was skipped, so every rule that leaves a skipped update out left it out, and nothing
+        was judged of it as an applied update. As for a gradient that was not read (`grads_not_read_not_checked`),
+        the kinds whose rule left such a step out whole are listed under `kinds` and read `unavailable`: the
+        gradient-spike and update-spike rules (`SKIP_FLAG_KINDS`), each only once the records carry its input (a
+        total gradient norm; update sizes on an applied step), so a kind the run never configured stays
+        `not_configured`. `stalled_weights` carries its streak across such a step and `non_finite` still reads its
+        activations, so both stay checked. The run reads degraded. None when there is none."""
+        if self.unread is None:
+            return None
+        return {"check": SKIP_FLAG_CHECK, "kinds": [kind for kind in SKIP_FLAG_KINDS if kind in self.inputs],
+                **{key: value for key, value in self.unread.items() if key != "check"}}
 
 
 def microbatches(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:

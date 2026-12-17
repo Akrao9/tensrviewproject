@@ -136,8 +136,8 @@ VERDICTS = {
         ["grad_spike", "loss_scale_trouble", "non_finite", "repeated_steps"],
         {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}),
     "a_spike_on_a_step_whose_skip_flag_was_not_read": (
-        [], "degraded", ["skip_flag"], [],
-        ["grad_spike", "non_finite", "repeated_steps"],
+        [], "degraded", ["skip_flag"], ["grad_spike"],
+        ["non_finite", "repeated_steps"],
         {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}),
     "caller_skips_inside_a_run_of_scaler_skips": (
         [("loss_scale_trouble", 14)], "unhealthy", [], [],

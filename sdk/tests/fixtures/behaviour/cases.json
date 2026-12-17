@@ -2513,7 +2513,7 @@
   "a_spike_on_a_step_whose_skip_flag_was_not_read": {
    "section": 1,
    "status": "new",
-   "says": "The total gradient norm is fifty times its usual size on a step whose optimizer's skip flag could not be read. The step is not read as applied, so the spike is not judged; the check that could not be made is listed, and the run reads degraded.",
+   "says": "The total gradient norm is fifty times its usual size on a step whose optimizer's skip flag could not be read. The step is not read as applied, so the spike is not judged: the check that could not be made is listed, the gradient-spike rule, which left the step out whole, reads unavailable, as for a gradient that was not read, and the run reads degraded. The update-spike rule, which would leave it out too, had no update sizes and stays not configured.",
    "given": {
     "records": [
      {
@@ -2710,11 +2710,15 @@
      "grad_spike"
     ],
     "kind_values": {
-     "grad_spike": "checked"
+     "grad_spike": "unavailable",
+     "update_spike": "not_configured"
     },
     "not_checked": [
      {
       "check": "skip_flag",
+      "kinds": [
+       "grad_spike"
+      ],
       "steps": 1,
       "first_step": 40,
       "reason": "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not known; it is read as skipped"

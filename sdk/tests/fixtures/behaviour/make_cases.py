@@ -157,10 +157,10 @@ cases = {
     {"records": [{"step": s, "grad_norm": 1.0, "step_skipped": s == 40, **({"step_skipped_by": "optimizer"} if s == 40 else {})}
                  for s in range(46)]},
     {"incident_kinds_absent": ["loss_scale_trouble"], "kind_values": {"loss_scale_trouble": "checked"}}),
- "a_spike_on_a_step_whose_skip_flag_was_not_read": new(1, "The total gradient norm is fifty times its usual size on a step whose optimizer's skip flag could not be read. The step is not read as applied, so the spike is not judged; the check that could not be made is listed, and the run reads degraded.",
+ "a_spike_on_a_step_whose_skip_flag_was_not_read": new(1, "The total gradient norm is fifty times its usual size on a step whose optimizer's skip flag could not be read. The step is not read as applied, so the spike is not judged: the check that could not be made is listed, the gradient-spike rule, which left the step out whole, reads unavailable, as for a gradient that was not read, and the run reads degraded. The update-spike rule, which would leave it out too, had no update sizes and stays not configured.",
     {"records": steady(grad_norm=50.0, step_skipped=True, step_skipped_by="optimizer", step_skipped_not_read=NOT_READ)},
-    {"incident_kinds_absent": ["grad_spike"], "kind_values": {"grad_spike": "checked"},
-     "not_checked": [{"check": "skip_flag", "steps": 1, "first_step": 40, "reason": NOT_READ}], "run_state": "degraded",
+    {"incident_kinds_absent": ["grad_spike"], "kind_values": {"grad_spike": "unavailable", "update_spike": "not_configured"},
+     "not_checked": [{"check": "skip_flag", "kinds": ["grad_spike"], "steps": 1, "first_step": 40, "reason": NOT_READ}], "run_state": "degraded",
      "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}}}),
  "caller_skips_inside_a_run_of_scaler_skips": new(1, "Two applied steps, five skips the scaler reported, three only the caller reported, five more the scaler reported. The caller's are passed over: they neither add to the streak nor end it, and are in neither count. Ten in a row are reached at the last step.",
     {"records": skips(5, "scaler", before=2) + [{"step": 7 + k, "step_skipped": True, "step_skipped_by": "caller"} for k in range(3)]

@@ -620,7 +620,7 @@ def test_a_skip_flag_that_is_not_0_d_is_listed_as_not_read_and_capture_goes_on(t
         assert records[0]["update_not_read"]["WideFlagAdamW"].endswith("this one has no 0-d step_skipped tensor")
     evidence = tensorquill.build_evidence(_rows(out))
     assert [c for c in evidence["not_checked"] if c.get("check") == "skip_flag"] == [
-        {"check": "skip_flag", "steps": 3, "first_step": 1, "reason": WIDE_FLAG_WHY}]
+        {"check": "skip_flag", "kinds": ["grad_spike"], "steps": 3, "first_step": 1, "reason": WIDE_FLAG_WHY}]
     if not updates:
         (tmp_path / "plain").mkdir()
         plain_loop(tmp_path / "plain", steps=3, skip_at=set(), wide_flag=True)
