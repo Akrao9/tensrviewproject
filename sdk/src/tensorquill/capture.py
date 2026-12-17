@@ -633,6 +633,7 @@ class Session:
         _plan: _Plan | None = None,
         _beat_seconds: float | None = None,
     ) -> None:
+        _retire_counting_sessions(model)
         _frozen_options(frozen_check, frozen_samples)
         plan = _plan if _plan is not None else _plan_session(
             model, every=every, layers=layers, routers=routers, grads=grads, weights=weights,
@@ -662,7 +663,7 @@ class Session:
         self._probe_passed_at = -1
         if self._probe_off is not None:
             self._say_probe_off(stacklevel=5)
-        self._model = model
+        self._model_held: Any = model
         self.auto_step = auto_step
         self._sink = sink
         self._replica_group = replica_group
@@ -986,7 +987,6 @@ class Session:
         except BaseException:
             _undo(undo)
             raise
-        _retire_counting_sessions(model)
         if plan.probe_ranks:
             self._compare_probe_options(model, plan, auto_step=auto_step, ends_step=ends_step, start_step=start_step)
 
@@ -4600,6 +4600,29 @@ class Session:
         except Exception:  # noqa: BLE001  stopping never fails the training it serves
             pass
 
+    @property
+    def _model(self) -> Any:
+        """The model the session was made on; None once a closed session that holds it weakly
+        (`_count_on_after_close`) has seen it collected."""
+        held = self._model_held
+        return held() if isinstance(held, weakref.ref) else held
+
+    def _count_on_after_close(self) -> None:
+        """Keep this closed session counting its step ends and running the probe's pass with the other ranks, as
+        long as its model lives and no new session is made on it, without keeping the model alive: the session
+        holds the model, its parameters and the update tracker's parameters weakly or not at all from now on, and
+        when the model is collected its optimizer hooks and scaler watch come off and the session is let go
+        (`_retire_counting_sessions`). Never raises."""
+        try:
+            model = self._model_held
+            self._model_held = weakref.ref(model)
+            _counting_after_close[self] = weakref.finalize(model, _retire_counting_session, self)
+            self._params = []
+            self._replica_params = []
+            self._updates_tracker.set_params([], self._param_index, self.param_names)
+        except Exception:  # noqa: BLE001  the session then keeps the model until a new session on it
+            pass
+
     def close(self, *, _exception: BaseException | None = None, _seconds: float | None = None) -> None:
         """Flush what is left and stop the writer. Forward hooks stay on the model, because
         removing a hook from a compiled module triggers a recompile. Once the records file is
@@ -4638,8 +4661,12 @@ class Session:
         while the others train on keeps what a stopped session keeps: its optimizer hooks and its
         scaler's watch stay, its step ends (automatic, or its own `step()` and `record_step()`) are
         still counted, and at each probe step it runs the probe's pass with the others and records
-        nothing, so their probes do not wait for it. A new session on the same model takes those
-        hooks off (`_retire_counting_sessions`). A forked child's close takes them off at once."""
+        nothing, so their probes do not wait for it. So does every rank's closed session when all of them have
+        closed and the job trains on with the same model: each goes on gathering the whole model at every probe
+        step. A new session on the same model takes those hooks off (`_retire_counting_sessions`), as soon as it
+        starts to be made, also when making it raises; so does the model's collection, since from its close the
+        session holds the model weakly and keeps none of its parameters. A forked child's close takes them off at
+        once: a fork is no rank of the job."""
         if self._closed and not self._close_owed:
             return
         try:
@@ -4652,7 +4679,7 @@ class Session:
                 forked = False
             counting = self._probe_ranks and not forked
             if counting:
-                _counting_after_close.append(self)
+                self._count_on_after_close()
             for undo in (
                 lambda: datawait.unwatch(self),
                 lambda: [handle.remove() for handle in self._optimizer_handles] if not counting else None,
@@ -5382,11 +5409,11 @@ def _bounded(work: Callable[[], Any], seconds: float) -> None:
 
 
 _open_sessions: "weakref.WeakSet[Session]" = weakref.WeakSet()
-# Closed sessions whose probe runs on every rank of a model sharded across ranks: their optimizer hooks and scaler
-# watch stay after close so that they go on counting step ends and running the probe's pass (`Session.close`), and
-# they are held here so that those hooks never outlive them; a new session on the same model takes them off
-# (`_retire_counting_sessions`).
-_counting_after_close: "list[Session]" = []
+# Closed sessions whose probe runs on every rank of a model sharded across ranks, each with the finalizer that takes
+# its optimizer hooks and scaler watch off when its model is collected: they stay after close so that the session
+# goes on counting step ends and running the probe's pass (`Session.close`); a new session on the same model takes
+# them off too (`_retire_counting_sessions`).
+_counting_after_close: "dict[Session, weakref.finalize]" = {}
 _exit_registered = False
 _exit_lock = threading.Lock()
 
@@ -5412,17 +5439,29 @@ def _uncaught_exception() -> BaseException | None:
     return found if isinstance(found, BaseException) else None
 
 
-def _retire_counting_sessions(model: nn.Module) -> None:
+def _retire_counting_sessions(model: Any) -> None:
     """Take off the optimizer hooks and scaler watch a closed session on `model` kept to go on counting its step ends:
-    a new session on the model counts them from now on. Never raises."""
-    for session in [s for s in _counting_after_close if s._model is model]:
-        _counting_after_close.remove(session)
-        for undo in (lambda: [handle.remove() for handle in session._optimizer_handles],
-                     session._step_account.unwatch_scaler):
-            try:
-                undo()
-            except Exception:  # noqa: BLE001
-                pass
+    a new session on the model counts them from now on. Called first thing as a session is made, so it holds when
+    making the new one raises. Never raises."""
+    try:
+        found = [s for s in list(_counting_after_close) if s._model is model]
+    except Exception:  # noqa: BLE001
+        return
+    for session in found:
+        _retire_counting_session(session)
+
+
+def _retire_counting_session(session: Session) -> None:
+    """Take off a closed session's optimizer hooks and scaler watch and stop holding it: a new session on its model
+    took over, or the model was collected. Never raises."""
+    finalizer = _counting_after_close.pop(session, None)
+    for undo in (lambda: finalizer.detach() if finalizer is not None else None,
+                 lambda: [handle.remove() for handle in session._optimizer_handles],
+                 session._step_account.unwatch_scaler):
+        try:
+            undo()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _close_open_sessions() -> None:
@@ -5918,6 +5957,7 @@ def init(
     """
     if enabled is not None and not isinstance(enabled, bool):
         raise ValueError(f"enabled must be True, False or None, not {enabled!r}")
+    _retire_counting_sessions(model)
     if quiet is not None and not isinstance(quiet, bool):
         raise ValueError(f"quiet must be True, False or None, not {quiet!r}")
     _environment.say_unknown()

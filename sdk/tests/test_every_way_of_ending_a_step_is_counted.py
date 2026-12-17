@@ -12,7 +12,12 @@ on real ranks.
 
 from __future__ import annotations
 
+import gc
+import os
+import signal
+import time
 import warnings
+import weakref
 
 import pytest
 import torch
@@ -137,3 +142,89 @@ def test_a_new_session_on_the_same_model_takes_over_a_closed_sessions_count() ->
         second.close()
     assert (first._step_ends, second._step_ends) == (2, 1)
     assert first not in capture._counting_after_close
+
+
+def test_a_closed_session_does_not_keep_its_model_alive_and_its_hooks_go_with_the_model() -> None:
+    """A run that makes its model again, three times, and closes the session on each before it goes on: each closed
+    session counts while its model lives, but holds it weakly, so once the run lets a model go it is collected, and
+    the session's optimizer hooks come off and the session is let go with it."""
+    from torch.optim.optimizer import _global_optimizer_post_hooks, _global_optimizer_pre_hooks
+
+    hooks = len(_global_optimizer_pre_hooks) + len(_global_optimizer_post_hooks)
+
+    def one_model() -> weakref.ref:
+        model = nn.Linear(4, 2)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        session = tensorquill.init(model, sink=MemorySink(), every=2, probe=lambda m: m(torch.ones(1, 4)),
+                                   probe_every=2, heartbeat_seconds=None, stack_seconds=None)
+        session._probe_ranks = True
+        for _ in range(3):
+            model(torch.randn(3, 4)).sum().backward()
+            optimizer.step()
+            optimizer.zero_grad()
+        session.close()
+        model(torch.randn(3, 4)).sum().backward()
+        optimizer.step()
+        assert session._step_ends == 4
+        return weakref.ref(model)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        models = [one_model() for _ in range(3)]
+    gc.collect()
+    assert [m() for m in models] == [None, None, None]
+    assert len(_global_optimizer_pre_hooks) + len(_global_optimizer_post_hooks) == hooks
+    assert not capture._counting_after_close
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_close_in_a_forked_child_takes_the_childs_hooks_off_at_once() -> None:
+    """A child forked from a process whose session's probe runs on every rank closes the session it inherited: the
+    child's optimizer hooks come off at once and it holds nothing to go on counting, since a fork is no rank of the
+    job; the parent's session goes on counting."""
+    from torch.optim.optimizer import _global_optimizer_post_hooks, _global_optimizer_pre_hooks
+
+    def hooks() -> int:
+        return len(_global_optimizer_pre_hooks) + len(_global_optimizer_post_hooks)
+
+    before = hooks()
+    model = nn.Linear(4, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+
+    def step() -> None:
+        model(torch.randn(3, 4)).sum().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        session = tensorquill.init(model, sink=MemorySink(), every=2, heartbeat_seconds=None, stack_seconds=None)
+        session._probe_ranks = True
+        step()
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            session.close()
+            optimizer.step()  # no backward: autograd's threads are not usable in a forked child
+            code = 0 if (hooks(), session._step_ends, session in capture._counting_after_close) == (before, 1, False) else 2
+        finally:
+            os._exit(code)
+    deadline = time.monotonic() + 30
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise AssertionError("the child did not end")
+        time.sleep(0.05)
+    assert os.waitstatus_to_exitcode(status) == 0
+    step()
+    assert session._step_ends == 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        session.close()
+    capture._retire_counting_sessions(model)
+    assert hooks() == before

@@ -143,6 +143,10 @@ def main() -> int:
                         help="rank 1's own code raises at this step and it stops capture with session.stop(error)")
     parser.add_argument("--rank1-close-at", type=int, default=None,
                         help="rank 1 closes its session at the start of this step and trains on")
+    parser.add_argument("--reopen-at", type=int, default=None,
+                        help="every rank closes its session at the start of this step and opens a new one on the model")
+    parser.add_argument("--rank1-reopen-raises", action="store_true",
+                        help="rank 1's init of the new session raises at the end of making it, and rank 1 trains on")
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
@@ -188,8 +192,8 @@ def main() -> int:
     class Sink:
         """Writes what it is handed; on rank 1 it raises once a record of step `--stop-at` or later comes."""
 
-        def __init__(self) -> None:
-            self.file = (args.out / f"rank{rank}.jsonl").open("w", buffering=1)
+        def __init__(self, mode: str = "w") -> None:
+            self.file = (args.out / f"rank{rank}.jsonl").open(mode, buffering=1)
             self.heartbeat = Heartbeat()
 
         def write(self, records: list[dict]) -> None:
@@ -275,11 +279,10 @@ def main() -> int:
 
         capture_step._StepAccount.commit = raising
     start_step = args.rank1_start_step if rank == 1 and args.rank1_start_step is not None else args.start_step
-    session = None
-    if not (rank == 1 and args.rank1_no_init):
+    def open_session(mode: str = "w", raises: bool = False):
         try:
-            session = tensorquill.init(
-                model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY,
+            return tensorquill.init(
+                model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(mode), every=EVERY,
                 run_id=f"fsdp-probe-{args.flavor}", probe_every=probe_every,
                 probe=None if not has_probe else {"callable": probe, "tensor": fixed, "mapping": {"input": fixed}}[args.probe_form],
                 start_step=start_step, heartbeat_seconds=None, stack_seconds=None,
@@ -287,9 +290,14 @@ def main() -> int:
                 **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
             )
         except RuntimeError as error:
-            if not args.rank1_init_raises:
+            if not raises:
                 raise
             say(f"init raised: {error}")
+            return None
+
+    session = None
+    if not (rank == 1 and args.rank1_no_init):
+        session = open_session(raises=args.rank1_init_raises)
     say("session started")
     gens = [torch.Generator().manual_seed(100 + r) for r in (range(2) if args.flavor == "global" else [rank])]
     for step in range(args.steps):
@@ -301,6 +309,24 @@ def main() -> int:
         if rank == 1 and step == args.rank1_close_at and session is not None:
             session.close()
             say("session closed")
+        if step == args.reopen_at and session is not None:
+            session.close()
+            planted = rank == 1 and args.rank1_reopen_raises
+            if planted:
+                from tensorquill import capture
+
+                kept = capture._close_at_exit
+
+                def raising(_session):
+                    raise RuntimeError("planted: rank 1's new init raises")
+
+                capture._close_at_exit = raising
+            try:
+                session = open_session("a", raises=planted)
+            finally:
+                if planted:
+                    capture._close_at_exit = kept
+            say("session reopened" if session is not None else "session not reopened")
         batches = [(torch.randn(8, 16, generator=g), torch.randn(8, 4, generator=g)) for g in gens]
         x, y = torch.cat([b[0] for b in batches]), torch.cat([b[1] for b in batches])
         if rank == 1 and step == args.rank1_nonfinite_at:

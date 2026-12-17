@@ -208,6 +208,22 @@ def test_a_rank_whose_init_raises_gives_no_options_and_the_probe_is_off_on_the_o
     assert "rank 1 of 2 did not give its probe options" in zero["records"][0]["probe"]["not_run"]
 
 
+def test_ranks_that_close_and_reopen_where_one_ranks_new_init_raises_leave_no_closed_session_probing_alone(
+    tmp_path: Path
+) -> None:
+    """Every rank closes its session at step 2 and opens a new one on the same model; rank 1's new init raises and it
+    trains on with none. Each rank's closed session stops counting as the new init starts, whether that init then
+    makes its session or raises, so rank 0's new session, which rank 1 gave no options, turns its probe off, and no
+    rank runs the probe's pass alone at step 4 or 8."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--reopen-at", "2", "--rank1-reopen-raises", "--wait", "2",
+                      steps=8)
+    _ended_together(run, steps=8)
+    zero, one = run["ranks"]
+    assert any("init raised" in line for line in one["trace"]), where(run)
+    assert any("session reopened" in line for line in zero["trace"]), where(run)
+    assert zero["entered"] == one["entered"] == 0, where(run)
+
+
 def test_ranks_that_resume_at_the_same_step_agree_on_the_probe_steps(tmp_path: Path) -> None:
     """Both ranks start a session at step 6, as a resume does: each counts its probe steps from the session's own
     start, every `probe_every`-th step it ends, as a session on one process does (`Session._cadence`), so both
