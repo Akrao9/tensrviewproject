@@ -64,22 +64,40 @@ def shard(model: nn.Module, flavor: str, mixed: bool = False) -> nn.Module:
 
 
 class FailingStore:
-    """The process group's store as a rank that cannot reach it sees it: every call raises, or only the reads, or
-    only the reads after the first."""
+    """The process group's store as rank 1 sees it, by `mode`: every call raises (`fails`), every read
+    (`reads-fail`), every read after the first (`reads-fail-later`), the reads after the first for one second and
+    then none (`reads-fail-for-a-while`), only `compare_set` (`verdict-fails`), or each `set` lands two seconds
+    late (`set-lands-late`, which a bounded wait shorter than that gives up on before it lands)."""
 
-    def __init__(self, inner, reads_only: bool, reads_allowed: int = 0) -> None:
-        self.inner, self.reads_only, self.reads_allowed = inner, reads_only, reads_allowed
+    READS = ("get", "wait", "check", "compare_set", "add", "multi_get")
+
+    def __init__(self, inner, mode: str) -> None:
+        self.inner, self.mode, self.reads, self.since = inner, mode, 0, None
 
     def __getattr__(self, name):
-        reads = ("get", "wait", "check", "compare_set", "add", "multi_get")
-        if name in reads and self.reads_allowed > 0:
-            self.reads_allowed -= 1
-            return getattr(self.inner, name)
-        if name in reads or not self.reads_only:
-            def refuse(*args, **kwargs):
-                raise RuntimeError(f"planted: the store cannot be {'read' if self.reads_only else 'reached'}")
-            return refuse
-        return getattr(self.inner, name)
+        real = getattr(self.inner, name)
+        if not callable(real):
+            return real
+
+        def call(*args, **kwargs):
+            keys = args[0] if args and isinstance(args[0], list) else args[:1]
+            if not any(str(key).startswith("tensorquill/probe/") for key in keys):
+                return real(*args, **kwargs)  # only the probe's exchange is planted, not the run's own keys
+            if self.mode == "fails":
+                raise RuntimeError("planted: the store cannot be reached")
+            if name in self.READS:
+                self.reads += 1
+                if self.reads == 2:
+                    self.since = time.monotonic()
+                failing = {"reads-fail": True, "reads-fail-later": self.reads > 1,
+                           "reads-fail-for-a-while": self.reads > 1 and time.monotonic() - self.since < 1.0,
+                           "verdict-fails": name == "compare_set"}.get(self.mode, False)
+                if failing:
+                    raise RuntimeError("planted: the store cannot be read")
+            if name == "set" and self.mode == "set-lands-late":
+                time.sleep(2.0)
+            return real(*args, **kwargs)
+        return call
 
 
 def main() -> int:
@@ -94,7 +112,11 @@ def main() -> int:
     parser.add_argument("--rank1-probe-every", type=int, default=None, help="another probe_every on rank 1")
     parser.add_argument("--rank1-no-probe", action="store_true", help="no probe= on rank 1")
     parser.add_argument("--rank1-no-init", action="store_true", help="rank 1 never calls tensorquill.init")
-    parser.add_argument("--rank1-store", choices=["fails", "reads-fail", "reads-fail-later"], default=None)
+    parser.add_argument("--rank1-store", default=None, choices=[
+        "fails", "reads-fail", "reads-fail-later", "reads-fail-for-a-while", "verdict-fails", "set-lands-late"])
+    parser.add_argument("--rank1-wait", type=float, default=None, help="another wait at init on rank 1, in seconds")
+    parser.add_argument("--rank1-init-raises", action="store_true",
+                        help="rank 1's init raises at the end of making its session, before it returns")
     parser.add_argument("--raise", dest="raise_where", choices=["before", "inside", "after"], default=None,
                         help="rank 1's probe raises at its second probe step, before, inside or after the model's forward")
     parser.add_argument("--rank1-slow", type=float, default=0.0, help="rank 1 sleeps this long before each probe step's optimizer step")
@@ -226,14 +248,21 @@ def main() -> int:
 
     has_probe = not args.no_probe and not (rank == 1 and args.rank1_no_probe)
     probe_every = args.rank1_probe_every if rank == 1 and args.rank1_probe_every is not None else args.probe_every
-    if args.wait is not None:
+    wait = args.rank1_wait if rank == 1 and args.rank1_wait is not None else args.wait
+    if wait is not None:
         from tensorquill import probe_ranks
-        probe_ranks.WAIT_SECONDS = args.wait
+        probe_ranks.WAIT_SECONDS = wait
     if rank == 1 and args.rank1_store is not None:
         from torch.distributed import distributed_c10d
         inner = distributed_c10d._get_default_store()
-        distributed_c10d._get_default_store = lambda: FailingStore(
-            inner, args.rank1_store != "fails", 1 if args.rank1_store == "reads-fail-later" else 0)
+        distributed_c10d._get_default_store = lambda: FailingStore(inner, args.rank1_store)
+    if rank == 1 and args.rank1_init_raises:
+        from tensorquill import capture
+
+        def raising(_session):
+            raise RuntimeError("planted: rank 1's init raises")
+
+        capture._close_at_exit = raising
     if rank == 1 and args.rank1_commit_raises_at is not None:
         from tensorquill import capture_step
 
@@ -248,14 +277,19 @@ def main() -> int:
     start_step = args.rank1_start_step if rank == 1 and args.rank1_start_step is not None else args.start_step
     session = None
     if not (rank == 1 and args.rank1_no_init):
-        session = tensorquill.init(
-            model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY,
-            run_id=f"fsdp-probe-{args.flavor}", probe_every=probe_every,
-            probe=None if not has_probe else {"callable": probe, "tensor": fixed, "mapping": {"input": fixed}}[args.probe_form],
-            start_step=start_step, heartbeat_seconds=None, stack_seconds=None,
-            auto_step=args.stepping not in ("manual", "record"), **({"scaler": scaler} if scaler is not None else {}),
-            **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
-        )
+        try:
+            session = tensorquill.init(
+                model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY,
+                run_id=f"fsdp-probe-{args.flavor}", probe_every=probe_every,
+                probe=None if not has_probe else {"callable": probe, "tensor": fixed, "mapping": {"input": fixed}}[args.probe_form],
+                start_step=start_step, heartbeat_seconds=None, stack_seconds=None,
+                auto_step=args.stepping not in ("manual", "record"), **({"scaler": scaler} if scaler is not None else {}),
+                **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
+            )
+        except RuntimeError as error:
+            if not args.rank1_init_raises:
+                raise
+            say(f"init raised: {error}")
     say("session started")
     gens = [torch.Generator().manual_seed(100 + r) for r in (range(2) if args.flavor == "global" else [rank])]
     for step in range(args.steps):

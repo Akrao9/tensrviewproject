@@ -656,29 +656,12 @@ class Session:
         self.probe_every = probe_every
         self._probe_fn = plan.probe_fn
         self._probe_off = plan.probe_off
-        self._probe_ranks = False
+        # On a model sharded across ranks, until the ranks' options are compared, last in making the session.
+        self._probe_ranks = plan.probe_ranks and self._probe_fn is not None
         self._step_ends = 0
         self._probe_passed_at = -1
-        if plan.probe_ranks:
-            stepping = ("manual" if not auto_step else "scaler" if plan.scaler is not None
-                        else "ends_step" if ends_step is not None else "lead")
-            options = {"probe": self._probe_fn is not None, "probe_every": int(probe_every), "stepping": stepping,
-                       "start_step": int(start_step), "units": len(fsdp_units(model))}
-            on, why, warning = _probe_ranks.compare(options, self._probe_fn is not None)
-            if self._probe_fn is not None and on:
-                self._probe_ranks = True
-            elif self._probe_fn is not None:
-                self._probe_fn, self._probe_off = None, why
-            if warning is not None:
-                _warn(warning, stacklevel=4)
         if self._probe_off is not None:
-            said = (
-                f"TensorQuill: the probe is off for this session: {self._probe_off}. A rank that skipped it or"
-                " left it part-way would leave the ranks' collectives mismatched. Everything else is captured as"
-                " usual; the record of the first step says so under `probe`, and the checks that read the probe"
-                " are reported as unavailable."
-            )
-            _warn(said, stacklevel=4)
+            self._say_probe_off(stacklevel=5)
         self._model = model
         self.auto_step = auto_step
         self._sink = sink
@@ -996,13 +979,47 @@ class Session:
         try:
             self._install(undo, plan=plan, modules=modules, clip_norm=clip_norm, auto_step=auto_step,
                           data_wait=data_wait)
+            if _frozen_enabled(frozen_check):
+                self._frozen_watch = _frozen_start(model, frozen_check, frozen_samples, weight_every or WEIGHT_EVERY,
+                                                   _warn)
+            _close_at_exit(self)
         except BaseException:
             _undo(undo)
             raise
-        if _frozen_enabled(frozen_check):
-            self._frozen_watch = _frozen_start(model, frozen_check, frozen_samples, weight_every or WEIGHT_EVERY, _warn)
-        _close_at_exit(self)
         _retire_counting_sessions(model)
+        if plan.probe_ranks:
+            self._compare_probe_options(model, plan, auto_step=auto_step, ends_step=ends_step, start_step=start_step)
+
+    def _say_probe_off(self, stacklevel: int) -> None:
+        _warn(
+            f"TensorQuill: the probe is off for this session: {self._probe_off}. A rank that skipped it or"
+            " left it part-way would leave the ranks' collectives mismatched. Everything else is captured as"
+            " usual; the record of the first step says so under `probe`, and the checks that read the probe"
+            " are reported as unavailable.",
+            stacklevel=stacklevel,
+        )
+
+    def _compare_probe_options(self, model: nn.Module, plan: _Plan, *, auto_step: bool, ends_step: Any,
+                               start_step: int) -> None:
+        """Compare this rank's probe options with the other ranks' through the store (`probe_ranks.compare`), on a
+        model sharded across ranks whose probe would run on every rank, and turn the probe off with the reason when
+        they do not agree. The last thing a session does as it is made: once a rank has given its options, a rank
+        whose `init` then raised would leave the others to run a probe it has no session to run. Never raises."""
+        try:
+            stepping = ("manual" if not auto_step else "scaler" if plan.scaler is not None
+                        else "ends_step" if ends_step is not None else "lead")
+            options = {"probe": self._probe_fn is not None, "probe_every": int(self.probe_every),
+                       "stepping": stepping, "start_step": int(start_step), "units": len(fsdp_units(model))}
+            on, why, warning = _probe_ranks.compare(options, self._probe_fn is not None)
+        except Exception as error:  # noqa: BLE001  no options given: the others turn theirs off when their wait runs out
+            on, why, warning = False, f"this rank could not compare its probe options ({_short(error)})", None
+        if self._probe_fn is not None and not on:
+            self._probe_ranks, self._probe_fn, self._probe_off = False, None, why
+            if self._compare_off is not None:
+                self._compare_off = why
+            self._say_probe_off(stacklevel=6)
+        if warning is not None:
+            _warn(warning, stacklevel=6)
 
     def _install(
         self, undo: list[Callable[[], Any]], *, plan: _Plan, modules: Mapping[str, nn.Module], clip_norm: bool,

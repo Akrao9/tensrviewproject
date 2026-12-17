@@ -156,6 +156,58 @@ def test_a_store_that_fails_once_a_rank_gave_its_options_leaves_it_running_the_p
         assert [step for step, p in probes(r["records"]) if p.get("histograms")] == [3, 7]
 
 
+def test_a_rank_whose_verdict_cannot_be_written_keeps_the_off_it_formed_when_the_options_differ(tmp_path: Path) -> None:
+    """Rank 1 has another `probe_every` and its store refuses `compare_set`: it found the options differ, so it turns
+    its probe off with that reason, as rank 0 does, instead of running the probe at its own steps alone."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-probe-every", "8", "--rank1-store",
+                      "verdict-fails", "--wait", "2", steps=STEPS)
+    _ended_together(run)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == 0, where(run)
+    assert "differ" in one["records"][0]["probe"]["not_run"], one["records"][0]["probe"]
+
+
+def test_a_rank_whose_options_land_after_its_write_timed_out_leaves_no_rank_running_the_probe_alone(
+    tmp_path: Path
+) -> None:
+    """Rank 1's write of its options gives up after its wait (1 s) and lands a second later, inside rank 0's wait
+    (5 s): rank 1 puts the verdict off first, so rank 0, which then finds every rank's options, takes that verdict and
+    neither runs the probe."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-store", "set-lands-late", "--rank1-wait", "1",
+                      "--wait", "5", steps=8)
+    _ended_together(run, steps=8)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == 0, where(run)
+    assert "could not put its probe options" in one["records"][0]["probe"]["not_run"]
+    assert "could not put its probe options" in zero["records"][0]["probe"]["not_run"]
+
+
+def test_a_store_that_fails_for_a_while_after_a_rank_gave_its_options_is_retried_within_the_wait(
+    tmp_path: Path
+) -> None:
+    """Rank 1's reads fail for one second after it put its options in and then work again: it retries them within its
+    wait, takes the verdict the ranks agreed, and runs the probe at every probe step with rank 0 without falling back
+    on its own options."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-store", "reads-fail-for-a-while", "--wait", "5",
+                      steps=8)
+    _ended_together(run, steps=8)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == 2, where(run)
+    assert "runs the probe on its own options" not in one["log"], one["log"]
+
+
+def test_a_rank_whose_init_raises_gives_no_options_and_the_probe_is_off_on_the_others(tmp_path: Path) -> None:
+    """Rank 1's init raises at the end of making its session, so it trains on with no session: the ranks' options
+    are compared last in making a session, so rank 1 gave none, and rank 0 turns its probe off when its wait runs
+    out instead of running it alone."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--rank1-init-raises", "--wait", "2", steps=8)
+    _ended_together(run, steps=8)
+    zero, one = run["ranks"]
+    assert any("init raised" in line for line in one["trace"]), where(run)
+    assert zero["entered"] == one["entered"] == 0, where(run)
+    assert "rank 1 of 2 did not give its probe options" in zero["records"][0]["probe"]["not_run"]
+
+
 def test_ranks_that_resume_at_the_same_step_agree_on_the_probe_steps(tmp_path: Path) -> None:
     """Both ranks start a session at step 6, as a resume does: each counts its probe steps from the session's own
     start, every `probe_every`-th step it ends, as a session on one process does (`Session._cadence`), so both
