@@ -178,7 +178,8 @@ def watch(
     """Keep the evidence file up to date while a run is going, until interrupted.
 
     `rank="all"` is the all-ranks view of a run folder: one evidence file for every
-    `rank=<n>` folder in it, in a shape of its own (see `watch_all_ranks`).
+    `rank=<n>` folder in it, or for every rank of the run written to last in a folder of
+    records files every rank writes to, in a shape of its own (see `watch_all_ranks`).
 
     `source` is a `.jsonl` file a job is writing, or a directory `tensorquill-server` is
     writing Parquet parts into. Every `interval` seconds it is looked at again and, when
