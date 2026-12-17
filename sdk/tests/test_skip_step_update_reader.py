@@ -388,6 +388,35 @@ def test_on_cuda_reading_the_update_sizes_makes_no_sync():
     assert all("update_not_read" not in r for r in sink.records)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the sync check needs CUDA")
+def test_on_cuda_a_step_that_takes_the_readers_flag_makes_no_sync():
+    """As the row above, with the step call given no `skipped=`, so it takes the flag the reader handed over: CUDA's
+    sync-debug mode is "error" around the optimizer's step, `record_updates` and `session.step()` from the second
+    update on. The records are the row above's, the skipped update's said to be the optimizer's (checked on the CPU on
+    Dec 17, 2026, with PyTorch 2.15.0; this row has not run on CUDA)."""
+    model = _model().float().cuda()
+    optim = FactorAdamW(model.parameters(), factors=[1.0, 1.0, 0.0, 1.0, 1.0])
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=8, auto_step=False, updates=True,
+                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+    x = torch.randn(5, 4, device="cuda")
+    for update in range(5):
+        model(x).square().mean().backward()
+        torch.cuda.set_sync_debug_mode("error" if update else 0)
+        try:
+            optim.step()
+            session.record_updates(optim)
+            session.step()
+        finally:
+            torch.cuda.set_sync_debug_mode(0)
+        optim.zero_grad()
+    session.close()
+    names = [name for name, _ in model.named_parameters()]
+    assert [list(r.get("update_rms", {})) for r in sink.records] == [names, names, [], names, names]
+    assert [r.get("step_skipped_by") for r in sink.records] == [None, None, "optimizer", None, None]
+    assert all("update_not_read" not in r for r in sink.records)
+
+
 def test_the_reader_makes_no_host_read():
     """Reading the update sizes adds no read of a tensor's value on the host to the loop (the session's flush makes
     its reads either way; with a flush every 16 steps none falls inside the counted steps)."""
