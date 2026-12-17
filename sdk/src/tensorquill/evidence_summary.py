@@ -1176,6 +1176,21 @@ def _group_line(group: Mapping[str, Any]) -> str:
     return text
 
 
+_STORE_WORDS = {
+    "current": "every rank's report from tensorquill-server is current",
+    "whence": "from tensorquill-server's current reports",
+    "unknown": "reports are not current",
+    "judge_one": "  To judge one of them here, from its stored parts (slower, in proportion to the run's length):"
+                 " python -m tensorquill <run folder> --rank <n>",
+}
+_RECORDS_FOLDER_WORDS = {
+    "current": "every rank is judged here from its records",
+    "whence": "here from their records",
+    "unknown": "records are not read here",
+    "judge_one": None,
+}
+
+
 def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     """The cross-rank picture for an agent: what is common to every judged rank, what only some
     ranks show (named), the ranks with nothing, and what is unknown because a rank's report is
@@ -1189,8 +1204,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     others = [n for n in unknown if str(n) not in stopped]
     counted = sorted({*judged, *(evidence.get("judged_to_stop_ranks") or ())})
     not_counted = [n for n in unknown if n not in counted]
-    local = "records_folder" in evidence
-    current = "every rank is judged here from its records" if local else "every rank's report from tensorquill-server is current"
+    words = _RECORDS_FOLDER_WORDS if "records_folder" in evidence else _STORE_WORDS
+    current = words["current"]
     span = evidence.get("last_step")
     through = (
         "" if not span else f" through step {span['max']}" if span["min"] == span["max"]
@@ -1222,8 +1237,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
                 tail += (f"; nothing is said about incidents on rank{'s' if len(not_counted) != 1 else ''}"
                          f" {_ev_common._rank_ranges(not_counted, 8)}")
         if judged or not counted:
-            whence = "here from their records" if local else "from tensorquill-server's current reports"
-            lines.append(f"{len(judged)} of {total} ranks are judged {whence}{through}; {tail}.")
+            lines.append(f"{len(judged)} of {total} ranks are judged {words['whence']}{through}; {tail}.")
         else:
             lines.append(f"No rank's report is current: {_ev_status.capture_stopped_words(stopped)}; "
                          f"{_ev_status.judged_to_stop_words(evidence.get('judged_to_stop')) or 'nothing is judged'}"
@@ -1267,8 +1281,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     if not_counted:
         by_state = evidence.get("ranks_by_state", {})
         entries = {entry["rank"]: entry for entry in evidence.get("ranks", ())}
-        lines.append("Unknown (their records are not read here, so these ranks are not counted as having no incidents):"
-                     if local else "Unknown (their reports are not current, so these ranks are not counted as having no incidents):")
+        lines.append(f"Unknown (their {words['unknown']}, so these ranks are not counted as having no incidents):")
         for state, ranks in by_state.items():
             if state in ("current", _ev_status.CAPTURE_STOPPED_LOOK) or not any(r in not_counted for r in ranks):
                 continue
@@ -1282,9 +1295,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
                 line += (f". Rank {rank}'s last report, through step {report['last_step']}, held {kinds}"
                          + (f" (and the same for {len(held) - 1} others)" if len(held) > 1 else ""))
             lines.append(line)
-        if not local:
-            lines.append("  To judge one of them here, from its stored parts (slower, in proportion to the run's length):"
-                         " python -m tensorquill <run folder> --rank <n>")
+        if words["judge_one"]:
+            lines.append(words["judge_one"])
     differing = evidence.get("thresholds_by_rank") or ()
     if len(differing) > 1:
         usual = differing[0]["thresholds"]

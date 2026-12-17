@@ -74,10 +74,10 @@ def _kept_skip_flag(flag: torch.Tensor) -> torch.Tensor:
 
 
 _SKIP_FLAG_NOT_READ = {
-    True: "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not known;"
-          " it is read as skipped",
-    False: "the optimizer's skip flag was neither 0 nor 1 at the flush, so whether its update was applied is not"
-           " known; it is read as skipped",
+    SKIP_NOT_FINITE: "the optimizer's skip flag was not finite at the flush, so whether its update was applied is not"
+                     " known; it is read as skipped",
+    SKIP_NEITHER: "the optimizer's skip flag was neither 0 nor 1 at the flush, so whether its update was applied is"
+                  " not known; it is read as skipped",
 }
 
 

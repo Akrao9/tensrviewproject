@@ -1424,7 +1424,7 @@ def _records_read(source: Path) -> dict[str, Any] | None:
     """What the all-ranks view of a folder of records files reads (`_records_view`), and what every step's whole values
     of it come from (`records_whole_norms`): the run written to last and the folder's runs; the ranks kept out, each
     with its `(why, reason)` (`rank_collision`, `not_read`, `other_run_id`); the evidence of the ranks read
-    (`opened`) and their records and ends (`held`). None when `source` is not a folder of records files."""
+    (`opened`) and their records and ends (`rows_read`). None when `source` is not a folder of records files."""
     from . import compare as _compare
     from .runs_find import RunLookupError
 
@@ -1443,23 +1443,21 @@ def _records_read(source: Path) -> dict[str, Any] | None:
             " launcher's RANK and WORLD_SIZE, never a node's LOCAL_RANK) or its own run ID"))
         files.pop(number, None)
     opened: dict[str, Any] | None = None
-    held: dict[str, Any] = {}
+    rows_read: dict[str, Any] = {}
     while files:
         first = files[min(files)]
         try:
             records, unfinished = _compare._read_local(first)
         except OSError as error:
-            said = " ".join(f"{type(error).__name__}: {error}".split())[:300]
-            held_out[min(files)] = ("not_read", f"not read: its file {first.name} could not be read just now ({said}),"
-                                                " so it is not current; the next look reads it again")
+            held_out[min(files)] = ("not_read", _compare.not_read_just_now(first.name, error))
             files.pop(min(files))
             continue
         try:
-            opened = _compare._open_local_all_ranks(run, files, first, records, unfinished, held=held,
+            opened = _compare._open_local_all_ranks(run, files, first, records, unfinished, rows_read=rows_read,
                                                     unknown_ranks={n: why for n, (_, why) in held_out.items()})
         except RunLookupError:
             opened = None
-        others = {n: ids for n, rows in (held.get("rank_records") or {}).items()
+        others = {n: ids for n, rows in (rows_read.get("rank_records") or {}).items()
                   if (ids := sorted({str(r.get("run_id")) for r in rows})) != [run_id]}
         if not others:
             break
@@ -1468,10 +1466,10 @@ def _records_read(source: Path) -> dict[str, Any] | None:
                 f"its file {files[number].name if number in files else ''} holds records of run {', '.join(ids)}, not"
                 f" of run {run_id}: records of two run IDs are never combined"))
             files.pop(number, None)
-        held = {}
+        rows_read = {}
         opened = None
-    held_out.update((n, ("not_read", why)) for n, why in (held.get("unread_ranks") or {}).items())
-    return {"run": run, "runs": runs, "run_id": run_id, "held_out": held_out, "opened": opened, "held": held}
+    held_out.update((n, ("not_read", why)) for n, why in (rows_read.get("unread_ranks") or {}).items())
+    return {"run": run, "runs": runs, "run_id": run_id, "held_out": held_out, "opened": opened, "rows_read": rows_read}
 
 
 def _elsewhere(read: Mapping[str, Any], entries: Iterable[Mapping[str, Any]]) -> dict[int, list[str]]:
@@ -1487,9 +1485,9 @@ def records_whole_norms(source: str | Path) -> dict[str, Any] | None:
     read = _records_read(Path(source))
     if read is None:
         return None
-    held, held_out = read["held"], read["held_out"]
-    ends = held.get("run_ends") or {}
-    kept = {n: rows for n, rows in (held.get("rank_records") or {}).items() if n not in held_out}
+    rows_read, held_out = read["rows_read"], read["held_out"]
+    ends = rows_read.get("run_ends") or {}
+    kept = {n: rows for n, rows in (rows_read.get("rank_records") or {}).items() if n not in held_out}
     found = _ev_whole.whole_series(kept, stops=_ev_whole.stops_from_ends(ends), ended=_ev_whole.ended_from_ends(ends),
                                    held_out=held_out)
     for entry in found["steps"]:
@@ -1515,9 +1513,9 @@ def _records_view(source: Path) -> dict[str, Any] | None:
     if read is None:
         return None
     run, runs, run_id = read["run"], read["runs"], read["run_id"]
-    held_out, opened, held = read["held_out"], read["opened"], read["held"]
-    by_rank = held.get("rank_records") or {}
-    ends = held.get("run_ends") or {}
+    held_out, opened, rows_read = read["held_out"], read["opened"], read["rows_read"]
+    by_rank = rows_read.get("rank_records") or {}
+    ends = rows_read.get("run_ends") or {}
     if opened is not None:
         combined = {k: v for k, v in opened["evidence"].items() if k != "incidents"}
         read_from = dict(opened["read_from"])

@@ -113,6 +113,13 @@ def _is_step(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def not_read_just_now(name: str, error: BaseException) -> str:
+    """Why a rank's records file `name` is not read on this look: `error` on one line, its type first, at most 300
+    characters."""
+    said = " ".join(f"{type(error).__name__}: {error}".split())[:300]
+    return f"not read: its file {name} could not be read just now ({said}), so it is not current; the next look reads it again"
+
+
 def _read_local(path: Path) -> tuple[list[dict[str, Any]], bool]:
     """Every record of a `.jsonl` file, and whether a line that is not whole was left out."""
     from .evidence_records import _load_counted, _Tail
@@ -265,14 +272,14 @@ def _all_ranks_run(combined: Mapping[str, Any]) -> dict[str, Any]:
 def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], first: Path,
                           records: list[dict[str, Any]], unfinished: bool, *,
                           unknown_ranks: Mapping[int, str] | None = None,
-                          held: dict[str, Any] | None = None) -> dict[str, Any]:
+                          rows_read: dict[str, Any] | None = None) -> dict[str, Any]:
     """Every rank of a run kept as local files: each rank judged here by `build_evidence`, as
     one rank's is, and the ranks put together by the all-ranks view's rules
     (`combine_rank_evidence`). The ranks are those the records hold, the files' names and the
     run manifest's `world_size`: a rank named by a file or counted by the world size that no
     file holds a record of is unknown, with why. A file other than `first` that cannot be read
     now leaves its rank unknown as not read, and `unknown_ranks` are ranks the caller kept out,
-    with why. `held`, when given, is handed each judged rank's records (`rank_records`) and end marker
+    with why. `rows_read`, when given, is handed each judged rank's records (`rank_records`) and end marker
     (`run_ends`), and the ranks whose file could not be read, with why (`unread_ranks`)."""
     from .identity import MAX_EXPECTED_RANKS
     from .evidence_status import RUN_STATES
@@ -288,13 +295,13 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
     extra_read: dict[int, list[str]] = {}
     seen: dict[int, set[str]] = {}
     per_file: dict[int, dict[str, list[dict[str, Any]]]] = {}
-    unread: dict[str, str] = {}
+    unread: dict[str, OSError] = {}
     for path in [first, *(files[n] for n in sorted(files) if files[n] != first),
                  *(Path(p) for p in more_of if Path(p) not in files.values())]:
         try:
             found, torn = (records, unfinished) if path == first else _read_local(path)
         except OSError as error:
-            unread[str(path)] = " ".join(f"{type(error).__name__}: {error}".split())[:300]
+            unread[str(path)] = error
             continue
         if torn and str(path) not in unfinished_in:
             unfinished_in.append(str(path))
@@ -325,8 +332,7 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
     unknown: dict[int, str] = dict(unknown_ranks or {})
     for number in sorted(n for n in files if n not in by_rank and n not in unknown):
         if str(files[number]) in unread:
-            unknown[number] = (f"not read: its file {files[number].name} could not be read just now"
-                               f" ({unread[str(files[number])]}), so it is not current; the next look reads it again")
+            unknown[number] = not_read_just_now(files[number].name, unread[str(files[number])])
             continue
         holds = sorted(held_in.get(str(files[number])) or ())
         unknown[number] = (f"its file {files[number].name} holds no record of rank {number}: its whole records are "
@@ -361,8 +367,8 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
             "reasons": [*(state.get("reasons") or ()), {"state": "unknown", "code": "ranks_not_counted",
                                                         "count": beyond, "detail": said}],
         }
-    if held is not None:
-        held.update(rank_records=by_rank, run_ends={n: per_rank[n]["run_end"] for n in per_rank},
+    if rows_read is not None:
+        rows_read.update(rank_records=by_rank, run_ends={n: per_rank[n]["run_end"] for n in per_rank},
                     unread_ranks={n: unknown[n] for n in files if str(files[n]) in unread and n in unknown})
     return {
         "evidence": _all_ranks_run(combined), "last_step": last.get("max") if isinstance(last, Mapping) else None,

@@ -39,7 +39,7 @@ LEFT_OUT = ("throughput/device/TPS", "throughput/device/TPS (actual avg)", "thro
 
 _METHODS = ("pre_train", "pre_epoch", "pre_step", "pre_optim_step", "post_train_batch", "on_error", "close")
 _INIT_OPTIONS = frozenset(name for name in inspect.signature(init).parameters if name != "model")
-_OURS = {"auto_step": ("False", "the callback ends each update itself, numbered with OLMo-core's global_step"),
+_SET_BY_THE_CALLBACK = {"auto_step": ("False", "the callback ends each update itself, numbered with OLMo-core's global_step"),
          "mirror_scalars": ("False", "the callback forwards OLMo-core's metrics on the steps they belong to, and the "
                                      "mirror would record W&B's copy of them again on the step in progress")}
 _TOTAL_NORM = "optim/total grad norm"
@@ -165,7 +165,7 @@ class TensorQuillCallback(Callback):
         if unknown:
             raise TypeError(f"TensorQuillCallback takes metrics= and tensorquill.init's options; {', '.join(unknown)} "
                             "is none of them")
-        for name, (value, why) in _OURS.items():
+        for name, (value, why) in _SET_BY_THE_CALLBACK.items():
             if name in init_kwargs and init_kwargs[name] is not False:
                 raise ValueError(f"TensorQuillCallback sets {name}={value} itself ({why}); "
                                  f"{name}={init_kwargs[name]!r} is refused")

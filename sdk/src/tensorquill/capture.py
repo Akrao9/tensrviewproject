@@ -168,6 +168,7 @@ from .capture_step import (
     _FLAG_NOT_READ,
     _SKIP_FLAG_NOT_READ,
     SKIP_APPLIED,
+    SKIP_NEITHER,
     SKIP_NOT_FINITE,
     SKIP_SKIPPED,
     _DYNAMO_DIR,
@@ -5414,7 +5415,8 @@ class Session:
                     record["step_skipped_by"] = _skipped_by(by_scaler, by_caller)
                 if by_optimizer and flag != SKIP_SKIPPED and not by_scaler:
                     why = amp.get(_FLAG_NOT_READ)
-                    record["step_skipped_not_read"] = why if why is not None else _SKIP_FLAG_NOT_READ[flag == SKIP_NOT_FINITE]
+                    code = SKIP_NOT_FINITE if flag == SKIP_NOT_FINITE else SKIP_NEITHER
+                    record["step_skipped_not_read"] = why if why is not None else _SKIP_FLAG_NOT_READ[code]
                 if by_scaler and _SCALED_OPTIMIZERS in amp:
                     of, part = amp[_SCALED_OPTIMIZERS], round(float(amp[_SKIPPED_OPTIMIZERS]))
                     if 0 < part < of:
