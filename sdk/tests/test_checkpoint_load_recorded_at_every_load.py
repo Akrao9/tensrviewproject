@@ -139,6 +139,28 @@ def test_a_trainer_state_that_cannot_be_read_never_raises_into_training(tmp_path
     assert "counters" not in sink.records[0]["checkpoint"]["load"]
 
 
+@pytest.mark.parametrize("where, why", [("missing", "missing"), ("a-file", "unreadable"), ("s3://bucket/step3", "remote"),
+                                        ("other", "layout")])
+def test_a_folder_whose_contents_are_not_read_is_recorded_with_why_also_without_its_text(tmp_path, where, why):
+    """Without `record_folder` a folder that is not there, cannot be listed, is named by a URL or holds none of the
+    names a checkpoint folder is read from is still recorded, as with it, with no component and `contents` saying
+    why; only the folder's text is left off. Before, a folder that could not be listed recorded nothing."""
+    (tmp_path / "a-file").write_text("not a folder")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "notes.txt").write_text("")
+    folder = where if "://" in where else str(tmp_path / where)
+    model = nn.Linear(4, 2)
+    sink, session = _session(model)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    _train(model, optimizer, session, 2)
+    session.checkpoint_files(folder, event="save")
+    _train(model, optimizer, session, 1)
+    session.close()
+    (save,) = [r["checkpoint"]["save"] for r in sink.records if "save" in (r.get("checkpoint") or {})]
+    assert save["components"] == {} and save["contents"] == {"state": "unavailable", "why": why}
+    assert "folder" not in save
+
+
 def test_a_load_after_the_last_step_that_cannot_be_kept_is_said_once():
     """No step in memory to carry it (none since an explicit flush), or a load already on that step: it is left out, as
     a save with no step is, and said once, never silently."""

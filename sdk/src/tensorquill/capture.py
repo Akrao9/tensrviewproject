@@ -23,7 +23,6 @@ import numbers
 import operator
 import os
 import queue
-import re
 import shlex
 import shutil
 import signal
@@ -56,6 +55,7 @@ from .data import (
     explicit_token_stats,
     files_manifest,
     folder_tensor_coverage,
+    list_folder,
     load_manifest,
     optimizer_entries,
     optimizer_state_id,
@@ -426,22 +426,6 @@ QUEUE_LOCK_SECONDS = 1.0
 SCALARS_LOCK_SECONDS = 1.0
 
 SCALARS_FLUSH_SECONDS = 10.0
-
-_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
-
-
-def _list_folder(text: str) -> tuple[list[str] | None, str | None]:
-    """A checkpoint folder's names, or None and why they were not read: `remote` for a URL, which is never looked
-    at, `missing` for a folder not there, `unreadable` for one that cannot be listed."""
-    if _URL.match(text):
-        return None, "remote"
-    try:
-        return [entry.name for entry in Path(text).iterdir()], None
-    except FileNotFoundError:
-        return None, "missing"
-    except OSError:
-        return None, "unreadable"
-
 
 _is_dynamo_compiling = torch.compiler.is_dynamo_compiling
 
@@ -2953,14 +2937,13 @@ class Session:
         `{"state": "unavailable", "why": "folder"}`, a refusal with its reason. A save opens no
         file. `resume_config=` and `resume_allowed=` are `checkpoint`'s, with the sidecar inside the folder.
 
-        With `record_folder=True` the folder is on the record as the text given (`folder`: a path can hold a user's
-        or a bucket's name, so it is written only when asked for), and a folder whose contents are not read is still
-        recorded, with no component and `contents: {"state": "unavailable", "why": ...}` saying why: named by a URL
-        (`s3://`, `gs://` and the like, never looked at: `remote`), not there (`missing`), not listed
-        (`unreadable`), or holding none of the names above (`layout`, as an OLMo-core checkpoint folder). Nothing in
-        the folder is opened then, and the readers list a resume judged from it under `not_checked`, never a
-        component missing. Without it a folder that cannot be listed records nothing, and one of another layout
-        records no component.
+        A folder whose contents are not read is still recorded, with no component and `contents: {"state":
+        "unavailable", "why": ...}` saying why: named by a URL (`s3://`, `gs://` and the like, never looked at:
+        `remote`), not there (`missing`), not listed (`unreadable`), or holding none of the names above (`layout`,
+        as an OLMo-core checkpoint folder). Nothing in the folder is opened then, and the readers list a resume judged
+        from it under `not_checked`, never a component missing. With `record_folder=True` the folder is on the record
+        as the text given too (`folder`: a path can hold a user's or a bucket's name, so it is written only when asked
+        for).
 
         `after_step=` names the step a save followed, for a save that completed in the background while later steps
         ran (OLMo-core's asynchronous checkpoint): it goes on that step's record while the step is in memory, else on
@@ -2979,19 +2962,13 @@ class Session:
             raise TypeError(f"after_step= takes the step a checkpoint followed, a whole number from 0, not {after_step!r}")
         text = os.fspath(folder)
         text = text.decode(errors="replace") if isinstance(text, bytes) else text
-        if record_folder:
-            names, why = _list_folder(text)
-        else:
-            try:
-                names, why = [entry.name for entry in Path(folder).iterdir()], None
-            except OSError:
-                return
+        names, why = list_folder(text)
         manifest = files_manifest(names or ())
+        if why is None and not manifest["components"]:
+            why = "layout"
+        if why is not None:
+            manifest["contents"] = {"state": "unavailable", "why": why}
         if record_folder:
-            if why is None and not manifest["components"]:
-                why = "layout"
-            if why is not None:
-                manifest["contents"] = {"state": "unavailable", "why": why}
             manifest["folder"] = text
         if event == "load":
             step = trainer_global_step(folder, names) if names is not None else None

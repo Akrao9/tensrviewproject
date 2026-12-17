@@ -605,7 +605,7 @@ def test_a_trainer_resume_from_a_folder_missing_a_tensor(tmp_path):
 
 def test_nothing_is_raised_under_python_w_error(tmp_path):
     """Good, refused and unreadable folders, a save and a load each, in a fresh interpreter with
-    every warning an error."""
+    every warning an error. The absent folder's load is recorded too, its contents `missing`."""
     good = save(tmp_path / "good", own_state(Net())).parent
     raw_file(tmp_path / "bad" / "model.safetensors", b"[1]")
     (tmp_path / "pickled").mkdir()
@@ -628,7 +628,7 @@ for folder in {[str(good), str(tmp_path / "bad"), str(tmp_path / "pickled"), str
     session.step()
 session.close()
 loads = [r["checkpoint"]["load"]["tensors"] for r in sink.records if "load" in r.get("checkpoint", {{}})]
-assert [t["state"] for t in loads] == ["compared", "unavailable", "unavailable"], loads
+assert [t["state"] for t in loads] == ["compared", "unavailable", "unavailable", "unavailable"], loads
 print("ok")
 """
     env = {**os.environ, "PYTHONPATH": str(REPO / "sdk" / "src")}

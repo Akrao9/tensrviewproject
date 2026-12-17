@@ -939,7 +939,7 @@ def _state_findings(
     no data position. Since Dec 10, 2026 the scheduler's `last_epoch` is judged by
     `_scheduler_position` against `saves` (the run's recorded saves before the resume, oldest first), and a reason it
     could not be compared is added to `unjudged`. Since Dec 17, 2026 a manifest whose folder's contents were not read
-    (`contents` unavailable, `Session.checkpoint_files(record_folder=True)`) is not compared at all: no component is
+    (`contents` unavailable, `Session.checkpoint_files`) is not compared at all: no component is
     expected of it, and why is added to `unjudged`."""
     checkpoint = first.get("checkpoint") if isinstance(first.get("checkpoint"), Mapping) else {}
     findings: list[dict[str, Any]] = []

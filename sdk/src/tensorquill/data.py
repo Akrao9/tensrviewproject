@@ -1549,6 +1549,22 @@ def trainer_global_step(folder: Any, names: Iterable[str]) -> int | None:
     return step if type(step) is int and step >= 0 else None
 
 
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def list_folder(text: str) -> tuple[list[str] | None, str | None]:
+    """A checkpoint folder's names, or None and why they were not read: `remote` for a URL, which is never looked
+    at, `missing` for a folder not there, `unreadable` for one that cannot be listed."""
+    if _URL.match(text):
+        return None, "remote"
+    try:
+        return os.listdir(text), None
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+
+
 def files_manifest(names: Iterable[str]) -> dict[str, Any]:
     """A manifest from the file names in a Hugging Face `Trainer` or Accelerate checkpoint folder."""
     components: dict[str, dict[str, Any]] = {}
