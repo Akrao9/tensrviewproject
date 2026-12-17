@@ -32,8 +32,8 @@ from olmo_core.train.callbacks import Callback, EvaluatorCallback  # noqa: E402
 
 import tensorquill  # noqa: E402
 from tensorquill.olmo_core import LEFT_OUT, TensorQuillCallback  # noqa: E402
-from test_olmo_core_callback import (RUN, STEPS, _build, _configs, _end, _parameters, _records, _rows,  # noqa: E402
-                                     _said, out)  # noqa: F401
+from test_olmo_core_callback import (RUN, STEPS, _SaveReported, _build, _configs, _end, _held,  # noqa: E402
+                                     _parameters, _records, _rows, _said, out)  # noqa: F401
 
 INTERVAL = 5
 DRY_RUN = "train/masked labels (%)"  # what OLMo-core 2.6.0's dry-run batch records, on the step training starts from
@@ -458,53 +458,25 @@ def test_no_value_recorded_in_the_dry_run_is_forwarded_and_every_other_value_of_
     assert all("record_metric" not in vars(trainer) for trainer in trainers)
 
 
-class _Reported(_Metrics):
-    """`_Metrics`, which also says when OLMo-core has reported a completed save to the callbacks."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.reported = threading.Event()
-
-    def post_checkpoint_saved(self, path) -> None:
-        self.reported.set()
-
-
 def test_a_value_recorded_on_another_thread_while_the_dry_run_runs_is_forwarded(tmp_path, out):
     """OLMo-core's asynchronous save before training records its duration on the thread that completes it, on the
     step in progress. Here the save is held until the dry run has started, and the dry run waits until OLMo-core has
     reported it, so its duration is recorded on step 0 while the dry run runs, on another thread. It is no value of
     the dry run and is forwarded on step 0; the dry run's own is not."""
-    from concurrent.futures import Future
-
     trainer = _build(_configs(tmp_path, steps=3))
     trainer.callbacks["checkpointer"].save_async = True
-    spy, release = _Reported(), threading.Event()
+    spy, saved, release = _Metrics(), _SaveReported(), threading.Event()
     trainer.add_callback("spy", spy)
+    trainer.add_callback("saved", saved)
     trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
-    save_async = trainer.checkpointer.save_async
-
-    def held(*args, **kwargs):
-        inner, outer = save_async(*args, **kwargs), Future()
-
-        def finish():
-            try:
-                inner.result()
-                release.wait(30)
-                outer.set_result(None)
-            except BaseException as error:  # noqa: BLE001
-                outer.set_exception(error)
-
-        threading.Thread(target=finish).start()
-        return outer
-
-    trainer.checkpointer.save_async = held
+    _held(trainer, release)
     module = trainer.train_module
     real = module.train_batch
 
     def train_batch(batch, dry_run=False):
         if dry_run:
             release.set()
-            assert spy.reported.wait(30)
+            assert saved.reported.wait(30)
         return real(batch, dry_run=dry_run)
 
     module.train_batch = train_batch

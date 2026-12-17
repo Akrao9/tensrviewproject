@@ -260,7 +260,8 @@ def test_record_step_inside_an_open_marker_keeps_the_norm_and_the_loss_it_is_giv
 @pytest.mark.parametrize("call", ["step", "record_step"])
 def test_a_backward_inside_an_open_marker_is_not_on_the_record_of_the_step_that_ends_it(call):
     """A backward runs inside a marker still open when the step ends, by `step()` or by `record_step()`: the gradients
-    it left are read at the step's end and are not on the record (no total, no parameter's norm), as the warning says; what `record_step` is given, the norm and the loss, is."""
+    it left are read at the step's end and are not on the record (no total, no parameter's norm), as the warning says;
+    what `record_step` is given, the norm and the loss, is."""
     model = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3))
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", auto_step=False, heartbeat_seconds=None, quiet=True,

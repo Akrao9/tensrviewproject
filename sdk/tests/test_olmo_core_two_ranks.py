@@ -163,6 +163,7 @@ def test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_sa
     same on both ranks and marked the job's value (`"whole": true`), and a rank's own (`experiment/rank`, recorded
     with no reduction) is unmarked and differs."""
     from tensorquill.olmo_core import LEFT_OUT
+    from test_olmo_core_metrics import DRY_RUN
 
     folder = _fit(tmp_path, "metrics")
     run = _run(folder)
@@ -180,7 +181,7 @@ def test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_sa
                     assert (row["step"], name) not in got
                     got[row["step"], name], marks[row["step"], name] = value, row.get("whole")
         assert got == {(step, name): value for step, values in given.items() for name, value in values.items()
-                       if name not in LEFT_OUT and not (step == 0 and name == "train/masked labels (%)")}
+                       if name not in LEFT_OUT and not (step == 0 and name == DRY_RUN)}
         assert all(marks[step, "train/CE loss"] is True and marks[step, "experiment/rank"] is None
                    and got[step, "experiment/rank"] == float(rank) for step in range(1, STEPS + 1))
         forwarded[rank] = got, marks
