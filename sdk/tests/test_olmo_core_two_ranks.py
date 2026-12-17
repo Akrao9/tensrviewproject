@@ -33,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 WORKER = HERE / "olmo_core_two_ranks_worker.py"
 STEPS = 6
 TIMEOUT = 300
+STACKS_AFTER = TIMEOUT - 30
 
 
 def _fit(tmp: Path, *case: str) -> Path:
@@ -46,11 +47,21 @@ def _fit(tmp: Path, *case: str) -> Path:
             env = {k: v for k, v in os.environ.items() if not k.startswith("TENSORQUILL")}
             env.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1", MASTER_ADDR="127.0.0.1",
                        MASTER_PORT=str(port), TENSORQUILL_DIR=str(folder), TENSORQUILL_QUIET="1",
+                       STACKS_AFTER_SECONDS=str(STACKS_AFTER),
                        PYTHONPATH=os.pathsep.join([source, str(HERE), *filter(None, [os.environ.get("PYTHONPATH")])]))
             env.setdefault("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
             procs.append(subprocess.Popen([sys.executable, str(WORKER), str(tmp), *case], env=env, cwd=tmp, text=True,
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
-        said = communicate(procs, TIMEOUT)
+        try:
+            said = communicate(procs, TIMEOUT)
+        except subprocess.TimeoutExpired:
+            ended = ["still running" if code is None else f"ended with {code}" for code in (p.poll() for p in procs)]
+            for proc in procs:
+                proc.kill()
+            said = [proc.communicate()[0] or "" for proc in procs]
+            pytest.fail(f"a rank had not ended after {TIMEOUT} s; a rank still running at {STACKS_AFTER} s wrote every "
+                        "thread's stack then.\n" + "\n".join(f"--- rank {rank}, {state} ---\n{text[-12000:]}"
+                                                              for rank, (state, text) in enumerate(zip(ended, said))))
         assert [proc.returncode for proc in procs] == [0, 0], "\n".join(said)
 
     with_a_port(attempt, folders=[folder])

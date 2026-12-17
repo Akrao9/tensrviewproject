@@ -6,11 +6,16 @@ optimizer is SkipStepAdamW, trained 72 updates with the loss spike of `test_olmo
 rank at its update 68, each rank records a metric of its own, `experiment/rank`, and writes OLMo-core's own
 "optim/step skipped" of every update to `<tmp>/skips<rank>.json`. With `metrics`, OLMo-core's bookkeeping runs on its own thread (`async_bookkeeping`) and
 collects its metrics every 3 updates; each rank records a metric of its own, `experiment/rank`, and writes what its
-callbacks were handed and on which threads to `<tmp>/metrics<rank>.json`. Not a test module."""
+callbacks were handed and on which threads to `<tmp>/metrics<rank>.json`. With `STACKS_AFTER_SECONDS` in the
+environment, every thread's stack is written to stderr once that many seconds after the start, so that a rank still
+running then (waiting in a collective, or for a thread) says where; a rank that crashes writes them as it ends. Not a
+test module."""
 
 from __future__ import annotations
 
+import faulthandler
 import json
+import os
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -20,6 +25,9 @@ SKIP_STEPS = 72
 
 
 def main(tmp: Path, case: str | None) -> None:
+    faulthandler.enable()
+    if os.environ.get("STACKS_AFTER_SECONDS"):
+        faulthandler.dump_traceback_later(float(os.environ["STACKS_AFTER_SECONDS"]))
     import torch.distributed as dist
     from olmo_core.distributed.parallel import DataParallelType
     from olmo_core.distributed.utils import init_distributed
