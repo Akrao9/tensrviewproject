@@ -727,9 +727,10 @@ def test_saves_handed_over_from_another_thread_land_on_the_step_they_followed_an
         assert at >= save["after_step"] and save["folder"] == str(folder / f"step{save['after_step']}")
 
 
-def test_two_saves_after_the_last_step_with_one_step_in_memory_leave_one_out_with_a_warning(tmp_path):
-    """The limit: a record carries one save. Two saves handed over after the last update, with only that update in
-    memory: the save that followed it is on it, and the one of the update before is left out at `close()`, said once."""
+def test_two_saves_after_the_last_step_with_one_step_in_memory_are_both_on_it(tmp_path):
+    """Two saves handed over after the last update, with only that update in memory: the save that followed it is its
+    record's `save`, as a single save is, and the one of the update before, which finds no record free, is on the
+    same record under `more_saves` at `close()`, with its own step. Nothing is said."""
     import threading
 
     def calls(session, step):
@@ -743,9 +744,37 @@ def test_two_saves_after_the_last_step_with_one_step_in_memory_leave_one_out_wit
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         steps = _checkpointing_run(tmp_path / "records", calls, steps=4, every=4)
-    saves = [r["checkpoint"]["save"]["after_step"] for r in steps if "save" in r.get("checkpoint", {})]
+    marks = {r["step"]: r["checkpoint"] for r in steps if "checkpoint" in r}
+    assert list(marks) == [4] and marks[4]["save"]["after_step"] == 4
+    assert [save["after_step"] for save in marks[4]["more_saves"]] == [3]
+    assert marks[4]["more_saves"][0]["contents"] == {"state": "unavailable", "why": "missing"}
+    assert [str(w.message) for w in caught if "TensorQuill" in str(w.message)] == []
+
+
+def test_a_save_waiting_at_an_explicit_flush_is_on_the_newest_record_and_one_with_no_step_left_is_said(tmp_path):
+    """`flush()` writes every step in memory: a save still waiting then for a record free of a save goes on the newest
+    one under `more_saves` before it is written. A save handed over after that flush, with no step after it before
+    `close()`, has no record to go on: it is left out, said once."""
+    import threading
+
+    def calls(session, step):
+        if step == 4:
+            for n in (3, 4):
+                thread = threading.Thread(target=session.checkpoint_files, args=(tmp_path / "missing",),
+                                          kwargs={"after_step": n, "record_folder": True})
+                thread.start()
+                thread.join()
+            session.flush()
+            session.checkpoint_files(tmp_path / "missing", after_step=4, record_folder=True)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        steps = _checkpointing_run(tmp_path / "records", calls, steps=4, every=4)
+    marks = {r["step"]: r["checkpoint"] for r in steps if "checkpoint" in r}
+    assert list(marks) == [4] and marks[4]["save"]["after_step"] == 4
+    assert [save["after_step"] for save in marks[4]["more_saves"]] == [3]
     said = [str(w.message) for w in caught if "TensorQuill" in str(w.message)]
-    assert saves == [4] and len(said) == 1 and "after steps 3" in said[0], (saves, said)
+    assert len(said) == 1 and "after steps 4" in said[0] and "no step in memory" in said[0], said
 
 
 def test_a_save_on_its_own_step_takes_that_row_from_an_earlier_save_which_goes_on_the_next(tmp_path):
@@ -904,8 +933,11 @@ handed.join()
 for step in (39, 40):
     handed.put(step)
 handed.join()
-session.close()
+session.flush()
 handed.put(41)
+handed.join()
+session.close()
+handed.put(42)
 handed.put(None)
 thread.join()
 print(json.dumps({"errors": errors}))
@@ -918,8 +950,9 @@ def test_saves_handed_over_from_another_thread_under_python_w_error_lose_nothing
     training thread steps and flushes every fourth; then the saves after updates 39 and 40, after the last update,
     and one after `close()`. Nothing raises on either thread. Every save up to update 36 is on a record, on or after
     the step it followed, none twice, and the save after 40 on update 40's; the one after 39, which finds no record
-    free, is left out at `close()` with the one warning, which `-W error` turns into a line on stderr, and `close()`
-    still writes the end file."""
+    free, is on update 40's too, under `more_saves`, placed there by the `flush()` that follows. One more save handed
+    over after that flush finds no step in memory at `close()`: it is left out with the one warning, which `-W error`
+    turns into a line on stderr, and `close()` still writes the end file."""
     import os
     import subprocess
     import sys
@@ -938,5 +971,6 @@ def test_saves_handed_over_from_another_thread_under_python_w_error_lose_nothing
     for at, save in saves:
         assert at >= save["after_step"] and save["folder"] == f"{tmp_path}/ckpt/step{save['after_step']}"
     assert (40, 40) in [(at, save["after_step"]) for at, save in saves]
-    assert "after steps 39" in done.stderr and done.stderr.count("were left out of the records") == 1
+    assert [save["after_step"] for save in rows[-1]["checkpoint"]["more_saves"]] == [39]
+    assert "after steps 41" in done.stderr and done.stderr.count("were left out of the records") == 1
     assert json.loads((tmp_path / "saves.rank0.end.json").read_text())["outcome"] == "closed"

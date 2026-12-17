@@ -28,8 +28,8 @@ LISTS = ("missing", "missing_frozen", "missing_buffers", "unexpected", "shape_di
 
 
 def test_the_file_holds_its_cases():
-    assert len(COVERAGE) == 39 and len(RECORDS) == 24  # 5 of loads inside an attempt since lane H1 (Dec 5, 2026)
-    assert sum(body["status"] == "pin" for body in CASES.values()) == 5  # 1 of a save whose folder was not read since Dec 17, 2026
+    assert len(COVERAGE) == 39 and len(RECORDS) == 25  # 5 of loads inside an attempt since lane H1 (Dec 5, 2026)
+    assert sum(body["status"] == "pin" for body in CASES.values()) == 6  # 1 of a save whose folder was not read since Dec 17, 2026, 1 of a save under more_saves
     for name, body in CASES.items():
         assert body["status"] in ("pin", "new") and body["says"] and body["expected"]
 

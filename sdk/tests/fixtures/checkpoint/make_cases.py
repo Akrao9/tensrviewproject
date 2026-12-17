@@ -472,6 +472,17 @@ cases = {
         " object on a save is not read: tensors are judged from a load only.",
         resumed(save={"components": without(COMPONENTS, "rng"), "tensors": TWO_MISSING}), True,
         [{"component": "rng", "finding": "missing"}]),
+    "a_resume_judged_from_a_save_a_record_carries_beside_another": records(
+        "Two saves reached the first attempt's last record, after step 11: the save after step 11 is its `save`, and"
+        " the one after step 9, which completed late (an asynchronous save), is under `more_saves`. The second attempt"
+        " resumes at step 10 with no load recorded, so it is judged from the save after step 9, which lacks the RNG"
+        " state.",
+        [{"step": s, "rank": 0, "attempt": FIRST, "lr": [1e-3], "grad_norm": 1.0} for s in range(11)]
+        + [{"step": 11, "rank": 0, "attempt": FIRST, "lr": [1e-3], "grad_norm": 1.0,
+            "checkpoint": {"save": {"components": COMPONENTS, "after_step": 11},
+                           "more_saves": [{"components": without(COMPONENTS, "rng"), "after_step": 9}]}}]
+        + [{"step": s, "rank": 0, "attempt": SECOND, "lr": [1e-3], "grad_norm": 1.0} for s in range(10, 15)],
+        True, [{"component": "rng", "finding": "missing"}]),
     "a_resume_from_a_folder_whose_contents_were_not_read": records(
         "A checkpoint folder recorded with `record_folder=True` whose files are none TensorQuill's folder reader knows"
         " (an OLMo-core folder): no component is claimed, so none reads as missing; the resume is listed under"

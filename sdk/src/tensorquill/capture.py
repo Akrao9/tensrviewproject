@@ -2587,14 +2587,27 @@ class Session:
             self._late_said = False
             raise
 
+    def _ride_newest(self) -> None:
+        """Before a flush that writes every step in memory (`flush()`, `close()`): saves still waiting for a row
+        (`_place_deferred`), each of whose rows in memory already carries a save, go on the newest row under
+        `more_saves`, oldest first, each with its own `after_step`; its `save` stays as it was. With no step in memory
+        they wait."""
+        if self._deferred_saves and self._steps:
+            row = self._ring_checkpoint[-1] or {}
+            row["more_saves"] = [*row.get("more_saves", []), *self._deferred_saves]
+            self._ring_checkpoint[-1] = row
+            self._deferred_saves = []
+
     def _leave_out_deferred(self) -> None:
-        """At `close()`: saves still waiting for a row (`_place_deferred`), which no step follows, are left out and
-        said once in a warning, as a load after the last step is that finds no row (`_attach_pending_load`)."""
+        """At `close()`: saves still waiting for a row go on the newest step in memory (`_ride_newest`); with none in
+        memory, no record is left to carry them, and they are left out and said once in a warning, as a load after the
+        last step is that finds no row (`_attach_pending_load`)."""
+        self._ride_newest()
         if self._deferred_saves:
             steps = ", ".join(str(manifest["after_step"]) for manifest in self._deferred_saves)
             self._deferred_saves = []
             _warn(f"TensorQuill: checkpoint saves recorded after the last step (after steps {steps}) were left out of "
-                  "the records: every step in memory already carries a save", stacklevel=3)
+                  "the records: no step in memory to carry them", stacklevel=3)
 
     def _attach_pending_load(self) -> None:
         """At `close()`: a checkpoint load recorded after the last step, which no step follows (the Hugging Face
@@ -2945,8 +2958,10 @@ class Session:
 
         `after_step=` names the step a save followed, for a save that completed in the background while later steps
         ran (OLMo-core's asynchronous checkpoint): it goes on that step's record while the step is in memory, else on
-        the oldest later one that carries no save, else on the next step's, keeping its own `after_step`; one left
-        without a record at `close()` is said once. A save from a thread other than the one that made the session is
+        the oldest later one that carries no save, else on the next step's, keeping its own `after_step`. One still
+        waiting at `flush()` or `close()` goes on the newest record under `more_saves` (OLMo-core's save of an
+        earlier step completing after the last update); one with no step in memory at `close()` is left out, said
+        once. A save from a thread other than the one that made the session is
         handed to that thread, which records it at its next step end, `flush()` or `close()`, as having followed the
         step given, or the newest committed when the call was made. One made after `close()` is dropped. Run on
         macOS with Python 3.12 and PyTorch 2.15.0, Dec 17, 2026."""
@@ -3784,6 +3799,7 @@ class Session:
             return
         self._take_traced_late()
         self._place_handed()
+        self._ride_newest()
         self._flush(hold_newest=False)
         self._put_scalar_records()
         if abandon is not None:

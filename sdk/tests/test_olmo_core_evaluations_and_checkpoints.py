@@ -316,6 +316,29 @@ def test_every_save_and_the_resumes_load_are_on_the_record_and_raise_no_incident
     assert any(item["check"] == "resume_state" and "not read" in item["reason"] for item in evidence["not_checked"])
 
 
+def test_an_asynchronous_save_that_completes_after_the_last_update_is_on_the_last_record(tmp_path, out):
+    """Saves every 11 updates, asynchronous and completed two updates on, flushed every 4: the save of step 22
+    completes during the final save of step 24, after the last update, when the only record in memory is update 24's
+    and carries that final save. It is on that record too, under `more_saves`, with its own step and folder; every
+    save OLMo-core completed is on the record and nothing is said."""
+    import warnings
+
+    trainer = _fit(tmp_path, save_interval=11, save_async=True, every=4)
+    trainer.add_callback("late", _LateSaves(trainer))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trainer.fit()
+    rows = _rows(out)
+    found = sorted([save["after_step"] for _, save in _saves(rows)]
+                   + [more["after_step"] for r in rows for more in r.get("checkpoint", {}).get("more_saves", [])])
+    assert found == [0, 11, 22, 24] == sorted(int(p.name[4:]) for p in (tmp_path / "save").iterdir())
+    [last] = [r["checkpoint"] for r in rows if r.get("step") == STEPS and r.get("seq") is None]
+    assert last["save"]["after_step"] == 24
+    assert last["more_saves"] == [{"components": {}, "contents": {"state": "unavailable", "why": "layout"},
+                                   "folder": str(tmp_path / "save" / "step22"), "after_step": 22}]
+    assert [str(w.message) for w in caught if "TensorQuill" in str(w.message)] == []
+
+
 def test_a_remote_or_missing_folder_is_recorded_as_text_and_nothing_raises_or_reaches_the_network(tmp_path, out,
                                                                                                     monkeypatch):
     """OLMo-core saves to and loads from a local or remote directory. A save the trainer reports at a remote folder

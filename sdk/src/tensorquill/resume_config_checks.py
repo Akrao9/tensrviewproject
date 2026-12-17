@@ -29,6 +29,7 @@ import copy
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from .data_checks import record_saves
 from .resume_config import CONFIG_VERSION, checked_fields, compare
 
 KIND = "resume_config_mismatch"
@@ -92,8 +93,7 @@ class ResumeConfig:
                                  " resume_config=, while this run's saves recorded a configuration")
         if load is not None:
             self._judge(attempt, step, *load)
-        if _entry(record, "save") is not None:
-            self.saves += 1
+        self.saves += sum(isinstance(save.get("resume_config"), Mapping) for save in record_saves(record))
 
     def _skip(self, step: int, reason: str) -> None:
         self.skipped.append({"check": CHECK, "step": step, "rank": self.rank, "reason": reason})

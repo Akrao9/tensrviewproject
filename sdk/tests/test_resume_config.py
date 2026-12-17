@@ -319,6 +319,17 @@ def test_a_resume_with_no_load_recorded_after_saves_that_had_a_snapshot_is_unava
     assert evidence["kind_checks"][KIND]["value"] == "unavailable"
 
 
+def test_a_save_with_a_snapshot_carried_under_more_saves_counts_as_one_of_the_runs_saves():
+    """A save that completed late rides on a later record's `more_saves`: its snapshot is one of the run's saves, so a
+    resume with no load recorded after it reads unavailable, as after a save on its own record."""
+    records = run_records()
+    del records[10]["checkpoint"]
+    late = {**records[9]["checkpoint"]["save"], "after_step": 8}
+    records[9]["checkpoint"] = {"save": {"components": FULL, "after_step": 9}, "more_saves": [late]}
+    evidence = tensorquill.build_evidence(records)
+    assert evidence["kind_checks"][KIND]["value"] == "unavailable"
+
+
 def test_legacy_records_read_not_configured_and_raise_nothing():
     records = run_records({"grad_accum": 8})
     for record in records:

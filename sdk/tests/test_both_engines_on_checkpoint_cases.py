@@ -31,7 +31,7 @@ def _findings(evidence):
 
 
 def test_the_cases_over_records_are_all_here():
-    assert len(_RECORDS) == 24
+    assert len(_RECORDS) == 25
 
 
 @pytest.mark.parametrize("name,body", _RECORDS, ids=[n for n, _ in _RECORDS])

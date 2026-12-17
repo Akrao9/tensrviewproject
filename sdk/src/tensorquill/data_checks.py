@@ -1038,6 +1038,19 @@ SAVES_KEPT = 4096
 UNPLACED = ('no recorded save or global_step places this load; record saves with session.checkpoint(event="save")')
 
 
+def record_saves(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Every save a record carries, oldest first: its `checkpoint.save`, and those under `checkpoint.more_saves`, which
+    found no step's record free of a save before the newest was written (an asynchronous save that completed after
+    the last update). Entries that are not objects are passed over."""
+    checkpoint = record.get("checkpoint")
+    if not isinstance(checkpoint, Mapping):
+        return []
+    more = checkpoint.get("more_saves")
+    found = [save for save in [*(more if isinstance(more, list) else []), checkpoint.get("save")]
+             if isinstance(save, Mapping)]
+    return sorted(found, key=lambda save: _int(save.get("after_step")) or 0)
+
+
 def _load(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """A record's `checkpoint.load` manifest, when both are objects."""
     checkpoint = record.get("checkpoint")
@@ -1157,9 +1170,7 @@ class ResumeState:
         lr = record.get("lr")
         if isinstance(lr, list) and lr and all(_number(v) is not None for v in lr):
             self.lrs[step] = tuple(float(v) for v in lr)
-        checkpoint = record.get("checkpoint")
-        save = checkpoint.get("save") if isinstance(checkpoint, Mapping) else None
-        if isinstance(save, Mapping):
+        for save in record_saves(record):
             after = _int(save.get("after_step"))
             self.saves = [*self.saves, (step if after is None else after, _slim(save))][-SAVES_KEPT:]
 

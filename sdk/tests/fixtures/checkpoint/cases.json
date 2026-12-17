@@ -8259,6 +8259,244 @@
     ]
    }
   },
+  "a_resume_judged_from_a_save_a_record_carries_beside_another": {
+   "group": "records",
+   "status": "pin",
+   "says": "Two saves reached the first attempt's last record, after step 11: the save after step 11 is its `save`, and the one after step 9, which completed late (an asynchronous save), is under `more_saves`. The second attempt resumes at step 10 with no load recorded, so it is judged from the save after step 9, which lacks the RNG state.",
+   "records": [
+    {
+     "step": 0,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 1,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 2,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 3,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 4,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 5,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 6,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 7,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 8,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 9,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0,
+     "checkpoint": {
+      "save": {
+       "components": {
+        "model": {
+         "tensors": 7,
+         "keys_hash": "c0ffee",
+         "keys": [
+          "model"
+         ]
+        },
+        "optimizer": {
+         "entries": 7,
+         "param_groups": 1,
+         "step": 10,
+         "keys": [
+          "optimizer"
+         ]
+        },
+        "rng": {
+         "keys": [
+          "rng"
+         ]
+        },
+        "data": {
+         "keys": [
+          "sampler"
+         ]
+        }
+       },
+       "after_step": 11
+      },
+      "more_saves": [
+       {
+        "components": {
+         "model": {
+          "tensors": 7,
+          "keys_hash": "c0ffee",
+          "keys": [
+           "model"
+          ]
+         },
+         "optimizer": {
+          "entries": 7,
+          "param_groups": 1,
+          "step": 10,
+          "keys": [
+           "optimizer"
+          ]
+         },
+         "data": {
+          "keys": [
+           "sampler"
+          ]
+         }
+        },
+        "after_step": 9
+       }
+      ]
+     }
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 12,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 13,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 14,
+     "rank": 0,
+     "attempt": 2000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    }
+   ],
+   "expected": {
+    "fires": true,
+    "findings": [
+     {
+      "component": "rng",
+      "finding": "missing"
+     }
+    ],
+    "checkpoint_tensors": null
+   },
+   "today": {
+    "fires": true,
+    "findings": [
+     {
+      "component": "rng",
+      "finding": "missing"
+     }
+    ]
+   }
+  },
   "a_resume_from_a_folder_whose_contents_were_not_read": {
    "group": "records",
    "status": "new",
