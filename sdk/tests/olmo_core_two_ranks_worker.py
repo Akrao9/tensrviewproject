@@ -8,8 +8,13 @@ rank at its update 68, each rank records a metric of its own, `experiment/rank`,
 collects its metrics every 3 updates; each rank records a metric of its own, `experiment/rank`, and writes what its
 callbacks were handed and on which threads to `<tmp>/metrics<rank>.json`. With `STACKS_AFTER_SECONDS` in the
 environment, every thread's stack is written to stderr once that many seconds after the start, so that a rank still
-running then (waiting in a collective, or for a thread) says where; a rank that crashes writes them as it ends. Not a
-test module."""
+running then (waiting in a collective, or for a thread) says where; a rank that crashes writes them as it ends.
+
+Every case saves its checkpoints synchronously. OLMo-core 2.6.0 records an asynchronous save's duration on the step
+its completion falls on, which can differ between the ranks (on one the dry-run batch's, on the other the first
+update's); its reduction of the metrics then all-reduces tensors of different sizes on the two ranks, and both wait
+there without end, silent: forced on macOS with Python 3.12.3, PyTorch 2.11.0 and OLMo-core 2.6.0 (Dec 17, 2026),
+with and without the TensorQuill callback. Not a test module."""
 
 from __future__ import annotations
 
@@ -49,6 +54,7 @@ def main(tmp: Path, case: str | None) -> None:
             configs["trainer"].async_bookkeeping = True
             configs["trainer"].metrics_collect_interval = 3
         trainer = base._build(configs)
+        trainer.callbacks["checkpointer"].save_async = False
         metrics = None
         if case == "metrics":
             from test_olmo_core_metrics import _Metrics
