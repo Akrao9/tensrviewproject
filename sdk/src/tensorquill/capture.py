@@ -2125,12 +2125,23 @@ class Session:
         the job's value, the same on every rank, and not this rank's slice of a sharded model: the step's record
         then carries `clip_grad_norm_whole: true`, when every call of the step said so, and the readers call it
         the job's. A call inside a compiled region never marks it. Nothing is reduced here.
+
+        A DTensor placed `Replicate` has the same value on every rank of its mesh, so it is the job's and is marked as
+        with `whole=True`: what `clip_grad_norm_` returns under FSDP2 (read with PyTorch 2.11 and 2.15). One with a
+        `Partial` placement holds only this rank's addend of the norm and is not recorded; the session says why once.
         """
         if self._closed_call("record_grad_norm()"):
             return
         if isinstance(norm, torch.Tensor):
             value = norm.detach()
             if type(value) is not torch.Tensor:
+                if _DTensor is not None and isinstance(value, _DTensor):
+                    if any(p.is_partial() for p in value.placements):
+                        self._clip_unread = ("it is a DTensor with a Partial placement, which holds only this rank's"
+                                             " addend of the norm, not the total (record_grad_norm(norm.full_tensor(),"
+                                             " whole=True) records the total)")
+                        return
+                    whole = whole or all(p.is_replicate() for p in value.placements)
                 value = unwrap_local(value)
             unread = _value_unread(value)
             if unread is not None:

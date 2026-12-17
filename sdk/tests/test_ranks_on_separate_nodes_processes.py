@@ -149,19 +149,41 @@ def _whole_through(folder: Path, step: int):
     return view if groups and groups[0]["step"] == step else None
 
 
+
+def test_clip_grad_norm_under_fsdp2_is_the_jobs_total_and_is_recorded_marked_so(tmp_path):
+    """`torch.nn.utils.clip_grad_norm_` on FSDP2's gradients returns the job's total, a DTensor placed `Replicate`
+    whose value is the same on every rank (read with PyTorch 2.11 and 2.15), while each rank's own `grad_norm` is
+    over its slices: the records say so, and the evidence calls it the job's value."""
+    shared = tmp_path / "shared"
+    _two_nodes(tmp_path, {"clip": True}, folders=[shared, shared])
+    run = _session(tmp_path, 0)["run_id"]
+    records = {rank: _records(shared, run, rank) for rank in (0, 1)}
+    series = ev.whole_series(records)
+    assert [entry["step"] for entry in series["steps"]] == list(range(STEPS))
+    for entry in series["steps"]:
+        (group,) = entry["groups"]
+        rows = [next(r for r in records[rank] if r["step"] == entry["step"]) for rank in (0, 1)]
+        assert rows[0]["clip_grad_norm"] == rows[1]["clip_grad_norm"]
+        assert group["grad_norm"]["whole"] == pytest.approx(rows[0]["clip_grad_norm"], rel=1e-5)
+        assert [r.get("clip_grad_norm_whole") for r in rows] == [True, True]
+    assert "clip_grad_norm is the job's total" in ev.build_evidence(records[1])["slices"]["words"]
+
+
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")
 @pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
 def test_two_nodes_writing_folders_of_their_own_and_sending_to_one_server_give_the_shared_folders_whole_values(
         tmp_path):
     """Rank 1 sleeps after each step, so its rows reach the server later than rank 0's; FSDP2's collectives keep the
-    ranks' steps together."""
+    ranks' steps together. Each step clips, so every record carries `clip_grad_norm_whole`, which the store gives
+    back as each node's file holds it."""
     from _judge_harness import JudgedServer
 
     store = tmp_path / "store"
     server = JudgedServer(store)
     folders = [tmp_path / "node0", tmp_path / "node1"]
     try:
-        _two_nodes(tmp_path, {"delay": {"1": 0.1}}, folders=folders, endpoints={0: server.endpoint, 1: server.endpoint})
+        _two_nodes(tmp_path, {"delay": {"1": 0.1}, "clip": True}, folders=folders,
+                   endpoints={0: server.endpoint, 1: server.endpoint})
         run = _session(tmp_path, 0)["run_id"]
         assert _session(tmp_path, 1)["run_id"] == run
         folder = store / "runs" / run
@@ -181,6 +203,11 @@ def test_two_nodes_writing_folders_of_their_own_and_sending_to_one_server_give_t
     every = ev.whole_series({rank: _records(folders[rank], run, rank) for rank in (0, 1)})
     assert evidence_whole.whole_norms(folder)["steps"] == every["steps"]
     assert [entry["step"] for entry in every["steps"]] == list(range(STEPS))
+    for rank in (0, 1):
+        sent = [(r["step"], r["clip_grad_norm"], r["clip_grad_norm_whole"]) for r in _records(folders[rank], run, rank)]
+        stored = [(r["step"], r["clip_grad_norm"], r.get("clip_grad_norm_whole"))
+                  for r in ev.load_records(folder, rank=rank, all_attempts=True)]
+        assert stored == sent and [whole for _, _, whole in sent] == [True] * STEPS
 
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")

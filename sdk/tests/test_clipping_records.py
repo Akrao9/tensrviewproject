@@ -330,3 +330,53 @@ def test_a_clip_over_parameters_still_frozen_or_of_another_model_records_nothing
             torch.nn.utils.clip_grad_norm_(other.parameters(), 0.5)  # not this model's
         _one_step(model, optimizer, clip)
     assert "clip_grad_norm" not in sink.records[0]
+
+
+# --- A total norm that is a DTensor ----------------------------------------------------------------
+
+
+@pytest.fixture
+def one_rank():
+    import torch.distributed as dist
+
+    if not dist.is_available() or dist.is_initialized():
+        pytest.skip("needs torch.distributed and no process group yet")
+    dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+    try:
+        yield
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _norm_as(placement: str):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Partial, Replicate
+
+    mesh = init_device_mesh("cpu", (1,))
+    return DTensor.from_local(torch.tensor(3.0), mesh, [Replicate() if placement == "replicate" else Partial()])
+
+
+@pytest.mark.parametrize("placement", ["replicate", "partial"])
+def test_a_total_norm_that_is_a_dtensor_is_the_jobs_when_replicated_and_not_recorded_when_partial(one_rank, placement):
+    """A norm placed `Replicate` is the same on every rank of its mesh, the job's total (what `clip_grad_norm_`
+    returns under FSDP2), so the record marks it so; one with a `Partial` placement holds only this rank's addend, so
+    it is not recorded as the total, and the session says why once."""
+    model = nn.Linear(4, 1)
+    sink = MemorySink()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, run_id="r", sink=sink, auto_step=False, every=1, heartbeat_seconds=None,
+                                   quiet=True)
+        for step in (1, 2):
+            model(torch.ones(1, 4)).sum().backward()
+            session.record_grad_norm(_norm_as(placement))
+            session.step(step=step)
+        session.close()
+    said = [str(w.message) for w in caught if "did not record a total gradient norm" in str(w.message)]
+    if placement == "replicate":
+        assert [(r["clip_grad_norm"], r["clip_grad_norm_whole"]) for r in sink.records] == [(3.0, True)] * 2
+        assert said == []
+    else:
+        assert [r.get("clip_grad_norm") for r in sink.records] == [None, None]
+        assert len(said) == 1 and "Partial" in said[0]

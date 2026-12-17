@@ -3,7 +3,8 @@
 WORLD_SIZE 2, LOCAL_RANK 0, LOCAL_WORLD_SIZE 1, GROUP_RANK, MASTER_ADDR, MASTER_PORT), trained `STEPS` steps on its
 share of one global batch, and `tensorquill.init` given no run ID, so rank 0's is shared through the process group's
 store. The case (JSON) says where each rank writes (`TENSORQUILL_DIR`), which ranks send (`TENSORQUILL_ENDPOINT`),
-which rank sleeps after each step, and which closes its session early while training goes on. What the session said
+which rank sleeps after each step, which closes its session early while training goes on, and whether each step
+clips with `torch.nn.utils.clip_grad_norm_`. What the session said
 of itself goes to `<out>/rank<N>.json`. Not a test module."""
 
 from __future__ import annotations
@@ -46,6 +47,8 @@ def main(rank: int, case: dict, out: Path) -> None:
         for step in range(STEPS):
             optimizer.zero_grad()
             model(batches[step][rank * share:(rank + 1) * share]).square().mean().backward()
+            if case.get("clip"):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1e9)
             optimizer.step()
             time.sleep(delay)
             if close_at == step:
