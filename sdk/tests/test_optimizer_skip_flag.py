@@ -79,6 +79,25 @@ def test_a_0_d_tensor_of_1_reads_skipped_by_the_optimizer_and_of_0_applied(call)
     assert all("scaler_applied" not in r and "step_skipped_not_read" not in r for r in records)
 
 
+@pytest.mark.parametrize("call", ["step", "record_step"])
+def test_a_run_whose_only_skip_verdicts_are_an_optimizers_flag_does_not_check_the_loss_scale(call):
+    """No loss scaler: every step's verdict is the optimizer's own flag, and one update is skipped. Each record says the
+    verdict came from the optimizer (`step_skipped_from`), and `loss_scale_trouble` reads not configured, as in a run
+    with no verdict at all: nothing on these records is a loss scaler's observation."""
+    flags = [torch.tensor(0.0)] * 3 + [torch.tensor(1.0)] + [torch.tensor(0.0)] * 2
+    records = _run(flags, call=call)
+    assert [r.get("step_skipped_from") for r in records] == ["optimizer"] * 6
+    assert tensorquill.build_evidence(records)["kind_checks"]["loss_scale_trouble"]["value"] == "not_configured"
+
+
+def test_with_a_loss_scaler_the_verdict_is_not_the_optimizers_alone():
+    """With a loss scaler given to `init` beside the optimizer's flag, the record carries no `step_skipped_from`: the
+    scaler's verdict is a loss-scale observation, as before."""
+    records = _run([torch.tensor(0.0), torch.tensor(1.0)], scaler=["applied", "applied"])
+    assert all("step_skipped_from" not in r for r in records)
+    assert tensorquill.build_evidence(records)["kind_checks"]["loss_scale_trouble"]["value"] == "checked"
+
+
 def test_the_flag_is_not_read_at_the_call_and_each_step_keeps_its_own_value():
     """The optimizer writes its flag in place each update, as an optimizer that keeps one tensor would. Nothing of
     the flag is read on the host while the loop runs (the ring holds more steps than the loop, so nothing is flushed
@@ -201,17 +220,19 @@ WANT_BY = ["optimizer", "-", "scaler_and_optimizer", "optimizer", "optimizer"]
 
 
 def test_the_new_values_travel_in_extra_json_and_come_back_unchanged(tmp_path, monkeypatch):
-    """`step_skipped_by` and `step_skipped_not_read` are no columns of the Arrow schema: each goes in `extra_json`
-    and comes back unchanged, so no protocol change is needed. Read from the JSON Lines file the capture wrote."""
+    """`step_skipped_by`, `step_skipped_not_read` and `step_skipped_from` are no columns of the Arrow schema: each
+    goes in `extra_json` and comes back unchanged, so no protocol change is needed. Read from the JSON Lines file the
+    capture wrote."""
     monkeypatch.chdir(tmp_path)
     _scaled_flags(jsonl=True)
     records = _written(tmp_path)
     assert [r.get("step_skipped_by", "-") for r in records] == WANT_BY
     assert ["step_skipped_not_read" in r for r in records] == [False, False, False, True, False]
+    assert [r.get("step_skipped_from", "-") for r in records] == ["-", "-", "-", "-", "optimizer"]
     for record in records:
         row = record_to_row(record)
         extra = json.loads(row["extra_json"]) if row["extra_json"] else {}
-        for key in ("step_skipped_by", "step_skipped_not_read"):
+        for key in ("step_skipped_by", "step_skipped_not_read", "step_skipped_from"):
             assert key not in row
             assert extra.get(key, "-") == record.get(key, "-")
         assert row["step_skipped"] == record["step_skipped"]
@@ -232,6 +253,7 @@ def test_the_new_values_through_a_real_server(tmp_path, monkeypatch):
         assert _scaled_flags(endpoint=server.endpoint) == []  # written to the file the sender sends from
         written = _written(tmp_path)
         assert [r.get("step_skipped_by", "-") for r in written] == WANT_BY
+        assert written[-1]["step_skipped_from"] == "optimizer"
         assert e2e.stored_records(store, "flag") == written
         assert tensorquill.load_records(store / "runs" / "flag") == written
     finally:

@@ -37,6 +37,13 @@ def skipped_by(record: Mapping[str, Any]) -> str | None:
     return by if by in SKIPPED_BY or by in OPTIMIZER_SKIPPED_BY else "scaler"
 
 
+def optimizers_verdict(record: Mapping[str, Any]) -> bool:
+    """Whether a record's `step_skipped` is an optimizer's own flag alone (`step_skipped_from: "optimizer"`), with no
+    loss scaler's verdict and no caller's on its step: no loss scaler observed that step, applied or skipped, so it is
+    no observation of `loss_scale_trouble`'s (a run of such records reads that kind not configured)."""
+    return record.get("step_skipped_from") == "optimizer"
+
+
 def partial_step(record: Mapping[str, Any]) -> bool:
     """Whether a record is a step on which the scaler skipped some optimizers and applied others
     (WAVE_AE_CONTRACT.md, section 4): a skip the scaler confirmed (`skipped_by` `scaler` or
@@ -110,7 +117,7 @@ class _LossScale:
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LossScale":
         run, floor = _ev_common.SCALE_SKIP_RUN, _ev_common.SCALE_FLOOR
         for record in records:
-            if "step_skipped" not in record:
+            if "step_skipped" not in record or optimizers_verdict(record):
                 continue
             by = skipped_by(record)
             if by in NOT_THE_SCALERS and record.get("scaler_applied") is True:

@@ -2020,6 +2020,640 @@
     }
    }
   },
+  "applied_and_skipped_steps_an_optimizers_flag_alone_reported": {
+   "section": 1,
+   "status": "new",
+   "says": "No loss scaler: forty-six steps whose verdict is the optimizer's own flag alone (`step_skipped_from`), one of them skipped. None is a loss scaler's observation, so `loss_scale_trouble` reads not configured, as with no verdict at all.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 1,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 2,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 3,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 4,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 5,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 6,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 7,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 8,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 9,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 10,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 11,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 12,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 13,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 14,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 15,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 16,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 17,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 18,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 19,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 20,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 21,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 22,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 23,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 24,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 25,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 26,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 27,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 28,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 29,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 30,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 31,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 32,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 33,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 34,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 35,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 36,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 37,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 38,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 39,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 40,
+      "grad_norm": 1.0,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer",
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 41,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 42,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 43,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 44,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 45,
+      "grad_norm": 1.0,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_absent": [
+     "loss_scale_trouble"
+    ],
+    "kind_values": {
+     "loss_scale_trouble": "not_configured"
+    },
+    "evidence_carries": {
+     "skipped_updates": {
+      "caller": 0,
+      "scaler": 0,
+      "both": 0,
+      "optimizer": 1
+     }
+    }
+   }
+  },
+  "an_applied_step_only_an_optimizers_flag_reported_inside_a_run_of_scaler_skips": {
+   "section": 1,
+   "status": "new",
+   "says": "Two applied steps, five skips the scaler reported, one step whose only verdict is the optimizer's flag saying applied (no scaler stepped on it), five more the scaler reported. That step is no loss scaler's observation: it neither ends the streak nor counts, and ten in a row are reached at the last step.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": false
+     },
+     {
+      "step": 1,
+      "step_skipped": false
+     },
+     {
+      "step": 2,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 3,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 4,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 5,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 6,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 7,
+      "step_skipped": false,
+      "step_skipped_from": "optimizer"
+     },
+     {
+      "step": 8,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 9,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 10,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 11,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     },
+     {
+      "step": 12,
+      "step_skipped": true,
+      "step_skipped_by": "scaler"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_present": [
+     "loss_scale_trouble"
+    ],
+    "incident_carries": {
+     "step": 12,
+     "reason": "skips",
+     "consecutive_skips": 10,
+     "skipped_steps": 10,
+     "recorded_steps": 12
+    }
+   }
+  },
+  "the_same_steps_written_before_the_verdicts_source": {
+   "section": 1,
+   "status": "new",
+   "says": "The same steps with no `step_skipped_from`, as a capture written before the key: an applied verdict is read as a loss scaler's, as it was, and `loss_scale_trouble` reads checked.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 1,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 2,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 3,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 4,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 5,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 6,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 7,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 8,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 9,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 10,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 11,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 12,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 13,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 14,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 15,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 16,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 17,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 18,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 19,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 20,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 21,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 22,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 23,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 24,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 25,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 26,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 27,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 28,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 29,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 30,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 31,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 32,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 33,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 34,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 35,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 36,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 37,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 38,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 39,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 40,
+      "grad_norm": 1.0,
+      "step_skipped": true,
+      "step_skipped_by": "optimizer"
+     },
+     {
+      "step": 41,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 42,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 43,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 44,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     },
+     {
+      "step": 45,
+      "grad_norm": 1.0,
+      "step_skipped": false
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_absent": [
+     "loss_scale_trouble"
+    ],
+    "kind_values": {
+     "loss_scale_trouble": "checked"
+    }
+   }
+  },
   "a_spike_on_a_step_whose_skip_flag_was_not_read": {
    "section": 1,
    "status": "new",

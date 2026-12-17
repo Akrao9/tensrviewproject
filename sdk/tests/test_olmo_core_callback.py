@@ -571,7 +571,8 @@ def test_skip_step_adamws_own_skip_is_on_the_record_of_that_step_and_agrees_with
     """SkipStepAdamW decides on the device, from the last 128 losses, whether to skip, and never skips before it holds
     64. Over 72 updates with a loss spike planted at update 68, the update it skipped reads skipped by the optimizer and
     every other update applied, as OLMo-core's own "optim/step skipped" says of each; the spike is planted once, since
-    the spiked loss stays in the optimizer's history and widens its spread for the updates after it."""
+    the spiked loss stays in the optimizer's history and widens its spread for the updates after it. Each verdict is
+    the optimizer's alone (`step_skipped_from`), so with no loss scaler `loss_scale_trouble` reads not configured."""
     steps = 72
     trainer = _build(_configs(tmp_path, optim="skip_step_adamw", steps=steps))
     spy = _SkipSpy()
@@ -584,8 +585,10 @@ def test_skip_step_adamws_own_skip_is_on_the_record_of_that_step_and_agrees_with
     for record in records:
         assert record["step_skipped"] is (spy.skipped[record["step"]] == 1.0)
         assert record.get("step_skipped_by") == ("optimizer" if record["step_skipped"] else None)
+        assert record["step_skipped_from"] == "optimizer"
     evidence = tensorquill.build_evidence(_rows(out))
     assert evidence["skipped_updates"] == {"caller": 0, "scaler": 0, "both": 0, "optimizer": 1}
+    assert evidence["kind_checks"]["loss_scale_trouble"]["value"] == "not_configured"
 
 
 def test_with_an_optimizer_that_does_not_skip_no_record_says_anything_of_skipping(tmp_path, out):

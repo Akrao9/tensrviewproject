@@ -340,7 +340,7 @@ class _InputCounts:
             counts["grad_total"] += has_clip_norm if self.grad_key == "clip_grad_norm" else has_raw_norm
             counts["update"] += total and _ev_common._held_update_sizes(record) and not record.get("step_skipped")
             counts["weight_check"] += _ev_common._unchanged_names(record) is not None and norms
-            counts["loss_scale"] += record.get("step_skipped") is not None and (
+            counts["loss_scale"] += record.get("step_skipped") is not None and not _ev_steps.optimizers_verdict(record) and (
                 _ev_steps.skipped_by(record) not in _ev_steps.NOT_THE_SCALERS or record.get("scaler_applied") is True)
             counts["lr"] += _ev_steps._lr_values(record) is not None
             data = record.get("data")

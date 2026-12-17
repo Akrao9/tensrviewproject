@@ -5416,6 +5416,8 @@ class Session:
                         record["step_skipped_part"] = {"skipped": part, "of": of}
                 if (by_caller or by_optimizer) and not by_scaler and "step_skipped" in amp:
                     record["scaler_applied"] = True
+                if flag is not None and "step_skipped" not in amp and _CALLER_SKIPPED not in amp:
+                    record["step_skipped_from"] = "optimizer"
                 if _FROZEN_META in amp:
                     record["frozen_weights"] = _frozen_record(amp)
             if scalars is not None and scalars[i]:
