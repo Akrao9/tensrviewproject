@@ -79,7 +79,7 @@ _UPDATE_ROWS = "update_rows_by_optimizer"
 _UPDATE_SKIPPED = "update_skipped_optimizer_"
 _READER_ROWS = "reader_rows_by_optimizer"
 _READER_SKIPPED = "reader_skipped_optimizer_"
-_READER_OF = "reader_optimizers"
+_READER_OPTIMIZERS = "reader_optimizers"
 SKIP_APPLIED, SKIP_SKIPPED, SKIP_NOT_FINITE, SKIP_NEITHER = 0.0, 1.0, 2.0, 3.0
 
 REASONS: dict[str, str] = {
@@ -139,6 +139,14 @@ class Resolved(NamedTuple):
     source: str | None
     reader: Any
     why: str | None
+
+
+class _ReaderFlag(NamedTuple):
+    """The skip flag an update reader handed over for one optimizer's update, as a step call's `skipped=` tensor is
+    kept, with the rows of the parameters that optimizer holds."""
+
+    rows: tuple[int, ...]
+    flag: torch.Tensor
 
 
 class AdapterTable(NamedTuple):

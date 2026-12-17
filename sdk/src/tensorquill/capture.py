@@ -119,9 +119,9 @@ from . import resume_config as _resume_config
 from . import router_registry as _router_registry
 from . import capture_updates as _updates
 from .capture_updates import (
-    UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER, _BY_READER, _NO_OPTIMIZER_WHY, _PROFILE_WRAPPER_CODE, _READER_OF,
-    _READER_ROWS, _READER_SKIPPED, _UPDATE_ROWS, _UPDATE_SKIPPED, _bare_step, _keeps_moments, _not_adam, _own_step,
-    _profile_wrapper_code,
+    UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER, _BY_READER, _NO_OPTIMIZER_WHY, _PROFILE_WRAPPER_CODE, _READER_OPTIMIZERS,
+    _READER_ROWS, _READER_SKIPPED, _UPDATE_ROWS, _UPDATE_SKIPPED, _ReaderFlag, _bare_step, _keeps_moments, _not_adam,
+    _own_step, _profile_wrapper_code,
 )
 from .identity import BOUNDS as _BOUNDS
 from .tracker import LaunchRead, RunInfo, _placement, _world_size, resolve_run, tracker_labels
@@ -766,7 +766,7 @@ class Session:
         self._ring_update = torch.zeros(every, *self._update.shape, **f32)
         self._update_recorded = False
         self._updates_handed: str | None = None
-        self._reader_skipped: tuple[tuple[tuple[int, ...], torch.Tensor], ...] | None = None
+        self._reader_skipped: tuple[_ReaderFlag, ...] | None = None
         self._optimizers_stepped: frozenset[int] = frozenset()
         self._ring_update_seen: list[bool] = []
         this = weakref.ref(self)
@@ -3437,7 +3437,8 @@ class Session:
         them), and with neither it has no `microbatches`, which reads unknown, never 1. A count given here that
         differs from the step's notes made in phase `"train"`, where there are any, is the one recorded, with those notes'
         count beside it as `microbatches_noted`; the step's notes of every phase are its `data.batches`. A bool, a
-        tensor (its value would need a read of the device) or anything that is not a whole number raises `TypeError`, and a negative count `ValueError`, here, with `skipped`'s checks.
+        tensor (its value would need a read of the device) or anything that is not a whole number raises `TypeError`,
+        and a negative count `ValueError`, here, with `skipped`'s checks.
 
         Past those checks nothing of the capture's own is raised: an `Exception` while the step is recorded (a weight
         check whose operator the device lacks, say) takes the step back and stops capture with one warning, as the
@@ -5411,12 +5412,13 @@ class Session:
                 amp = amps[i]
                 by_scaler = "step_skipped" in amp and bool(amp["step_skipped"])
                 by_caller = bool(amp.get(_CALLER_SKIPPED))
-                flag, part_of = amp.get(_OPTIMIZER_SKIPPED), None
+                flag, skipped_of = amp.get(_OPTIMIZER_SKIPPED), None
                 if flag is None and _READER_ROWS in amp:
                     codes = [amp.get(f"{_READER_SKIPPED}{n}") for n in range(len(amp[_READER_ROWS]))]
-                    off = [code for code in codes if code != SKIP_APPLIED]
-                    flag = next((code for code in off if code != SKIP_SKIPPED), off[0] if off else SKIP_APPLIED)
-                    part_of = (len(off), int(amp.get(_READER_OF, len(codes))))
+                    not_applied = [code for code in codes if code != SKIP_APPLIED]
+                    flag = next((code for code in not_applied if code != SKIP_SKIPPED),
+                                not_applied[0] if not_applied else SKIP_APPLIED)
+                    skipped_of = (len(not_applied), int(amp.get(_READER_OPTIMIZERS, len(codes))))
                 by_optimizer = flag is not None and flag != SKIP_APPLIED
                 if "step_skipped" in amp or _CALLER_SKIPPED in amp or flag is not None:
                     record["step_skipped"] = by_scaler or by_caller or by_optimizer
@@ -5432,8 +5434,8 @@ class Session:
                     of, part = amp[_SCALED_OPTIMIZERS], round(float(amp[_SKIPPED_OPTIMIZERS]))
                     if 0 < part < of:
                         record["step_skipped_part"] = {"skipped": part, "of": of}
-                elif by_optimizer and part_of is not None and 0 < part_of[0] < part_of[1]:
-                    record["step_skipped_part"] = {"skipped": part_of[0], "of": part_of[1]}
+                elif by_optimizer and skipped_of is not None and 0 < skipped_of[0] < skipped_of[1]:
+                    record["step_skipped_part"] = {"skipped": skipped_of[0], "of": skipped_of[1]}
                 if (by_caller or by_optimizer) and not by_scaler and "step_skipped" in amp:
                     record["scaler_applied"] = True
                 if flag is not None and "step_skipped" not in amp and _CALLER_SKIPPED not in amp:

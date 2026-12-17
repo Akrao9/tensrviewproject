@@ -15,8 +15,8 @@ import torch
 
 from .data import DataStep, optimizer_entries, optimizer_step_value
 from .capture_updates import (
-    _NO_OPTIMIZER_WHY, _READER_OF, _READER_ROWS, _READER_SKIPPED, _UPDATE_ROWS, _UPDATE_SKIPPED, SKIP_APPLIED, SKIP_NEITHER,
-    SKIP_NOT_FINITE, SKIP_SKIPPED, UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER,
+    _NO_OPTIMIZER_WHY, _READER_OPTIMIZERS, _READER_ROWS, _READER_SKIPPED, _UPDATE_ROWS, _UPDATE_SKIPPED, SKIP_APPLIED,
+    SKIP_NEITHER, SKIP_NOT_FINITE, SKIP_SKIPPED, UPDATES_HOOKS_OFF, UPDATES_NO_OPTIMIZER, _ReaderFlag,
 )
 from .capture_stats import _restore_versions, _short
 from .capture_options import _counted_step, _explicit_step
@@ -1166,8 +1166,8 @@ class _StepAccount:
         s._optimizers_stepped = s._optimizers_stepped | {id(optimizer)}
         if taken is not None:
             flag, rows = taken
-            kept = tuple(entry for entry in s._reader_skipped or () if entry[0] != rows)
-            s._reader_skipped = (*kept, (rows, _kept_skip_flag(flag)))
+            kept = tuple(entry for entry in s._reader_skipped or () if entry.rows != rows)
+            s._reader_skipped = (*kept, _ReaderFlag(rows, _kept_skip_flag(flag)))
 
     def take_late_reader_skipped(self, optimizer: Any) -> None:
         """`take_reader_skipped` for an optimizer that stepped after the lead ended the step: counted among that step's
@@ -1186,7 +1186,8 @@ class _StepAccount:
         if taken is not None:
             added[f"{_READER_SKIPPED}{len(rows)}"] = _kept_skip_flag(taken[0])
             rows = (*rows, taken[1])
-        s._ring_amp[-1] = {**row, **added, _READER_ROWS: rows, _READER_OF: max(len(self.newest_stepped), len(rows))}
+        s._ring_amp[-1] = {**row, **added, _READER_ROWS: rows,
+                           _READER_OPTIMIZERS: max(len(self.newest_stepped), len(rows))}
         s._mark_held("amp")
 
     def count_end(self) -> int:
@@ -1391,8 +1392,9 @@ class _StepAccount:
             self.pending_amp = {**self.pending_amp, _OPTIMIZER_SKIPPED: optimizer_skipped}
         elif readers and caller_skipped is None and flag_not_read is None:
             self.pending_amp = {
-                **self.pending_amp, **{f"{_READER_SKIPPED}{n}": code for n, (_, code) in enumerate(readers)},
-                _READER_ROWS: tuple(rows for rows, _ in readers), _READER_OF: max(len(self.newest_stepped), len(readers)),
+                **self.pending_amp, **{f"{_READER_SKIPPED}{n}": reader.flag for n, reader in enumerate(readers)},
+                _READER_ROWS: tuple(reader.rows for reader in readers),
+                _READER_OPTIMIZERS: max(len(self.newest_stepped), len(readers)),
             }
         if flag_not_read is not None:
             self.pending_amp = {**self.pending_amp, _OPTIMIZER_SKIPPED: SKIP_NEITHER, _FLAG_NOT_READ: flag_not_read}

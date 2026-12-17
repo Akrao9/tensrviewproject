@@ -11,7 +11,7 @@ import functools
 import inspect
 import re
 import threading
-from typing import Any, Callable, ClassVar, Sequence
+from typing import Any, Callable, ClassVar, NamedTuple, Sequence
 
 import torch
 from olmo_core.train.callbacks import Callback, EvaluatorCallback
@@ -195,7 +195,7 @@ class TensorQuillCallback(Callback):
         self._grads_at: int | None = None
         self._stepped_at: int | None = None
         self._dry_run: Any = None
-        self._dry_run_metrics: tuple[int, frozenset[str]] | None = None
+        self._dry_run_metrics: _DryRunMetrics | None = None
         self._microbatches: tuple[int, int] | None = None
         self._evaluated: tuple[str, ...] = ()
 
@@ -359,7 +359,7 @@ class TensorQuillCallback(Callback):
                     vars(trainer).pop("record_metric", None)
                 else:
                     trainer.record_metric = own
-                self._dry_run_metrics = (trainer.global_step, frozenset(names))
+                self._dry_run_metrics = _DryRunMetrics(trainer.global_step, frozenset(names))
                 if unread[0] and self.metrics is not False:
                     _say(f"TensorQuill's OLMo-core callback could not read the name of {unread[0]} metric(s) recorded "
                          "in OLMo-core's dry-run batch (given neither first nor as name= to the trainer's "
@@ -481,7 +481,7 @@ class TensorQuillCallback(Callback):
         try:
             reduced = getattr(self.trainer, "_metrics_reduce_type", None) or {}
             dry_run = self._dry_run_metrics
-            left_out = dry_run[1] if dry_run is not None and dry_run[0] == step else ()
+            left_out = dry_run.names if dry_run is not None and dry_run.step == step else ()
             kept = {name: value for name, value in metrics.items() if self._forwards(name) and name not in left_out}
             whole = {name: value for name, value in kept.items() if reduced.get(name) is not None
                      or name in _REDUCED_UNMARKED or name.startswith(self._evaluated)}
@@ -557,6 +557,13 @@ class TensorQuillCallback(Callback):
             self.session.stop(error)
         except Exception:  # noqa: BLE001
             pass
+
+
+class _DryRunMetrics(NamedTuple):
+    """The names of the metrics OLMo-core's dry-run batch recorded, and the step it recorded them on."""
+
+    step: int
+    names: frozenset[str]
 
 
 def _recorded_name(args: Any, kwargs: Any) -> str | None:
