@@ -404,6 +404,13 @@ def _refused(view):
     return any(e["why"] == "rank_not_global" for e in (view.get(evidence_whole.WHOLE_CHECK) or {}).get("not_checked") or ())
 
 
+def _judged_on(view, attempt):
+    """Rank 0's report is current through its last step, step 2, of `attempt`."""
+    detection = next((e["detection"] for e in view.get("ranks") or () if e["rank"] == 0), {})
+    return (detection.get("judged") is True and detection.get("state") == "current"
+            and detection.get("report_attempt") == attempt and detection.get("report_last_step") == 2)
+
+
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")
 @pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
 def test_two_nodes_sending_to_one_server_as_one_rank_are_refused_by_name_when_their_labels_say_so(tmp_path):
@@ -412,7 +419,8 @@ def test_two_nodes_sending_to_one_server_as_one_rank_are_refused_by_name_when_th
     judges rank 0 from the one claimed last. Each writer's label names its process-group rank, so the store's view
     and `whole_norms` refuse rank 0's slices by name (`rank_not_global`) and combine nothing."""
     first, second = _rank_0_twice()
-    folder, view, sent = _sent_to_one_server(tmp_path, first, second, _refused)
+    folder, view, sent = _sent_to_one_server(
+        tmp_path, first, second, lambda view: _refused(view) and _judged_on(view, second[0]["attempt"]))
     assert [s.returncode for s in sent] == [0, 0]
     assert _stored_attempts(folder) == [first[0]["attempt"], second[0]["attempt"]]
     assert not (folder / "rank=1").exists()
@@ -437,7 +445,7 @@ def test_two_nodes_sending_to_one_server_as_one_rank_in_one_attempt_are_refused_
     first, second = _rank_0_twice(attempt_apart=False)
     folder, view, sent = _sent_to_one_server(
         tmp_path, first, second,
-        lambda view: (view.get(evidence_whole.WHOLE_CHECK) or {}).get("not_checked") and _entry(view, 0)["detection"]["judged"])
+        lambda view: (view.get(evidence_whole.WHOLE_CHECK) or {}).get("not_checked") and _judged_on(view, first[0]["attempt"]))
     assert [s.returncode for s in sent] == [0, 1]
     said = sent[1].stdout + sent[1].stderr
     assert "(conflict)" in said and "the store's copy is not this file's" in said
@@ -463,7 +471,7 @@ def test_two_nodes_sending_to_one_server_as_one_rank_without_a_label_are_not_tol
     first, second = _rank_0_twice(labelled=False)
     folder, view, sent = _sent_to_one_server(
         tmp_path, first, second,
-        lambda view: _entry(view, 0)["detection"].get("report_attempt") == second[0]["attempt"])
+        lambda view: _judged_on(view, second[0]["attempt"]))
     assert [s.returncode for s in sent] == [0, 0]
     assert _stored_attempts(folder) == [first[0]["attempt"], second[0]["attempt"]]
     assert view.get(evidence_whole.WHOLE_CHECK) is None
