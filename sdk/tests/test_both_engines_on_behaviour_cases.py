@@ -131,6 +131,10 @@ VERDICTS = {
         [("loss_scale_trouble", 12)], "unhealthy", [], [],
         ["loss_scale_trouble", "repeated_steps"],
         {"caller": 0, "scaler": 10, "both": 0}),
+    "skips_stored_as_scaler_and_optimizer_are_the_scalers": (
+        [("loss_scale_trouble", 11)], "unhealthy", [], [],
+        ["loss_scale_trouble", "repeated_steps"],
+        {"caller": 0, "scaler": 10, "both": 0}),
     "an_optimizers_partial_skip_inside_a_run_of_scaler_skips": (
         [("loss_scale_trouble", 12)], "unhealthy", [], [],
         ["loss_scale_trouble", "repeated_steps"],
@@ -219,7 +223,7 @@ VERDICTS = {
 
 
 def test_the_cases_over_records_are_all_here():
-    assert len(_OVER_RECORDS) == 42
+    assert len(_OVER_RECORDS) == 43
     assert [name for name, _ in _OVER_RECORDS] == list(VERDICTS)
 
 

@@ -2262,6 +2262,92 @@
     }
    }
   },
+  "skips_stored_as_scaler_and_optimizer_are_the_scalers": {
+   "section": 1,
+   "status": "new",
+   "says": "Two applied steps, then ten skips stored with `step_skipped_by: scaler_and_optimizer`, the value builds before 0.1.0 wrote for a scaler's skip on which an optimizer's flag also read 1. A value that is not one of the four is read as the scaler's, so the ten are ten scaler-confirmed skips in a row: raised at the tenth, step 11, and counted under `scaler`.",
+   "given": {
+    "records": [
+     {
+      "step": 0,
+      "step_skipped": false
+     },
+     {
+      "step": 1,
+      "step_skipped": false
+     },
+     {
+      "step": 2,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 3,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 4,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 5,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 6,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 7,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 8,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 9,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 10,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     },
+     {
+      "step": 11,
+      "step_skipped": true,
+      "step_skipped_by": "scaler_and_optimizer"
+     }
+    ]
+   },
+   "expected": {
+    "incident_kinds_present": [
+     "loss_scale_trouble"
+    ],
+    "incident_carries": {
+     "step": 11,
+     "reason": "skips",
+     "consecutive_skips": 10,
+     "skipped_steps": 10,
+     "recorded_steps": 12
+    },
+    "evidence_carries": {
+     "skipped_updates": {
+      "caller": 0,
+      "scaler": 10,
+      "both": 0
+     }
+    }
+   }
+  },
   "an_optimizers_partial_skip_inside_a_run_of_scaler_skips": {
    "section": 1,
    "status": "new",

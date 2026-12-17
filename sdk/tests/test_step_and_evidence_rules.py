@@ -41,7 +41,7 @@ def _loss_scale(rows: list[dict]) -> dict | None:
 
 
 def test_every_case_over_records_is_built_and_none_keeps_today():
-    assert len(OVER_RECORDS) == 29
+    assert len(OVER_RECORDS) == 30
     assert not [name for name, body in BEHAVIOUR.items() if "today" in body]
 
 

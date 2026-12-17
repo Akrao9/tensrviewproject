@@ -32,7 +32,7 @@ def _numbers(value):
 
 
 def test_the_file_holds_its_cases():
-    assert len(CASES) == 62 and len(PINS) == 13
+    assert len(CASES) == 63 and len(PINS) == 13
     for name, body in CASES.items():
         assert body["section"] in (1, 2, 3, 4) and body["says"] and body["expected"]
 

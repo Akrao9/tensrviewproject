@@ -153,6 +153,11 @@ cases = {
                 + [{"step": 8 + k, "step_skipped": True, "step_skipped_by": "scaler"} for k in range(5)]},
     {"incident_kinds_present": ["loss_scale_trouble"],
      "incident_carries": {"step": 12, "reason": "skips", "consecutive_skips": 10, "skipped_steps": 10, "recorded_steps": 12}}),
+ "skips_stored_as_scaler_and_optimizer_are_the_scalers": new(1, "Two applied steps, then ten skips stored with `step_skipped_by: scaler_and_optimizer`, the value builds before 0.1.0 wrote for a scaler's skip on which an optimizer's flag also read 1. A value that is not one of the four is read as the scaler's, so the ten are ten scaler-confirmed skips in a row: raised at the tenth, step 11, and counted under `scaler`.",
+    {"records": skips(10, "scaler_and_optimizer", before=2)},
+    {"incident_kinds_present": ["loss_scale_trouble"],
+     "incident_carries": {"step": 11, "reason": "skips", "consecutive_skips": 10, "skipped_steps": 10, "recorded_steps": 12},
+     "evidence_carries": {"skipped_updates": {"caller": 0, "scaler": 10, "both": 0}}}),
  "an_optimizers_partial_skip_inside_a_run_of_scaler_skips": new(1, "Two applied steps, five skips the scaler reported, one step on which the optimizers' own skip flags skipped one optimizer of two and no scaler stepped (`step_skipped_part` beside `step_skipped_by: optimizer` and `step_skipped_from: optimizer`, written since Dec 17, 2026), five more the scaler reported. The part key states the optimizers' outcome, not the scaler's: the step is no loss scaler's observation, so it neither ends the streak nor counts, and ten in a row are reached at the last step. `skipped_updates` counts it under `optimizer`, not under `partial`, which counts the scaler's mixed outcomes.",
     {"records": skips(5, "scaler", before=2) + [{"step": 7, "step_skipped": True, "step_skipped_by": "optimizer",
                                                  "step_skipped_part": {"skipped": 1, "of": 2}, "step_skipped_from": "optimizer"}]
