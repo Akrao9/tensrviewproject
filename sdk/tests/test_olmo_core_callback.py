@@ -632,7 +632,7 @@ def test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_upda
     spike planted at update 10: that record has no size and nothing is said; every other update's size is the
     weights' change (weight decay 0), after the skip as before it, when the optimizer's step count is behind the
     trainer's numbering (with its step increment fix) or never moves (without it). The tolerance, a relative 5e-4,
-    covers the rounding of the float32 weights the change is taken from (at most 6.3e-5 measured on Dec 16, 2026);
+    covers the rounding of the float32 weights the change is taken from (at most 6.9e-5 measured on Dec 16, 2026);
     reading by the trainer's numbering instead is off by 5% or more after the skip."""
     trainer = _build(_configs(tmp_path, optim="skip_step_adamw", weight_decay=0.0, rolling_interval_length=8,
                               foreach=foreach, step_increment_bugfix=stepfix))
@@ -647,6 +647,48 @@ def test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_upda
         if record["step"] != UPDATE_SPIKE_AT:
             assert record["update_rms"] == pytest.approx(spy.sizes[record["step"]], rel=5e-4), record["step"]
     assert all("update_not_read" not in r for r in records)
+
+
+@pytest.mark.parametrize("auto", [False, True], ids=["flag-given", "hooks"])
+@pytest.mark.parametrize("foreach", [True, False], ids=["foreach", "for-loop"])
+def test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call(foreach, auto):
+    """SkipStepAdamW itself in a plain loop, without OLMo-core's trainer: the loop gives it each loss, a spike is planted
+    at update 10, and the reader is registered in the `init` call. Every applied update's size is the weights' change
+    (float64, weight decay 0) and the skipped one has none. With the flag given to `step` nothing is said of it; with
+    the optimizer hooks ending the steps, no flag reaches the record and its refused value is said once."""
+    from olmo_core.optim import SkipStepAdamW
+
+    from tensorquill.capture_updates import SkipStepAdamWReader
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Tanh(), torch.nn.Linear(8, 3)).double()
+    optim = SkipStepAdamW(model.parameters(), lr=1e-2, weight_decay=0.0, rolling_interval_length=8, foreach=foreach)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, auto_step=auto, updates=True,
+                               update_adapters={SkipStepAdamW: SkipStepAdamWReader()}, run_id=RUN)
+    sizes, skipped = [], []
+    for update in range(1, 17):
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+        loss = model(torch.randn(5, 4, dtype=torch.float64)).square().mean()
+        loss.backward()
+        optim.latest_loss = loss.detach() * (1000 if update == UPDATE_SPIKE_AT else 1)
+        optim.step()
+        if not auto:
+            session.record_updates(optim)
+        optim.zero_grad()
+        if not auto:
+            session.step(skipped=optim.step_skipped)
+        skipped.append(optim.step_skipped.item() == 1.0)
+        sizes.append({n: ((p.detach() - before[n]).norm() / p.numel() ** 0.5).item() for n, p in model.named_parameters()})
+    session.close()
+    records = sink.records
+    assert [i + 1 for i, s in enumerate(skipped) if s] == [UPDATE_SPIKE_AT]
+    assert len(records) == 16 and [i + 1 for i, r in enumerate(records) if "update_rms" not in r] == [UPDATE_SPIKE_AT]
+    for i, record in enumerate(records):
+        if not skipped[i]:
+            assert record["update_rms"] == pytest.approx(sizes[i], rel=1e-6), record["step"]
+    said = [r["update_not_read"] for r in records if "update_not_read" in r]
+    assert said == [] if not auto else (len(said) == 1 and "not a finite number" in said[0]["SkipStepAdamW"])
 
 
 def test_with_updates_a_reader_given_for_skip_step_adamw_wins_over_the_callbacks(tmp_path, out):

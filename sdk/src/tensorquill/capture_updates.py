@@ -510,7 +510,9 @@ class SkipStepAdamWReader(UpdateReader):
     Read after the step, from the optimizer's own state, by Adam's formula: `lr / (1 - beta1**t) * ||m / (sqrt(v) /
     sqrt(1 - beta2**t) + eps)|| / sqrt(n)`, in float32 or wider, with `t` the optimizer's own step count as its
     step used it: `state["step"]` after the step with `stepfix` (it does not move on a skipped step, so after a skip
-    it is behind the session's numbering), `state["step"] + 1` without it (the count never moves). The decoupled
+    it is behind the session's numbering), `state["step"] + 1` without it (the count never moves). The bias
+    corrections are worked out in the step count's own dtype (float32), as SkipStepAdamW works them out: in float64
+    the size of its first update at beta2 = 0.999 differs from the update applied by a relative 6.7e-6. The decoupled
     decay is left out, as AdamW's is. Under FSDP2 the moments are the rank's shard and, as with the built-in Adam
     reading, the size is the shard's, not the whole parameter's this module's measurement asks for.
 
@@ -562,8 +564,7 @@ class SkipStepAdamWReader(UpdateReader):
                 dtype = torch.promote_types(first.dtype, torch.float32)
                 first, second = first.to(dtype), second.to(dtype)
                 beta1, beta2 = group["betas"]
-                t = steps.detach().to(torch.float32 if steps.device.type == "mps" else torch.float64)
-                t = t if stepfix else t + 1
+                t = steps.detach() if stepfix else steps.detach() + 1
                 update = torch.sqrt(second)
                 update.div_(torch.sqrt(1 - beta2**t).to(dtype)).add_(group["eps"])
                 torch.div(first, update, out=update)

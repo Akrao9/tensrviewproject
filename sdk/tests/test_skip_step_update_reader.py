@@ -43,7 +43,7 @@ class FactorAdamW(FactorSkipBase):
     with `stepfix`, the step count multiplied by the factor; the bias corrections from the step count before it
     moves (`step + 1`)."""
 
-    def __init__(self, params, lr=1e-2, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0, factors=(), stepfix=True):
+    def __init__(self, params, lr=1e-2, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0, factors=(), stepfix=True):
         super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay), factors)
         self.stepfix = stepfix
 

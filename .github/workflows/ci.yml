@@ -681,6 +681,10 @@ jobs:
             tests/test_olmo_core_callback.py::test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_update_has_none[stepfix-for-loop]
             tests/test_olmo_core_callback.py::test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_update_has_none[no-stepfix-foreach]
             tests/test_olmo_core_callback.py::test_skip_step_adamws_update_sizes_are_the_weights_change_and_a_skipped_update_has_none[no-stepfix-for-loop]
+            tests/test_olmo_core_callback.py::test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call[foreach-flag-given]
+            tests/test_olmo_core_callback.py::test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call[foreach-hooks]
+            tests/test_olmo_core_callback.py::test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call[for-loop-flag-given]
+            tests/test_olmo_core_callback.py::test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call[for-loop-hooks]
             tests/test_olmo_core_callback.py::test_with_updates_a_reader_given_for_skip_step_adamw_wins_over_the_callbacks
             tests/test_olmo_core_callback.py::test_with_updates_adamw_is_read_after_each_step
             tests/test_olmo_core_callback.py::test_with_updates_skip_step_lion_is_named_as_not_read
