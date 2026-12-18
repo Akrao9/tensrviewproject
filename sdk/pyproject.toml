@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
 
 [project]
 name = "tensorquill"
-version = "0.1.0"
+dynamic = ["version"]
 description = "See inside a PyTorch training run: cheap per-layer capture that survives torch.compile."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,7 +26,7 @@ classifiers = [
     "Topic :: Software Development :: Debuggers",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = ["tensorquill-server>=0.1.0,<0.2", "pyarrow>=17"]
+dependencies = ["pyarrow>=17"]
 
 [project.urls]
 Repository = "https://github.com/tensorquill/tensorquill"
@@ -47,8 +47,27 @@ tensorquill = "tensorquill.evidence:main"
 # The read-only MCP server (stdio), which needs the mcp extra: `uvx --from 'tensorquill[mcp]' tensorquill-mcp PATH`.
 tensorquill-mcp = "tensorquill.mcp_server:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+# The version is written once, in the server crate's Cargo.toml; in an sdist it is read from PKG-INFO.
+[tool.hatch.version]
+path = "../server/Cargo.toml"
+pattern = '(?m)^version = "(?P<version>[^"]+)"'
+
+[tool.hatch.build.hooks.custom]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tensorquill"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src/tensorquill", "hatch_build.py", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"../server/Cargo.toml" = "server/Cargo.toml"
+"../server/Cargo.lock" = "server/Cargo.lock"
+"../server/src" = "server/src"
+"../server/ui" = "server/ui"
+"../server/LICENSE-APACHE" = "server/LICENSE-APACHE"
+"../server/LICENSE-MIT" = "server/LICENSE-MIT"
+"../rust-toolchain.toml" = "rust-toolchain.toml"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
