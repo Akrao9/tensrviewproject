@@ -355,7 +355,7 @@ def test_a_call_not_taken_in_the_probe_names_its_module_and_the_attention_kinds_
 
     records = _train(_model(window=None), probe=probe, attention_readers=[OlmoCoreAttentionReader()])
     for got in _probes(records):
-        assert got["attention"] == {} and set(got["attention_not_read"]) == {f"{b}.attention" for b in BLOCKS}
+        assert got["attention"] == {} and set(got["attention_not_read"]) == set(BLOCKS)
     kinds = tensorquill.build_evidence(records)["kind_checks"]
     assert all(kinds[kind]["value"] == "unavailable" for kind in ATTN_KINDS), kinds
 
@@ -398,7 +398,7 @@ def test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_r
     records = _train(model, attention_readers=[OlmoCoreAttentionReader()])
     for got in _probes(records):
         assert set(got["attention"]) == {"blocks.0", "blocks.2"}
-        assert got["attention_not_read"] == {"blocks.1.attention": (
+        assert got["attention_not_read"] == {"blocks.1": (
             "switching it raised RuntimeError: its backend's dropout_p is 0.1, which the probe's PyTorch backend would "
             "not apply as every flash backend does")}
     assert model.blocks["1"].attention.backend is own

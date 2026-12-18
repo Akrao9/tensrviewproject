@@ -30,17 +30,29 @@ PROBE = torch.randint(0, VOCAB, (2, 8), generator=torch.Generator().manual_seed(
 ATTN_KINDS = ("attention_collapse", "attention_uniform", "attention_logit_growth")
 
 
+class Attention(nn.Module):
+    """Holds the kernel one level below the block, so the reader names `blocks.N.attn` and the attention series is
+    keyed `blocks.N`."""
+
+    def __init__(self, kernel: type[nn.Module]) -> None:
+        super().__init__()
+        self.kernel = kernel()
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        return self.kernel(q, k, v)
+
+
 class Block(nn.Module):
     def __init__(self, kernel: type[nn.Module]) -> None:
         super().__init__()
         self.qkv = nn.Linear(WIDTH, 3 * WIDTH)
         self.out = nn.Linear(WIDTH, WIDTH)
-        self.kernel = kernel()
+        self.attn = Attention(kernel)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch, tokens, _ = x.shape
         q, k, v = self.qkv(x).view(batch, tokens, 3, HEADS, WIDTH // HEADS).permute(2, 0, 3, 1, 4)
-        y = self.kernel(q, k, v)
+        y = self.attn(q, k, v)
         return x + self.out(y.transpose(1, 2).reshape(batch, tokens, WIDTH))
 
 
@@ -148,7 +160,9 @@ class _Refusing(KernelReader):
 
 
 def test_a_module_the_reader_cannot_switch_is_named_with_why_and_the_attention_kinds_read_unavailable():
-    records = _train(Toy(), attention_readers=[_Refusing("blocks.1")])
+    """The reader names `blocks.1.attn`; the record names it by its block, `blocks.1`, the key its attention would
+    have in `attention`."""
+    records = _train(Toy(), attention_readers=[_Refusing("blocks.1.attn")])
     for probe in _probes(records):
         assert set(probe["attention"]) == {"blocks.0"}
         assert probe["attention_not_read"] == {"blocks.1": "switching it raised RuntimeError: this kernel takes no switch"}
@@ -206,18 +220,18 @@ class _BrokenRestore(KernelReader):
 def test_a_reader_that_raises_listing_or_restoring_never_raises_into_training_and_is_on_the_record():
     records = _train(Toy(), attention_readers=[_BrokenModules()])
     for probe in _probes(records):
-        assert probe["attention"] == {} and "error" not in probe
-        assert probe["attention_not_read"] == {"(_BrokenModules)": "its modules() raised RuntimeError: planted in modules()"}
+        assert probe["attention"] == {} and "error" not in probe and "attention_not_read" not in probe
+        assert probe["attention_reader_failed"] == {"_BrokenModules": "its modules() raised RuntimeError: planted in modules()"}
 
     model = Toy()
     reader = _BrokenRestore()
-    reader.first = model.blocks[0]
-    own = model.blocks[1].kernel
+    reader.first = model.blocks[0].attn
+    own = model.blocks[1].attn.kernel
     records = _train(model, attention_readers=[reader])
     first = _probes(records)[0]
     assert first["attention_restore_failed"] == {"blocks.0": "RuntimeError: planted in restore"}
     assert set(first["attention"]) == {"blocks.0", "blocks.1"}
-    assert model.blocks[1].kernel is own
+    assert model.blocks[1].attn.kernel is own
 
 
 def test_another_threads_forward_during_the_probe_is_not_recorded():
