@@ -223,7 +223,10 @@ def _installed_program() -> tuple[str, str, str | None] | None:
     bin, and the file that is at one of the two (the RECORD's first) or None;
     None when the package was installed without it (the `py3-none-any` wheel, an install for editing) or is not
     installed at all. `pip install --target DIR` writes its RECORD before it moves the files, so the line points
-    above DIR and the program is in DIR/bin (DIR\\Scripts on Windows), which is looked at too."""
+    above DIR and the program is in DIR/bin (DIR\\Scripts on Windows), which is looked at too. A line of the form
+    `../../bin/tensorquill-server` is the one such an install writes (pip installs it through the home scheme,
+    whose scripts folder is two above its library folder; no other scheme of sysconfig on Python 3.9 or 3.12 gives
+    that form), and its path, above DIR, holds nothing of this install, so only DIR/bin is looked at then."""
     import csv
     from importlib import metadata
 
@@ -237,18 +240,20 @@ def _installed_program() -> tuple[str, str, str | None] | None:
         if entry is not None and entry.name in (BINARY_NAME, BINARY_NAME + ".exe") and ".." in entry.parts:
             recorded = os.path.normpath(str(dist.locate_file(entry)))
             moved = os.path.join(str(dist.locate_file("")), "Scripts" if os.name == "nt" else "bin", entry.name)
-            return recorded, moved, next((path for path in (recorded, moved) if os.path.isfile(path)), None)
+            places = (moved,) if entry.parts[:-1] == ("..", "..", "bin") else (recorded, moved)
+            return recorded, moved, next((path for path in places if os.path.isfile(path)), None)
     return None
 
 
 def missing_program(binary: str | None) -> str:
     """`serve`'s one line when no program is found: `TENSORQUILL_SERVER_BIN` names no file; the wheel installed the
     program where `serve` does not look (`pip install --prefix` or `--target`), named with the variable to set; the
-    wheel installed it with this interpreter and no file is there (uninstalling a `tensorquill-server` distribution
-    built before the one package removes the script both wrote); the wheel was installed elsewhere (`--prefix`,
-    `--target`) and no file is at either place looked in, which a reinstall here would not fill and
-    `--target DIR --upgrade` would fill only by replacing DIR/bin and every other script in it, so it says to install
-    the program into a new folder and set the variable; or this tensorquill came without one."""
+    wheel was installed with --target, the program is not in its folder's bin and a file at the RECORD's path, above
+    that folder, is another install's; the wheel installed it with this interpreter and no file is there (uninstalling
+    a `tensorquill-server` distribution built before the one package removes the script both wrote); the wheel was
+    installed elsewhere (`--prefix`, `--target`) and no file is at either place looked in, which a reinstall here
+    would not fill and `--target DIR --upgrade` would fill only by replacing DIR/bin and every other script in it, so
+    it says to install the program into a new folder and set the variable; or this tensorquill came without one."""
     head = f"{BINARY_NAME} was not found: "
     if binary:
         return f"{head}{BINARY_ENV} names {binary}, which is no file"
@@ -257,6 +262,16 @@ def missing_program(binary: str | None) -> str:
         return (f"{head}the tensorquill wheel installed it at {installed[2]}, where serve does not look (beside this "
                 f"interpreter or on PATH, as an install with --prefix or --target leaves it); set {BINARY_ENV} to "
                 f"{installed[2]}")
+    if installed and os.path.isfile(installed[0]):
+        from . import __version__
+
+        recorded, moved = installed[0], installed[1]
+        folder = os.path.dirname(os.path.dirname(moved))
+        return (f"{head}the tensorquill wheel installed in {folder} lists it, and no file is at {moved}, where an "
+                f"install with --target moves it unless {os.path.dirname(moved)} was there before; the file at "
+                f"{recorded}, where its RECORD points, is above {folder}, where an install with --target puts nothing, "
+                f"so it is another install's; install it into a new folder NEW with pip install --no-deps --target NEW "
+                f"tensorquill=={__version__} and set {BINARY_ENV} to NEW/bin/{BINARY_NAME}")
     if installed and os.path.dirname(installed[0]) in map(os.path.normpath, _interpreter_folders()):
         return (f"{head}the tensorquill wheel's RECORD puts it at {installed[0]} and no file is there (uninstalling a "
                 f"{BINARY_NAME} package of an earlier build removes it too), so reinstall it: {INSTALL_HINT}")
