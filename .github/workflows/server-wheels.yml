@@ -10,8 +10,14 @@ name: Wheels
 # The file keeps its name, server-wheels.yml, because PyPI's trusted publisher is bound to it. Nothing here uploads
 # unless the workflow is started by hand with `publish` set: then one job, after every build and check passed, checks
 # the whole set (one file a platform, one version, no tensorquill-server distribution, none over 100 MB) and uploads
-# it by trusted publishing, `pypi` only from main; a second run uploads what is missing (skip-existing). No token or
-# password is stored in this repository or passed to a job.
+# it by trusted publishing, `pypi` only from main. No token or password is stored in this repository or passed to a job.
+#
+# An upload that stopped part way is finished by re-running the failed publish job of the same run ("Re-run failed
+# jobs"), within 30 days of the run, never by starting a new run. GitHub's re-run uses the GITHUB_SHA and GITHUB_REF of
+# the original event and keeps the run's ID, from which download-artifact takes the files (its run-id defaults to
+# github.run_id, which "does not change if you re-run the workflow run"), and the jobs not re-run keep their outputs:
+# the same files of the same commit go up again, and skip-existing passes over those already on the index. A new run
+# would build from whatever the branch is then and fill the gaps with files of another commit under the same version.
 #
 # Every action is pinned to the commit its tag named on Dec 2, 2026 (for the PyPI upload, the head of its
 # release/v1 branch), read with the GitHub API, the tag and the release it was in a comment beside it: a tag

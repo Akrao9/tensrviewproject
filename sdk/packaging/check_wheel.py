@@ -199,6 +199,8 @@ def check_wheel(path: Path, platform: str) -> None:
         for key in ("Author", "Author-email", "Maintainer", "Maintainer-email"):
             if get(key):
                 fail(f"{path.name}: {key} is set; the owner chooses it at first publish")
+        if any(value.startswith("License ::") for value in get("Classifier")):
+            fail(f"{path.name}: has a License classifier beside the License-Expression")
         for license_name in LICENSES:
             if f"{dist_info}/licenses/{license_name}" not in names:
                 fail(f"{path.name}: {license_name} is not in the wheel")

@@ -1,15 +1,14 @@
-"""Check what a built tensorquill wheel and sdist actually contain.
+"""Check what a built tensorquill sdist contains, and that its license files are the wheel's.
 
     python packaging/check_archives.py <dist-dir>
 
-The wheel is the `py3-none-any` one or a platform one (which also holds `.data/scripts/tensorquill-server`), and the
-sdist is the one a platform wheel is built from: it must carry the hook, the toolchain pin and the crate cargo builds
-the program from (Cargo.toml, Cargo.lock, src/, the page's files in ui/), and none of the crate's tests, examples or
-build output. Fails (exit 1) if tests, examples, experiments or bytecode ship, if either license file is missing
-or differs between the two archives, if the wheel's dist-info lacks exactly one METADATA (or the
-sdist exactly one PKG-INFO), if the metadata lacks the dual license expression, or if it carries
-author or maintainer fields the project owner has not chosen yet, or if the wheel requires anything of every
-install but pyarrow, or names `tensorquill-server`, a program in the wheel and no distribution, in any requirement.
+The folder holds one wheel and one sdist. The sdist is the one the platform wheels are built from: it must carry the
+hook, the toolchain pin and the crate cargo builds the program from (Cargo.toml, Cargo.lock, src/, the page's files in
+ui/), and none of the crate's tests, examples or build output. Fails (exit 1) if tests, examples, experiments or
+bytecode ship in the sdist, if it lacks exactly one PKG-INFO, if that lacks the dual license expression or carries
+author or maintainer fields the project owner has not chosen yet or a License classifier, or if either license file is
+missing, truncated, or differs between the two archives. The wheel itself (its contents, metadata, requirements and
+console scripts) is checked by packaging/check_wheel.py, which every job that runs this also runs on the wheel.
 """
 import re
 import sys
@@ -48,37 +47,10 @@ if wheels:
     with zipfile.ZipFile(wheels[0]) as z:
         names = z.namelist()
         print(f"wheel {wheels[0].name}: {len(names)} files")
-        distinfo = {n.split("/", 1)[0] for n in names if ".dist-info/" in n}
-        check(len(distinfo) == 1, f"wheel: expected one dist-info directory, found {distinfo}")
-        for n in names:
-            if n.endswith("/"):
-                continue  # a folder entry, as auditwheel's repair writes them
-            top = n.split("/", 1)[0]
-            program = len(distinfo) == 1 and n == f"{next(iter(distinfo))[: -len('.dist-info')]}.data/scripts/tensorquill-server"
-            check(top == "tensorquill" or top in distinfo or program, f"wheel: unexpected top-level entry {n}")
-            check("__pycache__" not in n and not n.endswith((".pyc", ".pyo")), f"wheel: bytecode shipped: {n}")
-        info = next(iter(distinfo)) if len(distinfo) == 1 else "<dist-info>"
         for lic in LICENSES:
-            member = f"{info}/licenses/{lic}"
-            check(member in names, f"wheel: {member} missing")
-            if member in names:
+            member = next((n for n in names if n.endswith(f".dist-info/licenses/{lic}")), None)
+            if member:
                 wheel_licenses[lic] = z.read(member)
-        # Exactly one metadata record, at the dist-info's top: pip reads that file and no other.
-        meta = [n for n in names if n == f"{info}/METADATA"]
-        check(len(meta) == 1, f"wheel: expected exactly one {info}/METADATA, found {len(meta)}")
-        if meta:
-            check_metadata(z.read(meta[0]).decode(), "wheel METADATA")
-            header = z.read(meta[0]).decode().split("\n\n", 1)[0]
-            required = re.findall(r"^Requires-Dist: (.+)$", header, re.M)
-            server = [r for r in required if re.match(r"tensorquill[-_.]server\b", r, re.I)]
-            check(not server, f"wheel METADATA: a requirement names tensorquill-server, a program in the wheel: {server}")
-            every = [r for r in required if not re.search(r";\s*extra ==", r)]
-            check([re.split(r"[<>=!~ ;]", r, maxsplit=1)[0] for r in every] == ["pyarrow"],
-                  f"wheel METADATA: the package must require pyarrow alone; its requirements of every install: {every}")
-        scripts = [n for n in names if n == f"{info}/entry_points.txt"]
-        entry_points = z.read(scripts[0]).decode() if scripts else ""
-        for script in ("tensorquill = tensorquill.evidence:main", "tensorquill-mcp = tensorquill.mcp_server:main"):
-            check(script in entry_points, f"wheel: console script `{script}` missing")
 
 if sdists:
     with tarfile.open(sdists[0]) as t:

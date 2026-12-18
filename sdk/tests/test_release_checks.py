@@ -95,33 +95,6 @@ def test_sdk_archives_as_built_pass(tmp_path):
     assert result.returncode == 0 and result.stdout.endswith("archive contents OK\n"), result.stdout
 
 
-@pytest.mark.filterwarnings("ignore:Duplicate name")  # the duplicate record is the point
-@pytest.mark.parametrize("metadata,found", [
-    ([], 0),  # the audit's case: METADATA removed
-    ([f"{SDK_INFO}/METADATA", f"{SDK_INFO}/METADATA"], 2),
-    ([f"{SDK_INFO}/sub/METADATA"], 0),  # a record pip never reads
-])
-def test_a_wheel_without_exactly_one_metadata_record_fails(tmp_path, metadata, found):
-    result = check_archives(sdk_archives(tmp_path / "dist", metadata))
-    assert result.returncode == 1, result.stdout
-    assert f"FAIL: wheel: expected exactly one {SDK_INFO}/METADATA, found {found}" in result.stdout
-    assert "archive contents OK" not in result.stdout
-
-
-@pytest.mark.parametrize("requires,said", [
-    ('Requires-Dist: torch>=2.6; extra == "torch"\n', "its requirements of every install: []"),
-    ('Requires-Dist: pyarrow>=17\nRequires-Dist: torch>=2.6\n', "its requirements of every install: ['pyarrow>=17', 'torch>=2.6']"),
-    ('Requires-Dist: tensorquill-server<0.1,>=0.0.1\nRequires-Dist: pyarrow>=17\n', "a requirement names tensorquill-server"),
-    ('Requires-Dist: pyarrow>=17\nRequires-Dist: tensorquill-server<0.1,>=0.0.1; extra == "server"\n', "a requirement names tensorquill-server"),
-])
-def test_a_wheel_that_requires_more_or_less_than_pyarrow_or_names_the_server_fails(tmp_path, requires, said):
-    """One distribution (Dec 17, 2026): the wheel requires pyarrow of every install and nothing else, and no
-    requirement, of every install or of an extra, names `tensorquill-server`, which is a program inside the wheel."""
-    text = SDK_METADATA.split("Requires-Dist: pyarrow", 1)[0] + requires + "\nThe description.\n"
-    result = check_archives(sdk_archives(tmp_path / "dist", text=text))
-    assert result.returncode == 1 and said in result.stdout, result.stdout
-
-
 @pytest.mark.parametrize("missing", SDIST_CRATE)
 def test_an_sdist_without_what_cargo_builds_the_program_from_fails(tmp_path, missing):
     folder = sdk_archives(tmp_path / "dist", sdist_files=tuple(name for name in SDIST_CRATE if name != missing))
@@ -152,7 +125,7 @@ def tensorquill_wheel(folder: Path, file_name: str | None = None, *, platform: s
                       version: str = VERSION, dist_info: str | None = None, tags: list[str] | None = None,
                       records: tuple[str, ...] = ("METADATA", "WHEEL"), program: bool | None = None,
                       written: str | None = None, requires: tuple[str, ...] = ("pyarrow>=17",),
-                      program_bytes: bytes | None = None) -> Path:
+                      program_bytes: bytes | None = None, metadata_lines: tuple[str, ...] = ()) -> Path:
     """A tensorquill wheel as hatchling and the hook write it (auditwheel's name for a Linux one), with one field
     changeable: `program` puts the program in (default: for a platform wheel only), `written` is the
     `__version__` in the package's __init__.py (default: the wheel's version)."""
@@ -168,6 +141,7 @@ def tensorquill_wheel(folder: Path, file_name: str | None = None, *, platform: s
                 wheel.writestr(f"{dist_info}/METADATA", f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n"
                                                         "License-Expression: Apache-2.0 OR MIT\n"
                                                         "License-File: LICENSE-APACHE\nLicense-File: LICENSE-MIT\n"
+                                                        + "".join(f"{line}\n" for line in metadata_lines)
                                                         + "".join(f"Requires-Dist: {r}\n" for r in requires) + "\n")
             else:
                 wheel.writestr(f"{dist_info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: false\n"
@@ -244,6 +218,7 @@ def test_the_audits_wheel_fails_from_the_command_line(tmp_path):
     ({"dist_info": "tensorquill-0.0.2.dist-info"}, "dist-info directory tensorquill-0.0.2.dist-info"),
     ({"records": ("WHEEL",)}, "expected exactly one tensorquill-{v}.dist-info/METADATA, found 0"),
     ({"records": ("METADATA", "WHEEL", "WHEEL")}, "expected exactly one tensorquill-{v}.dist-info/WHEEL, found 2"),
+    ({"records": ("METADATA", "METADATA", "WHEEL")}, "expected exactly one tensorquill-{v}.dist-info/METADATA, found 2"),
     # WHEEL claims two platforms, the file name one: the name is a smaller set than the wheel says.
     ({"platform": "manylinux_2_17_x86_64", "tags": ["py3-none-manylinux_2_17_x86_64", "py3-none-manylinux2014_x86_64"]},
      "file name platform tags ['manylinux_2_17_x86_64'] disagree"),
@@ -272,6 +247,11 @@ def test_the_name_must_match_the_wheels_own_records(tmp_path, no_objdump, change
     ("any", "any", {"requires": ("tensorquill-server<0.2,>=0.1.0", "pyarrow>=17")}, "requires ['tensorquill-server"),
     ("any", "any", {"requires": ("pyarrow>=17", 'tensorquill-server; extra == "server"')}, "requires ['tensorquill-server"),
     ("any", "any", {"requires": ("pyarrow>=17", "torch>=2.6")}, "requires ['pyarrow>=17', 'torch>=2.6'] of every install"),
+    ("any", "any", {"requires": ('torch>=2.6; extra == "torch"',)}, "requires [] of every install, not pyarrow alone"),
+    # The metadata the owner has not chosen, and a licence said twice.
+    ("any", "any", {"metadata_lines": ("Author: someone",)}, "Author is set"),
+    ("any", "any", {"metadata_lines": ("Classifier: License :: OSI Approved :: MIT License",)},
+     "has a License classifier"),
 ])
 def test_what_one_distribution_must_hold_is_checked(tmp_path, no_objdump, runs_here, platform, checked_as, change,
                                                     message):

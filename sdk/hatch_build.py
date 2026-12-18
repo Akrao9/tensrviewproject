@@ -1,6 +1,6 @@
 """Hatchling build hook: the platform wheel of `tensorquill` carries the `tensorquill-server` program.
 
-A wheel build compiles the crate with `cargo build --locked` and puts the program in the wheel's scripts
+A wheel build compiles the crate with `cargo build --locked --release` and puts the program in the wheel's scripts
 (`tensorquill-<version>.data/scripts/tensorquill-server`), so pip installs it beside the interpreter, where
 `judge.find_binary` looks. The wheel is tagged for the target cargo built for (`CARGO_BUILD_TARGET`, else rustc's
 host): `py3-none-macosx_11_0_<arch>` (`MACOSX_DEPLOYMENT_TARGET`, 11.0 when unset, is passed to cargo and named in
@@ -9,7 +9,6 @@ manylinux2014 image after reading the program's symbol versions. Any other targe
 
 - `TENSORQUILL_BUILD_SKIP_SERVER=1` builds the `py3-none-any` wheel without the program, for every platform the
   server is not built for.
-- `TENSORQUILL_BUILD_CARGO_PROFILE` names the cargo profile (`release` when unset; `dev` for a quick local build).
 
 An editable install (`pip install -e sdk`) never compiles: the tests find the program in `server/target`.
 
@@ -26,7 +25,6 @@ from pathlib import Path
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 SKIP_ENV = "TENSORQUILL_BUILD_SKIP_SERVER"
-PROFILE_ENV = "TENSORQUILL_BUILD_CARGO_PROFILE"
 PROGRAM = "tensorquill-server"
 MACOS_TARGET = "11.0"
 
@@ -66,10 +64,9 @@ class ServerBuildHook(BuildHookInterface):
             tag = platform_tag(target, env.get("MACOSX_DEPLOYMENT_TARGET"))
         except ValueError as error:
             self.app.abort(str(error))
-        profile = os.environ.get(PROFILE_ENV) or "release"
-        self.app.display_waiting(f"Building {PROGRAM} for {target} with cargo (profile {profile})...")
+        self.app.display_waiting(f"Building {PROGRAM} for {target} with cargo (release)...")
         done = subprocess.run(
-            [cargo, "build", "--locked", "--profile", profile, "--bin", PROGRAM, "--message-format=json-render-diagnostics"],
+            [cargo, "build", "--locked", "--release", "--bin", PROGRAM, "--message-format=json-render-diagnostics"],
             cwd=crate, env=env, stdout=subprocess.PIPE, check=True,
         )
         for line in done.stdout.decode().splitlines():

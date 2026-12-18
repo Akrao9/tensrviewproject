@@ -47,7 +47,8 @@ tensorquill = "tensorquill.evidence:main"
 # The read-only MCP server (stdio), which needs the mcp extra: `uvx --from 'tensorquill[mcp]' tensorquill-mcp PATH`.
 tensorquill-mcp = "tensorquill.mcp_server:main"
 
-# The version is written once, in the server crate's Cargo.toml; in an sdist it is read from PKG-INFO.
+# The version is written twice: here it is read from the server crate's Cargo.toml (from PKG-INFO in an sdist), and
+# tensorquill/__init__.py holds it as a literal for the run manifest; tests/test_packaging.py fails when they differ.
 [tool.hatch.version]
 path = "../server/Cargo.toml"
 pattern = '(?m)^version = "(?P<version>[^"]+)"'

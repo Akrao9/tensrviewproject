@@ -10,6 +10,7 @@ those checks).
 
 import hashlib
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -293,6 +294,38 @@ def test_a_wheel_build_without_rust_says_so_and_names_the_switch(hook, monkeypat
     monkeypatch.setenv("TENSORQUILL_BUILD_SKIP_SERVER", "1")
     build.initialize("standard", data)
     assert data == {"shared_scripts": {}}
+
+
+def test_the_program_is_always_built_with_the_release_profile(hook, monkeypatch, tmp_path):
+    """Every wheel that carries the program carries a release build: no switch of the environment picks another
+    cargo profile."""
+    class App:
+        def abort(self, message):
+            raise SystemExit(message)
+
+        def display_waiting(self, message):
+            pass
+
+    cargo = tmp_path / "cargo"
+    cargo.write_text("")
+    ran = []
+
+    def run(command, **kwargs):
+        ran.append(command)
+        out = ("host: aarch64-apple-darwin\n" if command[-1] == "-vV" else
+               '{"reason": "compiler-artifact", "executable": "/built/tensorquill-server"}\n')
+        return subprocess.CompletedProcess(command, 0, stdout=out.encode())
+
+    monkeypatch.setattr(hook.shutil, "which", lambda name, **kwargs: str(cargo) if name == "cargo" else None)
+    monkeypatch.setattr(hook.subprocess, "run", run)
+    monkeypatch.delenv("TENSORQUILL_BUILD_SKIP_SERVER", raising=False)
+    monkeypatch.setenv("TENSORQUILL_BUILD_CARGO_PROFILE", "dev")
+    build = hook.ServerBuildHook()
+    build.target_name, build.app, build.root = "wheel", App(), str(SDK)
+    data = {"shared_scripts": {}}
+    build.initialize("standard", data)
+    assert ran[-1][:4] == [str(cargo), "build", "--locked", "--release"] and "--profile" not in ran[-1]
+    assert data["shared_scripts"] == {"/built/tensorquill-server": "tensorquill-server"}
 
 
 def test_the_host_target_is_read_from_rustc(hook):
