@@ -60,7 +60,7 @@ while the probe runs, every step's statistics equal the run's without the probe,
 removed from any module after `init`, at a probe or at `close()`. Measured on PyTorch 2.15.0 (macOS) and 2.6.0
 (Linux container), Dec 16, 2026. The same holds with an attention reader (`attention_readers=`) that puts a kernel
 calling `scaled_dot_product_attention` in each block's `kernel` for the probe's pass and the very kernel back after
-it, on 12 blocks (PyTorch 2.15.0 and 2.11.0, macOS, Dec 18, 2026); with the eager stance taken out its 2 rows fail, and
+it, on 12 blocks (PyTorch 2.15.0 and 2.11.0 on macOS, 2.6.0 with Python 3.11 in a Linux container, Dec 18, 2026); with the eager stance taken out its 2 rows fail, and
 a reader that puts back a new kernel of the same type in place of the block's own still adds no entry.
 
 Not equal to the run without capture: with every layer watched, a model called without gradients in training mode
