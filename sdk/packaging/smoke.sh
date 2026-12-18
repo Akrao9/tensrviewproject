@@ -4,10 +4,11 @@
 #   packaging-smoke.sh <path/to/tensorquill-*.whl> <path/to/examples/toy_moe.py>
 #
 # Optional environment: PYTHON (interpreter that creates the venv, default python3),
-# TORCH_INDEX_URL (for example https://download.pytorch.org/whl/cpu, to install a CPU torch first),
-# SERVER_WHEEL (a built tensorquill-server wheel to install with it; without one, see below).
+# TORCH_INDEX_URL (for example https://download.pytorch.org/whl/cpu, to install a CPU torch first).
 #
-# What it proves: without torch the wheel imports, its CLI runs and init names the torch extra; with torch,
+# What it proves: the wheel installs with its own requirements (pyarrow, from PyPI); without torch it imports, its CLI
+# runs and init names the torch extra; the py3-none-any wheel, which holds no program, makes serve say in one line that
+# this platform's wheel has no built server and exit non-zero; with torch,
 # `python -m tensorquill --help` and toy_moe.py run from a directory with no source tree beside it, the evidence file
 # it prints is the one `tensorquill runs` and `tensorquill-mcp` pair with its capture, with no Python-level
 # socket connect or name lookup to anything but loopback. The hook is shown to fire first, so a
@@ -22,18 +23,7 @@ echo "scratch directory: $WORK"
 
 "$PYTHON" -m venv "$WORK/venv"
 VPY="$WORK/venv/bin/python"
-if [ -n "${SERVER_WHEEL:-}" ]; then
-  # A built tensorquill-server wheel: pip resolves the package's own range against it, as a user's install does.
-  "$VPY" -m pip install -q --disable-pip-version-check "$SERVER_WHEEL" "$WHEEL"
-else
-  # tensorquill-server is not on PyPI before the first release, so pip cannot resolve the wheel's own
-  # requirement list. Until it is: every other requirement the wheel declares (torch, if it is not there
-  # yet), then the wheel alone. requirements.py fails if the wheel does not require tensorquill-server.
-  # NOT covered this way: that `pip install tensorquill` resolves, and the binary beside the interpreter.
-  "$PYTHON" "$(dirname "$0")/requirements.py" --wheel "$WHEEL" > "$WORK/requirements.txt"
-  "$VPY" -m pip install -q --disable-pip-version-check -r "$WORK/requirements.txt"
-  "$VPY" -m pip install -q --disable-pip-version-check --no-deps "$WHEEL"
-fi
+"$VPY" -m pip install -q --disable-pip-version-check "$WHEEL"
 echo "== 0. the wheel without torch: the readers import, the CLI runs, init names the torch extra =="
 "$VPY" - <<'PYLIGHT'
 import subprocess, sys
@@ -54,11 +44,22 @@ else:
     raise SystemExit("tensorquill.init resolved without torch")
 subprocess.run([sys.executable, "-m", "tensorquill", "--help"], check=True, stdout=subprocess.DEVNULL)
 PYLIGHT
+case "$WHEEL" in
+  *-any.whl)
+    echo "== 0b. the wheel without the program: serve says so in one line and exits non-zero =="
+    set +e
+    env -u TENSORQUILL_SERVER_BIN "$VPY" -m tensorquill serve --store "$WORK/store" 2> "$WORK/serve.err"
+    code=$?
+    set -e
+    cat "$WORK/serve.err"
+    test "$code" -ne 0 && test "$(wc -l < "$WORK/serve.err")" -eq 1
+    grep -q "this platform's tensorquill wheel has no built tensorquill-server" "$WORK/serve.err"
+    ;;
+esac
 if [ -n "${TORCH_INDEX_URL:-}" ]; then
   "$VPY" -m pip install -q --disable-pip-version-check torch --index-url "$TORCH_INDEX_URL"
 fi
-"$PYTHON" "$(dirname "$0")/requirements.py" --wheel "$WHEEL" torch > "$WORK/requirements-torch.txt"
-"$VPY" -m pip install -q --disable-pip-version-check -r "$WORK/requirements-torch.txt"
+"$VPY" -m pip install -q --disable-pip-version-check "$WHEEL[torch]"
 # The MCP server needs the wheel's mcp extra (it prints one line and exits 2 without it). The requirement is read
 # from the wheel's own metadata, so the smoke test installs what a user's `pip install 'tensorquill[mcp]'` would.
 MCP_REQUIREMENT=$("$PYTHON" - "$WHEEL" <<'PYMCP'

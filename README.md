@@ -5,23 +5,22 @@
 
 TensorQuill is a debugger for PyTorch training runs. It records statistics inside a training job on every step (MoE router load, block activations, gradient and weight norms, logged values), cheaply enough to leave on and in a way that survives `torch.compile`, and its detectors say what went wrong, where and from which step: 39 kinds of incident, from expert collapse and gradient spikes to stalled weights and silent ranks. Each kind also says whether it was checked, so "no incidents" is never read as "nothing wrong".
 
-## Two packages
+## One package, two parts
 
-- [`sdk/`](sdk/README.md): the pure-Python package `tensorquill`. Capture (`tensorquill.init`), the detectors, and the readers: the command line (`python -m tensorquill`), a read-only MCP server for a coding agent, run comparison, and `python -m tensorquill serve`, which starts the server and runs the detectors beside it.
-- [`server/`](server/README.md): the Rust program `tensorquill-server`. It takes each rank's records over Arrow Flight, or reads the folder the SDK writes them to, stores them as Parquet on local disk, S3 or GCS, judges each rank's liveness and serves what it stored over a read-only HTTP API on loopback. It runs no detector of its own.
+- [`sdk/`](sdk/README.md): the Python package `tensorquill`. Capture (`tensorquill.init`), the detectors, and the readers: the command line (`python -m tensorquill`), a read-only MCP server for a coding agent, run comparison, and `python -m tensorquill serve`, which starts the server and runs the detectors beside it.
+- [`server/`](server/README.md): the Rust program `tensorquill-server`, which the `tensorquill` wheel carries. It takes each rank's records over Arrow Flight, or reads the folder the SDK writes them to, stores them as Parquet on local disk, S3 or GCS, judges each rank's liveness and serves what it stored over a read-only HTTP API on loopback. It runs no detector of its own.
 
-The two speak one protocol number (8): `serve` refuses a server binary that reports another.
+The two speak one protocol number (8): `serve` refuses a server program that reports another.
 
 ## Install
 
-Both packages declare version 0.1.0 (`sdk/pyproject.toml`, `server/Cargo.toml`), which is not yet published: there is no release and neither package is on PyPI. From a clone, in the training job's environment (Python 3.11 or later, PyTorch 2.6 or later), as CI installs it:
+The package declares version 0.1.0 (`sdk/src/tensorquill/__init__.py`, `server/Cargo.toml`), which is not yet published: there is no release and it is not on PyPI. Once it is, `pip install tensorquill` installs the package, pyarrow and, on Linux x86-64 and arm64 (glibc 2.17 or newer) and macOS arm64, the server program beside the interpreter; elsewhere (Windows, Intel macOS, musl Linux) it installs without the program, which reading local records does not need, and `serve` says how to build one. From a clone, in the training job's environment (Python 3.11 or later, PyTorch 2.6 or later), as CI installs it:
 
 ```bash
-python -m pip install -r <(python sdk/packaging/requirements.py torch flight)
-python -m pip install --no-deps -e sdk
+python -m pip install -e './sdk[torch,flight]'
 ```
 
-The first line needs bash or zsh. `torch` is an extra too: without it the package installs the readers alone, and `tensorquill.init` says in one line what to install. Name other extras beside `torch` and `flight` (`rerun`, `lightning`, `huggingface`, `nvml`, `dev`). The server, needed only to stream or to serve a store, is built with a Rust toolchain:
+`torch` is an extra: without it the package installs the readers alone, and `tensorquill.init` says in one line what to install. Name other extras beside `torch` and `flight` (`rerun`, `lightning`, `huggingface`, `nvml`, `mcp`, `dev`). An install for editing builds no program. A wheel built from the source (`pip install --no-binary tensorquill`, or `python -m build sdk`) compiles it and needs Rust: without `cargo` the build stops and says so, and `TENSORQUILL_BUILD_SKIP_SERVER=1` builds it without the program. The server, needed only to stream or to serve a store, is built with a Rust toolchain:
 
 ```bash
 cargo build --release --manifest-path server/Cargo.toml

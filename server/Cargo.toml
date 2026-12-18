@@ -12,7 +12,7 @@ license = "Apache-2.0 OR MIT"
 keywords = ["pytorch", "observability", "arrow-flight", "parquet", "training"]
 categories = ["development-tools::profiling", "network-programming"]
 repository = "https://github.com/tensorquill/tensorquill"
-# The README is named in pyproject.toml, which is what builds the wheels for PyPI; this crate is not
+# sdk/pyproject.toml builds the wheels for PyPI, which carry this crate's program; this crate is not
 # published to crates.io. Licenses are listed so `cargo package` ships them.
 include = [
     "src/**/*.rs",

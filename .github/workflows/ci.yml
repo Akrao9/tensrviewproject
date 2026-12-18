@@ -279,12 +279,8 @@ jobs:
       - name: Install
         run: |
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
-          # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
-          # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
           # The flight extra too: a page test that needs pyarrow would otherwise be skipped here and run nowhere.
-          python packaging/requirements.py dev torch flight > "$RUNNER_TEMP/requirements.txt"
-          pip install -r "$RUNNER_TEMP/requirements.txt"
-          pip install --no-deps -e .
+          pip install -e '.[dev,torch,flight]'
       - name: The tests that read the pages
         run: |
           pages=$(grep -lE 'README\.md|RUN_ON_YOUR_JOB|AGENT_INSTRUCTIONS|CHANGELOG|BREAKING' tests/test_*.py)
@@ -317,11 +313,7 @@ jobs:
       - name: Install
         run: |
           pip install "torch==${{ matrix.torch }}.*" --index-url https://download.pytorch.org/whl/cpu
-          # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
-          # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev torch > "$RUNNER_TEMP/requirements.txt"
-          pip install -r "$RUNNER_TEMP/requirements.txt"
-          pip install --no-deps -e .
+          pip install -e '.[dev,torch]'
           python -c "import torch; print(torch.__version__)"
       - name: Choose this shard's test files
         id: shard
@@ -393,11 +385,7 @@ jobs:
       - name: Install
         run: |
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
-          # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
-          # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev torch lightning huggingface rerun flight nvml mcp > "$RUNNER_TEMP/requirements.txt"
-          pip install -r "$RUNNER_TEMP/requirements.txt"
-          pip install --no-deps -e .
+          pip install -e '.[dev,torch,lightning,huggingface,rerun,flight,nvml,mcp]'
           # peft, for tests/test_peft_lora.py only, so not an extra of the package. Its requirements are lower bounds
           # (torch>=1.13, accelerate>=0.21, transformers with none) that the lines above already meet, and pip leaves a
           # met requirement as it is: torch, transformers and accelerate do not move. The next line shows them.
@@ -547,9 +535,7 @@ jobs:
       - name: Install
         run: |
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
-          python packaging/requirements.py dev torch lightning huggingface > "$RUNNER_TEMP/requirements.txt"
-          pip install -r "$RUNNER_TEMP/requirements.txt" -c packaging/framework-pins.txt trl datasets peft
-          pip install --no-deps -e .
+          pip install -e '.[dev,torch,lightning,huggingface]' trl datasets peft -c packaging/framework-pins.txt
           python -c "import torch, transformers, accelerate, lightning, trl, datasets, peft; print(*(m.__name__ + ' ' + m.__version__ for m in (torch, transformers, accelerate, lightning, trl, datasets, peft)))"
       - name: The framework cases, offline, each required case run
         env:
@@ -628,9 +614,7 @@ jobs:
         run: |
           pip install "torch==2.11.*" --index-url https://download.pytorch.org/whl/cpu
           echo "torch==2.11.*" > "$RUNNER_TEMP/torch-pin.txt"
-          python packaging/requirements.py dev torch > "$RUNNER_TEMP/requirements.txt"
-          pip install -r "$RUNNER_TEMP/requirements.txt" -c "$RUNNER_TEMP/torch-pin.txt" "ai2-olmo-core==2.6.0"
-          pip install --no-deps -e .
+          pip install -e '.[dev,torch]' "ai2-olmo-core==2.6.0" -c "$RUNNER_TEMP/torch-pin.txt"
           python -c "import torch, olmo_core.version as v; print('torch', torch.__version__, 'olmo-core', v.VERSION)"
       - name: The OLMo-core cases, each required case run
         env:
@@ -912,12 +896,8 @@ jobs:
       - name: Install
         run: |
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
-          # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
-          # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
           # The mcp extra too: without it every test that starts the MCP server skips, and no job would run the server.
-          python packaging/requirements.py dev torch flight mcp > "$RUNNER_TEMP/requirements.txt"
-          pip install -r "$RUNNER_TEMP/requirements.txt"
-          pip install --no-deps -e .
+          pip install -e '.[dev,torch,flight,mcp]'
           pip install 'moto[server]' boto3  # the S3 emulator for test_object_store_e2e.py
       - name: Choose this shard's test files
         id: shard
@@ -1109,14 +1089,19 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Build the sdist and wheel
+      - name: Build the sdist and the wheel without the program
+        # The wheels that carry the program are built and checked by server-wheels.yml.
+        env:
+          TENSORQUILL_BUILD_SKIP_SERVER: "1"
         run: |
           python -m pip install build twine
           python -m build --outdir "$RUNNER_TEMP/dist" .
           twine check --strict "$RUNNER_TEMP"/dist/*
       - name: Check the archive contents
-        run: python packaging/check_archives.py "$RUNNER_TEMP/dist"
-      - name: Wheel in a clean venv, no outbound network
+        run: |
+          python packaging/check_archives.py "$RUNNER_TEMP/dist"
+          python packaging/check_wheel.py wheel "$RUNNER_TEMP"/dist/*.whl any
+      - name: Wheel in a clean venv
         env:
           TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
         run: bash packaging/smoke.sh "$RUNNER_TEMP"/dist/*.whl examples/toy_moe.py
@@ -1134,11 +1119,7 @@ jobs:
       - name: Install
         run: |
           python -c "import torch; assert torch.cuda.is_available(), 'this runner has no CUDA'; print(torch.__version__)"
-          # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
-          # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev torch > "$RUNNER_TEMP/requirements.txt"
-          pip install -r "$RUNNER_TEMP/requirements.txt"
-          pip install --no-deps -e .
+          pip install -e '.[dev,torch]'
       - name: Tests
         run: pytest -ra
       - name: Compiler gate, Inductor with CUDA graphs

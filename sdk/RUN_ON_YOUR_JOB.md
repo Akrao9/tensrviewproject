@@ -6,19 +6,15 @@ TensorQuill only records and reports: it does not stop your training. A call you
 
 ## 1. Install
 
-Use the training job's environment with Python 3.11 or later. From the repository root, run these commands in bash or zsh.
+Use the training job's environment with Python 3.11 or later. From the repository root:
 
 ```bash
-python -m pip install -r <(python sdk/packaging/requirements.py torch rerun)
+python -m pip install -e './sdk[torch,rerun]'
 ```
 
-```bash
-python -m pip install --no-deps -e sdk
-```
+This installs the SDK from the checkout with the capture and viewer dependencies. Reading local recordings requires no server.
 
-The first command installs the capture and viewer dependencies. The second installs the SDK from the checkout. Reading local recordings requires no server.
-
-Add extras by naming them in the first command, for example `requirements.py rerun flight lightning`:
+Add extras by naming them in the brackets, for example `'./sdk[torch,rerun,flight,lightning]'`:
 
 - `rerun`: the Rerun viewer's SDK, for `--rerun` below. Rerun's `rerun` command and viewer send anonymous usage analytics unless you run `rerun analytics disable` once, as each user on each machine that opens a recording; TensorQuill sends none (see [No telemetry](README.md#no-telemetry)).
 - `lightning`: PyTorch Lightning.
@@ -27,7 +23,7 @@ Add extras by naming them in the first command, for example `requirements.py rer
 
 Keep the job's own PyTorch build. TensorQuill needs PyTorch 2.6 or later, and an installed 2.6 or later meets the requirement as it is. CI runs the tests on CPU builds of PyTorch 2.6 and 2.15 for every change, and on 2.6, 2.9, 2.10, 2.14 and 2.15 every night (`.github/workflows/ci.yml`). NumPy is not required, except by the `rerun` extra.
 
-**The detectors and the server.** The detectors are the rules that read the records and report incidents. They run in Python, and need nothing more on a local file. To stream a job to a server you need the `tensorquill-server` binary and `pyarrow`: `python -m tensorquill serve` starts the server and runs the detectors beside it (section 5). Until the package is on PyPI, build the binary from the clone (this needs a Rust toolchain) and say where it is:
+**The detectors and the server.** The detectors are the rules that read the records and report incidents. They run in Python, and need nothing more on a local file. To stream a job to a server you need the `tensorquill-server` program and `pyarrow`: `python -m tensorquill serve` starts the server and runs the detectors beside it (section 5). Once the package is on PyPI its wheel for Linux x86-64 and arm64 and macOS arm64 carries the program; an install from the clone has none, so build it (this needs a Rust toolchain) and say where it is:
 
 ```bash
 cargo build --release --manifest-path server/Cargo.toml

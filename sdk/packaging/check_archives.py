@@ -2,12 +2,14 @@
 
     python packaging/check_archives.py <dist-dir>
 
-Fails (exit 1) if tests, examples, experiments or bytecode ship, if either license file is missing
+The wheel is the `py3-none-any` one or a platform one (which also holds `.data/scripts/tensorquill-server`), and the
+sdist is the one a platform wheel is built from: it must carry the hook, the toolchain pin and the crate cargo builds
+the program from (Cargo.toml, Cargo.lock, src/, the page's files in ui/), and none of the crate's tests, examples or
+build output. Fails (exit 1) if tests, examples, experiments or bytecode ship, if either license file is missing
 or differs between the two archives, if the wheel's dist-info lacks exactly one METADATA (or the
 sdist exactly one PKG-INFO), if the metadata lacks the dual license expression, or if it carries
 author or maintainer fields the project owner has not chosen yet, or if the wheel requires anything of every
-install but `tensorquill-server` and pyarrow, or does not require the server of every install by a version range with
-no marker.
+install but pyarrow, or names `tensorquill-server`, a program in the wheel and no distribution, in any requirement.
 """
 import re
 import sys
@@ -16,7 +18,10 @@ import zipfile
 from pathlib import Path
 
 LICENSES = ["LICENSE-APACHE", "LICENSE-MIT"]
-FORBIDDEN_TOP = {"tests", "test", "examples", "experiments", "server", "docs"}
+FORBIDDEN_TOP = {"tests", "test", "examples", "experiments", "docs"}
+FORBIDDEN_SERVER = {"target", "tests", "examples", "fuzz", "packaging"}
+SDIST_CRATE = ["hatch_build.py", "rust-toolchain.toml", "server/Cargo.toml", "server/Cargo.lock", "server/src/main.rs",
+               "server/ui/index.html"]
 problems: list[str] = []
 
 
@@ -46,8 +51,11 @@ if wheels:
         distinfo = {n.split("/", 1)[0] for n in names if ".dist-info/" in n}
         check(len(distinfo) == 1, f"wheel: expected one dist-info directory, found {distinfo}")
         for n in names:
+            if n.endswith("/"):
+                continue  # a folder entry, as auditwheel's repair writes them
             top = n.split("/", 1)[0]
-            check(top == "tensorquill" or top in distinfo, f"wheel: unexpected top-level entry {n}")
+            program = len(distinfo) == 1 and n == f"{next(iter(distinfo))[: -len('.dist-info')]}.data/scripts/tensorquill-server"
+            check(top == "tensorquill" or top in distinfo or program, f"wheel: unexpected top-level entry {n}")
             check("__pycache__" not in n and not n.endswith((".pyc", ".pyo")), f"wheel: bytecode shipped: {n}")
         info = next(iter(distinfo)) if len(distinfo) == 1 else "<dist-info>"
         for lic in LICENSES:
@@ -61,15 +69,12 @@ if wheels:
         if meta:
             check_metadata(z.read(meta[0]).decode(), "wheel METADATA")
             header = z.read(meta[0]).decode().split("\n\n", 1)[0]
-            required = re.findall(r"^Requires-Dist: (tensorquill-server\b.*)$", header, re.M)
-            server = required[0] if len(required) == 1 else ""
-            check(bool(server) and ";" not in server and ">=" in server and "<" in server,
-                  f"wheel METADATA: expected one tensorquill-server requirement of every install, with a version range and "
-                  f"no marker, found {required}")
-            every = [r for r in re.findall(r"^Requires-Dist: (.+)$", header, re.M)
-                     if not re.search(r";\s*extra ==", r) and not r.startswith("tensorquill-server")]
+            required = re.findall(r"^Requires-Dist: (.+)$", header, re.M)
+            server = [r for r in required if re.match(r"tensorquill[-_.]server\b", r, re.I)]
+            check(not server, f"wheel METADATA: a requirement names tensorquill-server, a program in the wheel: {server}")
+            every = [r for r in required if not re.search(r";\s*extra ==", r)]
             check([re.split(r"[<>=!~ ;]", r, maxsplit=1)[0] for r in every] == ["pyarrow"],
-                  f"wheel METADATA: the package must require tensorquill-server and pyarrow alone; its other requirements of every install: {every}")
+                  f"wheel METADATA: the package must require pyarrow alone; its requirements of every install: {every}")
         scripts = [n for n in names if n == f"{info}/entry_points.txt"]
         entry_points = z.read(scripts[0]).decode() if scripts else ""
         for script in ("tensorquill = tensorquill.evidence:main", "tensorquill-mcp = tensorquill.mcp_server:main"):
@@ -84,8 +89,9 @@ if sdists:
             parts = n.split("/")
             check(parts[0] == root, f"sdist: entry outside {root}/: {n}")
             check(len(parts) < 2 or parts[1] not in FORBIDDEN_TOP, f"sdist: ships {n}")
+            check(len(parts) < 3 or parts[1] != "server" or parts[2] not in FORBIDDEN_SERVER, f"sdist: ships {n}")
             check("__pycache__" not in n and not n.endswith((".pyc", ".pyo")), f"sdist: bytecode shipped: {n}")
-        for needed in [*LICENSES, "README.md", "pyproject.toml", "PKG-INFO", "src/tensorquill/__init__.py"]:
+        for needed in [*LICENSES, "README.md", "pyproject.toml", "PKG-INFO", "src/tensorquill/__init__.py", *SDIST_CRATE]:
             check(f"{root}/{needed}" in names, f"sdist: {needed} missing")
         for lic in LICENSES:
             if f"{root}/{lic}" in names:

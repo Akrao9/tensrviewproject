@@ -1,9 +1,11 @@
 """Cheap packaging checks: no network, no build, no import of `tensorquill`.
 
-They pin what a release must carry: the dual `Apache-2.0 OR MIT` license in both packages with
-both license files shipped, the sdist kept to source, and no author or URL metadata that the
-project owner has not chosen yet. The wheel and sdist contents themselves are checked by the
-build job (see the packaging notes), because that needs a real `python -m build`.
+They pin what a release must carry: one distribution, `tensorquill`, whose platform wheels carry the
+`tensorquill-server` program (sdk/hatch_build.py), its version written in Cargo.toml and in the package and equal,
+the dual `Apache-2.0 OR MIT` license with both license files shipped, the sdist kept to the package's source and the
+crate's, and no author metadata that the project owner has not chosen yet. The wheel and sdist contents themselves
+are checked by packaging/check_wheel.py and packaging/check_archives.py on real builds (test_release_checks.py holds
+those checks).
 """
 
 import hashlib
@@ -94,9 +96,11 @@ def test_sdk_names_every_python_version_from_its_floor_in_its_classifiers():
 
 
 def test_sdk_build_backend_understands_pep_639():
-    requires = _toml(SDK / "pyproject.toml")["build-system"]["requires"]
-    versions = [int(m.group(1)) for r in requires if (m := re.fullmatch(r"setuptools\s*>=\s*(\d+)(?:\.\S*)?", r.strip()))]
-    assert versions and max(versions) >= 77, "license expressions and license-files need setuptools>=77"
+    build = _toml(SDK / "pyproject.toml")["build-system"]
+    assert build["build-backend"] == "hatchling.build"
+    versions = [tuple(int(n) for n in m.groups()) for r in build["requires"]
+                if (m := re.fullmatch(r"hatchling\s*>=\s*(\d+)\.(\d+)", r.strip()))]
+    assert versions and max(versions) >= (1, 27), "license expressions and license-files need hatchling>=1.27"
 
 
 def test_sdk_readme_is_declared_and_present():
@@ -104,10 +108,19 @@ def test_sdk_readme_is_declared_and_present():
     assert (SDK / "README.md").is_file()
 
 
-def test_sdist_is_kept_to_source():
-    manifest = (SDK / "MANIFEST.in").read_text().splitlines()
-    for line in ("prune tests", "prune examples"):
-        assert line in manifest, f"MANIFEST.in must contain '{line}': the sdist would ship tests without their conftest"
+def test_sdist_is_kept_to_the_package_and_the_crate():
+    """The sdist carries the package, the hook, and what cargo needs to build the program from it alone: the crate's
+    manifest, its lock (the hook builds with --locked), its source, the page's files it compiles in and the toolchain
+    pin. Not the tests or examples of either, which would not run from it."""
+    sdist = _toml(SDK / "pyproject.toml")["tool"]["hatch"]["build"]["targets"]["sdist"]
+    assert sdist["only-include"] == ["src/tensorquill", "hatch_build.py", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+    assert sdist["force-include"] == {
+        "../server/Cargo.toml": "server/Cargo.toml", "../server/Cargo.lock": "server/Cargo.lock",
+        "../server/src": "server/src", "../server/ui": "server/ui", "../server/LICENSE-APACHE": "server/LICENSE-APACHE",
+        "../server/LICENSE-MIT": "server/LICENSE-MIT", "../rust-toolchain.toml": "rust-toolchain.toml"}
+    for source in sdist["force-include"]:
+        assert (SDK / source).exists(), source
+    assert not (SDK / "MANIFEST.in").exists(), "hatchling does not read MANIFEST.in"
 
 
 @needs_server
@@ -117,23 +130,32 @@ def test_server_license_matches_the_sdk():
     assert "license-file" not in package, "the license is the SPDX expression alone, as in both pyproject.toml files"
 
 
-@needs_server
-def test_server_wheel_metadata_matches_the_crate():
-    """The server goes to PyPI as maturin wheels (server/pyproject.toml), not to crates.io."""
-    pyproject = _toml(SERVER / "pyproject.toml")
-    project = pyproject["project"]
-    assert project["name"] == _toml(SERVER / "Cargo.toml")["package"]["name"] == "tensorquill-server"
-    assert project["license"] == LICENSE_EXPRESSION
-    assert project["license-files"] == LICENSE_FILES
-    assert not [c for c in project.get("classifiers", []) if c.startswith("License ::")]
-    # One version number: maturin reads it from Cargo.toml when it is dynamic here.
-    assert "version" not in project and project["dynamic"] == ["version"]
-    assert pyproject["tool"]["maturin"]["bindings"] == "bin", "the wheel's content is the binary, as a script"
-    assert pyproject["build-system"]["build-backend"] == "maturin"
-    assert (SERVER / project["readme"]).is_file()
-    # The wheel has no Python in it, so its floor must not be tighter than the SDK's.
-    floor = lambda spec: tuple(int(n) for n in re.fullmatch(r">=(\d+)\.(\d+)", spec).groups())
-    assert floor(project["requires-python"]) <= floor(_project()["requires-python"])
+def _package_version() -> str:
+    """`__version__` as written in tensorquill/__init__.py, read without importing the package."""
+    source = (SDK / "src" / "tensorquill" / "__init__.py").read_text(encoding="utf-8")
+    (found,) = re.findall(r'^__version__ = "([^"]+)"$', source, flags=re.M)
+    return found
+
+
+def test_the_version_is_the_crates_in_the_package_and_in_the_build():
+    """The number is written twice, in server/Cargo.toml and in tensorquill/__init__.py, and the two must agree; the
+    wheel's metadata takes Cargo.toml's (hatchling's regex source), and the program reports Cargo.toml's. A built
+    wheel's three are compared by packaging/check_wheel.py."""
+    crate = _toml(SERVER / "Cargo.toml")["package"]["version"]
+    assert _package_version() == crate, f"tensorquill/__init__.py says {_package_version()}, Cargo.toml {crate}"
+    pyproject = _toml(SDK / "pyproject.toml")
+    assert "version" not in pyproject["project"] and pyproject["project"]["dynamic"] == ["version"]
+    source = pyproject["tool"]["hatch"]["version"]
+    assert source["path"] == "../server/Cargo.toml"
+    assert [m.group("version") for m in re.finditer(source["pattern"], (SERVER / "Cargo.toml").read_text())] == [crate]
+
+
+def test_nothing_in_the_tree_builds_a_distribution_named_tensorquill_server():
+    """One distribution: `tensorquill-server` is a program inside tensorquill's wheels, never a project of its own."""
+    found = [str(path.relative_to(ROOT)) for path in ROOT.rglob("pyproject.toml")
+             if not {".git", "target", "node_modules"} & set(path.parts)]
+    assert found == ["sdk/pyproject.toml"], found
+    assert _project()["name"] == "tensorquill"
 
 
 @needs_server
@@ -165,52 +187,31 @@ def test_no_contact_metadata_the_owner_has_not_chosen():
         for key in ("authors",):
             assert key not in package, f"server [package] {key} is set; the owner picks it at first publish"
         texts["server/Cargo.toml"] = (SERVER / "Cargo.toml").read_text()
-        server_project = _toml(SERVER / "pyproject.toml")["project"]
-        for key in ("authors", "maintainers"):
-            assert key not in server_project, f"server [project] {key} is set; the owner picks it at first publish"
-        texts["server/pyproject.toml"] = (SERVER / "pyproject.toml").read_text()
     for name, text in texts.items():
         assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text), f"{name} contains an email address"
 
 
-# --- the server package and pyarrow required, torch an extra, and the two console scripts -----
-#
-# The author's rules (v3 plan, Decisions: "Packaging and the release plan"): "Keep `tensorquill`
-# pure Python. It depends on the server package by version range, with no platform markers."
-# and "Document `uvx --from tensorquill tensorquill-mcp`."
+# --- pyarrow required, torch an extra, the two console scripts, and the program built by the hook ---------------
 
-def test_sdk_requires_the_server_and_pyarrow_and_offers_torch_as_an_extra():
-    """One `pip install tensorquill` brings the server program with it (the owner, Dec 14, 2026): the package requires
-    `tensorquill-server` by a version range with no platform marker, and pyarrow, which `serve` and the sender need, and
-    nothing else. torch is the `torch` extra, and no other extra names torch or the server."""
+
+def test_sdk_requires_pyarrow_alone_and_offers_torch_as_an_extra():
+    """One `pip install tensorquill` brings the server program (in the platform wheel) and pyarrow, which `serve` and
+    the sender need, and nothing else. torch is the `torch` extra; nothing names `tensorquill-server`, which is no
+    distribution."""
     project = _project()
-    requirement, arrow = project["dependencies"]
-    assert arrow == "pyarrow>=17"
-    assert ";" not in requirement, "no platform marker: the requirement holds on every platform"
-    assert re.fullmatch(r"tensorquill-server>=\d+(\.\d+)*,<\d+(\.\d+)*", requirement), requirement
+    assert project["dependencies"] == ["pyarrow>=17"]
     extras = project["optional-dependencies"]
     assert extras["torch"] == ["torch>=2.6"] and "server" not in extras
     for name, extra in extras.items():
+        assert not [d for d in extra if re.match(r"tensorquill[-_]server\b", d)], (name, extra)
         if name != "torch":
-            assert not [d for d in extra if re.match(r"(torch|tensorquill[-_]server)\b", d)], (name, extra)
+            assert not [d for d in extra if re.match(r"torch\b", d)], (name, extra)
 
 
-def test_sdk_range_holds_the_server_version_in_this_checkout():
-    """The range must take the server this checkout builds, or a release of the two would not install together."""
-    if not (SERVER / "Cargo.toml").exists():
-        pytest.skip("server/ not in this checkout")
-    requirement = _project()["dependencies"][0]
-    low, high = re.fullmatch(r"tensorquill-server>=([\d.]+),<([\d.]+)", requirement).groups()
-    number = lambda text: tuple(int(part) for part in text.split("."))  # noqa: E731
-    server = _toml(SERVER / "Cargo.toml")["package"]["version"]
-    assert number(low) <= number(server) < number(high), f"server {server} is outside {requirement}"
-
-
-def test_sdk_stays_pure_python():
-    build = _toml(SDK / "pyproject.toml")["build-system"]
-    assert build["build-backend"] == "setuptools.build_meta"
-    assert all(re.match(r"setuptools\b", r) for r in build["requires"]), build["requires"]
-    assert "ext-modules" not in _toml(SDK / "pyproject.toml").get("tool", {}).get("setuptools", {})
+def test_the_packages_python_stays_pure_and_the_hook_builds_the_program():
+    build = _toml(SDK / "pyproject.toml")
+    assert build["tool"]["hatch"]["build"]["hooks"]["custom"] == {}
+    assert build["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["src/tensorquill"]
     compiled = [p.name for p in (SDK / "src" / "tensorquill").rglob("*")
                 if p.suffix in (".c", ".cc", ".cpp", ".pyx", ".rs", ".so", ".pyd", ".dylib")]
     assert not compiled, f"not pure Python: {compiled}"
@@ -228,117 +229,118 @@ def test_sdk_console_scripts_are_the_reader_and_the_mcp_server():
         assert re.search(rf"^def {function}\(", source, re.M), f"{target} is not a function"
 
 
-def _helper(*args: str) -> "subprocess.CompletedProcess":
-    import subprocess
-    import sys
-
-    return subprocess.run([sys.executable, str(SDK / "packaging" / "requirements.py"), *args], capture_output=True,
-                          text=True, timeout=60)
-
-
-def test_the_install_helper_lists_the_extras_named_but_the_server_package():
-    """`packaging/requirements.py` stands in for `pip install -e .[extras]` until the server
-    package is on PyPI. It must drop that one requirement and nothing else, and list torch only when its extra is
-    named, as pip would."""
-    project = _project()
-    extras = sorted(project["optional-dependencies"])
-    done = _helper(*extras)
-    assert done.returncode == 0, done.stderr
-    own = [d for d in project["dependencies"] if not d.startswith("tensorquill-server")]
-    expected = own + [d for extra in extras for d in project["optional-dependencies"][extra]]
-    assert done.stdout.splitlines() == expected and "torch>=2.6" in expected
-    assert _helper().stdout.splitlines() == own == ["pyarrow>=17"] and _helper("server").returncode != 0
-    assert _helper("dev", "torch").stdout.splitlines() == [*own, "pytest", "torch>=2.6"]
-    assert _helper("no-such-extra").returncode != 0
-
-
-def test_the_install_helper_refuses_a_server_requirement_that_is_not_the_packages_own():
-    """The two-step install must not hide a server requirement dropped, given a marker, left without a range, or moved
-    into an extra."""
+@pytest.fixture
+def hook(monkeypatch):
+    """sdk/hatch_build.py, loaded with a stand-in for hatchling's hook interface (hatchling is the build's, not the
+    tests')."""
     import importlib.util
+    import sys
+    import types
 
-    spec = importlib.util.spec_from_file_location("requirements_helper", SDK / "packaging" / "requirements.py")
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
-    server, good = ["tensorquill-server>=0.1.0,<0.2"], {"torch": ["torch>=2.6"]}
-    assert helper.listed(server, good, ["torch"], "here") == ["torch>=2.6"]
-    for required, extras in (
-        ([], good),
-        (['tensorquill-server>=0.1.0,<0.2; sys_platform == "linux"'], good),
-        (["tensorquill-server"], good),
-        ([], {**good, "server": server}),
-        (server, {**good, "all": server}),
-    ):
-        with pytest.raises(SystemExit):
-            helper.listed(required, extras, [], "here")
+    names = ["hatchling", "hatchling.builders", "hatchling.builders.hooks", "hatchling.builders.hooks.plugin",
+             "hatchling.builders.hooks.plugin.interface"]
+    for name in names:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules[names[-1]].BuildHookInterface = object
+    spec = importlib.util.spec_from_file_location("tensorquill_hatch_build", SDK / "hatch_build.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def test_the_install_helper_reads_a_built_wheels_requirements(tmp_path):
-    """The `--wheel` mode `packaging/smoke.sh` uses, on metadata written as setuptools writes it."""
-    import zipfile
-
-    def listed(name: str, *requires: str, extras: tuple = ()) -> "subprocess.CompletedProcess":
-        wheel = tmp_path / name
-        metadata = "Metadata-Version: 2.4\nName: tensorquill\nVersion: 0.0.1\n" + "".join(
-            f"Provides-Extra: {extra}\n" for extra in ("dev", "torch", "flight")) + "".join(
-            f"Requires-Dist: {line}\n" for line in requires) + "\nThe long description, which may say Requires-Dist: x\n"
-        with zipfile.ZipFile(wheel, "w") as z:
-            z.writestr("tensorquill-0.0.1.dist-info/METADATA", metadata)
-        return _helper("--wheel", str(wheel), *extras)
-
-    good = ('pytest; extra == "dev"', 'torch>=2.6; extra == "torch"', "tensorquill-server<0.2,>=0.1.0",
-            'pyarrow>=17; extra == "flight"')
-    done = listed("good.whl", *good)
-    assert (done.returncode, done.stdout.splitlines()) == (0, []), done.stderr
-    done = listed("good.whl", *good, extras=("torch",))
-    assert (done.returncode, done.stdout.splitlines()) == (0, ["torch>=2.6"]), done.stderr
-    assert listed("good.whl", *good, extras=("nope",)).returncode != 0
-    assert listed("dropped.whl", *good[:2]).returncode != 0
-    assert listed("marked.whl", *good[:2], 'tensorquill-server<0.2,>=0.1.0; sys_platform == "linux"').returncode != 0
-    assert listed("extra.whl", *good[:2], 'tensorquill-server<0.2,>=0.1.0; extra == "flight"').returncode != 0
+@pytest.mark.parametrize("target,macos,tag", [
+    ("aarch64-apple-darwin", None, "macosx_11_0_arm64"),
+    ("aarch64-apple-darwin", "12.3", "macosx_12_0_arm64"),
+    ("x86_64-apple-darwin", "10.12", "macosx_10_12_x86_64"),
+    ("x86_64-unknown-linux-gnu", None, "linux_x86_64"),
+    ("aarch64-unknown-linux-gnu", None, "linux_aarch64"),
+])
+def test_the_wheel_is_tagged_for_the_target_cargo_built_for(hook, target, macos, tag):
+    """From cargo's target (`CARGO_BUILD_TARGET`, else rustc's host), not from the Python running the build: a Python
+    under Rosetta on an Apple silicon Mac reports x86_64 while rustup's native cargo builds for aarch64."""
+    assert hook.platform_tag(target, macos) == tag
 
 
-def test_the_installed_pair_check_needs_the_standard_library_only():
-    """`packaging/installed_pair.py` runs under the runner's or a container's bare Python, before anything is
+@pytest.mark.parametrize("target", ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc", "riscv64gc-unknown-linux-gnu"])
+def test_a_target_the_wheels_are_not_built_for_is_refused_with_the_switch_named(hook, target):
+    with pytest.raises(ValueError) as refused:
+        hook.platform_tag(target)
+    assert target in str(refused.value) and "TENSORQUILL_BUILD_SKIP_SERVER=1" in str(refused.value)
+
+
+def test_a_wheel_build_without_rust_says_so_and_names_the_switch(hook, monkeypatch, tmp_path):
+    """An sdist or tree built with no cargo (pip install --no-binary, or a platform with no wheel of its own) fails
+    with one message saying the program needs Rust and how to build the wheel without it; an editable build and a
+    build with the switch never look for cargo."""
+    class App:
+        def abort(self, message):
+            raise SystemExit(message)
+
+        def display_waiting(self, message):
+            pass
+
+    monkeypatch.setattr(hook.shutil, "which", lambda *args, **kwargs: None)
+    monkeypatch.setattr(hook.Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("TENSORQUILL_BUILD_SKIP_SERVER", raising=False)
+    build = hook.ServerBuildHook()
+    build.target_name, build.app, build.root = "wheel", App(), str(SDK)
+    with pytest.raises(SystemExit) as refused:
+        build.initialize("standard", {"shared_scripts": {}})
+    assert "cargo was not found" in str(refused.value) and "https://rustup.rs" in str(refused.value)
+    assert "TENSORQUILL_BUILD_SKIP_SERVER=1" in str(refused.value)
+    data = {"shared_scripts": {}}
+    build.initialize("editable", data)
+    monkeypatch.setenv("TENSORQUILL_BUILD_SKIP_SERVER", "1")
+    build.initialize("standard", data)
+    assert data == {"shared_scripts": {}}
+
+
+def test_the_host_target_is_read_from_rustc(hook):
+    text = "rustc 1.100.0 (abc 2026-11-26)\nbinary: rustc\nhost: aarch64-apple-darwin\nrelease: 1.100.0\n"
+    assert hook.host_target(text) == "aarch64-apple-darwin"
+    with pytest.raises(ValueError):
+        hook.host_target("rustc 1.100.0\n")
+
+
+def test_the_installed_package_check_needs_the_standard_library_only():
+    """`packaging/installed_package.py` runs under the runner's or a container's bare Python, before anything is
     installed: an import of anything else (torch, pyarrow, tomli) would fail there before the check began."""
     import ast
     import sys
 
-    tree = ast.parse((SDK / "packaging" / "installed_pair.py").read_text(encoding="utf-8"))
+    tree = ast.parse((SDK / "packaging" / "installed_package.py").read_text(encoding="utf-8"))
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level == 0}
     assert imported - {"__future__"} <= set(sys.stdlib_module_names), imported - set(sys.stdlib_module_names)
 
 
-
-def test_the_linux_install_script_runs_the_pair_check_on_the_floor_and_the_newest_python_by_digest():
-    """`packaging/linux_pair.sh` runs `installed_pair.py` in fresh containers of the SDK's floor and its newest
+def test_the_linux_install_script_runs_the_installed_check_on_the_floor_and_the_newest_python_by_digest():
+    """`packaging/linux_installed.sh` runs `installed_package.py` in fresh containers of the SDK's floor and its newest
     Python, each run by the digest it names (a tag moved later cannot change what was checked), offering pip the
-    folder of server wheels so that it must choose the platform's own."""
-    text = (SDK / "packaging" / "linux_pair.sh").read_text(encoding="utf-8")
+    folder of every wheel so that it must choose the platform's own."""
+    text = (SDK / "packaging" / "linux_installed.sh").read_text(encoding="utf-8")
     assert 'IMAGES="${IMAGES:-python:3.11-slim python:3.14-slim}"' in text
     assert "{{index .RepoDigests 0}}" in text and '"$digest" bash -ec' in text
-    assert 'python /in/installed_pair.py --server-wheel /in/server --sdk-wheel "/in/$SDK_WHEEL"' in text
-    assert 'cp "$HERE/installed_pair.py" "$STAGE/"' in text
-
+    assert 'python /in/installed_package.py --wheels /in/wheels' in text
+    assert 'cp "$HERE/installed_package.py" "$STAGE/"' in text
 
 
 def _manylinux_tag():
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("manylinux_tag", SERVER / "packaging" / "manylinux_tag.py")
+    spec = importlib.util.spec_from_file_location("manylinux_tag", SDK / "packaging" / "manylinux_tag.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 # What auditwheel 6.8.2 (`auditwheel show --json`) gave on Dec 3, 2026 for the aarch64 wheel of the server-wheels run
-# on main for d14380b7, and for that wheel with its program replaced by Debian's /usr/bin/sort (python:3.12-slim) and by
+# on main for d14380b7 (a tensorquill-server wheel then; the reading is of its program alone), and for that wheel with its program replaced by Debian's /usr/bin/sort (python:3.12-slim) and by
 # /usr/local/bin/python3.12, which needs libpython. Only the keys manylinux_tag.py reads are kept.
 REPORT_GOOD = {"pure": False, "overall_tag": "manylinux_2_17_aarch64", "external_libs": {}}
 REPORT_NEWER_GLIBC = {"pure": False, "overall_tag": "manylinux_2_38_aarch64", "external_libs": {}}
 REPORT_OUTSIDE_POLICY = {"pure": False, "overall_tag": "linux_aarch64", "external_libs": {"libpython3.12.so.1.0": None}}
-AARCH64 = "tensorquill_server-0.0.1-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl"
+AARCH64 = "tensorquill-0.0.1-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl"
 
 
 @needs_server
@@ -346,7 +348,7 @@ def test_a_tag_that_auditwheel_agrees_with_passes():
     tags = _manylinux_tag()
     assert tags.problems(AARCH64, REPORT_GOOD) == []
     # A tag that promises less than the program allows is no fault: a manylinux_2_28 tag on a 2.17 program.
-    assert tags.problems("tensorquill_server-0.0.1-py3-none-manylinux_2_28_aarch64.whl", REPORT_GOOD) == []
+    assert tags.problems("tensorquill-0.0.1-py3-none-manylinux_2_28_aarch64.whl", REPORT_GOOD) == []
     assert tags.glibc_of("manylinux2014_x86_64") == (2, 17, "x86_64")
     assert tags.glibc_of("manylinux_2_28_aarch64") == (2, 28, "aarch64")
     assert tags.glibc_of("linux_x86_64") is None
@@ -369,8 +371,8 @@ def test_a_program_that_needs_a_library_outside_the_policy_fails():
 @needs_server
 def test_a_tag_of_another_architecture_or_no_program_fails():
     tags = _manylinux_tag()
-    x86 = "tensorquill_server-0.0.1-py3-none-manylinux_2_17_x86_64.whl"
+    x86 = "tensorquill-0.0.1-py3-none-manylinux_2_17_x86_64.whl"
     assert any("names x86_64, auditwheel read aarch64" in line for line in tags.problems(x86, REPORT_GOOD))
     assert tags.problems(AARCH64, {**REPORT_GOOD, "pure": True}) == ["auditwheel finds no program or library in it"]
-    assert tags.problems("tensorquill_server-0.0.1-py3-none-linux_aarch64.whl", REPORT_GOOD) == [
+    assert tags.problems("tensorquill-0.0.1-py3-none-linux_aarch64.whl", REPORT_GOOD) == [
         "its file name's tag linux_aarch64 is no manylinux tag"]

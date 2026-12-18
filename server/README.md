@@ -7,13 +7,12 @@ report from the Python judge, and serves what it stored over a read-only HTTP AP
 `python -m tensorquill serve` starts it with the judge beside it.
 
 ```
-pip install tensorquill-server
+pip install tensorquill
 tensorquill-server --help
 ```
 
-This package holds no Python code. On the platforms below the wheel carries one program,
-`tensorquill-server`, which pip puts in the environment's scripts directory (`bin/` in a virtual
-environment):
+The program is no package of its own: the `tensorquill` wheel for each platform below carries it,
+and pip puts it in the environment's scripts directory (`bin/` in a virtual environment):
 
 | Platform | Wheel |
 |---|---|
@@ -21,15 +20,15 @@ environment):
 | Linux arm64, glibc 2.17 or newer | `manylinux_2_17_aarch64` |
 | macOS arm64 | `macosx_11_0_arm64` |
 
-On every other platform (Windows, Intel macOS, Alpine and other musl Linux) pip installs a
-fallback wheel that holds the license files and nothing else: the install succeeds and there is
-no `tensorquill-server` command. The `tensorquill` package still reads records files with its own
-detectors; `python -m tensorquill serve` needs the program. To get it there, build it from the
-source with `cargo build --release` in the `server` directory.
+On every other platform (Windows, Intel macOS, Alpine and other musl Linux) pip installs the
+`py3-none-any` wheel, which holds the Python package alone: the install succeeds and there is no
+`tensorquill-server` command. The package still reads records files with its own detectors;
+`python -m tensorquill serve` needs the program and says how to build it from the source:
+`cargo build --release` in the `server` directory, with `TENSORQUILL_SERVER_BIN` set to it.
 
 **Protocol.** The `tensorquill` package and this program must speak the same protocol number
 (`tensorquill-server protocol` prints it; 8 in this version). `python -m tensorquill serve` refuses
-a binary with another number and says which to install. Streaming works only between equals: a
+a program with another number and says to reinstall `tensorquill`. Streaming works only between equals: a
 sender of another protocol is refused with `INVALID_ARGUMENT`, nothing of its batch is stored, and
 the sender does not fall back to an older version.
 

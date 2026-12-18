@@ -11,7 +11,9 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
     && pip install --no-cache-dir pyarrow==17.0.0 numpy==1.26.4
 COPY tensorquill-server /usr/local/bin/tensorquill-server
 COPY sdk /opt/tensorquill/sdk
-RUN pip install --no-cache-dir --no-deps /opt/tensorquill/sdk && rm -rf /opt/tensorquill/sdk/build
+COPY server/Cargo.toml /opt/tensorquill/server/Cargo.toml
+RUN TENSORQUILL_BUILD_SKIP_SERVER=1 pip install --no-cache-dir --no-deps /opt/tensorquill/sdk \
+    && rm -rf /opt/tensorquill/sdk/build
 COPY multi_host_check.py /opt/tensorquill/multi_host_check.py
 ENV PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1
 WORKDIR /work

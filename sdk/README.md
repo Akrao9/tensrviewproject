@@ -494,8 +494,7 @@ From the repository root:
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install 'torch==2.14.1' -r <(python3 sdk/packaging/requirements.py dev rerun)
-.venv/bin/python -m pip install --no-deps -e sdk
+.venv/bin/python -m pip install 'torch==2.14.1' -e './sdk[dev,rerun]'
 cd sdk
 ../.venv/bin/python -m pytest
 ../.venv/bin/python examples/toy_moe.py --rerun

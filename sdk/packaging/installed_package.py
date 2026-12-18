@@ -1,34 +1,35 @@
-"""Install a built tensorquill wheel and a built tensorquill-server wheel together, and check that they work as one.
+"""Install tensorquill from a folder of its built wheels, as pip would from PyPI, and check that it works.
 
-    python packaging/installed_pair.py --server-wheel <tensorquill_server-*.whl> --sdk-wheel <tensorquill-*.whl>
-    python packaging/installed_pair.py --server-wheel <folder of server wheels> --sdk-wheel <tensorquill-*.whl>
+    python packaging/installed_package.py --wheels <folder of tensorquill-*.whl>
 
-Given a folder, pip chooses among the server wheels in it (--find-links), as it would among those on an index.
+pip chooses among the wheels in the folder (--find-links, no index for tensorquill): the platform's own where there
+is one, the `py3-none-any` wheel elsewhere. The check needs the platform's own: step 1 fails if pip took the wheel
+without the program.
 
 Optional: --python <interpreter that makes the virtual environment> (default: the one running this),
 --torch-index-url <url> (torch is installed from there first, such as PyTorch's CPU index), --work <folder>
 (default: a new temporary folder) and --keep (leave the folder; it is deleted otherwise).
 
 Standard library only, Python 3.11 or later. In a fresh virtual environment in a folder outside any checkout, with
-no TENSORQUILL_* variable, PYTHONPATH or PYTHONHOME passed on, it installs the server wheel and the SDK wheel with
-the torch, flight and mcp extras and no --no-deps, so that pip itself must find the SDK's own
-tensorquill-server range met by the server wheel given (from a folder, by the one pip chose there, with no index for it). Then, from a folder of its own:
+no TENSORQUILL_* variable, PYTHONPATH or PYTHONHOME passed on, it installs tensorquill from the folder alone, then its
+torch, flight and mcp extras, whose requirements come from PyPI. Then, from a folder of its own:
 
-1. the package imported is the installed one, and the binary it would start (judge.find_binary) is the one the
-   server wheel put beside the interpreter;
+1. the package imported is the installed one, the wheel pip took holds the program, and the program serve would start
+   (judge.find_binary) is the one that wheel put beside the interpreter;
 2. python -m tensorquill --help;
 3. a 30-step capture of a small model on the CPU, eager, with tensorquill.init;
 4. python -m tensorquill <the records file>, which writes the evidence beside it;
-5. the binary's protocol (tensorquill-server protocol) is the SDK's (judge.PROTOCOL);
+5. the program's protocol (tensorquill-server protocol) is the package's (judge.PROTOCOL), and its version
+   (tensorquill-server --version) the package's;
 6. python -m tensorquill serve --records <the records folder>: the protocol check passes, the read API's
    /v1/status says the judge's intake is on and gives the same protocol, and the rank's report read through
    /v1/runs/<run>/ranks/0/report is current through the last step of the file; then SIGTERM, and serve must
    exit 0 within 60 s;
 7. tensorquill-mcp on the records file answers initialize and tools/list over standard input and output.
 
-It exits 1 at the first step that fails, saying which and why, and 0 after the last. A server wheel of another
-protocol than the SDK's fails at step 5, and at step 6 if step 5 were taken out. Not checked: a GPU, torch.compile,
-streaming over Flight, and anything a platform without a server wheel (the fallback wheel) does.
+It exits 1 at the first step that fails, saying which and why, and 0 after the last. A program of another protocol
+than the package's fails at step 5, and at step 6 if step 5 were taken out. Not checked: a GPU, torch.compile,
+streaming over Flight, and what the `py3-none-any` wheel does (packaging/smoke.sh runs that one).
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve()
 # The checkout this file is in, when it is in one (sdk/packaging/); copied alone into a container it is in none.
 CHECKOUT = HERE.parents[2] if len(HERE.parents) > 2 and (HERE.parents[1] / "pyproject.toml").is_file() else None
-RUN = "installed-pair"
+RUN = "installed-package"
 EXTRAS = "torch,flight,mcp"
 STEPS = 30
 
@@ -77,10 +78,11 @@ import json, sys
 import tensorquill
 from tensorquill import judge
 from importlib import metadata
-wheel = metadata.distribution("tensorquill-server").read_text("WHEEL") or ""
-versions = {name: metadata.version(name) for name in ("tensorquill", "tensorquill-server", "torch", "pyarrow")}
+wheel = metadata.distribution("tensorquill").read_text("WHEEL") or ""
+versions = {name: metadata.version(name) for name in ("tensorquill", "torch", "pyarrow")}
 print(json.dumps({"file": tensorquill.__file__, "protocol": judge.PROTOCOL, "binary": judge.find_binary(), "versions": versions,
-                  "server": sorted(line.split(":", 1)[1].strip() for line in wheel.splitlines() if line.startswith("Tag:"))}))
+                  "version": tensorquill.__version__,
+                  "tags": sorted(line.split(":", 1)[1].strip() for line in wheel.splitlines() if line.startswith("Tag:"))}))
 """
 
 
@@ -89,7 +91,7 @@ class Failed(Exception):
 
 
 def say(text: str) -> None:
-    print(f"installed_pair: {text}", flush=True)
+    print(f"installed_package: {text}", flush=True)
 
 
 def run(command: list, env: dict, cwd: Path, what: str, timeout: float = 1800, stdin: str | None = None) -> str:
@@ -200,7 +202,7 @@ def mcp(script: Path, env: dict, proj: Path, records: Path) -> str:
     messages = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
          "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                    "clientInfo": {"name": "installed-pair", "version": "0"}}},
+                    "clientInfo": {"name": "installed-package", "version": "0"}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]
@@ -215,9 +217,9 @@ def mcp(script: Path, env: dict, proj: Path, records: Path) -> str:
 
 
 def check(args: argparse.Namespace, work: Path) -> None:
-    server_wheel, sdk_wheel = Path(args.server_wheel).resolve(), Path(args.sdk_wheel).resolve()
-    if not sdk_wheel.is_file() or not (server_wheel.is_file() or server_wheel.is_dir()):
-        raise Failed(f"{sdk_wheel} is not a file, or {server_wheel} is neither a file nor a folder")
+    wheels = Path(args.wheels).resolve()
+    if not wheels.is_dir() or not list(wheels.glob("tensorquill-*.whl")):
+        raise Failed(f"{wheels} is not a folder holding tensorquill-*.whl")
     if CHECKOUT is not None and inside(work, CHECKOUT):
         raise Failed(f"the work folder {work} is inside the checkout {CHECKOUT}")
     env = clean_env(work)
@@ -227,27 +229,24 @@ def check(args: argparse.Namespace, work: Path) -> None:
     pip = [python, "-m", "pip", "install", "--quiet", "--only-binary", ":all:"]
     if args.torch_index_url:
         run([*pip, "torch", "--index-url", args.torch_index_url], env, work, "pip install torch")
-    if server_wheel.is_dir():
-        # A folder of server wheels is offered to pip as an index offers them, the platform's own and the fallback
-        # side by side: pip must choose, and the fallback has no program, so step 1 fails if pip took it. No index
-        # for this one, so that a tensorquill-server on PyPI cannot stand in for the wheels given; the SDK's range
-        # is then resolved against the one installed.
-        run([*pip, "--no-index", "--find-links", server_wheel, "tensorquill-server"], env, work,
-            "pip install of tensorquill-server from the folder")
-        run([*pip, "--find-links", server_wheel, f"{sdk_wheel}[{EXTRAS}]"], env, work, "pip install of the SDK wheel")
-    else:
-        run([*pip, server_wheel, f"{sdk_wheel}[{EXTRAS}]"], env, work, "pip install of the two wheels")
-    say(f"installed {server_wheel.name} and {sdk_wheel.name}[{EXTRAS}] into {work / 'venv'}")
+    # tensorquill from the folder alone, so that a tensorquill on PyPI cannot stand in for the wheels given and pip
+    # must choose among them; then its extras, whose requirements come from PyPI, with the one installed kept.
+    run([*pip, "--no-index", "--find-links", wheels, "--no-deps", "tensorquill"], env, work,
+        "pip install of tensorquill from the folder")
+    run([*pip, "--find-links", wheels, f"tensorquill[{EXTRAS}]"], env, work, "pip install of its requirements")
+    say(f"installed tensorquill[{EXTRAS}] from {wheels} into {work / 'venv'}")
 
     proj = work / "proj"
     proj.mkdir()
     where = json.loads(run([python, "-c", WHERE], env, proj, "import tensorquill"))
     if not inside(Path(where["file"]), work / "venv"):
         raise Failed(f"tensorquill was imported from {where['file']}, not from the virtual environment")
+    if where["tags"] == ["py3-none-any"]:
+        raise Failed(f"pip took the wheel without the program (tags {where['tags']}) from {wheels}")
     binary = scripts / ("tensorquill-server.exe" if os.name == "nt" else "tensorquill-server")
     if where["binary"] is None or Path(where["binary"]).resolve() != binary.resolve():
         raise Failed(f"judge.find_binary() gives {where['binary']}, not the installed {binary}")
-    say(f"1. tensorquill from {where['file']}; tensorquill-server's wheel tags {', '.join(where['server'])}; the binary"
+    say(f"1. tensorquill from {where['file']}; the wheel taken is tagged {', '.join(where['tags'])}; the program"
         f" serve starts is {where['binary']}; versions {where['versions']}")
 
     run([python, "-m", "tensorquill", "--help"], env, proj, "python -m tensorquill --help")
@@ -272,7 +271,11 @@ def check(args: argparse.Namespace, work: Path) -> None:
     if spoken != str(where["protocol"]):
         raise Failed(f"the installed tensorquill-server speaks protocol {spoken} and the installed tensorquill needs "
                      f"protocol {where['protocol']}")
-    say(f"5. both speak protocol {spoken}")
+    reported = run([binary, "--version"], env, proj, "tensorquill-server --version").strip()
+    if reported != f"tensorquill-server {where['version']}" or where["versions"]["tensorquill"] != where["version"]:
+        raise Failed(f"the program reports {reported!r}; the package is {where['version']} and its metadata "
+                     f"{where['versions']['tensorquill']}")
+    say(f"5. the program and the package speak protocol {spoken}; the program reports {reported}")
 
     say(f"6. {serve_and_read(python, env, proj, records.parent, where['protocol'], steps[-1])}; serve stopped, exit 0")
     say(f"7. {mcp(scripts / 'tensorquill-mcp', env, proj, records)}")
@@ -280,14 +283,13 @@ def check(args: argparse.Namespace, work: Path) -> None:
 
 def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("--server-wheel", required=True)
-    parser.add_argument("--sdk-wheel", required=True)
+    parser.add_argument("--wheels", required=True)
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--torch-index-url")
     parser.add_argument("--work")
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args(argv)
-    work = Path(args.work).resolve() if args.work else Path(tempfile.mkdtemp(prefix="tensorquill-pair-"))
+    work = Path(args.work).resolve() if args.work else Path(tempfile.mkdtemp(prefix="tensorquill-installed-"))
     work.mkdir(parents=True, exist_ok=True)
     say(f"work folder {work}")
     try:
@@ -298,7 +300,7 @@ def main(argv: list | None = None) -> int:
     finally:
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
-    say("PASSED: the installed tensorquill and tensorquill-server work together")
+    say("PASSED: the installed tensorquill and its program work")
     return 0
 
 

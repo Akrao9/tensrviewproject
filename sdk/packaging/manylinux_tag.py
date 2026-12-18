@@ -1,6 +1,6 @@
-"""Check a Linux tensorquill-server wheel's platform tag against what auditwheel reads in its program.
+"""Check a Linux tensorquill wheel's platform tag against what auditwheel reads in its program.
 
-    python manylinux_tag.py <tensorquill_server-*-manylinux*.whl>
+    python manylinux_tag.py <tensorquill-*-manylinux*.whl>
 
 Runs auditwheel show --json on the wheel (auditwheel must be installed for the Python running this; it reads the
 program under .data/scripts as it reads a library) and fails (exit 1) when:

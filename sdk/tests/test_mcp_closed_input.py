@@ -1,7 +1,7 @@
 """A client that writes its requests and closes its input at once gets every answer before the server stops.
 
 A script that pipes lines into the server (`printf ... | tensorquill-mcp PATH`, as `packaging/smoke.sh` and
-`packaging/installed_pair.py` do) closes the server's input as soon as the lines are written. The specification
+`packaging/installed_package.py` do) closes the server's input as soon as the lines are written. The specification
 reads a closed input as the client's shutdown, and the MCP SDK then cancels whatever it is still answering, so on
 the SDK alone such a script lost the answers still being worked on: with initialize, notifications/initialized
 and tools/list piped, tools/list was answered in 3 of 20 runs (an Apple M1 Pro, Dec 4, 2026). The hand-written

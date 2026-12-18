@@ -1,35 +1,38 @@
-name: Server wheels
+name: Wheels
 
-# Builds `tensorquill-server` as Python wheels with maturin: Linux x86_64 and arm64 (tagged
-# manylinux_2_17), macOS arm64, and the fallback wheel every other platform gets. Each wheel is
-# checked (a Linux wheel's tag also against what auditwheel reads in its program), then installed
-# where pip has both it and the fallback to choose from, and installed with the SDK wheel built from
-# the same commit, which must accept it (the `pair` job). So the workflow also runs on a change to
-# the SDK's source, its pyproject.toml or its packaging scripts.
+# Builds the one distribution, `tensorquill`: its sdist and the py3-none-any wheel (no program) from the tree, then from
+# that sdist alone the platform wheels that carry the `tensorquill-server` program (sdk/hatch_build.py): Linux x86_64
+# and arm64 in the manylinux2014 images (glibc 2.17), retagged manylinux_2_17 by auditwheel after it reads the
+# program, and macOS arm64. Each file is checked (a Linux wheel's tag also against what auditwheel reads in its
+# program, and the program run where it can be), installed where pip has every wheel to choose from, and the
+# platform's own installed with its extras and made to capture, serve, judge and answer over MCP.
 #
-# Nothing here uploads unless the workflow is started by hand with `publish` set. The upload uses
-# PyPI trusted publishing: no token or password is stored in this repository or passed to a job.
+# The file keeps its name, server-wheels.yml, because PyPI's trusted publisher is bound to it. Nothing here uploads
+# unless the workflow is started by hand with `publish` set: then one job, after every build and check passed, checks
+# the whole set (one file a platform, one version, no tensorquill-server distribution, none over 100 MB) and uploads
+# it by trusted publishing, `pypi` only from main; a second run uploads what is missing (skip-existing). No token or
+# password is stored in this repository or passed to a job.
 #
 # Every action is pinned to the commit its tag named on Dec 2, 2026 (for the PyPI upload, the head of its
 # release/v1 branch), read with the GitHub API, the tag and the release it was in a comment beside it: a tag
-# moved later cannot change what builds or uploads the wheels.
+# moved later cannot change what builds or uploads the files.
 
 on:
   push:
     branches: [main]
-    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml", "rust-toolchain.toml"]
+    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/hatch_build.py", "sdk/packaging/**", ".github/workflows/server-wheels.yml", "rust-toolchain.toml"]
   pull_request:
-    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml", "rust-toolchain.toml"]
+    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/hatch_build.py", "sdk/packaging/**", ".github/workflows/server-wheels.yml", "rust-toolchain.toml"]
   workflow_dispatch:
     inputs:
       publish:
-        description: Upload the wheels after they pass (trusted publishing; `pypi` only from main)
+        description: Upload every file after they all pass (trusted publishing; `pypi` only from main)
         type: choice
         options: [none, testpypi, pypi]
         default: none
 
 # A run started by hand is in its own group and is never cancelled: a push to main must not stop
-# an upload half way, which could leave PyPI with the fallback wheel and no platform wheels.
+# an upload half way.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
@@ -38,8 +41,42 @@ permissions:
   contents: read
 
 jobs:
+  sdist:
+    name: Sdist and the wheel without the program
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (v7.0.1)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7 (v7.1.0)
+        with:
+          python-version: "3.12"
+      - name: Build the sdist, and from it the py3-none-any wheel
+        env:
+          TENSORQUILL_BUILD_SKIP_SERVER: "1"
+        run: |
+          python -m pip install build twine
+          python -m build --outdir dist sdk
+          ls -l dist
+      - name: Check both files
+        run: |
+          python sdk/packaging/check_archives.py dist
+          python sdk/packaging/check_wheel.py wheel dist/tensorquill-*-py3-none-any.whl any
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 (v7.0.2)
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 (v7.0.2)
+        with:
+          name: wheel-any
+          path: dist/*.whl
+          if-no-files-found: error
+
   build:
-    name: Build, ${{ matrix.platform }}
+    # From the sdist alone, so that what is uploaded as source is shown to build the program (cargo build --locked).
+    name: Build from the sdist, ${{ matrix.platform }}
+    needs: sdist
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -48,37 +85,52 @@ jobs:
         include:
           - platform: manylinux_2_17_x86_64
             runner: ubuntu-latest
-            target: x86_64
-            manylinux: "2014"
+            arch: x86_64
           # A native arm64 runner: the build runs in the arm64 manylinux2014 image, with no emulation.
           - platform: manylinux_2_17_aarch64
             runner: ubuntu-24.04-arm
-            target: aarch64
-            manylinux: "2014"
+            arch: aarch64
           - platform: macosx_arm64
             runner: macos-15
-            target: aarch64
-            manylinux: ""
+            arch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (v7.0.1)
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7 (v7.1.0)
         with:
           python-version: "3.12"
-      - name: Build the wheel
-        # On Linux the action runs maturin inside quay.io/pypa/manylinux2014_<arch> (glibc 2.17),
-        # which is what makes the wheel manylinux_2_17. On macOS it runs on the runner itself.
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1 (v1.51.0)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (v8.0.2)
         with:
-          command: build
-          working-directory: server
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux }}
-          args: --release --locked --out dist
-      - name: Check the wheel's tag and contents
+          name: sdist
+          path: sdist
+      - name: Build the wheel in the manylinux2014 image and retag it
+        # The hook tags the wheel linux_<arch>; auditwheel reads the program's symbol versions and the libraries it
+        # needs and retags it manylinux_2_17 (manylinux2014), or fails if the program needs more than that allows.
+        if: runner.os == 'Linux'
         run: |
-          ls -l server/dist
-          test "$(ls server/dist/*.whl | wc -l)" -eq 1
-          python server/packaging/check_wheel.py wheel server/dist/*.whl ${{ matrix.platform }}
+          docker run --rm -v "$PWD/sdist:/sdist:ro" -v "$PWD/wheelhouse:/out" quay.io/pypa/manylinux2014_${{ matrix.arch }} bash -ec '
+            (ldd --version || true) | sed -n 1p
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            . "$HOME/.cargo/env"
+            mkdir /build && tar -xzf /sdist/tensorquill-*.tar.gz -C /build && cd /build/tensorquill-*/
+            rustup toolchain install
+            /opt/python/cp312-cp312/bin/python -m venv /tmp/b
+            /tmp/b/bin/pip install -q build auditwheel==6.8.2
+            /tmp/b/bin/python -m build --wheel --outdir /tmp/built .
+            /tmp/b/bin/auditwheel repair --plat manylinux_2_17_${{ matrix.arch }} -w /out /tmp/built/*.whl
+          '
+      - name: Build the wheel
+        if: runner.os == 'macOS'
+        run: |
+          mkdir build && tar -xzf sdist/tensorquill-*.tar.gz -C build
+          cd build/tensorquill-*/
+          rustup toolchain install
+          python -m pip install build
+          python -m build --wheel --outdir "$GITHUB_WORKSPACE/wheelhouse" .
+      - name: Check the wheel's tag, contents, version and program
+        run: |
+          ls -l wheelhouse
+          test "$(ls wheelhouse/*.whl | wc -l)" -eq 1
+          python sdk/packaging/check_wheel.py wheel wheelhouse/*.whl ${{ matrix.platform }}
       - name: auditwheel agrees with the tag
         # auditwheel reads the program's glibc symbol versions and the libraries it needs, and exits 0 whatever tag
         # that allows; manylinux_tag.py fails when the file name's tag promises more (an older glibc, another
@@ -87,67 +139,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python -m pip install auditwheel==6.8.2
-          python server/packaging/manylinux_tag.py server/dist/*.whl
+          python sdk/packaging/manylinux_tag.py wheelhouse/*.whl
       - name: Install and run on glibc 2.17
         # The oldest system the tag promises. The image is the one the wheel was built in, used
         # here only for its old glibc and its Python.
         if: runner.os == 'Linux'
         run: |
-          docker run --rm -v "$PWD/server/dist:/dist:ro" quay.io/pypa/manylinux2014_${{ matrix.target }} bash -ec '
-            ldd --version | head -n 1
+          docker run --rm -v "$PWD/wheelhouse:/dist:ro" -v "$PWD/sdk/packaging:/packaging:ro" quay.io/pypa/manylinux2014_${{ matrix.arch }} bash -ec '
+            (ldd --version || true) | sed -n 1p
             /opt/python/cp312-cp312/bin/python -m venv /tmp/venv
-            /tmp/venv/bin/pip install --no-index /dist/*.whl
+            /tmp/venv/bin/pip install --no-index --no-deps /dist/*.whl
+            /tmp/venv/bin/python /packaging/check_wheel.py installed ${{ matrix.platform }}
             /tmp/venv/bin/tensorquill-server --help
             /tmp/venv/bin/tensorquill-server protocol
           '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 (v7.0.2)
         with:
           name: wheel-${{ matrix.platform }}
-          path: server/dist/*.whl
-          if-no-files-found: error
-
-  fallback:
-    name: Fallback wheel
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (v7.0.1)
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7 (v7.1.0)
-        with:
-          python-version: "3.12"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (v8.0.2)
-        with:
-          pattern: wheel-*
-          merge-multiple: true
-          path: built
-      - name: Make it from each platform wheel; the three results must be the same file
-        run: |
-          n=0
-          for wheel in built/*.whl; do
-            n=$((n + 1))
-            python server/packaging/fallback_wheel.py "$wheel" "fallback-$n"
-          done
-          test "$n" -eq 3
-          cmp fallback-1/*.whl fallback-2/*.whl
-          cmp fallback-1/*.whl fallback-3/*.whl
-          python server/packaging/check_wheel.py wheel fallback-1/*.whl any
-      - name: Metadata renders on PyPI
-        run: |
-          python -m pip install twine
-          twine check --strict built/*.whl fallback-1/*.whl
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 (v7.0.2)
-        with:
-          name: wheel-any
-          path: fallback-1/*.whl
+          path: wheelhouse/*.whl
           if-no-files-found: error
 
   install:
     # pip is offered every wheel, as it is on PyPI, and must take the platform's own where there
-    # is one and the fallback elsewhere. A job that only ran `pip install` would pass on any
-    # platform, because the fallback always installs; so each job checks which wheel was taken.
+    # is one and the py3-none-any wheel elsewhere. A job that only ran `pip install` would pass on any
+    # platform, because the py3-none-any wheel always installs; so each job checks which wheel was taken.
     name: Install, ${{ matrix.runner }} expects ${{ matrix.platform }}
-    needs: [build, fallback]
+    needs: [sdist, build]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
@@ -183,31 +200,37 @@ jobs:
           test "$(ls dist/*.whl | wc -l)" -eq 4
           python -m venv venv
           if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
-          "$bin/python" -m pip install --no-index --find-links dist tensorquill-server
-          "$bin/python" server/packaging/check_wheel.py installed ${{ matrix.platform }}
+          "$bin/python" -m pip install --no-index --no-deps --find-links dist tensorquill
+          "$bin/python" sdk/packaging/check_wheel.py installed ${{ matrix.platform }}
           echo "bin=$bin" >> "$GITHUB_ENV"
-      - name: Run the binary
+      - name: Run the program
         if: matrix.platform != 'any'
         run: |
           "$bin/tensorquill-server" --help
           "$bin/tensorquill-server" protocol
-      - name: Alpine (musl) gets the fallback
+      - name: Without the program, the package imports and serve says why it cannot start
+        if: matrix.platform == 'any'
+        run: |
+          "$bin/python" -c "import tensorquill; print(tensorquill.__file__, tensorquill.__version__)"
+          if "$bin/python" -m tensorquill serve --store store 2> serve.err; then cat serve.err; exit 1; fi
+          cat serve.err
+          grep -q "this platform's tensorquill wheel has no built tensorquill-server" serve.err
+      - name: Alpine (musl) gets the py3-none-any wheel
         if: matrix.platform == 'manylinux_2_17_x86_64'
         run: |
           docker run --rm -v "$PWD:/work:ro" python:3.12-alpine sh -ec '
             python -m venv /tmp/venv
-            /tmp/venv/bin/pip install --no-index --find-links /work/dist tensorquill-server
-            /tmp/venv/bin/python /work/server/packaging/check_wheel.py installed any
+            /tmp/venv/bin/pip install --no-index --no-deps --find-links /work/dist tensorquill
+            /tmp/venv/bin/python /work/sdk/packaging/check_wheel.py installed any
           '
 
-  pair:
-    # The SDK wheel built from this commit and the server wheels, installed together in a fresh virtual environment
-    # outside the checkout, must work as one: pip resolves the SDK's tensorquill-server range against the wheels
-    # offered (all four, so pip also chooses the platform's own), then a capture, the command line, serve with the
-    # judge until the read API shows the rank judged, and the MCP server (sdk/packaging/installed_pair.py). It fails
-    # when the SDK's protocol and the binary's differ. Nothing is uploaded from here.
-    name: Installed pair, ${{ matrix.runner }}, Python ${{ matrix.python }}
-    needs: [build, fallback]
+  installed:
+    # The platform's own wheel, chosen by pip from every wheel built, installed with its extras in a fresh virtual
+    # environment outside the checkout, must work: a capture, the command line, serve with the judge until the read
+    # API shows the rank judged, and the MCP server (sdk/packaging/installed_package.py). It fails when the package's
+    # protocol and the program's differ. Nothing is uploaded from here.
+    name: Installed package, ${{ matrix.runner }}, Python ${{ matrix.python }}
+    needs: [sdist, build]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -232,27 +255,22 @@ jobs:
         with:
           pattern: wheel-*
           merge-multiple: true
-          path: server-wheels
-      - name: Build the SDK wheel
-        run: |
-          python -m pip install build
-          python -m build --wheel --outdir "$RUNNER_TEMP/sdk-dist" sdk
-      - name: The installed SDK and server wheels work together
+          path: wheels
+      - name: The installed package works
         env:
           TORCH_INDEX_URL: ${{ matrix.torch-index }}
         run: |
-          test "$(ls server-wheels/*.whl | wc -l)" -eq 4
+          test "$(ls wheels/*.whl | wc -l)" -eq 4
           torch=()
           if [ -n "$TORCH_INDEX_URL" ]; then torch=(--torch-index-url "$TORCH_INDEX_URL"); fi
-          python sdk/packaging/installed_pair.py --server-wheel server-wheels \
-            --sdk-wheel "$RUNNER_TEMP"/sdk-dist/tensorquill-*.whl ${torch[@]+"${torch[@]}"}
+          python sdk/packaging/installed_package.py --wheels wheels ${torch[@]+"${torch[@]}"}
 
   publish:
-    # Runs only when a person starts the workflow and picks a target. The upload is authorized by
-    # PyPI trusted publishing: PyPI checks this repository, this file's name (server-wheels.yml)
-    # and the environment name (testpypi or pypi) against the publisher set up on the project.
+    # Runs only when a person starts the workflow and picks a target, after every build and check passed. The upload
+    # is authorized by PyPI trusted publishing: PyPI checks this repository, this file's name (server-wheels.yml) and
+    # the environment name (testpypi or pypi) against the publisher set up on the project.
     name: Publish to ${{ inputs.publish }}
-    needs: [build, fallback, install, pair]
+    needs: [sdist, build, install, installed]
     if: >-
       github.event_name == 'workflow_dispatch' &&
       (inputs.publish == 'testpypi' || (inputs.publish == 'pypi' && github.ref == 'refs/heads/main'))
@@ -263,17 +281,69 @@ jobs:
     permissions:
       id-token: write # the short-lived identity PyPI exchanges for an upload; no stored secret
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (v7.0.1)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7 (v7.1.0)
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (v8.0.2)
         with:
-          pattern: wheel-*
+          pattern: "{sdist,wheel-*}"
           merge-multiple: true
           path: dist
-      - run: ls -l dist && test "$(ls dist/*.whl | wc -l)" -eq 4
+      - name: The whole set, as it will be uploaded
+        # One wheel a platform and the sdist, one version, each wheel checked again (a platform wheel built without
+        # its program fails here), no file of a tensorquill-server distribution, and none over 100 MB.
+        run: python sdk/packaging/check_wheel.py release dist
       - name: Upload to TestPyPI
         if: inputs.publish == 'testpypi'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 (v1.14.3)
         with:
           repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+          skip-existing: true
       - name: Upload to PyPI
         if: inputs.publish == 'pypi'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 (v1.14.3)
+        with:
+          packages-dir: dist
+          skip-existing: true
+
+  testpypi-install:
+    # After a TestPyPI upload, the set installed back from TestPyPI: tensorquill alone from there (--no-deps), and pip
+    # must take the platform's own wheel; on Linux in containers (glibc and Alpine, sdk/packaging/testpypi_install.sh).
+    # TestPyPI's index can lag an upload by minutes, so each install is tried again for up to ten minutes.
+    name: Install from TestPyPI, ${{ matrix.runner }}
+    needs: publish
+    if: inputs.publish == 'testpypi'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+          - runner: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (v7.0.1)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7 (v7.1.0)
+        with:
+          python-version: "3.12"
+      - name: Linux, in containers
+        if: runner.os == 'Linux'
+        run: |
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if bash sdk/packaging/testpypi_install.sh; then exit 0; fi
+            sleep 60
+          done
+          exit 1
+      - name: macOS
+        if: runner.os == 'macOS'
+        run: |
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' server/Cargo.toml)
+          python -m venv venv
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if venv/bin/pip install --no-cache-dir --no-deps --index-url https://test.pypi.org/simple/ "tensorquill==$version"; then break; fi
+            sleep 60
+          done
+          venv/bin/python sdk/packaging/check_wheel.py installed macosx_arm64
+          venv/bin/tensorquill-server protocol

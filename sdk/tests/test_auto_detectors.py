@@ -287,7 +287,7 @@ def test_the_binary_is_looked_for_in_order(tmp_path, monkeypatch, capsys):
 
 
 def test_beside_the_interpreter_is_its_scripts_folder_its_own_folder_and_the_user_scripts(tmp_path, monkeypatch):
-    """Where a `tensorquill-server` wheel puts the binary, on PATH or not: the scripts folder
+    """Where the `tensorquill` wheel puts the program, on PATH or not: the scripts folder
     of the running interpreter, the folder the interpreter itself is in (a virtual
     environment's `python` is a link there, and is not followed), and `pip install --user`'s."""
     scripts, own, user = tmp_path / "scripts", tmp_path / "venv" / "bin", tmp_path / "user" / "bin"
