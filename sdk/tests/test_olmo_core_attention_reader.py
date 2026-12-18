@@ -12,7 +12,8 @@ Deliberate breaks, each taken out again (PyTorch 2.11.0, OLMo-core 2.6.0, macOS 
 reader's restore not putting the backend back, 11 of this file's 23 tests fail, among them the identity and
 bit-for-bit rows and the compiled blocks' row; with the reader's switch left out (the stand-in made but not put in
 the module's place), 19 fail; with `_readers_switched` in `probe.py` never calling a restore, 7 fail, and with it making no switch, 8; with the probe's
-eager stance taken out, the compiled blocks' row fails. Later (Dec 18, 2026, the same versions): with the reader switching
+eager stance taken out, the compiled blocks' row fails. Measured again after this file grew to 28 tests (same day and
+versions): 12, 20, 7 and 9 of them fail with those four breaks. Later (Dec 18, 2026, the same versions): with the reader switching
 a backend of any class, the row of another class fails; with any window switched, the three window rows fail.
 """
 

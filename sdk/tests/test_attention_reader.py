@@ -8,7 +8,8 @@ Deliberate breaks in `probe.py`'s `_readers_switched`, each taken out again (PyT
 2026): with no restore called, 5 of this file's tests fail, the restored-kernel rows among them, with the two
 reader rows of `test_per_block_compile.py` and three reader rows of `test_probe_on_a_model_sharded_on_one_rank.py`;
 with the switch left out (a restore recorded but no switch made), 5 fail here, with those two compiled rows and four
-reader rows of the one-rank file.
+reader rows of the one-rank file. Measured again here after this file grew to 20 tests (same day and versions): 10
+fail with no restore called and 11 with the switch left out.
 """
 
 from __future__ import annotations
@@ -166,12 +167,14 @@ def _listed_in_every_reader(records: list[dict], tmp_path, entry: dict, value: s
     """`entry` is the evidence's one `attention_not_read` entry and each attention kind reads `value`, naming the
     modules not judged while it is checked: in `build_evidence`, in a `RankJudge` fed one record at a time, in the
     command line's summary, in the judge's report, and in the MCP tools on the records file; and in the all-ranks
-    view of these records as rank 1 beside a rank that read every module, and its MCP answer."""
+    view of these records as rank 1 beside a rank that read every module, with the command line's summary of that
+    folder (`--rank all`) and its MCP answer; the judge's report read back is `build_evidence` (`_j5`)."""
     from tensorquill import evidence as ev
     from tensorquill import judge as jd
     from tensorquill.compare import open_run
 
     from _reader_helpers import call, write
+    from test_judge_report import _j5
 
     records = [{**r, "run_id": "attn"} for r in records]
     evidence = tensorquill.build_evidence(records)
@@ -191,6 +194,7 @@ def _listed_in_every_reader(records: list[dict], tmp_path, entry: dict, value: s
     assert f"Not checked (attention_not_read): {entry['reason']}" in ev.incident_summary(evidence)
     report = jd.report_from_evidence(fed, attempt=0, last_step=records[-1]["step"], steps=judge.count)
     assert entry in report["not_checked"]
+    assert _j5(tmp_path / "report", records) == []
     assert all(report["kind_checks"][kind] == evidence["kind_checks"][kind] for kind in ATTN_KINDS)
     answer = call(write(tmp_path / "file" / "attn.rank0.jsonl", records), "list_incidents")
     assert entry in answer["not_checked"]
@@ -202,6 +206,8 @@ def _listed_in_every_reader(records: list[dict], tmp_path, entry: dict, value: s
     write(folder / "attn.rank1.jsonl", [{**r, "rank": 1} for r in records])
     view = open_run("attn", source=folder)["evidence"]
     assert view["not_checked_by_rank"] == [{"rank": 1, "not_checked": evidence["not_checked"]}]
+    assert f"Not checked on rank 1 (attention_not_read): {entry['reason']}" in ev.incident_summary(
+        ev.all_ranks_evidence(folder))
     status = call(folder, "get_all_ranks_status")
     assert {**entry, "ranks": "1"} in status["not_checked"]
     for kind in ATTN_KINDS:
