@@ -234,6 +234,32 @@ def test_with_no_module_read_the_attention_kinds_read_unavailable(tmp_path):
         "step": PROBE_EVERY - 1}, "unavailable")
 
 
+def test_modules_switched_before_one_whose_switch_raises_are_put_back():
+    """`blocks.0.attn` is switched before `blocks.1.attn`'s switch raises; after every probe it holds its very kernel
+    again and training is bit for bit that of a run without a probe."""
+    model = Toy()
+    before = _kernels(model)
+    records = _train(model, attention_readers=[_Refusing("blocks.1.attn")])
+    assert all(p["attention_not_read"] == {"blocks.1": REFUSED} for p in _probes(records))
+    assert _kernels(model) == before
+    plain = Toy()
+    _train(plain, probe=None)
+    assert all(torch.equal(a, b) for a, b in zip(model.parameters(), plain.parameters()))
+
+
+def test_after_a_restore_that_raises_the_modules_switched_before_it_are_still_put_back():
+    """The probe puts the last switched back first: `blocks.1.attn`'s restore raises first, and `blocks.0.attn`, switched
+    before it, is still put back."""
+    model = Toy()
+    own = model.blocks[0].attn.kernel
+    reader = _RestoreFailsOnce()
+    reader.stuck = model.blocks[1].attn
+    with pytest.warns(RuntimeWarning, match="put back"):
+        records = _train(model, steps=PROBE_EVERY, attention_readers=[reader])
+    assert _probes(records)[0]["attention_restore_failed"] == {"blocks.1": "RuntimeError: planted in restore"}
+    assert model.blocks[0].attn.kernel is own
+
+
 class _Unreading(KernelReader):
     """Switches each module to a kernel that computes no call itself: it calls `unread` and the module's own kernel."""
 

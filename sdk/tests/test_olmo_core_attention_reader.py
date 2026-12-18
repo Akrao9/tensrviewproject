@@ -270,6 +270,27 @@ def test_the_switched_module_gives_the_output_of_its_own_backend(case):
     torch.testing.assert_close(switched, own, atol=TOLERANCE, rtol=TOLERANCE)
 
 
+def test_a_scale_of_the_module_s_own_gives_the_output_of_its_own_backend():
+    """An attention built with a softmax scale of its own (0.05, not the head size's -1/2 power) gives through the
+    switched backend the output of its own backend within `TOLERANCE`, with a window and document lengths."""
+    from olmo_core.nn.attention import Attention
+
+    torch.manual_seed(3)
+    attention = Attention(d_model=16, n_heads=4, n_kv_heads=2, window_size=3, softmax_scale=0.05)
+    _own_backends(attention)
+    kwargs = {"cu_doc_lens": torch.tensor([0, 5, 16, 32], dtype=torch.int32), "max_doc_len": 16}
+    x = torch.randn(2, 16, 16, generator=torch.Generator().manual_seed(4))
+    own = attention(x, **kwargs)
+    unread: list[str] = []
+    restore = OlmoCoreAttentionReader().switch(attention, unread.append)
+    try:
+        switched = attention(x, **kwargs)
+    finally:
+        restore()
+    assert unread == [] and attention.backend.scale == 0.05
+    torch.testing.assert_close(switched, own, atol=TOLERANCE, rtol=TOLERANCE)
+
+
 def test_packed_queries_keys_and_values_give_the_output_of_the_module_s_own_backend():
     """Queries, keys and values packed in one tensor of shape (batch, tokens, 3, heads, head size), as OLMo-core's fused
     attention passes them, go through PyTorch's call on the switched backend and give its own backend's output within

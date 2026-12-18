@@ -778,6 +778,7 @@ jobs:
             tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[documents]
             tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[documents-and-window]
             tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[lengths-without-their-longest]
+            tests/test_olmo_core_attention_reader.py::test_a_scale_of_the_module_s_own_gives_the_output_of_its_own_backend
             tests/test_olmo_core_attention_reader.py::test_packed_queries_keys_and_values_give_the_output_of_the_module_s_own_backend
             tests/test_olmo_core_attention_reader.py::test_the_probe_with_the_reader_on_blocks_compiled_one_by_one_adds_no_graph_and_enters_no_compiled_code
             tests/test_olmo_core_attention_reader.py::test_an_argument_pytorchs_backend_does_not_take_is_computed_by_the_module_s_own_backend_and_named[queries-and-keys-apart]
