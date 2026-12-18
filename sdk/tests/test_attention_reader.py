@@ -309,6 +309,11 @@ def test_a_reader_that_raises_listing_or_restoring_never_raises_into_training_an
     for probe in _probes(records):
         assert probe["attention"] == {} and "error" not in probe and "attention_not_read" not in probe
         assert probe["attention_reader_failed"] == {"_BrokenModules": "its modules() raised RuntimeError: planted in modules()"}
+    entry = next(e for e in tensorquill.build_evidence(records)["not_checked"] if e["check"] == "attention_not_read")
+    assert entry == {"check": "attention_not_read", "coverage": "none", "kinds": list(ATTN_KINDS),
+                     "readers": ["_BrokenModules"], "step": PROBE_EVERY - 1,
+                     "reason": "the attention reader _BrokenModules failed: its modules() raised RuntimeError: planted in"
+                               " modules()"}
 
     model = Toy()
     reader = _BrokenRestore()
@@ -376,6 +381,44 @@ def test_a_restore_that_raises_after_a_probe_that_raised_is_listed_too():
     assert "error" in first and first["attention_restore_failed"] == {"blocks.1": "RuntimeError: planted in restore"}
     entry = next(e for e in tensorquill.build_evidence(records)["not_checked"] if e["check"] == "attention_not_read")
     assert entry["modules"] == ["blocks.1"] and entry["reason"] == RESTORE_WHY and entry["step"] == PROBE_EVERY - 1
+
+
+class _NoteRaises(KernelReader):
+    @property
+    def note(self):
+        raise RuntimeError("planted in note")
+
+
+class _Unsayable:
+    def __str__(self):
+        raise TypeError("planted in __str__")
+
+
+class _UnreadingUnsayable(KernelReader):
+    """Switches each module to a kernel that calls `unread` with a reason whose `str()` raises, then its own kernel."""
+
+    def switch(self, module, unread):
+        own = module.kernel
+
+        class Back(nn.Module):
+            def forward(self, q, k, v):
+                unread(_Unsayable())
+                return own(q, k, v)
+
+        module.kernel = Back()
+        return lambda: setattr(module, "kernel", own)
+
+
+def test_a_note_or_a_reason_that_cannot_be_read_loses_no_probe_record_and_is_named():
+    for probe in _probes(_train(Toy(), attention_readers=[_NoteRaises()])):
+        assert "error" not in probe and set(probe["attention"]) == {"blocks.0", "blocks.1"}
+        assert probe["attention_reader_failed"] == {"_NoteRaises": "its note raised RuntimeError: planted in note"}
+        assert probe["attention_note"] == AttentionReader.note
+    for probe in _probes(_train(Toy(), attention_readers=[_UnreadingUnsayable()])):
+        assert "error" not in probe and probe["attention"] == {}
+        assert probe["attention_not_read"] == {
+            name: "it was not read, and its reader's reason could not be read as text: TypeError: planted in __str__"
+            for name in ("blocks.0", "blocks.1")}
 
 
 def test_another_threads_forward_during_the_probe_is_not_recorded():

@@ -986,13 +986,15 @@ class AttentionReader:
     record names a module by the probe block that holds it (`blocks.3` for `blocks.3.attn`, the key its attention
     has under `attention`), else by the name `modules` gave. A `switch` that raises leaves its module out, under the
     probe record's `attention_not_read` with the error; a `modules` that raises leaves the reader out, under
-    `attention_reader_failed` by the reader's class name; one restore that raises is under `attention_restore_failed`,
-    said in a warning, and the others are still made, and the evidence lists that module under `attention_not_read`
-    from that probe on, since it may still hold what the reader switched it to. A switched module that meets a call it cannot compute as the model's own kernel would computes it
-    with that kernel and calls `unread(why)`, which names the module under `attention_not_read`; it never records a
-    different attention. The probe record's `attention_note` says `note` when a module was switched. A forward
-    another thread makes while the probe runs is the switched module's to route; `OlmoCoreAttentionReader` gives it
-    the model's own kernel."""
+    `attention_reader_failed` by the reader's class name, where a `note` that raises is named too (the base's note
+    is said); a reason given to `unread` that cannot be made text still names the module. One restore that raises is
+    under `attention_restore_failed`, said in a warning, and the others are still made; the evidence lists that
+    module under `attention_not_read` from that probe on, since it may still hold what the reader switched it to. A
+    switched module that meets a call it cannot compute as the model's own kernel would computes it with that kernel
+    and calls `unread(why)`, which names the module under `attention_not_read`; it never records a different
+    attention. The probe record's `attention_note` says `note` when a module was switched. A forward another thread
+    makes while the probe runs is the switched module's to route; `OlmoCoreAttentionReader` gives it the model's own
+    kernel."""
 
     note = "attention switched to scaled_dot_product_attention for the probe"
 
@@ -1038,7 +1040,11 @@ def _readers_switched(model: nn.Module, state: ProbeState) -> Iterator[list[str]
             for name, module in found:
                 def unread(why: str, name: str = name) -> None:
                     try:
-                        state.attention_not_read.setdefault(name, str(why))
+                        try:
+                            said = str(why)
+                        except Exception as error:  # noqa: BLE001  the module is still named
+                            said = f"it was not read, and its reader's reason could not be read as text: {_short_error(error)}"
+                        state.attention_not_read.setdefault(name, said)
                     except Exception:  # noqa: BLE001  bookkeeping never reaches the forward
                         pass
 
@@ -1048,7 +1054,11 @@ def _readers_switched(model: nn.Module, state: ProbeState) -> Iterator[list[str]
                 except Exception as error:  # noqa: BLE001  that module is named as not read
                     state.attention_not_read[name] = f"switching it raised {_short_error(error)}"
             if switched:
-                notes.append(str(getattr(reader, "note", AttentionReader.note)))
+                try:
+                    notes.append(str(getattr(reader, "note", AttentionReader.note)))
+                except Exception as error:  # noqa: BLE001  the probe's record is kept
+                    state.attention_reader_failed[type(reader).__name__] = f"its note raised {_short_error(error)}"
+                    notes.append(AttentionReader.note)
         yield notes
     finally:
         for name, restore in reversed(undo):
