@@ -986,8 +986,9 @@ class AttentionReader:
     record names a module by the probe block that holds it (`blocks.3` for `blocks.3.attn`, the key its attention
     has under `attention`), else by the name `modules` gave. A `switch` that raises leaves its module out, under the
     probe record's `attention_not_read` with the error; a `modules` that raises leaves the reader out, under
-    `attention_reader_failed` by the reader's class name; one restore that raises is under `attention_restore_failed`
-    and the others are still made. A switched module that meets a call it cannot compute as the model's own kernel would computes it
+    `attention_reader_failed` by the reader's class name; one restore that raises is under `attention_restore_failed`,
+    said in a warning, and the others are still made, and the evidence lists that module under `attention_not_read`
+    from that probe on, since it may still hold what the reader switched it to. A switched module that meets a call it cannot compute as the model's own kernel would computes it
     with that kernel and calls `unread(why)`, which names the module under `attention_not_read`; it never records a
     different attention. The probe record's `attention_note` says `note` when a module was switched. A forward
     another thread makes while the probe runs is the switched module's to route; `OlmoCoreAttentionReader` gives it

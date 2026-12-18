@@ -254,7 +254,9 @@ def detect_attention_anomalies(
     when the capture said the probe was given and not run (`{"not_run": why}`, once: a model FSDP1
     shards, or whose ranks' probe options differ). An `attention_not_read` entry names each module a probe record
     lists under `attention_not_read` (an attention reader could not switch it, or met a call it could not compute
-    as the model's own kernel), with the first step and reason, so a model read in part is not read as healthy: while some probe read the attention of
+    as the model's own kernel), and each a probe record lists under `attention_restore_failed` (from that probe on: it
+    may still hold what the reader switched it to), with the first step and reason, so a model read in part is not
+    read as healthy: while some probe read the attention of
     any module its `coverage` is `partial` and the kinds stay checked on the modules read, each naming the others under
     `modules_not_judged`, as the `layers` entry does; with none read it is `none` and names the kinds, which read
     `unavailable`. Too few probes for
@@ -279,6 +281,7 @@ class _AttentionAnomalies:
         self.first_failure: tuple[int, Any] | None = None
         self.off: tuple[int, Any] | None = None
         self.not_read: dict[str, tuple[int, str]] = {}
+        self.restore_failed: dict[str, tuple[int, str]] = {}
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_AttentionAnomalies":
         shares, logits, found, affected, probe_steps = (
@@ -296,6 +299,10 @@ class _AttentionAnomalies:
                     failed += 1
                     if first_failure is None:
                         first_failure = (int(record["step"]), probe["error"])
+            restore = probe.get("attention_restore_failed") if isinstance(probe, dict) else None
+            if isinstance(restore, Mapping):
+                for name, why in restore.items():
+                    self.restore_failed.setdefault(str(name), (int(record["step"]), str(why)))
             attention = probe.get("attention") if isinstance(probe, dict) and "error" not in probe else None
             unread = probe.get("attention_not_read") if isinstance(probe, dict) and "error" not in probe else None
             if isinstance(unread, Mapping):
@@ -385,15 +392,21 @@ class _AttentionAnomalies:
                 "reason": f"the probe was not run: {why if isinstance(why, str) else json.dumps(why, separators=(',', ':'))}",
                 "step": step,
             })
-        if not_checked is not None and self.not_read:
-            names = sorted(self.not_read)
+        if not_checked is not None and (self.not_read or self.restore_failed):
+            said: dict[str, list[str]] = {name: [f"the probe read no attention of {name}: {why}"]
+                                          for name, (_, why) in self.not_read.items()}
+            for name, (at, why) in self.restore_failed.items():
+                said.setdefault(name, []).append(
+                    f"{name} was not put back after the probe at step {at}: its restore raised {why}, so it may still"
+                    " hold what the attention reader switched it to")
+            names = sorted(said)
             read = bool(probe_steps)
             not_checked.append({
                 "check": "attention_not_read",
                 "coverage": "partial" if read else "none",
                 **({} if read else {"kinds": list(_ev_common.ATTN_KINDS)}),
                 "modules": names,
-                "reason": "; ".join(f"the probe read no attention of {name}: {self.not_read[name][1]}" for name in names),
-                "step": min(step for step, _ in self.not_read.values()),
+                "reason": "; ".join(part for name in names for part in said[name]),
+                "step": min(step for step, _ in (*self.not_read.values(), *self.restore_failed.values())),
             })
         return [found[kind] for kind in _ev_common.ATTN_KINDS if kind in found]

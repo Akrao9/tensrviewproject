@@ -295,6 +295,63 @@ def test_a_reader_that_raises_listing_or_restoring_never_raises_into_training_an
     assert model.blocks[1].attn.kernel is own
 
 
+class _RestoreFailsOnce(KernelReader):
+    """At the first probe its restore of `blocks.1.attn` raises before it puts the kernel back; every other restore is
+    made. Later probes find that module no more (its kernel is not an `OwnKernel`), so their records look clean."""
+
+    def __init__(self) -> None:
+        self.failed = False
+
+    def switch(self, module, unread):
+        restore = super().switch(module, unread)
+        if module is self.stuck and not self.failed:
+            def broken():
+                self.failed = True
+                raise RuntimeError("planted in restore")
+            return broken
+        return restore
+
+
+RESTORE_WHY = ("blocks.1 was not put back after the probe at step 1: its restore raised RuntimeError: planted in restore,"
+               " so it may still hold what the attention reader switched it to")
+
+
+def test_a_restore_that_raises_is_warned_once_and_the_module_is_listed_from_that_probe_on_in_every_reader(tmp_path):
+    model = Toy()
+    reader = _RestoreFailsOnce()
+    reader.stuck = model.blocks[1].attn
+    with pytest.warns(RuntimeWarning) as warned:
+        records = _train(model, steps=3 * PROBE_EVERY, attention_readers=[reader])
+    said = [str(w.message) for w in warned if "put back" in str(w.message)]
+    assert said == ["TensorQuill's attention reader could not put back after the probe the module blocks.1 (RuntimeError:"
+                    " planted in restore): it may still hold what the reader switched it to, and the evidence lists it"
+                    " under not_checked (attention_not_read) from this step on."]
+    first, *later = _probes(records)
+    assert first["attention_restore_failed"] == {"blocks.1": "RuntimeError: planted in restore"}
+    assert later and all("attention_restore_failed" not in p and "attention_not_read" not in p for p in later)
+    assert all(set(p["attention"]) == {"blocks.0", "blocks.1"} for p in later)
+    _listed_in_every_reader(records, tmp_path, {
+        "check": "attention_not_read", "coverage": "partial", "modules": ["blocks.1"], "reason": RESTORE_WHY,
+        "step": PROBE_EVERY - 1}, "checked")
+
+
+def test_a_restore_that_raises_after_a_probe_that_raised_is_listed_too():
+    model = Toy()
+    reader = _RestoreFailsOnce()
+    reader.stuck = model.blocks[1].attn
+
+    def probe(m):
+        m(PROBE)
+        raise RuntimeError("planted after the forward")
+
+    with pytest.warns(RuntimeWarning):
+        records = _train(model, probe=probe, attention_readers=[reader])
+    first = _probes(records)[0]
+    assert "error" in first and first["attention_restore_failed"] == {"blocks.1": "RuntimeError: planted in restore"}
+    entry = next(e for e in tensorquill.build_evidence(records)["not_checked"] if e["check"] == "attention_not_read")
+    assert entry["modules"] == ["blocks.1"] and entry["reason"] == RESTORE_WHY and entry["step"] == PROBE_EVERY - 1
+
+
 def test_another_threads_forward_during_the_probe_is_not_recorded():
     """The probe records only its own thread's calls: a forward another thread makes while the probe runs is not
     recorded, whichever kernel it ran through."""

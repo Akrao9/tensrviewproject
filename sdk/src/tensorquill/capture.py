@@ -3780,6 +3780,13 @@ class Session:
                 _warn(f"TensorQuill could not shard again after the probe the FSDP2 unit{'s' if many else ''} {shown}:"
                       f" {'they hold their' if many else 'it holds its'} gathered parameters until FSDP2 shards"
                       f" {'them' if many else 'it'} again.", stacklevel=3)
+            if state.attention_restore_failed:
+                many = len(state.attention_restore_failed) != 1
+                shown = ", ".join(f"{name} ({why})" for name, why in state.attention_restore_failed.items())
+                _warn(f"TensorQuill's attention reader could not put back after the probe the module{'s' if many else ''}"
+                      f" {shown}: {'they' if many else 'it'} may still hold what the reader switched"
+                      f" {'them' if many else 'it'} to, and the evidence lists {'them' if many else 'it'} under not_checked"
+                      " (attention_not_read) from this step on.", stacklevel=3)
 
     def rebaseline_frozen(self, reason: str = "rebaselined") -> None:
         """Declare that the frozen parameters were changed on purpose (`frozen_check=`): each watched tensor takes a
