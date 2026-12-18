@@ -226,7 +226,9 @@ def _installed_program() -> tuple[str, str, str | None, bool] | None:
     the line points above DIR and the program is in DIR/bin (DIR\\Scripts on Windows), which is looked at too. A line
     of the form `../../bin/tensorquill-server` is the one such an install writes (pip installs it through the home
     scheme, whose scripts folder is two above its library folder; no other scheme of sysconfig on Python 3.9 or 3.12
-    gives that form), and its path, above DIR, holds nothing of this install, so only DIR/bin is looked at then."""
+    gives that form), and its path, above DIR, holds nothing of this install, so only DIR/bin is looked at then. `uv pip
+    install --target DIR` (uv 0.14.0) writes the line as `bin/tensorquill-server`, which is DIR/bin; a line without ".."
+    is the program only in that form, never a file of the same name inside the package."""
     import csv
     from importlib import metadata
 
@@ -237,7 +239,8 @@ def _installed_program() -> tuple[str, str, str | None, bool] | None:
     # RECORD itself, not `files`: Python 3.12 leaves out of `files` every file that is not there.
     for row in csv.reader((dist.read_text("RECORD") or "").splitlines()):
         entry = metadata.PackagePath(row[0]) if row else None
-        if entry is not None and entry.name in (BINARY_NAME, BINARY_NAME + ".exe") and ".." in entry.parts:
+        if (entry is not None and entry.name in (BINARY_NAME, BINARY_NAME + ".exe")
+                and (".." in entry.parts or entry.parts[:-1] == ("bin",))):
             recorded = os.path.normpath(str(dist.locate_file(entry)))
             moved = os.path.join(str(dist.locate_file("")), "Scripts" if os.name == "nt" else "bin", entry.name)
             target = entry.parts[:-1] == ("..", "..", "bin")
@@ -255,7 +258,9 @@ def missing_program(binary: str | None) -> str:
     with --target never is, even when its RECORD's path is in this interpreter's scripts folder; the wheel was
     installed elsewhere (`--prefix`, `--target`) and no file is at either place looked in, which a reinstall here
     would not fill and `--target DIR --upgrade` would fill only by replacing DIR/bin and every other script in it, so
-    it says to install the program into a new folder and set the variable; or this tensorquill came without one."""
+    it says to install the program into a new folder and set the variable; the wheel was installed with `uv pip install
+    --target`, whose RECORD's path is DIR/bin, and no file is there (uv fills a DIR/bin that was there before, so it
+    was removed), which is never answered with a reinstall here either; or this tensorquill came without one."""
     head = f"{BINARY_NAME} was not found: "
     if binary:
         return f"{head}{BINARY_ENV} names {binary}, which is no file"
@@ -273,6 +278,13 @@ def missing_program(binary: str | None) -> str:
                 f"install with --target moves it unless {os.path.dirname(moved)} was there before; the file at "
                 f"{recorded}, where its RECORD points, is above {folder}, where an install with --target puts nothing, "
                 f"so it is another install's; install it into a new folder NEW with pip install --no-deps --target NEW "
+                f"tensorquill=={__version__} and set {BINARY_ENV} to NEW/bin/{BINARY_NAME}")
+    if installed and installed[0] == os.path.normpath(installed[1]):
+        from . import __version__
+
+        folder = os.path.dirname(os.path.dirname(installed[1]))
+        return (f"{head}the tensorquill wheel installed in {folder} lists it at {installed[0]}, where its RECORD points, "
+                f"and no file is there; install it into a new folder NEW with pip install --no-deps --target NEW "
                 f"tensorquill=={__version__} and set {BINARY_ENV} to NEW/bin/{BINARY_NAME}")
     if (installed and not installed[3]
             and os.path.dirname(installed[0]) in map(os.path.normpath, _interpreter_folders())):

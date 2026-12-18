@@ -179,6 +179,50 @@ def test_a_file_above_a_target_folder_without_the_program_is_said_to_be_another_
         "NEW/bin/tensorquill-server")
 
 
+def test_a_program_installed_with_uv_target_is_found_in_the_target_folders_bin(no_program, monkeypatch, capsys):
+    """`uv pip install --target DIR` (uv 0.14.0) writes the program's line as bin/tensorquill-server, which is DIR/bin,
+    and puts the file there: it is named with the line a pip --target install gets."""
+    target = no_program / "deep" / "er" / "target"
+    installed_at(target, "bin/tensorquill-server")
+    program = program_file(target / "bin" / "tensorquill-server")
+    monkeypatch.syspath_prepend(str(target))
+    line = refusal(capsys, no_program)
+    assert line == (
+        f"python -m tensorquill serve: tensorquill-server was not found: the tensorquill wheel installed it at "
+        f"{program}, where serve does not look (beside this interpreter or on PATH, as an install with --prefix or "
+        f"--target leaves it); set TENSORQUILL_SERVER_BIN to {program}")
+
+
+@pytest.mark.parametrize("interpreter", ["elsewhere", "target"])
+def test_a_program_installed_with_uv_target_and_not_there_is_said_missing_from_the_target_folders_bin(
+        no_program, monkeypatch, capsys, interpreter):
+    """uv fills a DIR/bin that was there before, so the program is missing only when it was removed; the line names
+    DIR/bin once, and never a reinstall here, also when this interpreter's scripts folder is DIR/bin."""
+    target = no_program / "deep" / "er" / "target"
+    installed_at(target, "bin/tensorquill-server")
+    program_file(target / "bin" / "torchrun")
+    if interpreter == "target":
+        monkeypatch.setattr(sys, "executable", str(target / "bin" / "python"))
+    monkeypatch.syspath_prepend(str(target))
+    line = refusal(capsys, no_program)
+    assert line == (
+        f"python -m tensorquill serve: tensorquill-server was not found: the tensorquill wheel installed in {target} "
+        f"lists it at {target / 'bin' / 'tensorquill-server'}, where its RECORD points, and no file is there; install "
+        f"it into a new folder NEW with pip install --no-deps --target NEW tensorquill=={tensorquill.__version__} and "
+        "set TENSORQUILL_SERVER_BIN to NEW/bin/tensorquill-server")
+
+
+def test_a_file_of_that_name_inside_the_package_is_not_taken_for_the_program(no_program, monkeypatch, capsys):
+    """A RECORD line without ".." is the program only when it is bin/tensorquill-server itself: a file of the same name
+    in a bin folder of the package is package data."""
+    target = no_program / "deep" / "er" / "target"
+    installed_at(target, "tensorquill/bin/tensorquill-server")
+    program_file(target / "tensorquill" / "bin" / "tensorquill-server")
+    monkeypatch.syspath_prepend(str(target))
+    line = refusal(capsys, no_program)
+    assert "this platform's tensorquill wheel has no built tensorquill-server" in line
+
+
 def test_a_program_installed_with_prefix_and_removed_is_not_answered_with_a_reinstall_here(no_program, monkeypatch,
                                                                                           capsys):
     prefix = no_program / "prefix"
