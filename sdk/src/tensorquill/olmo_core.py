@@ -602,7 +602,9 @@ class OlmoCoreAttentionReader(AttentionReader):
     parallelism on, or with a dropout above 0 (which the FlashAttention 3 call leaves out), is not switched and is
     named there too. A forward another thread makes while the probe runs uses the module's own backend. Read against
     OLMo-core 2.6.0's `olmo_core.nn.attention` and tested on the CPU only, with a backend of the tests' own that makes
-    no `scaled_dot_product_attention` call, since OLMo-core builds only PyTorch's backend without CUDA."""
+    no `scaled_dot_product_attention` call, since OLMo-core builds only PyTorch's backend without CUDA; packed QKV is
+    tested on the backend itself, since OLMo-core builds its fused attention module only with flash_2. What
+    FlashAttention 2, 3 and 4 and Transformer Engine compute is read from OLMo-core's calls to them, not run."""
 
     note = "OLMo-core attention backend switched to PyTorch's scaled_dot_product_attention for the probe"
 

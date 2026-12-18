@@ -6,6 +6,12 @@ flash_2 and flash_3 dispatch compute (causal attention, the window as `(left, ri
 query heads, and with `cu_doc_lens` and `max_doc_len` each document as a sequence of its own, the output flattened over
 the batch) by an explicit softmax, one document at a time, and never calls `scaled_dot_product_attention`. What is
 held here is held against that backend, not against FlashAttention; nothing here has run on a GPU.
+
+Deliberate breaks, each taken out again (PyTorch 2.11.0, OLMo-core 2.6.0, macOS on arm64, Dec 18, 2026): with the
+reader's restore not putting the backend back, 11 of this file's 23 tests fail, among them the identity and
+bit-for-bit rows and the compiled blocks' row; with the reader's switch left out (the stand-in made but not put in
+the module's place), 19 fail; with `_readers_switched` in `probe.py` never calling a restore, 7 fail, and with it making no switch, 8; with the probe's
+eager stance taken out, the compiled blocks' row fails.
 """
 
 from __future__ import annotations
@@ -66,7 +72,8 @@ class OwnBackend(AttentionBackend):
 
     def forward(self, qkv, cu_doc_lens=None, cu_doc_lens_q=None, cu_doc_lens_k=None, max_doc_len=None,
                 max_doc_len_q=None, max_doc_len_k=None, local_k_slice=None, kv_cache_manager=None):
-        self.threads.append(threading.get_ident())
+        if not torch.compiler.is_compiling():
+            self.threads.append(threading.get_ident())
         q, k, v = qkv.unbind(2) if isinstance(qkv, torch.Tensor) else qkv
         batch, tokens, heads, dim = q.shape
         varlen = cu_doc_lens is not None and max_doc_len is not None
@@ -246,6 +253,72 @@ def test_the_switched_module_gives_the_output_of_its_own_backend(case):
         restore()
     assert unread == [] and seen == [1]
     torch.testing.assert_close(switched, own, atol=TOLERANCE, rtol=TOLERANCE)
+
+
+def test_packed_queries_keys_and_values_give_the_output_of_the_module_s_own_backend():
+    """Queries, keys and values packed in one tensor of shape (batch, tokens, 3, heads, head size), as OLMo-core's fused
+    attention passes them, go through PyTorch's call on the switched backend and give its own backend's output within
+    `TOLERANCE`, with a window and with document lengths. Called on the backend itself: OLMo-core builds its fused
+    attention module only with flash_2."""
+    for window, kwargs in ((None, {}), (3, {}),
+                           (None, {"cu_doc_lens": torch.tensor([0, 5, 16, 32], dtype=torch.int32), "max_doc_len": 11})):
+        attention = _attention(window, 4)
+        qkv = torch.randn(2, 16, 3, 4, 4, generator=torch.Generator().manual_seed(5))
+        own = attention.backend(qkv, **kwargs)
+        unread: list[str] = []
+        restore = OlmoCoreAttentionReader().switch(attention, unread.append)
+        seen = []
+        call = F.scaled_dot_product_attention
+        try:
+            F.scaled_dot_product_attention = lambda *a, **k: seen.append(1) or call(*a, **k)
+            switched = attention.backend(qkv, **kwargs)
+        finally:
+            F.scaled_dot_product_attention = call
+            restore()
+        assert unread == [] and seen == [1] and switched.shape == own.shape, (window, kwargs)
+        torch.testing.assert_close(switched, own, atol=TOLERANCE, rtol=TOLERANCE)
+
+
+def _compiled_blocks_run(probe: bool):
+    """`_train` on the model whose blocks are each compiled on their own (`Module.compile`) on a counting backend,
+    with the reader and the probe when `probe`. Returns the graphs compiled, the graphs compiled and compiled calls
+    made while each probe ran, and the records."""
+    torch._dynamo.reset()
+    count = {"graphs": 0, "calls": 0}
+
+    def counting(graph, inputs):
+        count["graphs"] += 1
+
+        def run(*args):
+            count["calls"] += 1
+            return graph.forward(*args)
+        return run
+
+    model = _model()
+    for block in model.blocks.values():
+        block.compile(backend=counting)
+    during = []
+
+    def run_probe(m):
+        before = dict(count)
+        out = m(IDS)
+        during.append((count["graphs"] - before["graphs"], count["calls"] - before["calls"]))
+        return out
+
+    options = {"probe": run_probe, "attention_readers": [OlmoCoreAttentionReader()]} if probe else {"probe": None}
+    records = _train(model, **options)
+    torch._dynamo.reset()
+    return count["graphs"], during, records
+
+
+def test_the_probe_with_the_reader_on_blocks_compiled_one_by_one_adds_no_graph_and_enters_no_compiled_code():
+    plain_graphs, _, _ = _compiled_blocks_run(False)
+    graphs, during, records = _compiled_blocks_run(True)
+    probes = _probes(records)
+    assert len(probes) == STEPS // PROBE_EVERY and plain_graphs > 0
+    assert graphs == plain_graphs and during == [(0, 0)] * len(probes)
+    for probe in probes:
+        assert set(probe["attention"]) == set(BLOCKS) and "attention_not_read" not in probe, probe
 
 
 NOT_TAKEN = {

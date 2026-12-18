@@ -3,6 +3,12 @@ a plain loop's model whose attention calls a kernel of its own, never `scaled_do
 written in the tests (`_attention_kernels.py`). OLMo-core's reader is held in `test_olmo_core_attention_reader.py`,
 the probe with a reader on blocks compiled one by one in `test_per_block_compile.py`, and on a sharded model in
 `test_probe_on_a_model_sharded_on_one_rank.py` and `test_probe_on_a_model_sharded_across_ranks.py`.
+
+Deliberate breaks in `probe.py`'s `_readers_switched`, each taken out again (PyTorch 2.15.0, macOS on arm64, Dec 18,
+2026): with no restore called, 5 of this file's tests fail, the restored-kernel rows among them, with the two
+reader rows of `test_per_block_compile.py` and three reader rows of `test_probe_on_a_model_sharded_on_one_rank.py`;
+with the switch left out (a restore recorded but no switch made), 5 fail here, with those two compiled rows and four
+reader rows of the one-rank file.
 """
 
 from __future__ import annotations
@@ -231,10 +237,28 @@ def test_another_threads_forward_during_the_probe_is_not_recorded():
     assert len(seen) == STEPS // PROBE_EVERY
 
 
+@pytest.mark.parametrize("kernel", [OwnKernel, SdpaKernel], ids=["own-kernel", "pytorchs-call"])
+def test_a_model_with_no_module_the_reader_knows_reads_as_without_the_reader(kernel):
+    """A reader whose `modules()` names nothing on the model switches nothing: the records are those of a run without
+    it, with no `attention_not_read`, whether the model's attention calls PyTorch's call or a kernel of its own."""
+
+    class Nothing(KernelReader):
+        def modules(self, model):
+            return []
+
+    read = _train(Toy(kernel), attention_readers=[Nothing()])
+    alone = _train(Toy(kernel))
+    assert _probes(read) == _probes(alone) and len(_probes(read)) == STEPS // PROBE_EVERY
+    assert all("attention_not_read" not in p and "attention_restore_failed" not in p for p in _probes(read))
+    if kernel is OwnKernel:
+        assert all(p["attention"] == {} and p["attention_note"] == "no scaled_dot_product_attention call seen"
+                   for p in _probes(read))
+
+
 @pytest.mark.parametrize("given, words", [
     (KernelReader(), "list or tuple"),
     ([object()], "not an attention reader"),
-])
+], ids=["a-reader-alone", "not-a-reader"])
 def test_attention_readers_are_checked_at_init(given, words):
     with pytest.raises(ValueError, match=words):
         tensorquill.init(Toy(), sink=tensorquill.MemorySink(), probe=PROBE, attention_readers=given)
