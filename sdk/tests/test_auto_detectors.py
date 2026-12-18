@@ -210,7 +210,7 @@ def test_a_binary_is_taken_only_when_it_reports_this_number(tmp_path):
     for other in (judge.PROTOCOL + 1, judge.PROTOCOL - 1):
         message = judge.protocol_problem(speaks(tmp_path / f"speaks-{other}", other))
         assert f"speaks protocol {other}" in message and f"needs protocol {judge.PROTOCOL}" in message
-        assert "pip install --upgrade tensorquill tensorquill-server" in message
+        assert "pip install --force-reinstall tensorquill" in message and "tensorquill-server)" not in message
 
 
 @stand_ins
@@ -281,10 +281,9 @@ def test_the_binary_is_looked_for_in_order(tmp_path, monkeypatch, capsys):
     assert judge.find_binary() == str(on_path)
     on_path.unlink()
     assert judge.find_binary() is None
-    # None at all: `serve` says what to install and which variable names one.
+    # None at all: `serve` says in one line what to do (test_serve_one_package.py holds each case's sentence).
     line = _serve_refusal(monkeypatch, capsys, tmp_path)
-    assert line.startswith("python -m tensorquill serve: tensorquill-server was not found (")
-    assert judge.INSTALL_HINT in line and judge.BINARY_ENV in line
+    assert line == f"python -m tensorquill serve: {judge.missing_program(None)}" and judge.BINARY_ENV in line
 
 
 def test_beside_the_interpreter_is_its_scripts_folder_its_own_folder_and_the_user_scripts(tmp_path, monkeypatch):
@@ -317,4 +316,4 @@ def test_a_wrong_name_in_the_environment_is_said_and_not_passed_over(tmp_path, m
     with pytest.raises(RuntimeError, match="cannot be read"):
         judge.binary_protocol(tmp_path / "missing")
     line = _serve_refusal(monkeypatch, capsys, tmp_path)
-    assert f"tensorquill-server was not found ({tmp_path / 'missing'})" in line
+    assert f"tensorquill-server was not found: {judge.BINARY_ENV} names {tmp_path / 'missing'}, which is no file" in line

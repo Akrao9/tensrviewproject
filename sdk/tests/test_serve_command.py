@@ -83,7 +83,8 @@ def test_without_the_binary_it_says_so_and_starts_nothing(tmp_path):
     done = _serve(tmp_path, "--store", str(tmp_path / "store"), TENSORQUILL_SERVER_BIN=str(tmp_path / "nowhere"))
     assert done.returncode == 2 and done.stdout == ""
     [said] = _own(done.stderr)
-    assert said.startswith("python -m tensorquill serve: tensorquill-server was not found (")
+    assert said == (f"python -m tensorquill serve: tensorquill-server was not found: TENSORQUILL_SERVER_BIN names "
+                    f"{tmp_path / 'nowhere'}, which is no file")
 
 
 def test_without_pyarrow_it_names_the_extra_and_starts_nothing(tmp_path):

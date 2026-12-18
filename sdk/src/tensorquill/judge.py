@@ -95,14 +95,17 @@ FLIGHT_EXTRA = "pip install 'tensorquill[flight]'"
 
 BINARY_ENV = "TENSORQUILL_SERVER_BIN"
 BINARY_NAME = "tensorquill-server"
-INSTALL_HINT = "pip install tensorquill-server"
+INSTALL_HINT = "pip install --force-reinstall tensorquill"
+BUILD_HINT = (f"cargo build --release --manifest-path server/Cargo.toml and set {BINARY_ENV} to its "
+              "server/target/release/tensorquill-server")
 PROTOCOL = 8
 _PROTOCOL_TIMEOUT = 10.0
 _protocols: dict[tuple[str, int, int], int | str] = {}
+_versions: dict[tuple[str, int, int], str | None] = {}
 
 
 def _beside_interpreter() -> str | None:
-    """The binary an installed `tensorquill-server` wheel put with this interpreter's scripts, whether or not
+    """The program the tensorquill wheel put with this interpreter's scripts, whether or not
     that folder is on `PATH` (a virtual environment that was never activated, `uvx`, `pip install --user`)."""
     import sysconfig
 
@@ -126,7 +129,7 @@ def _beside_interpreter() -> str | None:
 
 def find_binary(binary: str | os.PathLike[str] | None = None) -> str | None:
     """Where `tensorquill-server` is, or None: `binary`, else `TENSORQUILL_SERVER_BIN`, else the one beside
-    this interpreter (installed with `pip install tensorquill-server`), else the one on `PATH`. The first of
+    this interpreter (where the tensorquill wheel installs it), else the one on `PATH`. The first of
     these that is named is the answer, whether or not a file is there: a wrong `TENSORQUILL_SERVER_BIN` is said,
     not passed over."""
     import shutil
@@ -162,7 +165,7 @@ def binary_protocol(binary: str | os.PathLike[str]) -> int:
     if isinstance(answer, str):
         raise RuntimeError(
             f"{path} does not report a protocol number (`tensorquill-server protocol`: {answer}), so it is older "
-            f"than this tensorquill, which needs protocol {PROTOCOL}: {INSTALL_HINT} --upgrade, or rebuild it"
+            f"than this tensorquill, which needs protocol {PROTOCOL}: {INSTALL_HINT}, or rebuild it"
         )
     return answer
 
@@ -175,10 +178,77 @@ def protocol_problem(binary: str | os.PathLike[str]) -> str | None:
     except RuntimeError as error:
         return str(error)
     if spoken != PROTOCOL:
-        return (f"{binary} speaks protocol {spoken} and this tensorquill needs protocol {PROTOCOL}: install a "
-                "tensorquill and a tensorquill-server that match (pip install --upgrade tensorquill "
-                "tensorquill-server), or rebuild the binary from this source")
+        return (f"{binary} speaks protocol {spoken} and this tensorquill needs protocol {PROTOCOL}: reinstall "
+                f"tensorquill, whose wheel carries the program that matches it ({INSTALL_HINT}), or rebuild the "
+                "binary from this source")
     return None
+
+
+def binary_version(binary: str | os.PathLike[str]) -> str | None:
+    """The version `binary` reports (`tensorquill-server --version` prints `tensorquill-server <version>`), or None
+    when it reports none in that form; asked once per file (path, modification time and size) and process."""
+    path = str(binary)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key not in _versions:
+        try:
+            done = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=_PROTOCOL_TIMEOUT)
+            found = re.fullmatch(rf"{BINARY_NAME} (\S+)\s*", done.stdout.decode("ascii", "replace"))
+            _versions[key] = found.group(1) if done.returncode == 0 and found else None
+        except (OSError, subprocess.TimeoutExpired):
+            _versions[key] = None
+    return _versions[key]
+
+
+def version_note(binary: str | os.PathLike[str]) -> str | None:
+    """`serve`'s line when `binary`, of this protocol, reports another version than this tensorquill (an environment
+    upgraded part-way, a program built from another tree), or None. The protocol check is the refusal; this is
+    said and the program is started."""
+    from . import __version__
+
+    spoken = binary_version(binary)
+    if spoken is None or spoken == __version__:
+        return None
+    return (f"{binary} is {BINARY_NAME} {spoken} and this tensorquill is {__version__}; both speak protocol "
+            f"{PROTOCOL}, so it is started")
+
+
+def _installed_program() -> str | None:
+    """Where the installed tensorquill wheel put `tensorquill-server`, read from its RECORD, or None when the package
+    was installed without it (the `py3-none-any` wheel, an install for editing) or is not installed at all."""
+    import csv
+    from importlib import metadata
+
+    try:
+        dist = metadata.distribution("tensorquill")
+    except metadata.PackageNotFoundError:
+        return None
+    # RECORD itself, not `files`: Python 3.12 leaves out of `files` every file that is not there.
+    for row in csv.reader((dist.read_text("RECORD") or "").splitlines()):
+        entry = metadata.PackagePath(row[0]) if row else None
+        if entry is not None and entry.name in (BINARY_NAME, BINARY_NAME + ".exe") and ".." in entry.parts:
+            return os.path.normpath(str(dist.locate_file(entry)))
+    return None
+
+
+def missing_program(binary: str | None) -> str:
+    """`serve`'s one line when no program is found: `TENSORQUILL_SERVER_BIN` names no file; the wheel installed the
+    program and it is gone (uninstalling a `tensorquill-server` distribution built before the one package removes
+    the script both wrote); or this tensorquill came without one."""
+    head = f"{BINARY_NAME} was not found: "
+    if binary:
+        return f"{head}{BINARY_ENV} names {binary}, which is no file"
+    expected = _installed_program()
+    if expected:
+        return (f"{head}the tensorquill wheel installed it at {expected} and it is gone (uninstalling a "
+                f"{BINARY_NAME} package of an earlier build removes it too), so reinstall it: {INSTALL_HINT}")
+    return (f"{head}this platform's tensorquill wheel has no built {BINARY_NAME} (only the wheels for Linux x86-64 and "
+            f"arm64 and for macOS arm64 carry one, and an install for editing has none); build one from the "
+            f"repository with {BUILD_HINT}")
 
 PART_READS: list[dict[str, Any]] | None = None
 PART_READS_ENV = "TENSORQUILL_JUDGE_READS"
@@ -2257,8 +2327,7 @@ def serve_main(argv: list[str]) -> int:
             return 2
     binary = find_binary()
     if not binary or not os.path.isfile(binary):
-        _say(f"tensorquill-server was not found ({binary or 'not on PATH, and TENSORQUILL_SERVER_BIN is not set'}):"
-             f" {INSTALL_HINT}, or build it (cargo build in server/) and set TENSORQUILL_SERVER_BIN")
+        _say(missing_program(binary))
         return 2
     problem = protocol_problem(binary)
     if problem is not None:
@@ -2269,6 +2338,9 @@ def serve_main(argv: list[str]) -> int:
     except ImportError:
         _say(f"the judge reads the server's Parquet parts with pyarrow, which is not installed: {FLIGHT_EXTRA}")
         return 2
+    note = version_note(binary)
+    if note is not None:
+        _say(note)
     command = server_command(binary, args, os.getpid())
     env = dict(os.environ)
     if env.get(TOKEN_ENV):

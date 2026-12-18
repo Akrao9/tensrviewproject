@@ -793,8 +793,8 @@ class FlightSender:
             reads = next((found for found in map(_older_server_reads, texts) if found is not None), None)
             if reads is not None:
                 return OlderServer(
-                    f"the server at {self.endpoint} speaks an older protocol: upgrade tensorquill-server "
-                    f"(pip install -U tensorquill-server). It reads batch schema_version{'s' if ' ' in reads else ''} "
+                    f"the server at {self.endpoint} speaks an older protocol: upgrade the tensorquill that runs it "
+                    f"(pip install -U tensorquill). It reads batch schema_version{'s' if ' ' in reads else ''} "
                     f"{reads} and this tensorquill "
                     f"sends version {SCHEMA_VERSION}, the upload proof's, and sends no older version to a server that cannot "
                     f"check the proof, so it acknowledges nothing; {self.path} keeps every line, and "

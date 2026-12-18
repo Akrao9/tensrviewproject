@@ -29,7 +29,7 @@ from tensorquill.flight import FlightSender, file_identity, offset_path, write_o
 RECORDED = ("ArrowInvalid: Flight returned invalid argument error, with message: schema_version 2 is not supported; "
             "this server reads version 1. gRPC client debug context: INVALID_ARGUMENT:schema_version 2 is not "
             "supported; this server reads version 1. Client context: OK")
-SAID = "speaks an older protocol: upgrade tensorquill-server"
+SAID = "speaks an older protocol: upgrade the tensorquill that runs it (pip install -U tensorquill)"
 
 
 class Server(flight.FlightServerBase):

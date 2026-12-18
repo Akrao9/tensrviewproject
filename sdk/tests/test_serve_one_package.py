@@ -1,0 +1,110 @@
+"""`python -m tensorquill serve` and the one distribution: the wheel for a platform the server is built for installs
+`tensorquill-server` beside the interpreter and lists it in its RECORD; the `py3-none-any` wheel, an editable install
+and a source tree carry none. `serve` says in one line which of these it met when no program is found, and names a
+program of the same protocol but another version than the package before it starts it.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import sysconfig
+from pathlib import Path
+
+import pytest
+
+import tensorquill
+from tensorquill import judge
+
+from _judge_harness import HAS_PYARROW, SDK, serve_env
+
+stand_ins = pytest.mark.skipif(os.name == "nt", reason="the stand-in programs are shell scripts")
+
+
+def installed(venv: Path, *, program: bool) -> Path:
+    """A tensorquill distribution's metadata as pip leaves it in `venv`, its RECORD listing the program in the
+    scripts folder or not; returns the site-packages folder."""
+    site = venv / "lib" / "python3" / "site-packages"
+    info = site / f"tensorquill-{tensorquill.__version__}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.4\nName: tensorquill\nVersion: {tensorquill.__version__}\n",
+                                   encoding="utf-8")
+    lines = ["tensorquill/__init__.py,sha256=AAAA,1", f"{info.name}/METADATA,sha256=AAAA,1", f"{info.name}/RECORD,,"]
+    if program:
+        lines.append("../../../bin/tensorquill-server,sha256=AAAA,1")
+    (info / "RECORD").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return site
+
+
+@pytest.fixture
+def no_program(monkeypatch, tmp_path):
+    """No program by any of the ways `serve` looks: not named, not beside the interpreter, not on PATH."""
+    monkeypatch.delenv(judge.BINARY_ENV, raising=False)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setattr(sysconfig, "get_path", lambda name, *scheme: str(empty))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "elsewhere" / "python"))
+    return tmp_path
+
+
+def refusal(capsys, tmp_path) -> str:
+    assert judge.serve_main(["--store", str(tmp_path / "store")]) == 2
+    [line] = capsys.readouterr().err.splitlines()
+    assert not (tmp_path / "store").exists()
+    return line
+
+
+def test_a_tensorquill_that_came_without_the_program_says_how_to_build_one(no_program, monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(installed(no_program / "venv", program=False)))
+    line = refusal(capsys, no_program)
+    assert line.startswith("python -m tensorquill serve: tensorquill-server was not found: ")
+    assert "this platform's tensorquill wheel has no built tensorquill-server" in line
+    assert "cargo build --release --manifest-path server/Cargo.toml" in line
+    assert "set TENSORQUILL_SERVER_BIN to its server/target/release/tensorquill-server" in line
+    assert "pip install" not in line
+
+
+def test_a_program_the_wheel_installed_and_that_is_gone_is_said_missing_with_the_reinstall(no_program, monkeypatch,
+                                                                                         capsys):
+    """As after `pip uninstall tensorquill-server` of a distribution built before the one package: both wrote the same
+    script, and the uninstall removed it."""
+    monkeypatch.syspath_prepend(str(installed(no_program / "venv", program=True)))
+    line = refusal(capsys, no_program)
+    assert line.startswith("python -m tensorquill serve: tensorquill-server was not found: ")
+    assert f"the tensorquill wheel installed it at {no_program / 'venv' / 'bin' / 'tensorquill-server'}" in line
+    assert line.endswith("so reinstall it: pip install --force-reinstall tensorquill")
+    assert "cargo build" not in line
+
+
+def test_a_named_program_that_is_not_there_is_said_so(no_program, monkeypatch, capsys):
+    monkeypatch.setenv(judge.BINARY_ENV, str(no_program / "nowhere"))
+    line = refusal(capsys, no_program)
+    assert line == (f"python -m tensorquill serve: tensorquill-server was not found: {judge.BINARY_ENV} names "
+                    f"{no_program / 'nowhere'}, which is no file")
+
+
+def program(path: Path, version: str) -> Path:
+    """A stand-in that reports protocol 8 and `version`, and leaves a mark when it is started as the server."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\nif [ "$1" = protocol ]; then echo {judge.PROTOCOL}; exit 0; fi\n'
+                    f'if [ "$1" = --version ]; then echo "tensorquill-server {version}"; exit 0; fi\n'
+                    'touch "$0.ran"\nexit 3\n', encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@stand_ins
+@pytest.mark.skipif(not HAS_PYARROW, reason="needs the flight extra")
+@pytest.mark.parametrize("version", ["0.0.9", tensorquill.__version__])
+def test_a_program_of_the_same_protocol_and_another_version_is_named_and_started(tmp_path, version):
+    binary = program(tmp_path / "bin" / "tensorquill-server", version)
+    done = subprocess.run([sys.executable, "-m", "tensorquill", "serve", "--store", str(tmp_path / "store")],
+                          capture_output=True, text=True, timeout=120, cwd=SDK,
+                          env=serve_env(tmp_path, TENSORQUILL_SERVER_BIN=str(binary)))
+    said = [line for line in done.stderr.splitlines() if line.startswith("python -m tensorquill serve:")]
+    note = (f"python -m tensorquill serve: {binary} is tensorquill-server {version} and this tensorquill is "
+            f"{tensorquill.__version__}; both speak protocol {judge.PROTOCOL}, so it is started")
+    assert (note in said) == (version != tensorquill.__version__), said
+    assert (tmp_path / "bin" / "tensorquill-server.ran").exists(), done.stderr
