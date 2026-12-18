@@ -21,6 +21,7 @@ from test_not_a_step import BATCH, DIM, EXPERTS, Model, without_wall_clock
 from test_per_block_compile import WIDTH, Block as PerBlock, Stack, _DynamoLog, _entries
 
 ACCUMULATION = {"one": [1, 1, 1, 1], "two": [2, 2, 2, 1], "eight": [8, 8, 3]}
+NOT_READ = {"available": False, "reason": "the gradient is read once an update, after its last microbatch"}
 
 
 def run(counts, *, stated=True, noted="all", steps_by="manual", call="step", evaluate=False, warm_up=False,
@@ -109,7 +110,7 @@ def test_a_stated_count_that_differs_from_the_notes_is_recorded_and_the_notes_li
     assert [r["microbatches"] for r in records] == [2, 2, 2, 2]
     assert [r.get("microbatches_noted") for r in records] == [None, 1, None, None]
     block = tensorquill.build_evidence(records)["microbatches"]
-    assert block == {"known": 4, "unknown": 0, "counts": {"2": 4},
+    assert block == {"known": 4, "unknown": 0, "counts": {"2": 4}, "per_microbatch_gradients": NOT_READ,
                      "noted_differs": {"steps": 1, "first_step": 1, "stated": 2, "noted": 1}}
 
 
@@ -188,12 +189,26 @@ def test_the_evidence_counts_the_steps_by_their_count_and_the_unknown_and_the_ju
         r["step"] = step
     mixed = records + older
     want = tensorquill.build_evidence(mixed)
-    assert want["microbatches"] == {"known": 4, "unknown": 2, "counts": {"1": 1, "2": 2, "8": 1}}
+    assert want["microbatches"] == {"known": 4, "unknown": 2, "counts": {"1": 1, "2": 2, "8": 1},
+                                    "per_microbatch_gradients": NOT_READ}
     judge = ev.RankJudge(samples=False)
     judge.feed(mixed[:3])
     judge.feed(mixed[3:])
     assert judge.evidence()["microbatches"] == want["microbatches"]
     assert "microbatches" not in tensorquill.build_evidence(older)
+
+
+def test_where_an_update_covered_several_microbatches_the_evidence_says_no_gradient_is_read_for_each():
+    """The gradient is read once an update, so a run with accumulation lists gradient statistics of each
+    microbatch as unavailable with that reason, in `build_evidence` and from a `RankJudge` alike; a run whose
+    every update covered one microbatch has nothing to list."""
+    several = run([2, 2, 8, 1])
+    block = tensorquill.build_evidence(several)["microbatches"]
+    assert block["per_microbatch_gradients"] == NOT_READ
+    judge = ev.RankJudge(samples=False)
+    judge.feed(several)
+    assert judge.evidence()["microbatches"]["per_microbatch_gradients"] == NOT_READ
+    assert "per_microbatch_gradients" not in tensorquill.build_evidence(run([1, 1, 1, 1]))["microbatches"]
 
 
 def test_a_scalar_row_is_no_step_and_counts_neither_known_nor_unknown():
@@ -245,13 +260,15 @@ def test_the_cli_and_mcp_give_the_count(tmp_path, monkeypatch):
     out = tmp_path / "evidence.json"
     monkeypatch.setattr(sys, "argv", ["tensorquill", str(capture), "-o", str(out)])
     ev.main()
-    assert json.loads(out.read_text())["microbatches"] == {"known": 4, "unknown": 0, "counts": {"1": 1, "2": 2, "8": 1}}
+    assert json.loads(out.read_text())["microbatches"] == {"known": 4, "unknown": 0, "counts": {"1": 1, "2": 2, "8": 1},
+                                                         "per_microbatch_gradients": NOT_READ}
     source = mcp_server.Source(capture)
     series = mcp_server.get_series(source, {"kind": "scalar", "name": "microbatches"})
     assert (series["steps"], series["values"]) == ([0, 1, 2, 3], {"value": [2, 2, 8, 1]})
     reply = mcp_server.call_tool(source, 1, {"name": "list_incidents", "arguments": {}})
     answer = json.loads(reply["result"]["content"][0]["text"])
-    assert answer["microbatches"] == {"known": 4, "unknown": 0, "counts": {"1": 1, "2": 2, "8": 1}}
+    assert answer["microbatches"] == {"known": 4, "unknown": 0, "counts": {"1": 1, "2": 2, "8": 1},
+                                                         "per_microbatch_gradients": NOT_READ}
 
 
 def test_records_written_before_the_count_read_as_unknown_in_every_reader(tmp_path):

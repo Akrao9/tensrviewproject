@@ -482,7 +482,9 @@ class _SkippedUpdates:
 def microbatches(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
     """How many microbatches one rank's updates covered, the evidence's `microbatches`: `known`, the step records
     with a count, `unknown`, those without (written before the count, or with nothing stated or noted), `counts`, the
-    known steps by their count (keys the counts as strings, in order), `noted_differs`, only where some record's
+    known steps by their count (keys the counts as strings, in order), `per_microbatch_gradients`, only where some
+    update covered more than one microbatch: `available` False and the `reason`, since the gradient is read once an
+    update and no statistic of one microbatch's gradient is recorded, `noted_differs`, only where some record's
     stated count differs from its `data()` notes made in phase `train` (`microbatches_noted`): how many such steps,
     the first, and its two counts (`stated`, `noted`), and `batches_differ`, only where some record's notes of every
     phase (`data.batches`, an evaluation's included) number above 0 and other than both its count and its training
@@ -490,6 +492,9 @@ def microbatches(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
     `microbatches`, so the evidence of a capture written before the count is what it was. A scalar row (a non-null
     `seq`) is no step and is not counted. It raises nothing and changes no kind's verdict."""
     return _Microbatches().feed(r for r in records if isinstance(r, Mapping) and r.get("seq") is None).result()
+
+
+PER_MICROBATCH_GRADIENTS_REASON = "the gradient is read once an update, after its last microbatch"
 
 
 class _Microbatches:
@@ -535,6 +540,8 @@ class _Microbatches:
             return None
         return {"known": sum(self.counts.values()), "unknown": self.unknown,
                 "counts": {str(count): self.counts[count] for count in sorted(self.counts)},
+                **({"per_microbatch_gradients": {"available": False, "reason": PER_MICROBATCH_GRADIENTS_REASON}}
+                   if max(self.counts) > 1 else {}),
                 **({"noted_differs": dict(self.differs)} if self.differs is not None else {}),
                 **({"batches_differ": dict(self.batches_differ)} if self.batches_differ is not None else {})}
 

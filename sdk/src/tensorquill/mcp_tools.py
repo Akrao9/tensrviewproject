@@ -77,7 +77,9 @@ _KIND_KEYS_WORDS = (
 )
 _MICROBATCHES_WORDS = (
     " `microbatches`, only where a step record says how many microbatches its update covered: `known` and"
-    " `unknown` count the step records with and without a count, `counts` the known steps by their count, and"
+    " `unknown` count the step records with and without a count, `counts` the known steps by their count,"
+    " `per_microbatch_gradients`, only where some update covered more than one microbatch, `available` false and"
+    " the `reason` (the gradient is read once an update, so no statistic of one microbatch's gradient is recorded), and"
     " `noted_differs`, only where the count the training loop stated differs from its training data notes on some step,"
     " how many such steps, the first, and its `stated` and `noted` counts (the stated one is recorded), and"
     " `batches_differ`, only where a step's data notes of every phase, an evaluation's included, number other than"
