@@ -58,7 +58,10 @@ entries it has without the probe (2), none is added after the first step, the st
 graphs compiled in all are those of the run without the probe, no graph is compiled and no compiled call is made
 while the probe runs, every step's statistics equal the run's without the probe, and no hook is added to or
 removed from any module after `init`, at a probe or at `close()`. Measured on PyTorch 2.15.0 (macOS) and 2.6.0
-(Linux container), Dec 16, 2026.
+(Linux container), Dec 16, 2026. The same holds with an attention reader (`attention_readers=`) that puts a kernel
+calling `scaled_dot_product_attention` in each block's `kernel` for the probe's pass and the very kernel back after
+it, on 12 blocks (PyTorch 2.15.0 and 2.11.0, macOS, Dec 18, 2026); with the eager stance taken out its 2 rows fail, and
+a reader that puts back a new kernel of the same type in place of the block's own still adds no entry.
 
 Not equal to the run without capture: with every layer watched, a model called without gradients in training mode
 as well as in evaluation mode gets one entry more, for any number of blocks
@@ -109,6 +112,8 @@ import tensorquill
 from tensorquill.capture import Router
 from tensorquill import router_registry as _router_registry
 from tensorquill.capture_options import _auto_routers
+
+from _attention_kernels import KernelReader, OwnKernel
 
 WIDTH = 16
 SIZES = (2, 12, 24, 30)
@@ -862,7 +867,7 @@ def _hooks(model: nn.Module) -> dict[str, tuple]:
 
 
 def _probe_run(n: int, position: str, *, probe: bool, steps: int = 4, backend: str | None = "aot_eager",
-               probe_every: int = 2):
+               probe_every: int = 2, block_type: type = Block, **init):
     """Train a stack of `n` blocks, each compiled on its own on a counting `backend` before its first call, for
     `steps` steps under capture watching `position`, with a probe of `PROBE_ROWS` rows every `probe_every`
     steps when `probe`. Returns the entries of the block's forward after the first step and at the end, the graphs
@@ -871,7 +876,7 @@ def _probe_run(n: int, position: str, *, probe: bool, steps: int = 4, backend: s
     torch._dynamo.reset()
     torch._dynamo.utils.counters.clear()
     torch.manual_seed(0)
-    model = Stack([Block() for _ in range(n)])
+    model = Stack([block_type() for _ in range(n)])
     count = None
     if backend is not None:
         compile_graph, count = _counting(backend)
@@ -890,7 +895,7 @@ def _probe_run(n: int, position: str, *, probe: bool, steps: int = 4, backend: s
 
     options = {"probe": run_probe, "probe_every": probe_every} if probe else {}
     session = tensorquill.init(model, sink=tensorquill.MemorySink(), every=1, heartbeat_seconds=None,
-                               capture="full", layers=position, **options)
+                               capture="full", layers=position, **options, **init)
     hooks["init"] = _hooks(model)
     opt = torch.optim.SGD(model.parameters(), lr=0.01)
     after_first = None
@@ -900,7 +905,7 @@ def _probe_run(n: int, position: str, *, probe: bool, steps: int = 4, backend: s
             model(torch.randn(4, WIDTH)).sum().backward()
             opt.step()
             if step == 0:
-                after_first = _entries(Block.forward)
+                after_first = _entries(block_type.forward)
                 hooks["first step"] = _hooks(model)
             if probe and step % probe_every == probe_every - 1:
                 hooks[f"probe at step {step}"] = _hooks(model)
@@ -912,7 +917,7 @@ def _probe_run(n: int, position: str, *, probe: bool, steps: int = 4, backend: s
     session.close()
     hooks["close"] = _hooks(model)
     return {
-        "forward": _entries(Block.forward), "forward_after_first_step": after_first, "during_probes": during,
+        "forward": _entries(block_type.forward), "forward_after_first_step": after_first, "during_probes": during,
         "hook": _entries(hook) if hook is not None else None, "graphs": count["graphs"] if count else None,
         "probe_hooks": {h.__name__: _entries(h) for h in probe_hooks},
         "limit_hits": log.limit_hits(), "graph_breaks": dict(torch._dynamo.utils.counters["graph_break"]),
@@ -948,6 +953,42 @@ def test_a_probe_on_blocks_compiled_one_by_one_adds_no_entry_and_does_not_enter_
     probes = [(r["step"], r["probe"]) for r in probed["records"] if "probe" in r]
     assert [step for step, _ in probes] == [1, 3]
     assert all(set(p["histograms"]) == {f"blocks.{i}" for i in range(n)} and "error" not in p for _, p in probes)
+
+
+class KernelBlock(Block):
+    """A block whose attention, over its rows as one sequence of two heads, goes through a kernel of the tests' own
+    that never calls `scaled_dot_product_attention` (`_attention_kernels.OwnKernel`)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kernel = OwnKernel()
+
+    def forward(self, x):
+        q, k, v = (t.view(1, x.shape[0], 2, WIDTH // 2).transpose(1, 2) for t in (self.a(x), self.b(x), x))
+        return x + self.kernel(q, k, v).transpose(1, 2).reshape(x.shape)
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+def test_a_probe_with_an_attention_reader_on_blocks_compiled_one_by_one_adds_no_entry_and_does_not_enter_the_compiler(
+        position):
+    """As the test above, with an attention reader switching each block's kernel to one that calls
+    `scaled_dot_product_attention` for the probe's pass and putting the very kernel back after it: the block's
+    forward and the statistics hook keep the entries and graphs of the same run without the probe, none is added
+    after the first step, nothing is compiled or called compiled while the probes run, every step's statistics are
+    the same, and the probe reads each block's attention."""
+    plain = _probe_run(12, position, probe=False, block_type=KernelBlock)
+    probed = _probe_run(12, position, probe=True, block_type=KernelBlock, attention_readers=[KernelReader()])
+    assert probed["forward"] == probed["forward_after_first_step"] == plain["forward"]
+    assert probed["hook"] == plain["hook"] and probed["graphs"] == plain["graphs"]
+    assert probed["probe_hooks"] == {"pre": 0, "post": 0}
+    assert probed["during_probes"] == [(0, 0), (0, 0)]
+    assert probed["limit_hits"] == [] and probed["graph_breaks"] == {}
+    assert _statistics(probed["records"]) == _statistics(plain["records"])
+    probes = [r["probe"] for r in probed["records"] if "probe" in r]
+    assert len(probes) == 2
+    for probe in probes:
+        assert set(probe["attention"]) == {f"blocks.{i}" for i in range(12)}, probe.get("attention_not_read")
+        assert probe["attention_note"] == KernelReader.note and "error" not in probe
 
 
 def test_a_probe_on_blocks_compiled_one_by_one_reads_what_it_reads_on_the_blocks_uncompiled():

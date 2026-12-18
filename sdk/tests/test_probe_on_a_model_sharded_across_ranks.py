@@ -2,7 +2,9 @@
 
 Each case is real processes over Gloo on the CPU (`fsdp_probe_worker.py`, run by `_probe_ranks_harness.py` under a
 deadline that ends every process), with rank 1's sink healthy unless a case says otherwise. FSDP2 on the CPU needs
-PyTorch 2.7, so every case here skips on 2.6.
+PyTorch 2.7, so every case here skips on 2.6. Every case runs twice (`reader_on`): as written, and with the model ended
+by a layer of attention through a kernel of the tests' own and an attention reader on every rank (macOS, PyTorch 2.15.0,
+Dec 18, 2026: 72 passed in 214 s).
 """
 
 from __future__ import annotations
@@ -28,8 +30,21 @@ def _ended_together(run: dict, steps: int = STEPS) -> None:
     assert [r["steps"] for r in run["ranks"]] == [steps] * len(run["ranks"]), where(run)
 
 
+@pytest.fixture(scope="module", autouse=True, params=["sdpa", "reader"])
+def reader_on(request):
+    """Every case twice: as written, and with `--attention-reader` given to every run, which ends the model with a
+    layer of attention through a kernel of the tests' own and gives every rank's `init` an attention reader."""
+    if request.param == "sdpa":
+        yield request.param
+        return
+    run = harness.run
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(harness, "run", lambda flavor, out, *more, **kw: run(flavor, out, *more, "--attention-reader", **kw))
+        yield request.param
+
+
 @pytest.fixture(scope="module")
-def without_probe(tmp_path_factory: pytest.TempPathFactory) -> dict:
+def without_probe(tmp_path_factory: pytest.TempPathFactory, reader_on: str) -> dict:
     run = harness.run("fsdp2", tmp_path_factory.mktemp("without") / "run", *HEALTHY, "--no-probe", "--save", steps=STEPS)
     _ended_together(run)
     return run
@@ -383,3 +398,26 @@ def test_capture_that_stops_on_a_rank_while_its_probe_runs_leaves_every_rank_tra
     assert "sink failed in probe True" in one["phases"], one["phases"]
     assert "stopped capturing" in one["log"] and zero["entered"] == one["entered"] == len(SCHEDULED), where(run)
     assert [step for step, p in probes(zero["records"]) if p.get("histograms")] == SCHEDULED
+
+
+def test_with_an_attention_reader_on_every_rank_a_rank_whose_switch_fails_keeps_every_rank_in_step(
+    tmp_path: Path, without_probe: dict, reader_on: str
+) -> None:
+    """With an attention reader on every rank, switching after the units are gathered and held: rank 0's probes read
+    the last layer's attention through PyTorch's call, rank 1's reader cannot switch, so rank 1 names the module
+    under `attention_not_read` and reads none; both ranks train every step inside the deadline and probe at the same
+    steps, and the parameters at the end are those of the run without a probe, bit for bit (compared with the run of
+    the same model, in the pass with `--attention-reader` on every run)."""
+    run = harness.run("fsdp2", tmp_path / "run", *HEALTHY, "--attention-reader", "--rank1-reader-refuses", "--save",
+                      steps=STEPS)
+    _ended_together(run)
+    zero, one = run["ranks"]
+    assert zero["entered"] == one["entered"] == len(SCHEDULED), where(run)
+    assert [step for step, _ in probes(zero["records"])] == [step for step, _ in probes(one["records"])] == SCHEDULED
+    for _, probe in probes(zero["records"]):
+        assert len(probe["attention"]) == 1 and "attention_not_read" not in probe, probe
+    for _, probe in probes(one["records"]):
+        assert probe["attention"] == {} and probe["attention_not_read"] == {
+            "5": "switching it raised RuntimeError: planted: rank 1's reader cannot switch"}, probe
+    if reader_on == "reader":
+        _same_parameters(run, without_probe)

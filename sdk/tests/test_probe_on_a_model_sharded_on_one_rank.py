@@ -34,6 +34,9 @@ Held here, each in a process group of one over Gloo on the CPU unless said:
 - a unit the caller gathered before the probe is left gathered;
 - the probe's streams, as on an unsharded model, and the writer and the heartbeat while a probe runs.
 
+Every test runs twice (`reader_on`): with the blocks calling `scaled_dot_product_attention`, and with a kernel of their
+own that an attention reader switches to it for the probe (`_attention_kernels.py`).
+
 FSDP2 on the CPU needs PyTorch 2.7 or later, so those rows skip on 2.6; the FSDP1, FSDP1-part, mesh-of-two and two-rank
 slice rows run no forward and run there (Python 3.11.18 and PyTorch 2.6.0 in a Linux container, Dec 16, 2026).
 The probe on blocks compiled one by one is in `test_per_block_compile.py`, and both cases have their rows in
@@ -67,6 +70,7 @@ from __future__ import annotations
 
 import json
 import random
+import sys
 from datetime import timedelta
 import threading
 import time
@@ -79,6 +83,8 @@ from torch import nn
 
 import tensorquill
 from tensorquill.evidence import ATTN_KINDS, detect_attention_anomalies
+
+from _attention_kernels import KernelReader, OwnKernel, SdpaKernel
 
 WIDTH, VOCAB, HEADS, STEPS, PROBE_EVERY = 16, 32, 2, 4, 2
 SAID = "the probe is off"
@@ -105,11 +111,35 @@ def one_rank():
             dist.destroy_process_group()
 
 
+KERNEL = [SdpaKernel]
+"""The kernel each block's attention goes through: PyTorch's call, or, with the attention reader on (`reader_on`),
+`OwnKernel`, which never calls it, switched to PyTorch's call for the probe by `KernelReader`."""
+
+
+@pytest.fixture(autouse=True, params=["sdpa", "reader"])
+def reader_on(request, monkeypatch):
+    """Every test of this file twice: with the blocks calling PyTorch's call, and with a kernel of their own and an
+    attention reader given to every `init` that has `probe=`. The two-rank slice test starts processes of its own,
+    whose blocks call PyTorch's call either way."""
+    if request.param == "reader":
+        monkeypatch.setattr(sys.modules[__name__], "KERNEL", [OwnKernel])
+        init = tensorquill.init
+
+        def with_reader(model, **options):
+            if options.get("probe") is not None:
+                options.setdefault("attention_readers", [KernelReader()])
+            return init(model, **options)
+
+        monkeypatch.setattr(tensorquill, "init", with_reader)
+    return request.param
+
+
 class Attention(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.qkv = nn.Linear(WIDTH, 3 * WIDTH)
         self.out = nn.Linear(WIDTH, WIDTH)
+        self.kernel = KERNEL[0]()
 
     fail = False
     noisy = False
@@ -121,7 +151,7 @@ class Attention(nn.Module):
             x = x + torch.rand_like(x)
         batch, tokens, _ = x.shape
         q, k, v = self.qkv(x).view(batch, tokens, 3, HEADS, WIDTH // HEADS).permute(2, 0, 3, 1, 4)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        y = self.kernel(q, k, v)
         return x + self.out(y.transpose(1, 2).reshape(batch, tokens, WIDTH))
 
 

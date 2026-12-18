@@ -148,6 +148,9 @@ def main() -> int:
     parser.add_argument("--rank1-reopen-raises", action="store_true",
                         help="rank 1's init of the new session raises at the end of making it, and rank 1 trains on")
     parser.add_argument("--save", action="store_true")
+    parser.add_argument("--attention-reader", action="store_true",
+                        help="a last layer of attention through a kernel of the tests' own, and an attention reader")
+    parser.add_argument("--rank1-reader-refuses", action="store_true", help="rank 1's attention reader cannot switch")
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     trace = (args.out / f"rank{rank}.trace").open("a", buffering=1)
@@ -160,6 +163,28 @@ def main() -> int:
     torch.manual_seed(0)
     random.seed(0)
     model: nn.Module = nn.Sequential(nn.Linear(16, 32), nn.ReLU(), nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 4))
+    readers = {}
+    if args.attention_reader:
+        from _attention_kernels import KernelReader, OwnKernel
+
+        class RowAttention(nn.Module):
+            """Each row as a sequence of its own, of one head over its four values as four tokens, through `OwnKernel`;
+            no row attends to another, so the model's output for a row does not depend on the batch it is in."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.kernel = OwnKernel()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                tokens = x.view(x.shape[0], 1, x.shape[1], 1)
+                return x + self.kernel(tokens, tokens, tokens).reshape(x.shape)
+
+        class Refusing(KernelReader):
+            def switch(self, module, unread):
+                raise RuntimeError("planted: rank 1's reader cannot switch")
+
+        model.append(RowAttention())
+        readers = {"attention_readers": [Refusing() if rank == 1 and args.rank1_reader_refuses else KernelReader()]}
     if args.flavor not in ("none", "global"):
         try:
             model = shard(model, args.flavor, mixed=args.bf16)
@@ -288,6 +313,7 @@ def main() -> int:
                 start_step=start_step, heartbeat_seconds=None, stack_seconds=None,
                 auto_step=args.stepping not in ("manual", "record"), **({"scaler": scaler} if scaler is not None else {}),
                 **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
+                **(readers if has_probe else {}),
             )
         except RuntimeError as error:
             if not raises:
