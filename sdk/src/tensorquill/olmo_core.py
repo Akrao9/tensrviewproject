@@ -605,12 +605,13 @@ class OlmoCoreAttentionReader(AttentionReader):
     it does not compute that way is computed by the module's own backend, and the module is named under the probe
     record's `attention_not_read` with why: a KV cache, `local_k_slice`, document lengths given apart for queries
     and keys, and documents that do not start at each row of the batch or do not cover it. A backend with context
-    parallelism on, or with a dropout above 0 (which the FlashAttention 3 call leaves out), is not switched and is
-    named there too. A forward another thread makes while the probe runs uses the module's own backend. Read against
-    OLMo-core 2.6.0's `olmo_core.nn.attention` and tested on the CPU only, with a backend of the tests' own, of FlashAttention 2's
-    class, that makes no `scaled_dot_product_attention` call, since OLMo-core builds only PyTorch's backend without CUDA; packed QKV is
-    tested on the backend itself, since OLMo-core builds its fused attention module only with flash_2. What
-    FlashAttention 2, 3 and 4 and Transformer Engine compute is read from OLMo-core's calls to them, not run."""
+    parallelism on, or with a dropout above 0 (which OLMo-core's FlashAttention 2 backend applies also in eval mode;
+    its FlashAttention 3 and 4 backends refuse one when built), is not switched and is named there too. A forward
+    another thread makes while the probe runs uses the module's own backend. Read against OLMo-core 2.6.0's
+    `olmo_core.nn.attention` and tested on the CPU only, with a backend of the tests' own, of FlashAttention 2's class,
+    that makes no `scaled_dot_product_attention` call, since OLMo-core builds only PyTorch's backend without CUDA;
+    packed QKV is tested on the backend itself, since OLMo-core builds its fused attention module only with flash_2.
+    What FlashAttention 2, 3 and 4 and Transformer Engine compute is read from OLMo-core's calls to them, not run."""
 
     note = "OLMo-core attention backend switched to PyTorch's scaled_dot_product_attention for the probe"
 
@@ -637,8 +638,9 @@ class OlmoCoreAttentionReader(AttentionReader):
         if getattr(own, "cp_enabled", False):
             raise RuntimeError("its backend runs context parallelism, which the probe's PyTorch backend does not")
         if getattr(own, "dropout_p", 0.0):
-            raise RuntimeError(f"its backend's dropout_p is {own.dropout_p}, which the probe's PyTorch backend would "
-                               "not apply as every flash backend does")
+            raise RuntimeError(f"its backend's dropout_p is {own.dropout_p}, which OLMo-core's FlashAttention 2 backend "
+                               "passes to its kernel also in eval mode, and the probe's PyTorch backend applies no "
+                               "dropout")
         stand_in = _ProbeTorchBackend(own, unread)
         module.backend = stand_in
 

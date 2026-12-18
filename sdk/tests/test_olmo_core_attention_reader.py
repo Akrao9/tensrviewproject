@@ -435,8 +435,8 @@ def test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_s
     for got in _probes(records):
         assert set(got["attention"]) == {"blocks.0", "blocks.2"}
         assert got["attention_not_read"] == {"blocks.1": (
-            "switching it raised RuntimeError: its backend's dropout_p is 0.1, which the probe's PyTorch backend would "
-            "not apply as every flash backend does")}
+            "switching it raised RuntimeError: its backend's dropout_p is 0.1, which OLMo-core's FlashAttention 2 "
+            "backend passes to its kernel also in eval mode, and the probe's PyTorch backend applies no dropout")}
     assert model.blocks["1"].attention.backend is own
     kinds = tensorquill.build_evidence(records)["kind_checks"]
     assert all(kinds[kind]["value"] == "checked" and kinds[kind]["modules_not_judged"] == ["blocks.1"]
