@@ -95,7 +95,7 @@ def _kernels(model: nn.Module) -> list[tuple[str, list[str], int]]:
     return [(name, list(m._modules), id(m._modules.get("kernel"))) for name, m in model.named_modules()]
 
 
-@pytest.mark.parametrize("raises", [None, "inside", "after"])
+@pytest.mark.parametrize("raises", [None, "inside", "after"], ids=["returned", "inside", "after"])
 def test_after_the_probe_every_module_holds_its_own_kernel_and_training_is_bit_for_bit_as_without_it(raises):
     """Whether the probe's pass returned or raised (inside the forward or after it), every module holds the very
     kernel object it held before, in its place among its children, and the parameters are bit for bit those of the

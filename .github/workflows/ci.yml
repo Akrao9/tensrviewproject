@@ -768,8 +768,29 @@ jobs:
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_an_evaluation_under_the_eval_phase_is_said_by_the_beat_file_and_left_out_of_the_next_steps_time
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_a_save_handed_over_while_the_training_thread_flushes_is_on_a_later_record_not_lost
             tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py::test_saves_handed_over_from_another_thread_under_python_w_error_lose_nothing_and_close_still_ends_the_file
+            tests/test_olmo_core_attention_reader.py::test_with_the_reader_the_probe_records_each_attention_block_and_says_the_backend_was_switched[plain]
+            tests/test_olmo_core_attention_reader.py::test_with_the_reader_the_probe_records_each_attention_block_and_says_the_backend_was_switched[documents]
+            tests/test_olmo_core_attention_reader.py::test_the_switched_blocks_read_as_the_same_model_with_pytorchs_own_backend
+            tests/test_olmo_core_attention_reader.py::test_through_the_callback_the_trainer_s_probe_reads_each_block
+            tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[causal]
+            tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[window]
+            tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[grouped]
+            tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[documents]
+            tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[documents-and-window]
+            tests/test_olmo_core_attention_reader.py::test_the_switched_module_gives_the_output_of_its_own_backend[lengths-without-their-longest]
+            tests/test_olmo_core_attention_reader.py::test_an_argument_pytorchs_backend_does_not_take_is_computed_by_the_module_s_own_backend_and_named[queries-and-keys-apart]
+            tests/test_olmo_core_attention_reader.py::test_an_argument_pytorchs_backend_does_not_take_is_computed_by_the_module_s_own_backend_and_named[a-document-across-rows]
+            tests/test_olmo_core_attention_reader.py::test_an_argument_pytorchs_backend_does_not_take_is_computed_by_the_module_s_own_backend_and_named[documents-short-of-the-batch]
+            tests/test_olmo_core_attention_reader.py::test_an_argument_pytorchs_backend_does_not_take_is_computed_by_the_module_s_own_backend_and_named[local_k_slice]
+            tests/test_olmo_core_attention_reader.py::test_a_call_not_taken_in_the_probe_names_its_module_and_the_attention_kinds_read_unavailable
+            tests/test_olmo_core_attention_reader.py::test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit_for_bit_as_without_it[returned]
+            tests/test_olmo_core_attention_reader.py::test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit_for_bit_as_without_it[inside]
+            tests/test_olmo_core_attention_reader.py::test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit_for_bit_as_without_it[after]
+            tests/test_olmo_core_attention_reader.py::test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_read_unavailable
+            tests/test_olmo_core_attention_reader.py::test_a_model_with_pytorchs_own_backend_is_read_as_before
+            tests/test_olmo_core_attention_reader.py::test_another_threads_forward_during_the_probe_runs_on_the_module_s_own_backend
         run: |
-          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it tests/test_olmo_core_two_ranks.py tests/test_olmo_core_metrics.py tests/test_olmo_core_evaluations_and_checkpoints.py
+          pytest -ra -o junit_family=xunit1 --junitxml="$CASES_REPORT" tests/test_olmo_core_callback.py tests/test_plain_loop_makes_the_olmo_core_callbacks_calls.py tests/test_import_without_torch.py::test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it tests/test_olmo_core_two_ranks.py tests/test_olmo_core_metrics.py tests/test_olmo_core_evaluations_and_checkpoints.py tests/test_olmo_core_attention_reader.py
           python -c "$CASES_CHECK"
   server-binary:
     # The debug binary the SDK suite's shards (the server job) run against, built once and handed to them as an

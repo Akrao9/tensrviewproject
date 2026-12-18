@@ -217,8 +217,8 @@ CASES = {
     "window": ({}, 3, 4),
     "grouped": ({}, None, 2),
     "documents": ({"cu_doc_lens": torch.tensor([0, 5, 16, 20, 25, 32], dtype=torch.int32), "max_doc_len": 11}, None, 2),
-    "documents and window": ({"cu_doc_lens": torch.tensor([0, 5, 16, 32], dtype=torch.int32), "max_doc_len": 16}, 3, 2),
-    "document lengths without their longest": ({"cu_doc_lens": torch.tensor([0, 5, 16, 32], dtype=torch.int32)}, 3, 4),
+    "documents-and-window": ({"cu_doc_lens": torch.tensor([0, 5, 16, 32], dtype=torch.int32), "max_doc_len": 16}, 3, 2),
+    "lengths-without-their-longest": ({"cu_doc_lens": torch.tensor([0, 5, 16, 32], dtype=torch.int32)}, 3, 4),
 }
 TOLERANCE = 1e-5
 """The largest difference allowed between an output of the switched module and of its own backend, in float32 on the
@@ -249,12 +249,12 @@ def test_the_switched_module_gives_the_output_of_its_own_backend(case):
 
 
 NOT_TAKEN = {
-    "queries and keys apart": ({"cu_doc_lens_q": torch.tensor([0, 16, 32], dtype=torch.int32),
+    "queries-and-keys-apart": ({"cu_doc_lens_q": torch.tensor([0, 16, 32], dtype=torch.int32),
                                 "cu_doc_lens_k": torch.tensor([0, 16, 32], dtype=torch.int32),
                                 "max_doc_len_q": 16, "max_doc_len_k": 16}, "given apart for queries and keys"),
-    "a document across rows": ({"cu_doc_lens": torch.tensor([0, 10, 32], dtype=torch.int32), "max_doc_len": 22},
+    "a-document-across-rows": ({"cu_doc_lens": torch.tensor([0, 10, 32], dtype=torch.int32), "max_doc_len": 22},
                                "do not start at each of the batch's 2 rows of 16 tokens"),
-    "documents short of the batch": ({"cu_doc_lens": torch.tensor([0, 16, 30], dtype=torch.int32), "max_doc_len": 16},
+    "documents-short-of-the-batch": ({"cu_doc_lens": torch.tensor([0, 16, 30], dtype=torch.int32), "max_doc_len": 16},
                                      "or do not cover them"),
     "local_k_slice": ({"local_k_slice": slice(0, 16)}, "local_k_slice"),
 }
@@ -291,7 +291,7 @@ def _held(model):
     return [(name, list(m._modules), id(m._modules.get("backend"))) for name, m in model.named_modules()]
 
 
-@pytest.mark.parametrize("raises", [None, "inside", "after"])
+@pytest.mark.parametrize("raises", [None, "inside", "after"], ids=["returned", "inside", "after"])
 def test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit_for_bit_as_without_it(raises):
     model = _model()
     before = _held(model)
