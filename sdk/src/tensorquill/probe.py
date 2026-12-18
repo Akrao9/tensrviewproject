@@ -66,6 +66,9 @@ class ProbeState:
         self.compare_buffers_unread: str | None = None
         self.reshard_failed: dict[str, str] = {}
         self.left_gathered: list[torch.Tensor] = []
+        self.readers: list[Any] = []
+        self.attention_not_read: dict[str, str] = {}
+        self.attention_restore_failed: dict[str, str] = {}
 
 
 def install_probe_hooks(blocks: list[tuple[str, nn.Module]], state: ProbeState) -> list[Any]:
@@ -968,6 +971,86 @@ def _sdpa_instead_of_flash(model: nn.Module) -> Iterator[bool]:
         _set_attention(configs, before)
 
 
+class AttentionReader:
+    """The base of an attention reader, for a model whose attention calls a kernel other than PyTorch's
+    `scaled_dot_product_attention` (FlashAttention 3 through OLMo-core, a kernel of one's own), which the probe
+    cannot read. Given as `init(..., attention_readers=[reader])`, it makes the model compute its attention through
+    PyTorch's call for the probe's pass only, and puts the model back after it.
+
+    At each probe, on the probe's thread, before its pass: `modules(model)` names the modules the reader switches,
+    and `switch(module, unread)` is called on each and returns a function that puts that module back as it was; the
+    probe calls each such function after the pass, whether the pass returned or raised, the last switched first. A
+    `switch` or `modules` that raises leaves the modules it names out, each under the probe record's
+    `attention_not_read` with the error; one restore that raises is under `attention_restore_failed` and the others
+    are still made. A switched module that meets a call it cannot compute as the model's own kernel would computes it
+    with that kernel and calls `unread(why)`, which names the module under `attention_not_read`; it never records a
+    different attention. The probe record's `attention_note` says `note` when a module was switched. A forward
+    another thread makes while the probe runs is the switched module's to route; `OlmoCoreAttentionReader` gives it
+    the model's own kernel."""
+
+    note = "attention switched to scaled_dot_product_attention for the probe"
+
+    def modules(self, model: nn.Module) -> Any:
+        """The modules inside `model` this reader switches, as (name, module) pairs."""
+        raise NotImplementedError
+
+    def switch(self, module: nn.Module, unread: Callable[[str], None]) -> Callable[[], None]:
+        raise NotImplementedError
+
+
+def check_attention_readers(readers: Any, probe: Any) -> list[Any]:
+    """`init`'s `attention_readers=` checked before anything is opened: None, or a list or tuple of readers, each an
+    `AttentionReader` or an object with callable `modules` and `switch`; given, `probe=` must be too."""
+    if readers is None:
+        return []
+    if not isinstance(readers, (list, tuple)):
+        raise ValueError(f"attention_readers must be a list or tuple of attention readers, not a {type(readers).__name__}")
+    for reader in readers:
+        if not (callable(getattr(reader, "modules", None)) and callable(getattr(reader, "switch", None))):
+            raise ValueError(f"attention_readers: a {type(reader).__name__} is not an attention reader: it needs "
+                             "callable modules() and switch()")
+    if readers and probe is None:
+        raise ValueError("attention_readers= switches attention for the probe, which probe= turns on: pass probe=")
+    return list(readers)
+
+
+@contextlib.contextmanager
+def _readers_switched(model: nn.Module, state: ProbeState) -> Iterator[list[str]]:
+    """Each reader's modules switched for the pass (`AttentionReader`), and put back after it, the last switched first;
+    yields the notes of the readers that switched a module. Never raises: what raised is on `state`."""
+    notes: list[str] = []
+    undo: list[tuple[str, Callable[[], None]]] = []
+    try:
+        for reader in state.readers:
+            try:
+                found = [(str(name), module) for name, module in reader.modules(model)]
+            except Exception as error:  # noqa: BLE001  the other readers are still asked
+                state.attention_not_read[f"({type(reader).__name__})"] = f"its modules() raised {_short_error(error)}"
+                continue
+            switched = False
+            for name, module in found:
+                def unread(why: str, name: str = name) -> None:
+                    try:
+                        state.attention_not_read.setdefault(name, str(why))
+                    except Exception:  # noqa: BLE001  bookkeeping never reaches the forward
+                        pass
+
+                try:
+                    undo.append((name, reader.switch(module, unread)))
+                    switched = True
+                except Exception as error:  # noqa: BLE001  that module is named as not read
+                    state.attention_not_read[name] = f"switching it raised {_short_error(error)}"
+            if switched:
+                notes.append(str(getattr(reader, "note", AttentionReader.note)))
+        yield notes
+    finally:
+        for name, restore in reversed(undo):
+            try:
+                restore()
+            except Exception as error:  # noqa: BLE001  the others are still put back
+                state.attention_restore_failed[name] = _short_error(error)
+
+
 @contextlib.contextmanager
 def _fork_host_rng() -> Iterator[Any]:
     """Python's `random` and, when NumPy is already imported, NumPy's global state are as they
@@ -1218,16 +1301,24 @@ def run_probe(
     units = _sharded_units(model)
     try:
         with _units_held_gathered(model) if across_ranks else contextlib.nullcontext() as unheld:
-            switched = _run_held(model, fn, state, devices, unheld)
+            switched, notes = _run_held(model, fn, state, devices, unheld)
     finally:
         _reshard(model, units, state)
     result: dict[str, Any] = {"histograms": state.histograms, "attention": state.attention}
     if state.reshard_failed:
         result["reshard_failed"] = dict(state.reshard_failed)
     if switched:
-        result["attention_note"] = "FlashAttention switched to SDPA for the probe"
+        notes = ["FlashAttention switched to SDPA for the probe", *notes]
+    elif notes and not state.attention:
+        notes.append("no scaled_dot_product_attention call seen")
+    if notes:
+        result["attention_note"] = "; ".join(notes)
     elif not state.attention:
         result["attention_note"] = "no scaled_dot_product_attention call seen"
+    if state.attention_not_read:
+        result["attention_not_read"] = dict(sorted(state.attention_not_read.items()))
+    if state.attention_restore_failed:
+        result["attention_restore_failed"] = dict(state.attention_restore_failed)
     if not state.head_off:
         result["head"] = _head_result(state)
     if state.compare:
@@ -1238,14 +1329,16 @@ def run_probe(
     state.histograms, state.attention, state.block = {}, {}, None
     state.head_calls, state.head_problem = [], None
     state.compare_blocks, state.compare_unread, state.compare_buffers = {}, {}, []
+    state.attention_not_read = {}
     return result
 
 
 def _run_held(model: nn.Module, fn: Callable[[nn.Module], Any], state: ProbeState, devices: list[torch.device],
-              unheld: str | None) -> bool:
+              unheld: str | None) -> tuple[bool, list[str]]:
     """`run_probe`'s pass once the units are gathered: `fn(model)` in eval mode, without gradients, with the random
-    streams forked and probing on; whether FlashAttention was switched to SDPA. `unheld`, why the units could not be
-    gathered and held, raises before `fn` is called."""
+    streams forked, the attention readers' modules switched (`_readers_switched`) and probing on; whether
+    FlashAttention was switched to SDPA, and the notes of the readers that switched a module. `unheld`, why the units
+    could not be gathered and held, raises before `fn` is called."""
     training = {module: module.training for module in model.modules()}
     held = {t.device for t in (*model.parameters(), *model.buffers())} | set(devices)
     cuda = sorted((d for d in held if d.type == "cuda"), key=str)
@@ -1253,6 +1346,7 @@ def _run_held(model: nn.Module, fn: Callable[[nn.Module], Any], state: ProbeStat
     state.histograms_unread = {}
     state.head_calls, state.head_problem = [], None
     state.compare_blocks, state.compare_unread = {}, {}
+    state.attention_not_read = {}
     state.thread = threading.get_ident()
     try:
         for module in training:
@@ -1271,6 +1365,7 @@ def _run_held(model: nn.Module, fn: Callable[[nn.Module], Any], state: ProbeStat
             stack.enter_context(_open_probe(state))
             if unheld is not None:
                 raise RuntimeError(f"the probe was not run on this rank: {unheld}")
+            notes = stack.enter_context(_readers_switched(model, state))
             state.active = True
             try:
                 fn(model)
@@ -1279,7 +1374,7 @@ def _run_held(model: nn.Module, fn: Callable[[nn.Module], Any], state: ProbeStat
     finally:
         for module, flag in training.items():
             module.training = flag
-    return switched
+    return switched, notes
 
 
 def _head_result(state: ProbeState) -> dict[str, Any]:

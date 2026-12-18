@@ -248,7 +248,9 @@ def detect_attention_anomalies(
     and how many probes were part of a confirmed run in all. `not_checked` gets a `probe`
     entry when any probe failed (`{"error": ...}` in place of its results), or, when none did,
     when the capture said the probe was given and not run (`{"not_run": why}`, once: a model FSDP1
-    shards, or whose ranks' probe options differ). Too few probes for
+    shards, or whose ranks' probe options differ). An `attention_not_read` entry names each module a probe record
+    lists under `attention_not_read` (an attention reader could not switch it, or met a call it could not compute
+    as the model's own kernel), with the first step and reason, so a model read in part is not read as healthy. Too few probes for
     a module to be judged and confirmed is not an entry: the kinds are then `checked` without
     enough history yet (`kind_checks`, `RECORDS_NEEDED`), and the run is not degraded for it.
     """
@@ -269,6 +271,7 @@ class _AttentionAnomalies:
         self.asked, self.failed = 0, 0
         self.first_failure: tuple[int, Any] | None = None
         self.off: tuple[int, Any] | None = None
+        self.not_read: dict[str, tuple[int, str]] = {}
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_AttentionAnomalies":
         shares, logits, found, affected, probe_steps = (
@@ -287,6 +290,10 @@ class _AttentionAnomalies:
                     if first_failure is None:
                         first_failure = (int(record["step"]), probe["error"])
             attention = probe.get("attention") if isinstance(probe, dict) and "error" not in probe else None
+            unread = probe.get("attention_not_read") if isinstance(probe, dict) and "error" not in probe else None
+            if isinstance(unread, Mapping):
+                for name, why in unread.items():
+                    self.not_read.setdefault(str(name), (int(record["step"]), str(why)))
             if not isinstance(attention, dict) or not attention:
                 continue
             index = len(probe_steps)
@@ -370,5 +377,14 @@ class _AttentionAnomalies:
                 "kinds": list(_ev_common.ATTN_KINDS),
                 "reason": f"the probe was not run: {why if isinstance(why, str) else json.dumps(why, separators=(',', ':'))}",
                 "step": step,
+            })
+        if not_checked is not None and self.not_read:
+            names = sorted(self.not_read)
+            not_checked.append({
+                "check": "attention_not_read",
+                "kinds": list(_ev_common.ATTN_KINDS),
+                "modules": names,
+                "reason": "; ".join(f"the probe read no attention of {name}: {self.not_read[name][1]}" for name in names),
+                "step": min(step for step, _ in self.not_read.values()),
             })
         return [found[kind] for kind in _ev_common.ATTN_KINDS if kind in found]

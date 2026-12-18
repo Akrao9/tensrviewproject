@@ -1,0 +1,251 @@
+"""The probe's attention readers (`tensorquill.probe.AttentionReader`, given as `init(..., attention_readers=[...])`) on
+a plain loop's model whose attention calls a kernel of its own, never `scaled_dot_product_attention`, through a reader
+written in the tests (`_attention_kernels.py`). OLMo-core's reader is held in `test_olmo_core_attention_reader.py`,
+the probe with a reader on blocks compiled one by one in `test_per_block_compile.py`, and on a sharded model in
+`test_probe_on_a_model_sharded_on_one_rank.py` and `test_probe_on_a_model_sharded_across_ranks.py`.
+"""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+import tensorquill
+from tensorquill.probe import AttentionReader
+
+from _attention_kernels import KernelReader, OwnKernel, SdpaKernel
+
+WIDTH, HEADS, VOCAB, STEPS, PROBE_EVERY = 16, 4, 32, 4, 2
+PROBE = torch.randint(0, VOCAB, (2, 8), generator=torch.Generator().manual_seed(1))
+ATTN_KINDS = ("attention_collapse", "attention_uniform", "attention_logit_growth")
+
+
+class Block(nn.Module):
+    def __init__(self, kernel: type[nn.Module]) -> None:
+        super().__init__()
+        self.qkv = nn.Linear(WIDTH, 3 * WIDTH)
+        self.out = nn.Linear(WIDTH, WIDTH)
+        self.kernel = kernel()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch, tokens, _ = x.shape
+        q, k, v = self.qkv(x).view(batch, tokens, 3, HEADS, WIDTH // HEADS).permute(2, 0, 3, 1, 4)
+        y = self.kernel(q, k, v)
+        return x + self.out(y.transpose(1, 2).reshape(batch, tokens, WIDTH))
+
+
+class Toy(nn.Module):
+    def __init__(self, kernel: type[nn.Module] = OwnKernel) -> None:
+        super().__init__()
+        torch.manual_seed(0)
+        self.embed = nn.Embedding(VOCAB, WIDTH)
+        self.blocks = nn.ModuleList(Block(kernel) for _ in range(2))
+        self.head = nn.Linear(WIDTH, VOCAB)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        x = self.embed(ids)
+        for block in self.blocks:
+            x = block(x)
+        return self.head(x)
+
+
+def _train(model: nn.Module, *, steps: int = STEPS, probe=PROBE, **init) -> list[dict]:
+    sink = tensorquill.MemorySink()
+    options = {"probe": probe, "probe_every": PROBE_EVERY} if probe is not None else {}
+    session = tensorquill.init(model, sink=sink, every=1, heartbeat_seconds=None, stack_seconds=None, **options, **init)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    data = torch.Generator().manual_seed(2)
+    for _ in range(steps):
+        ids = torch.randint(0, VOCAB, (2, 8), generator=data)
+        F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+        optimizer.step()
+        optimizer.zero_grad()
+    session.close()
+    return sink.records
+
+
+def _probes(records: list[dict]) -> list[dict]:
+    return [r["probe"] for r in records if "probe" in r]
+
+
+def test_a_reader_written_here_gives_a_plain_loops_own_kernel_the_attention_statistics_of_pytorchs_call():
+    """With the reader, the probe records each block's attention as for the same model whose kernel is PyTorch's
+    call, and the note says the reader switched it; without it, the record is as before: no attention, today's note."""
+    read = _probes(_train(Toy(), attention_readers=[KernelReader()]))
+    native = _probes(_train(Toy(SdpaKernel)))
+    alone = _probes(_train(Toy()))
+    assert len(read) == len(native) == len(alone) == STEPS // PROBE_EVERY
+    for got, want, before in zip(read, native, alone):
+        assert "error" not in got and set(got["attention"]) == set(want["attention"]) == {"blocks.0", "blocks.1"}
+        assert got["attention_note"] == KernelReader.note and "attention_not_read" not in got
+        for name, att in want["attention"].items():
+            for key in ("max_logit", "entropy", "entropy_share"):
+                assert got["attention"][name][key] == pytest.approx(att[key], rel=1e-5, abs=1e-6), (name, key)
+        assert before["attention"] == {} and before["attention_note"] == "no scaled_dot_product_attention call seen"
+        assert "attention_not_read" not in before
+    kinds = tensorquill.build_evidence(_train(Toy(), attention_readers=[KernelReader()]))["kind_checks"]
+    assert all(kinds[kind]["value"] != "unavailable" for kind in ATTN_KINDS), kinds
+
+
+def _kernels(model: nn.Module) -> list[tuple[str, list[str], int]]:
+    return [(name, list(m._modules), id(m._modules.get("kernel"))) for name, m in model.named_modules()]
+
+
+@pytest.mark.parametrize("raises", [None, "inside", "after"])
+def test_after_the_probe_every_module_holds_its_own_kernel_and_training_is_bit_for_bit_as_without_it(raises):
+    """Whether the probe's pass returned or raised (inside the forward or after it), every module holds the very
+    kernel object it held before, in its place among its children, and the parameters are bit for bit those of the
+    same training without a probe."""
+    model = Toy()
+    before = _kernels(model)
+
+    def probe(m):
+        if raises == "inside":
+            hook = m.blocks[1].register_forward_pre_hook(lambda *_: (_ for _ in ()).throw(RuntimeError("planted")))
+            try:
+                return m(PROBE)
+            finally:
+                hook.remove()
+        out = m(PROBE)
+        if raises == "after":
+            raise RuntimeError("planted after the forward")
+        return out
+
+    records = _train(model, probe=probe, attention_readers=[KernelReader()])
+    assert _kernels(model) == before
+    probes = _probes(records)
+    assert len(probes) == STEPS // PROBE_EVERY
+    assert all(("error" in p) == (raises is not None) for p in probes), probes
+    plain = Toy()
+    _train(plain, probe=None)
+    assert all(torch.equal(a, b) for a, b in zip(model.parameters(), plain.parameters()))
+
+
+class _Refusing(KernelReader):
+    """Switches every module but `refuse`, whose switch raises."""
+
+    def __init__(self, refuse: str) -> None:
+        self.refuse = refuse
+
+    def modules(self, model):
+        self.names = {id(m): name for name, m in super().modules(model)}
+        return super().modules(model)
+
+    def switch(self, module, unread):
+        if self.names[id(module)] == self.refuse:
+            raise RuntimeError("this kernel takes no switch")
+        return super().switch(module, unread)
+
+
+def test_a_module_the_reader_cannot_switch_is_named_with_why_and_the_attention_kinds_read_unavailable():
+    records = _train(Toy(), attention_readers=[_Refusing("blocks.1")])
+    for probe in _probes(records):
+        assert set(probe["attention"]) == {"blocks.0"}
+        assert probe["attention_not_read"] == {"blocks.1": "switching it raised RuntimeError: this kernel takes no switch"}
+    evidence = tensorquill.build_evidence(records)
+    assert all(evidence["kind_checks"][kind]["value"] == "unavailable" for kind in ATTN_KINDS), evidence["kind_checks"]
+    entry = next(e for e in evidence["not_checked"] if e["check"] == "attention_not_read")
+    assert entry["modules"] == ["blocks.1"] and entry["step"] == PROBE_EVERY - 1
+    assert "blocks.1" in entry["reason"] and "this kernel takes no switch" in entry["reason"]
+
+
+class _Unreading(KernelReader):
+    """Switches each module to a kernel that computes no call itself: it calls `unread` and the module's own kernel."""
+
+    def switch(self, module, unread):
+        own = module.kernel
+
+        class Back(nn.Module):
+            def forward(self, q, k, v):
+                unread("planted: this call is not one PyTorch's call computes the same")
+                return own(q, k, v)
+
+        module.kernel = Back()
+        return lambda: setattr(module, "kernel", own)
+
+
+def test_a_call_the_switched_module_does_not_compute_is_computed_by_its_own_kernel_and_named():
+    model = Toy()
+    reference = Toy()
+    records = _train(model, attention_readers=[_Unreading()])
+    for probe in _probes(records):
+        assert probe["attention"] == {}
+        assert probe["attention_not_read"] == {
+            name: "planted: this call is not one PyTorch's call computes the same" for name in ("blocks.0", "blocks.1")}
+    _train(reference, probe=None)
+    assert all(torch.equal(a, b) for a, b in zip(model.parameters(), reference.parameters()))
+
+
+class _BrokenModules(KernelReader):
+    def modules(self, model):
+        raise RuntimeError("planted in modules()")
+
+
+class _BrokenRestore(KernelReader):
+    """Its restore of `blocks.0` raises before it puts the kernel back."""
+
+    def switch(self, module, unread):
+        restore = super().switch(module, unread)
+        if module is self.first:
+            def broken():
+                raise RuntimeError("planted in restore")
+            return broken
+        return restore
+
+
+def test_a_reader_that_raises_listing_or_restoring_never_raises_into_training_and_is_on_the_record():
+    records = _train(Toy(), attention_readers=[_BrokenModules()])
+    for probe in _probes(records):
+        assert probe["attention"] == {} and "error" not in probe
+        assert probe["attention_not_read"] == {"(_BrokenModules)": "its modules() raised RuntimeError: planted in modules()"}
+
+    model = Toy()
+    reader = _BrokenRestore()
+    reader.first = model.blocks[0]
+    own = model.blocks[1].kernel
+    records = _train(model, attention_readers=[reader])
+    first = _probes(records)[0]
+    assert first["attention_restore_failed"] == {"blocks.0": "RuntimeError: planted in restore"}
+    assert set(first["attention"]) == {"blocks.0", "blocks.1"}
+    assert model.blocks[1].kernel is own
+
+
+def test_another_threads_forward_during_the_probe_is_not_recorded():
+    """The probe records only its own thread's calls: a forward another thread makes while the probe runs is not
+    recorded, whichever kernel it ran through."""
+    model = Toy()
+    seen = []
+
+    def probe(m):
+        other = threading.Thread(target=lambda: seen.append(m(PROBE).shape))
+        other.start()
+        other.join()
+        return m(PROBE)
+
+    for p in _probes(_train(model, probe=probe, attention_readers=[KernelReader()])):
+        assert set(p["attention"]) == {"blocks.0", "blocks.1"}
+    assert len(seen) == STEPS // PROBE_EVERY
+
+
+@pytest.mark.parametrize("given, words", [
+    (KernelReader(), "list or tuple"),
+    ([object()], "not an attention reader"),
+])
+def test_attention_readers_are_checked_at_init(given, words):
+    with pytest.raises(ValueError, match=words):
+        tensorquill.init(Toy(), sink=tensorquill.MemorySink(), probe=PROBE, attention_readers=given)
+
+
+def test_attention_readers_without_a_probe_are_refused_at_init():
+    with pytest.raises(ValueError, match="probe="):
+        tensorquill.init(Toy(), sink=tensorquill.MemorySink(), attention_readers=[KernelReader()])
+
+
+def test_the_base_reader_is_the_interface():
+    assert issubclass(KernelReader, AttentionReader)
+    with pytest.raises(NotImplementedError):
+        AttentionReader().modules(Toy())

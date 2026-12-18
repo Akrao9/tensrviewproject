@@ -14,6 +14,7 @@ import threading
 from typing import Any, Callable, ClassVar, NamedTuple, Sequence
 
 import torch
+import torch.nn.functional as F
 from olmo_core.train.callbacks import Callback, EvaluatorCallback
 
 try:
@@ -28,9 +29,14 @@ try:
     from olmo_core.train.checkpoint import Checkpointer
 except ImportError:  # an OLMo-core without it: a save's step is the newest step ended when it is recorded
     Checkpointer = None
+try:
+    from olmo_core.nn.attention.backend import AttentionBackend, TorchAttentionBackend
+except ImportError:  # an OLMo-core without them: OlmoCoreAttentionReader finds no module, and the probe reads as today
+    AttentionBackend = TorchAttentionBackend = None
 
 from .capture import init
 from .capture_updates import SkipStepAdamWReader
+from .probe import AttentionReader
 from .tracker import _brief, _say
 
 READ_AGAINST = "2.6.0"
@@ -577,6 +583,121 @@ def _recorded_name(args: Any, kwargs: Any) -> str | None:
     if not isinstance(name, str) or not (namespace is None or isinstance(namespace, str)):
         return None
     return name if namespace is None else f"{namespace.rstrip('/')}/{name.lstrip('/')}"
+
+
+class OlmoCoreAttentionReader(AttentionReader):
+    """The probe's attention reader for OLMo-core's attention modules (`init(..., attention_readers=[...])`, also through
+    `TensorQuillCallback`). Each module holding an attention backend (`self.backend`, an `AttentionBackend`) that is
+    not PyTorch's (`TorchAttentionBackend`), such as FlashAttention 2, 3 or 4 or Transformer Engine, has it replaced
+    for the probe's pass by a PyTorch backend that calls `scaled_dot_product_attention` with the same heads, scale and
+    window, and gets its very backend object back after the pass.
+
+    The PyTorch backend computes the attention the flash backends compute in OLMo-core 2.6.0: causal, the sliding
+    window as `(left, right)` keys around each query, the key and value heads repeated for grouped queries, packed
+    QKV split, and document lengths given as `cu_doc_lens` with `max_doc_len` as a mask that keeps each query to its
+    own document, with the output flattened over the batch as the flash kernels' variable-length call gives it. What
+    it does not compute that way is computed by the module's own backend, and the module is named under the probe
+    record's `attention_not_read` with why: a KV cache, `local_k_slice`, document lengths given apart for queries
+    and keys, and documents that do not start at each row of the batch or do not cover it. A backend with context
+    parallelism on, or with a dropout above 0 (which the FlashAttention 3 call leaves out), is not switched and is
+    named there too. A forward another thread makes while the probe runs uses the module's own backend. Read against
+    OLMo-core 2.6.0's `olmo_core.nn.attention` and tested on the CPU only, with a backend of the tests' own that makes
+    no `scaled_dot_product_attention` call, since OLMo-core builds only PyTorch's backend without CUDA."""
+
+    note = "OLMo-core attention backend switched to PyTorch's scaled_dot_product_attention for the probe"
+
+    def modules(self, model: torch.nn.Module) -> list[tuple[str, torch.nn.Module]]:
+        if AttentionBackend is None:
+            return []
+        found = []
+        for name, module in model.named_modules():
+            backend = module._modules.get("backend")
+            if isinstance(backend, AttentionBackend) and not isinstance(backend, TorchAttentionBackend):
+                found.append((name, module))
+        return found
+
+    def switch(self, module: torch.nn.Module, unread: Callable[[str], None]) -> Callable[[], None]:
+        own = module._modules["backend"]
+        if getattr(own, "cp_enabled", False):
+            raise RuntimeError("its backend runs context parallelism, which the probe's PyTorch backend does not")
+        if getattr(own, "dropout_p", 0.0):
+            raise RuntimeError(f"its backend's dropout_p is {own.dropout_p}, which the probe's PyTorch backend would "
+                               "not apply as every flash backend does")
+        stand_in = _ProbeTorchBackend(own, unread)
+        module.backend = stand_in
+
+        def restore() -> None:
+            stand_in.live = False
+            module.backend = own
+
+        return restore
+
+
+class _ProbeTorchBackend(TorchAttentionBackend if TorchAttentionBackend is not None else torch.nn.Module):  # type: ignore[misc]
+    """The PyTorch backend `OlmoCoreAttentionReader` puts in a module's place for the probe's pass: its calls on the
+    probe's thread while `live` go through `scaled_dot_product_attention`; any other goes to the module's own
+    backend, which is held as a plain attribute, not a submodule."""
+
+    def __init__(self, own: Any, unread: Callable[[str], None]) -> None:
+        super().__init__(head_dim=own.head_dim, n_heads=own.n_heads, n_kv_heads=own.n_kv_heads, scale=own.scale,
+                         window_size=tuple(own.window_size))
+        self.__dict__["_own"] = own
+        self._unread = unread
+        self._thread = threading.get_ident()
+        self.live = True
+
+    def forward(self, qkv: Any, cu_doc_lens: Any = None, cu_doc_lens_q: Any = None, cu_doc_lens_k: Any = None,
+                max_doc_len: Any = None, max_doc_len_q: Any = None, max_doc_len_k: Any = None,
+                local_k_slice: Any = None, kv_cache_manager: Any = None) -> torch.Tensor:
+        given = dict(cu_doc_lens=cu_doc_lens, cu_doc_lens_q=cu_doc_lens_q, cu_doc_lens_k=cu_doc_lens_k,
+                     max_doc_len=max_doc_len, max_doc_len_q=max_doc_len_q, max_doc_len_k=max_doc_len_k,
+                     local_k_slice=local_k_slice, kv_cache_manager=kv_cache_manager)
+        own = self.__dict__["_own"]
+        if not self.live or threading.get_ident() != self._thread:
+            return own(qkv, **given)
+        q, k, v = qkv.unbind(2) if isinstance(qkv, torch.Tensor) else qkv
+        batch, tokens = q.shape[0], q.shape[1]
+        varlen = cu_doc_lens is not None and max_doc_len is not None
+        why = _not_reproduced(given, batch, tokens) if varlen or any(
+            given[key] is not None for key in ("cu_doc_lens_q", "cu_doc_lens_k", "max_doc_len_q", "max_doc_len_k",
+                                               "local_k_slice", "kv_cache_manager")) else None
+        if why is not None:
+            self._unread(why)
+            return own(qkv, **given)
+        mask = None
+        if varlen or self.window_size != (-1, -1):
+            mask = self._build_sliding_window_mask(seq_len_q=tokens, seq_len_kv=tokens, device=q.device,
+                                                   window_size=self.window_size)
+            if varlen:
+                place = torch.arange(batch * tokens, device=q.device)
+                doc = (torch.searchsorted(cu_doc_lens.to(q.device, torch.int64), place, right=True) - 1).view(
+                    batch, tokens)
+                mask = mask & (doc[:, :, None] == doc[:, None, :])
+                mask = mask.unsqueeze(1)
+        repeat = q.shape[2] // k.shape[2]
+        k, v = k.repeat_interleave(repeat, dim=2), v.repeat_interleave(repeat, dim=2)
+        att = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask,
+                                             is_causal=mask is None, scale=self.scale)
+        att = att.transpose(1, 2).contiguous()
+        return att.view(batch * tokens, *att.shape[2:]) if varlen else att
+
+
+def _not_reproduced(given: dict[str, Any], batch: int, tokens: int) -> str | None:
+    """Why the probe's PyTorch backend would not compute a call as the flash backends do, or None."""
+    if given["kv_cache_manager"] is not None:
+        return "its backend was called with a KV cache, which the probe's PyTorch backend does not keep"
+    if given["local_k_slice"] is not None:
+        return "its backend was called with a local_k_slice, which the probe's PyTorch backend does not take"
+    if any(given[key] is not None for key in ("cu_doc_lens_q", "cu_doc_lens_k", "max_doc_len_q", "max_doc_len_k")):
+        return ("its backend was called with document lengths given apart for queries and keys, which the probe's "
+                "PyTorch backend does not take")
+    bounds = [int(b) for b in given["cu_doc_lens"].tolist()]
+    rows = set(range(0, batch * tokens + 1, tokens))
+    if bounds[:1] != [0] or bounds[-1] != batch * tokens or not rows <= set(bounds):
+        return (f"its backend was called with document lengths ({len(bounds) - 1} documents) that do not start at each "
+                f"of the batch's {batch} rows of {tokens} tokens or do not cover them, which the probe's PyTorch "
+                "backend does not take")
+    return None
 
 
 def _version() -> str:

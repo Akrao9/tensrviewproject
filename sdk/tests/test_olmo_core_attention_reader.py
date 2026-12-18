@@ -1,0 +1,368 @@
+"""`OlmoCoreAttentionReader` on OLMo-core's tiny transformer, on the CPU.
+
+No flash package is installed here and OLMo-core builds only PyTorch's backend without CUDA, so each attention module's
+backend is replaced after the build by `OwnBackend`, a backend of this file's own that computes what OLMo-core 2.6.0's
+flash_2 and flash_3 dispatch compute (causal attention, the window as `(left, right)` keys around each query, grouped
+query heads, and with `cu_doc_lens` and `max_doc_len` each document as a sequence of its own, the output flattened over
+the batch) by an explicit softmax, one document at a time, and never calls `scaled_dot_product_attention`. What is
+held here is held against that backend, not against FlashAttention; nothing here has run on a GPU.
+"""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+pytest.importorskip("olmo_core", reason="needs OLMo-core (pip install ai2-olmo-core)")
+
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+from olmo_core.nn.attention import SlidingWindowAttentionConfig  # noqa: E402
+from olmo_core.nn.attention.backend import AttentionBackend, TorchAttentionBackend  # noqa: E402
+from olmo_core.nn.transformer import TransformerConfig  # noqa: E402
+
+import tensorquill  # noqa: E402
+from tensorquill.olmo_core import OlmoCoreAttentionReader, TensorQuillCallback  # noqa: E402
+
+VOCAB, SEQ, STEPS, PROBE_EVERY = 32, 16, 4, 2
+BLOCKS = ("blocks.0", "blocks.1", "blocks.2")
+ATTN_KINDS = ("attention_collapse", "attention_uniform", "attention_logit_growth")
+IDS = torch.randint(0, VOCAB, (2, SEQ), generator=torch.Generator().manual_seed(1))
+DOC_LENS = torch.tensor([[5, 11], [16, 0]])
+MAX_DOC_LENS = [11, 16]
+
+
+class OwnBackend(AttentionBackend):
+    """The stand-in for a flash backend (the module docstring). `threads` lists the thread of each call."""
+
+    @classmethod
+    def assert_supported(cls):
+        pass
+
+    @classmethod
+    def assert_supports_swa(cls):
+        pass
+
+    @classmethod
+    def assert_supports_ring_cp(cls):
+        pass
+
+    @classmethod
+    def assert_supports_ulysses_cp(cls):
+        pass
+
+    @classmethod
+    def assert_supports_packed_qkv(cls):
+        pass
+
+    @classmethod
+    def assert_supports_kv_cache(cls):
+        pass
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.threads: list[int] = []
+
+    def forward(self, qkv, cu_doc_lens=None, cu_doc_lens_q=None, cu_doc_lens_k=None, max_doc_len=None,
+                max_doc_len_q=None, max_doc_len_k=None, local_k_slice=None, kv_cache_manager=None):
+        self.threads.append(threading.get_ident())
+        q, k, v = qkv.unbind(2) if isinstance(qkv, torch.Tensor) else qkv
+        batch, tokens, heads, dim = q.shape
+        varlen = cu_doc_lens is not None and max_doc_len is not None
+        bounds = cu_doc_lens.tolist() if varlen else [b * tokens for b in range(batch + 1)]
+        flat = [t.reshape(batch * tokens, t.shape[2], dim) for t in (q, k, v)]
+        out = torch.zeros(batch * tokens, heads, dim, dtype=q.dtype)
+        for start, end in zip(bounds[:-1], bounds[1:]):
+            dq, dk, dv = (t[start:end] for t in flat)
+            dk = dk.repeat_interleave(heads // dk.shape[1], dim=1)
+            dv = dv.repeat_interleave(heads // dv.shape[1], dim=1)
+            scores = torch.einsum("qhd,khd->hqk", dq, dk) * (self.scale or dim ** -0.5)
+            i = torch.arange(end - start)[:, None]
+            j = torch.arange(end - start)[None, :]
+            allowed = j <= i
+            left, right = self.window_size
+            if left >= 0:
+                allowed &= j >= i - left
+            if right >= 0:
+                allowed &= j <= i + right
+            out[start:end] = torch.einsum("hqk,khd->qhd", scores.masked_fill(~allowed, float("-inf")).softmax(-1), dv)
+        return out if varlen else out.view(batch, tokens, heads, dim)
+
+
+def _own_backends(model: torch.nn.Module) -> list[OwnBackend]:
+    """Each attention module's backend replaced by an `OwnBackend` of the same heads, scale and window."""
+    made = []
+    for module in model.modules():
+        built = module._modules.get("backend")
+        if isinstance(built, TorchAttentionBackend):
+            module.backend = OwnBackend(head_dim=built.head_dim, n_heads=built.n_heads, n_kv_heads=built.n_kv_heads,
+                                        scale=built.scale, window_size=built.window_size)
+            made.append(module.backend)
+    return made
+
+
+def _model(own: bool = True, window: int | None = 3) -> torch.nn.Module:
+    """Three blocks of four query heads over two key and value heads; with `window`, a sliding window on every block."""
+    sliding = None if window is None else SlidingWindowAttentionConfig(
+        pattern=[window], force_full_attention_on_first_layer=False, force_full_attention_on_last_layer=False)
+    config = TransformerConfig.llama_like(d_model=16, vocab_size=VOCAB, n_layers=3, n_heads=4, n_kv_heads=2,
+                                          hidden_size_multiple_of=16, sliding_window=sliding)
+    torch.manual_seed(0)
+    model = config.build(init_device="cpu")
+    model.init_weights(device=torch.device("cpu"))
+    if own:
+        _own_backends(model)
+    return model
+
+
+def _documents(model):
+    return model(IDS, doc_lens=DOC_LENS, max_doc_lens=MAX_DOC_LENS)
+
+
+def _train(model, *, probe=IDS, steps: int = STEPS, **init) -> list[dict]:
+    sink = tensorquill.MemorySink()
+    options = {"probe": probe, "probe_every": PROBE_EVERY} if probe is not None else {}
+    session = tensorquill.init(model, sink=sink, every=1, heartbeat_seconds=None, stack_seconds=None, **options, **init)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    data = torch.Generator().manual_seed(2)
+    for _ in range(steps):
+        ids = torch.randint(0, VOCAB, (2, SEQ), generator=data)
+        F.cross_entropy(model(ids).flatten(0, 1), ids.flatten()).backward()
+        optimizer.step()
+        optimizer.zero_grad()
+    session.close()
+    return sink.records
+
+
+def _probes(records):
+    return [r["probe"] for r in records if "probe" in r]
+
+
+@pytest.mark.parametrize("probe", ["plain", "documents"])
+def test_with_the_reader_the_probe_records_each_attention_block_and_says_the_backend_was_switched(probe):
+    batch = IDS if probe == "plain" else _documents
+    read = _probes(_train(_model(), probe=batch, attention_readers=[OlmoCoreAttentionReader()]))
+    alone = _probes(_train(_model(), probe=batch))
+    assert len(read) == len(alone) == STEPS // PROBE_EVERY
+    for got, before in zip(read, alone):
+        assert "error" not in got and set(got["attention"]) == set(BLOCKS), got.get("attention_not_read")
+        assert got["attention_note"] == OlmoCoreAttentionReader.note and "attention_not_read" not in got
+        assert all(got["attention"][name]["query_len"] == SEQ for name in BLOCKS)
+        assert before["attention"] == {} and before["attention_note"] == "no scaled_dot_product_attention call seen"
+        assert "attention_not_read" not in before
+
+
+def test_the_switched_blocks_read_as_the_same_model_with_pytorchs_own_backend():
+    """With no document lengths PyTorch's backend computes the same attention, so the probe reads the same numbers
+    from the model whose backends were switched as from the model built with PyTorch's."""
+    read = _probes(_train(_model(), attention_readers=[OlmoCoreAttentionReader()]))
+    native = _probes(_train(_model(own=False)))
+    for got, want in zip(read, native):
+        assert "attention_note" not in want and set(want["attention"]) == set(BLOCKS)
+        for name in BLOCKS:
+            for key in ("max_logit", "entropy", "entropy_share", "masked_rows"):
+                assert got["attention"][name][key] == pytest.approx(want["attention"][name][key], rel=1e-5,
+                                                                    abs=1e-6), (name, key)
+
+
+def test_through_the_callback_the_trainer_s_probe_reads_each_block(tmp_path, monkeypatch):
+    from olmo_core.data import NumpyDataLoaderConfig, NumpyFSLDatasetConfig, TokenizerConfig
+    from olmo_core.optim import AdamWConfig
+    from olmo_core.train import Duration, TrainerConfig
+    from olmo_core.train.train_module import TransformerTrainModuleConfig
+    from olmo_core.utils import seed_all
+    import json
+    import numpy as np
+
+    monkeypatch.setenv("TENSORQUILL_DIR", str(tmp_path / "records"))
+    monkeypatch.setenv("TENSORQUILL_QUIET", "1")
+    data = tmp_path / "tokens.npy"
+    np.random.default_rng(7).integers(2, VOCAB, size=SEQ * 4 * 16, dtype=np.uint8).tofile(data)
+    seed_all(0)
+    model = TransformerConfig.llama_like(d_model=16, vocab_size=VOCAB, n_layers=2, n_heads=2,
+                                         hidden_size_multiple_of=16).build(init_device="meta")
+    module = TransformerTrainModuleConfig(rank_microbatch_size=2 * SEQ, max_sequence_length=SEQ,
+                                          optim=AdamWConfig(lr=1e-3)).build(model, device=torch.device("cpu"))
+    _own_backends(module.model)
+    loader = NumpyDataLoaderConfig(global_batch_size=4 * SEQ, seed=0, num_workers=0).build(NumpyFSLDatasetConfig(
+        paths=[str(data)], sequence_length=SEQ, work_dir=str(tmp_path / "work"),
+        tokenizer=TokenizerConfig(vocab_size=VOCAB, eos_token_id=1, pad_token_id=0)).build())
+    trainer = TrainerConfig(save_folder=str(tmp_path / "save"), save_overwrite=True, device="cpu",
+                            max_duration=Duration.steps(STEPS), metrics_collect_interval=1, async_bookkeeping=False,
+                            callbacks={}).build(module, loader)
+    trainer.add_callback("tensorquill", TensorQuillCallback(run_id="olmo-attention", probe=IDS, probe_every=PROBE_EVERY,
+                                                            attention_readers=[OlmoCoreAttentionReader()]))
+    trainer.fit()
+    rows = [json.loads(line) for line in (tmp_path / "records" / "olmo-attention.rank0.jsonl").read_text().splitlines()]
+    probes = [r["probe"] for r in rows if "probe" in r and r.get("seq") is None]
+    assert len(probes) == STEPS // PROBE_EVERY
+    for probe in probes:
+        assert set(probe["attention"]) == {"blocks.0", "blocks.1"} and probe["attention_note"] == OlmoCoreAttentionReader.note
+
+
+def _attention(window, kv_heads, rope: bool = True):
+    from olmo_core.nn.attention import Attention
+    from olmo_core.nn.rope import RoPEConfig
+
+    torch.manual_seed(3)
+    attention = Attention(d_model=16, n_heads=4, n_kv_heads=kv_heads, rope=RoPEConfig() if rope else None,
+                          window_size=window)
+    _own_backends(attention)
+    return attention
+
+
+CASES = {
+    "causal": ({}, None, 4),
+    "window": ({}, 3, 4),
+    "grouped": ({}, None, 2),
+    "documents": ({"cu_doc_lens": torch.tensor([0, 5, 16, 20, 25, 32], dtype=torch.int32), "max_doc_len": 11}, None, 2),
+    "documents and window": ({"cu_doc_lens": torch.tensor([0, 5, 16, 32], dtype=torch.int32), "max_doc_len": 16}, 3, 2),
+    "document lengths without their longest": ({"cu_doc_lens": torch.tensor([0, 5, 16, 32], dtype=torch.int32)}, 3, 4),
+}
+TOLERANCE = 1e-5
+"""The largest difference allowed between an output of the switched module and of its own backend, in float32 on the
+CPU, absolute and relative: the largest measured was 1.2e-7 absolute, on every case below (PyTorch 2.11.0, OLMo-core
+2.6.0, macOS on arm64, Dec 18, 2026)."""
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_the_switched_module_gives_the_output_of_its_own_backend(case):
+    """On the arguments OLMo-core's trainer passes (document lengths, a window, grouped heads), the module switched by
+    the reader gives the output its own backend gives, within `TOLERANCE`, and calls PyTorch's call."""
+    kwargs, window, kv_heads = CASES[case]
+    attention = _attention(window, kv_heads)
+    x = torch.randn(2, 16, 16, generator=torch.Generator().manual_seed(4))
+    unread: list[str] = []
+    own = attention(x, **kwargs)
+    restore = OlmoCoreAttentionReader().switch(attention, unread.append)
+    seen = []
+    call = F.scaled_dot_product_attention
+    try:
+        F.scaled_dot_product_attention = lambda *a, **k: seen.append(1) or call(*a, **k)
+        switched = attention(x, **kwargs)
+    finally:
+        F.scaled_dot_product_attention = call
+        restore()
+    assert unread == [] and seen == [1]
+    torch.testing.assert_close(switched, own, atol=TOLERANCE, rtol=TOLERANCE)
+
+
+NOT_TAKEN = {
+    "queries and keys apart": ({"cu_doc_lens_q": torch.tensor([0, 16, 32], dtype=torch.int32),
+                                "cu_doc_lens_k": torch.tensor([0, 16, 32], dtype=torch.int32),
+                                "max_doc_len_q": 16, "max_doc_len_k": 16}, "given apart for queries and keys"),
+    "a document across rows": ({"cu_doc_lens": torch.tensor([0, 10, 32], dtype=torch.int32), "max_doc_len": 22},
+                               "do not start at each of the batch's 2 rows of 16 tokens"),
+    "documents short of the batch": ({"cu_doc_lens": torch.tensor([0, 16, 30], dtype=torch.int32), "max_doc_len": 16},
+                                     "or do not cover them"),
+    "local_k_slice": ({"local_k_slice": slice(0, 16)}, "local_k_slice"),
+}
+
+
+@pytest.mark.parametrize("case", list(NOT_TAKEN))
+def test_an_argument_pytorchs_backend_does_not_take_is_computed_by_the_module_s_own_backend_and_named(case):
+    kwargs, words = NOT_TAKEN[case]
+    attention = _attention(None, 4, rope=False)
+    x = torch.randn(2, 16, 16, generator=torch.Generator().manual_seed(4))
+    unread: list[str] = []
+    own = attention(x, **kwargs)
+    restore = OlmoCoreAttentionReader().switch(attention, unread.append)
+    try:
+        switched = attention(x, **kwargs)
+    finally:
+        restore()
+    assert len(unread) == 1 and words in unread[0], unread
+    assert torch.equal(switched, own)
+
+
+def test_a_call_not_taken_in_the_probe_names_its_module_and_the_attention_kinds_read_unavailable():
+    def probe(model):
+        return model(IDS, doc_lens=torch.tensor([[5, 9], [16, 0]]), max_doc_lens=[9, 16])
+
+    records = _train(_model(window=None), probe=probe, attention_readers=[OlmoCoreAttentionReader()])
+    for got in _probes(records):
+        assert got["attention"] == {} and set(got["attention_not_read"]) == {f"{b}.attention" for b in BLOCKS}
+    kinds = tensorquill.build_evidence(records)["kind_checks"]
+    assert all(kinds[kind]["value"] == "unavailable" for kind in ATTN_KINDS), kinds
+
+
+def _held(model):
+    return [(name, list(m._modules), id(m._modules.get("backend"))) for name, m in model.named_modules()]
+
+
+@pytest.mark.parametrize("raises", [None, "inside", "after"])
+def test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit_for_bit_as_without_it(raises):
+    model = _model()
+    before = _held(model)
+
+    def probe(m):
+        if raises == "inside":
+            hook = m.blocks["2"].register_forward_pre_hook(lambda *_: (_ for _ in ()).throw(RuntimeError("planted")))
+            try:
+                return _documents(m)
+            finally:
+                hook.remove()
+        out = _documents(m)
+        if raises == "after":
+            raise RuntimeError("planted after the forward")
+        return out
+
+    probes = _probes(_train(model, probe=probe, attention_readers=[OlmoCoreAttentionReader()]))
+    assert _held(model) == before
+    assert all(("error" in p) == (raises is not None) for p in probes) and len(probes) == STEPS // PROBE_EVERY
+    plain = _model()
+    _train(plain, probe=None)
+    assert all(torch.equal(a, b) for a, b in zip(model.parameters(), plain.parameters()))
+
+
+def test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_read_unavailable():
+    """A backend with a dropout above 0 is not switched (in the probe), nor one with context parallelism on (asked
+    directly: a model with it on does not train in one process)."""
+    model = _model()
+    own = model.blocks["1"].attention.backend
+    own.dropout_p = 0.1
+    records = _train(model, attention_readers=[OlmoCoreAttentionReader()])
+    for got in _probes(records):
+        assert set(got["attention"]) == {"blocks.0", "blocks.2"}
+        assert got["attention_not_read"] == {"blocks.1.attention": (
+            "switching it raised RuntimeError: its backend's dropout_p is 0.1, which the probe's PyTorch backend would "
+            "not apply as every flash backend does")}
+    assert model.blocks["1"].attention.backend is own
+    kinds = tensorquill.build_evidence(records)["kind_checks"]
+    assert all(kinds[kind]["value"] == "unavailable" for kind in ATTN_KINDS), kinds
+    attention = _attention(None, 4)
+    attention.backend.cp_enabled = True
+    with pytest.raises(RuntimeError, match="context parallelism"):
+        OlmoCoreAttentionReader().switch(attention, print)
+    assert isinstance(attention.backend, OwnBackend)
+
+
+def test_a_model_with_pytorchs_own_backend_is_read_as_before():
+    read = _probes(_train(_model(own=False), attention_readers=[OlmoCoreAttentionReader()]))
+    for got in read:
+        assert set(got["attention"]) == set(BLOCKS) and "attention_note" not in got and "attention_not_read" not in got
+
+
+def test_another_threads_forward_during_the_probe_runs_on_the_module_s_own_backend():
+    """The switch is on the module, but a forward another thread makes while the probe runs goes to the module's own
+    backend, and the probe records only its own thread's calls."""
+    model = _model()
+    backends = [model.blocks[b].attention.backend for b in ("0", "1", "2")]
+    others: list[int] = []
+
+    def probe(m):
+        def evaluate():
+            others.append(threading.get_ident())
+            m(IDS)
+
+        thread = threading.Thread(target=evaluate)
+        thread.start()
+        thread.join()
+        return m(IDS)
+
+    probes = _probes(_train(model, probe=probe, attention_readers=[OlmoCoreAttentionReader()]))
+    assert all(set(p["attention"]) == set(BLOCKS) for p in probes)
+    assert len(others) == len(probes)
+    for backend in backends:
+        assert sum(t in others for t in backend.threads) == len(probes)

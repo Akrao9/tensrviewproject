@@ -644,6 +644,7 @@ class Session:
         frozen_check: Any = False,
         frozen_samples: int = FROZEN_SAMPLES,
         update_adapters: Any = None,
+        attention_readers: Any = None,
         _plan: _Plan | None = None,
         _beat_seconds: float | None = None,
     ) -> None:
@@ -655,6 +656,7 @@ class Session:
             replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
             mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
             replica_probe=replica_probe, optimizers=optimizers, updates=updates, update_adapters=update_adapters,
+            attention_readers=attention_readers,
         )
         self._update_table = plan.update_table if plan.update_table is not None else _updates.EMPTY
         self._given: list[Callable[[], Any]] = [_weak_or_strong(opt) for opt in (optimizers or ())]
@@ -846,6 +848,7 @@ class Session:
             state = self._probe_state
             state.head_name, state.head_found_by, state.head_note = plan.head
             state.head_off = probe_head is False
+            state.readers = list(plan.attention_readers)
         self._compare = False
         self._compare_off: str | None = None
         self._probe_input = probe
@@ -3737,6 +3740,7 @@ class Session:
         versions = [b._version for b in hooked]
         state = self._probe_state
         state.reshard_failed, state.left_gathered = {}, []
+        state.attention_restore_failed = {}
         try:
             given = input_signature(self._probe_input) if self._compare else None
             result = self._run_probe()
@@ -3762,6 +3766,8 @@ class Session:
                 failed["replica_probe"] = self._compare_not_run()
             if state.reshard_failed:
                 failed["reshard_failed"] = dict(state.reshard_failed)
+            if state.attention_restore_failed:
+                failed["attention_restore_failed"] = dict(state.attention_restore_failed)
             return failed
         finally:
             if hooked:
@@ -5882,6 +5888,7 @@ def init(
     quiet: bool | None = None,
     role: str | None = None,
     update_adapters: Any = None,
+    attention_readers: Any = None,
 ) -> Session | DisabledSession:
     """Start capturing `model`. Call after `model.to(device)` and before the model's first compiled call.
 
@@ -6178,6 +6185,13 @@ def init(
             (`tensorquill.capture_updates`: what a reader gives, and the order an explicit
             reader, the optimizer's own `tensorquill_updates()` and Adam's reading are tried in).
             Needs `updates=True`; checked before anything is opened. Ignored when capture is off.
+        attention_readers: opt-in: a list of attention readers (`tensorquill.probe.AttentionReader`;
+            `tensorquill.olmo_core.OlmoCoreAttentionReader` for OLMo-core), each of which makes the modules it
+            knows compute their attention through `scaled_dot_product_attention` for the probe's pass only and
+            puts them back after it, so the probe reads attention a kernel of another kind computes. A module
+            a reader could not switch, or a call it could not compute as the model's own kernel, is named under
+            the probe record's `attention_not_read`, and the attention kinds read unavailable. Needs `probe=`;
+            checked before anything is opened. Ignored when capture is off.
         mirror_scalars: also record, as `session.log` would, the plain numbers this process logs
             through `wandb.log` / `wandb.Run.log` and `mlflow.log_metric` / `mlflow.log_metrics`,
             on the step `session.log` would give them (W&B's `step` and `commit` and MLflow's
@@ -6333,6 +6347,7 @@ def init(
         replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
         mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
         replica_probe=replica_probe, optimizers=optimizers, updates=updates, update_adapters=update_adapters,
+        attention_readers=attention_readers,
     )
     undo: list[Callable[[], Any]] = []
     try:

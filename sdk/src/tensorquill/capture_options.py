@@ -32,7 +32,7 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 from torch import nn
 
-from .probe import find_head, held_gathered_why, probe_callable
+from .probe import check_attention_readers, find_head, held_gathered_why, probe_callable
 from .sink import COMPRESS_ENV, COMPRESS_FORMS
 from . import manifest as _manifest
 from . import router_registry as _router_registry
@@ -212,6 +212,7 @@ class _Plan:
     entropy_refused: Any = None
     update_table: Any = None
     probe_ranks: bool = False
+    attention_readers: tuple[Any, ...] = ()
 
 
 def _auto_routers(found: Any) -> dict[str, Router]:
@@ -266,6 +267,7 @@ def _plan_session(
     optimizers: Any = None,
     updates: bool = False,
     update_adapters: Any = None,
+    attention_readers: Any = None,
 ) -> _Plan:
     """Every check `init` and `Session` make of the model and the options, and what they work
     out from them, with nothing changed: no hook, thread, file or global. `init` runs it before
@@ -327,6 +329,7 @@ def _plan_session(
             raise ValueError("ends_step cannot be combined with scaler=: scaler.update() ends each step there")
     _check_given_optimizers(optimizers, model, auto_step)
     update_table = check_adapters(update_adapters, bool(updates))
+    readers = check_attention_readers(attention_readers, probe)
     params = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     replicas = _select_replica_params(params, replica_params)
     selected = _select_layers(model, layers, root=True)
@@ -369,6 +372,7 @@ def _plan_session(
         mirror_scalars=mirror_scalars, auto=auto,
         entropy_routers=tuple(name for name in planned_routers if token_entropy and name not in entropy_refused),
         entropy_refused=entropy_refused, update_table=update_table, probe_ranks=probe_ranks,
+        attention_readers=tuple(readers),
     )
 
 
