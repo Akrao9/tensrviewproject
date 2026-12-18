@@ -191,6 +191,26 @@ def test_a_program_installed_with_prefix_and_removed_is_not_answered_with_a_rein
     assert "--force-reinstall" not in line
 
 
+def test_a_target_folder_inside_this_interpreters_environment_without_the_program_is_not_answered_with_a_reinstall(
+        no_program, monkeypatch, capsys):
+    """`pip install --target VENV/lib/x tensorquill` into a folder whose bin was there before installs no program, and
+    the RECORD's line (../../bin/...) points at VENV/bin, where this interpreter's scripts go: a reinstall here would
+    put the program in VENV's own environment and leave VENV/lib/x/bin without it."""
+    target = no_program / "venv" / "lib" / "x"
+    installed_at(target, "../../bin/tensorquill-server")
+    program_file(target / "bin" / "torchrun")
+    monkeypatch.setattr(sys, "executable", str(no_program / "venv" / "bin" / "python"))
+    monkeypatch.syspath_prepend(str(target))
+    line = refusal(capsys, no_program)
+    assert line == (
+        f"python -m tensorquill serve: tensorquill-server was not found: the tensorquill wheel installed in {target} "
+        f"lists it, and no file is at {no_program / 'venv' / 'bin' / 'tensorquill-server'}, where its RECORD points, "
+        f"or at {target / 'bin' / 'tensorquill-server'}, where an install with --target moves it unless "
+        f"{target / 'bin'} was there before; install it into a new folder NEW with "
+        f"pip install --no-deps --target NEW tensorquill=={tensorquill.__version__} and set TENSORQUILL_SERVER_BIN "
+        "to NEW/bin/tensorquill-server")
+
+
 def test_a_program_the_wheel_installed_and_that_is_gone_is_said_missing_with_the_reinstall(no_program, monkeypatch,
                                                                                          capsys):
     """As after `pip uninstall tensorquill-server` of a distribution built before the one package: both wrote the same
