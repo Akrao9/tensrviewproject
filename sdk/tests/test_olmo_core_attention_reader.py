@@ -1,7 +1,8 @@
 """`OlmoCoreAttentionReader` on OLMo-core's tiny transformer, on the CPU.
 
 No flash package is installed here and OLMo-core builds only PyTorch's backend without CUDA, so each attention module's
-backend is replaced after the build by `OwnBackend`, a backend of this file's own that computes what OLMo-core 2.6.0's
+backend is replaced after the build by `OwnBackend`, a backend of this file's own, a subclass of OLMo-core's
+FlashAttention 2 backend so that the reader switches it, that computes what OLMo-core 2.6.0's
 flash_2 and flash_3 dispatch compute (causal attention, the window as `(left, right)` keys around each query, grouped
 query heads, and with `cu_doc_lens` and `max_doc_len` each document as a sequence of its own, the output flattened over
 the batch) by an explicit softmax, one document at a time, and never calls `scaled_dot_product_attention`. What is
@@ -11,7 +12,8 @@ Deliberate breaks, each taken out again (PyTorch 2.11.0, OLMo-core 2.6.0, macOS 
 reader's restore not putting the backend back, 11 of this file's 23 tests fail, among them the identity and
 bit-for-bit rows and the compiled blocks' row; with the reader's switch left out (the stand-in made but not put in
 the module's place), 19 fail; with `_readers_switched` in `probe.py` never calling a restore, 7 fail, and with it making no switch, 8; with the probe's
-eager stance taken out, the compiled blocks' row fails.
+eager stance taken out, the compiled blocks' row fails. Later (Dec 18, 2026, the same versions): with the reader switching
+a backend of any class, the row of another class fails; with any window switched, the three window rows fail.
 """
 
 from __future__ import annotations
@@ -25,7 +27,8 @@ pytest.importorskip("olmo_core", reason="needs OLMo-core (pip install ai2-olmo-c
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 from olmo_core.nn.attention import SlidingWindowAttentionConfig  # noqa: E402
-from olmo_core.nn.attention.backend import AttentionBackend, TorchAttentionBackend  # noqa: E402
+from olmo_core.nn.attention.backend import (  # noqa: E402
+    AttentionBackend, FlashAttention2Backend, TorchAttentionBackend)
 from olmo_core.nn.transformer import TransformerConfig  # noqa: E402
 
 import tensorquill  # noqa: E402
@@ -39,8 +42,9 @@ DOC_LENS = torch.tensor([[5, 11], [16, 0]])
 MAX_DOC_LENS = [11, 16]
 
 
-class OwnBackend(AttentionBackend):
-    """The stand-in for a flash backend (the module docstring). `threads` lists the thread of each call."""
+class OwnBackend(FlashAttention2Backend):
+    """The stand-in for OLMo-core's FlashAttention 2 backend (the module docstring), of its class so that the reader
+    switches it. `threads` lists the thread of each call."""
 
     @classmethod
     def assert_supported(cls):
@@ -95,6 +99,17 @@ class OwnBackend(AttentionBackend):
                 allowed &= j <= i + right
             out[start:end] = torch.einsum("hqk,khd->qhd", scores.masked_fill(~allowed, float("-inf")).softmax(-1), dv)
         return out if varlen else out.view(batch, tokens, heads, dim)
+
+
+class OtherBackend(AttentionBackend):
+    """A backend of a class other than OLMo-core's flash and Transformer Engine backends, which the reader was not
+    written for; it computes what `OwnBackend` computes."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.threads: list[int] = []
+
+    forward = OwnBackend.forward
 
 
 def _own_backends(model: torch.nn.Module) -> list[OwnBackend]:
@@ -410,6 +425,43 @@ def test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_s
     with pytest.raises(RuntimeError, match="context parallelism"):
         OlmoCoreAttentionReader().switch(attention, print)
     assert isinstance(attention.backend, OwnBackend)
+
+
+NOT_READ_CLASS = ("switching it raised RuntimeError: its backend is of the class OtherBackend, not one of OLMo-core's FlashAttention 2,"
+                  " 3 or 4 or Transformer Engine backends, whose causal calls the probe's PyTorch backend was written"
+                  " from")
+
+
+def test_a_backend_of_another_class_is_named_and_not_switched():
+    """Only OLMo-core's FlashAttention 2, 3 and 4 and Transformer Engine backends are switched, each called causal by
+    OLMo-core 2.6.0; a backend of another class, which may compute another attention, is named with why and keeps
+    its place, and the kinds stay checked on the blocks read."""
+    model = _model()
+    own = model.blocks["1"].attention.backend
+    other = OtherBackend(head_dim=own.head_dim, n_heads=own.n_heads, n_kv_heads=own.n_kv_heads, scale=own.scale,
+                         window_size=own.window_size)
+    model.blocks["1"].attention.backend = other
+    records = _train(model, attention_readers=[OlmoCoreAttentionReader()])
+    for got in _probes(records):
+        assert set(got["attention"]) == {"blocks.0", "blocks.2"}
+        assert got["attention_not_read"] == {"blocks.1": NOT_READ_CLASS}
+    assert model.blocks["1"].attention.backend is other
+    kinds = tensorquill.build_evidence(records)["kind_checks"]
+    assert all(kinds[kind]["value"] == "checked" and kinds[kind]["modules_not_judged"] == ["blocks.1"]
+               for kind in ATTN_KINDS), kinds
+
+
+@pytest.mark.parametrize("window", [(2, 1), (2, -1), (-1, 0)], ids=["right-side-1", "right-side-unbounded",
+                                                                      "left-side-unbounded"])
+def test_a_window_olmo_core_does_not_build_is_not_switched(window):
+    """OLMo-core's attention builds its backend's window as (size - 1, 0) or none, (-1, -1); any other was never read
+    from its calls, so the module is not switched and says why."""
+    attention = _attention(None, 4)
+    own = attention.backend
+    own.window_size = window
+    with pytest.raises(RuntimeError, match=rf"its backend's window is \({window[0]}, {window[1]}\)"):
+        OlmoCoreAttentionReader().switch(attention, print)
+    assert attention.backend is own
 
 
 def test_a_model_with_pytorchs_own_backend_is_read_as_before():

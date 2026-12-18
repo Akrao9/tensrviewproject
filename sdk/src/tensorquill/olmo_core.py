@@ -30,9 +30,13 @@ try:
 except ImportError:  # an OLMo-core without it: a save's step is the newest step ended when it is recorded
     Checkpointer = None
 try:
+    from olmo_core.nn.attention import backend as _olmo_backend
     from olmo_core.nn.attention.backend import AttentionBackend, TorchAttentionBackend
 except ImportError:  # an OLMo-core without them: OlmoCoreAttentionReader finds no module, and the probe reads as today
-    AttentionBackend = TorchAttentionBackend = None
+    _olmo_backend = AttentionBackend = TorchAttentionBackend = None
+_READ_BACKENDS = tuple(cls for cls in (getattr(_olmo_backend, name, None) for name in (
+    "FlashAttention2Backend", "FlashAttention3Backend", "FlashAttention4Backend", "TEAttentionBackend"))
+    if isinstance(cls, type))
 
 from .capture import init
 from .capture_updates import SkipStepAdamWReader
@@ -587,13 +591,15 @@ def _recorded_name(args: Any, kwargs: Any) -> str | None:
 
 class OlmoCoreAttentionReader(AttentionReader):
     """The probe's attention reader for OLMo-core's attention modules (`init(..., attention_readers=[...])`, also through
-    `TensorQuillCallback`). Each module holding an attention backend (`self.backend`, an `AttentionBackend`) that is
-    not PyTorch's (`TorchAttentionBackend`), such as FlashAttention 2, 3 or 4 or Transformer Engine, has it replaced
-    for the probe's pass by a PyTorch backend that calls `scaled_dot_product_attention` with the same heads, scale and
-    window, and gets its very backend object back after the pass.
+    `TensorQuillCallback`). Each module holding one of OLMo-core's FlashAttention 2, 3 or 4 or Transformer Engine
+    backends (`self.backend`), each called causal by OLMo-core 2.6.0, has it replaced for the probe's pass by a PyTorch
+    backend that calls `scaled_dot_product_attention` with the same heads, scale and window, and gets its very backend
+    object back after the pass. A module holding a backend of another class, which may compute another attention, or
+    a window other than `(left, 0)` or none (`(-1, -1)`), the only ones OLMo-core's attention builds, is not switched
+    and is named under the probe record's `attention_not_read` with why.
 
     The PyTorch backend computes the attention the flash backends compute in OLMo-core 2.6.0: causal, the sliding
-    window as `(left, right)` keys around each query, the key and value heads repeated for grouped queries, packed
+    window as `(left, 0)` keys around each query, the key and value heads repeated for grouped queries, packed
     QKV split, and document lengths given as `cu_doc_lens` with `max_doc_len` as a mask that keeps each query to its
     own document, with the output flattened over the batch as the flash kernels' variable-length call gives it. What
     it does not compute that way is computed by the module's own backend, and the module is named under the probe
@@ -601,8 +607,8 @@ class OlmoCoreAttentionReader(AttentionReader):
     and keys, and documents that do not start at each row of the batch or do not cover it. A backend with context
     parallelism on, or with a dropout above 0 (which the FlashAttention 3 call leaves out), is not switched and is
     named there too. A forward another thread makes while the probe runs uses the module's own backend. Read against
-    OLMo-core 2.6.0's `olmo_core.nn.attention` and tested on the CPU only, with a backend of the tests' own that makes
-    no `scaled_dot_product_attention` call, since OLMo-core builds only PyTorch's backend without CUDA; packed QKV is
+    OLMo-core 2.6.0's `olmo_core.nn.attention` and tested on the CPU only, with a backend of the tests' own, of FlashAttention 2's
+    class, that makes no `scaled_dot_product_attention` call, since OLMo-core builds only PyTorch's backend without CUDA; packed QKV is
     tested on the backend itself, since OLMo-core builds its fused attention module only with flash_2. What
     FlashAttention 2, 3 and 4 and Transformer Engine compute is read from OLMo-core's calls to them, not run."""
 
@@ -620,6 +626,14 @@ class OlmoCoreAttentionReader(AttentionReader):
 
     def switch(self, module: torch.nn.Module, unread: Callable[[str], None]) -> Callable[[], None]:
         own = module._modules["backend"]
+        if not isinstance(own, _READ_BACKENDS):
+            raise RuntimeError(f"its backend is of the class {type(own).__name__}, not one of OLMo-core's FlashAttention 2, 3 or 4 "
+                               "or Transformer Engine backends, whose causal calls the probe's PyTorch backend was "
+                               "written from")
+        window = tuple(own.window_size)
+        if window != (-1, -1) and (window[0] < 0 or window[1] != 0):
+            raise RuntimeError(f"its backend's window is {window}, which OLMo-core's attention does not build: the "
+                               "probe's PyTorch backend computes a window of (left, 0) keys around each query, or none")
         if getattr(own, "cp_enabled", False):
             raise RuntimeError("its backend runs context parallelism, which the probe's PyTorch backend does not")
         if getattr(own, "dropout_p", 0.0):
