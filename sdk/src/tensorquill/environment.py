@@ -62,6 +62,7 @@ KNOWN: dict[str, str] = {
     "TENSORQUILL_INCIDENT_SUMMARY": "the trigger's command",
     "TENSORQUILL_INCIDENT_ASSESSMENT": "the trigger's command",
     "TENSORQUILL_S3_ENDPOINT": "the tests: an S3 emulator",
+    "TENSORQUILL_BUILD_SKIP_SERVER": "the wheel build: no server program in the wheel",
     "TENSORQUILL_LM_RESILIENCY": "the tests: an lm-resiliency checkout",
     "TENSORQUILL_GENERATED_SEEDS": "the tests: the generated runs' seeds",
     "TENSORQUILL_REPLICA_READER": "examples/replica_proof.py",

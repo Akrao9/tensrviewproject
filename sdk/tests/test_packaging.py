@@ -319,7 +319,6 @@ def test_the_program_is_always_built_with_the_release_profile(hook, monkeypatch,
     monkeypatch.setattr(hook.shutil, "which", lambda name, **kwargs: str(cargo) if name == "cargo" else None)
     monkeypatch.setattr(hook.subprocess, "run", run)
     monkeypatch.delenv("TENSORQUILL_BUILD_SKIP_SERVER", raising=False)
-    monkeypatch.setenv("TENSORQUILL_BUILD_CARGO_PROFILE", "dev")
     build = hook.ServerBuildHook()
     build.target_name, build.app, build.root = "wheel", App(), str(SDK)
     data = {"shared_scripts": {}}
