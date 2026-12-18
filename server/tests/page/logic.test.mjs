@@ -139,9 +139,11 @@ export const tests = {
     equal(L.fieldLabel("lr"), "LR");
   },
 
-  "a record that holds a measure twice names the whole model's"() {
-    equal(L.recordLabel("grad_spike", "grad_norm"), "Gradient norm, whole model");
-    equal(L.recordLabel("grad_spike", "baseline"), "Baseline, whole model");
+  "a record that holds a measure twice names the total, which on a sharded rank is not the whole model's"() {
+    equal(L.recordLabel("grad_spike", "grad_norm"), "Total gradient norm");
+    equal(L.recordLabel("grad_spike", "baseline"), "Baseline of the total");
+    equal(L.recordLabel("grad_spike", "ratio"), "Ratio of the total to its baseline");
+    equal(L.recordLabel("grad_spike", "score"), "Score of the total");
     equal(L.recordLabel("grad_spike", "parameters"), "Parameters, each against its own baseline");
     equal(L.recordLabel("grad_spike", "spike_steps"), "Spike steps");
     equal(L.recordLabel("moe_imbalance", "diversity"), "Diversity");

@@ -123,10 +123,10 @@ export function fieldLabel(key) {
 
 const RECORD_LABELS = {
   grad_spike: {
-    grad_norm: "Gradient norm, whole model",
-    baseline: "Baseline, whole model",
-    ratio: "Ratio to its baseline, whole model",
-    score: "Score, whole model",
+    grad_norm: "Total gradient norm",
+    baseline: "Baseline of the total",
+    ratio: "Ratio of the total to its baseline",
+    score: "Score of the total",
     parameters: "Parameters, each against its own baseline",
   },
 };
