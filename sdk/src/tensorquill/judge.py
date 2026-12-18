@@ -103,12 +103,11 @@ _PROTOCOL_TIMEOUT = 10.0
 _answers: dict[tuple[str, int, int, str], tuple[int, str] | str] = {}
 
 
-def _beside_interpreter() -> str | None:
-    """The program the tensorquill wheel put with this interpreter's scripts, whether or not
-    that folder is on `PATH` (a virtual environment that was never activated, `uvx`, `pip install --user`)."""
+def _interpreter_folders() -> list[str]:
+    """The folders where an install for this interpreter puts its scripts, whether or not they are on `PATH` (a
+    virtual environment that was never activated, `uvx`, `pip install --user`)."""
     import sysconfig
 
-    name = BINARY_NAME + (".exe" if os.name == "nt" else "")
     folders: list[str] = []
     try:
         folders.append(sysconfig.get_path("scripts"))
@@ -120,7 +119,13 @@ def _beside_interpreter() -> str | None:
         folders.append(sysconfig.get_path("scripts", sysconfig.get_preferred_scheme("user")))
     except (KeyError, OSError, AttributeError, ValueError):
         pass
-    for folder in folders:
+    return folders
+
+
+def _beside_interpreter() -> str | None:
+    """The program the tensorquill wheel put with this interpreter's scripts (`_interpreter_folders`)."""
+    name = BINARY_NAME + (".exe" if os.name == "nt" else "")
+    for folder in _interpreter_folders():
         if folder and os.path.isfile(os.path.join(folder, name)):
             return os.path.join(folder, name)
     return None
@@ -213,8 +218,9 @@ def version_note(binary: str | os.PathLike[str]) -> str | None:
             f"{PROTOCOL}, so it is started")
 
 
-def _installed_program() -> tuple[str, str | None] | None:
-    """Where the installed tensorquill wheel's RECORD puts `tensorquill-server`, and the file that is there or None;
+def _installed_program() -> tuple[str, str, str | None] | None:
+    """Where the installed tensorquill wheel's RECORD puts `tensorquill-server`, the same name in the package folder's
+    bin, and the file that is at one of the two (the RECORD's first) or None;
     None when the package was installed without it (the `py3-none-any` wheel, an install for editing) or is not
     installed at all. `pip install --target DIR` writes its RECORD before it moves the files, so the line points
     above DIR and the program is in DIR/bin (DIR\\Scripts on Windows), which is looked at too."""
@@ -231,26 +237,38 @@ def _installed_program() -> tuple[str, str | None] | None:
         if entry is not None and entry.name in (BINARY_NAME, BINARY_NAME + ".exe") and ".." in entry.parts:
             recorded = os.path.normpath(str(dist.locate_file(entry)))
             moved = os.path.join(str(dist.locate_file("")), "Scripts" if os.name == "nt" else "bin", entry.name)
-            return recorded, next((path for path in (recorded, moved) if os.path.isfile(path)), None)
+            return recorded, moved, next((path for path in (recorded, moved) if os.path.isfile(path)), None)
     return None
 
 
 def missing_program(binary: str | None) -> str:
     """`serve`'s one line when no program is found: `TENSORQUILL_SERVER_BIN` names no file; the wheel installed the
     program where `serve` does not look (`pip install --prefix` or `--target`), named with the variable to set; the
-    wheel installed it and no file is there (uninstalling a `tensorquill-server` distribution built before the one
-    package removes the script both wrote); or this tensorquill came without one."""
+    wheel installed it with this interpreter and no file is there (uninstalling a `tensorquill-server` distribution
+    built before the one package removes the script both wrote); the wheel was installed elsewhere (`--prefix`,
+    `--target`) and no file is at either place looked in, which a reinstall here would not fill and
+    `--target DIR --upgrade` would fill only by replacing DIR/bin and every other script in it, so it says to install
+    the program into a new folder and set the variable; or this tensorquill came without one."""
     head = f"{BINARY_NAME} was not found: "
     if binary:
         return f"{head}{BINARY_ENV} names {binary}, which is no file"
     installed = _installed_program()
-    if installed and installed[1]:
-        return (f"{head}the tensorquill wheel installed it at {installed[1]}, where serve does not look (beside this "
+    if installed and installed[2]:
+        return (f"{head}the tensorquill wheel installed it at {installed[2]}, where serve does not look (beside this "
                 f"interpreter or on PATH, as an install with --prefix or --target leaves it); set {BINARY_ENV} to "
-                f"{installed[1]}")
-    if installed:
+                f"{installed[2]}")
+    if installed and os.path.dirname(installed[0]) in map(os.path.normpath, _interpreter_folders()):
         return (f"{head}the tensorquill wheel's RECORD puts it at {installed[0]} and no file is there (uninstalling a "
                 f"{BINARY_NAME} package of an earlier build removes it too), so reinstall it: {INSTALL_HINT}")
+    if installed:
+        from . import __version__
+
+        recorded, moved = installed[0], installed[1]
+        return (f"{head}the tensorquill wheel installed in {os.path.dirname(os.path.dirname(moved))} lists it, and no "
+                f"file is at {recorded}, where its RECORD points, or at {moved}, where an install with --target moves "
+                f"it unless {os.path.dirname(moved)} was there before; install it into a new folder NEW with pip "
+                f"install --no-deps --target NEW tensorquill=={__version__} and set {BINARY_ENV} to "
+                f"NEW/bin/{BINARY_NAME}")
     return (f"{head}this platform's tensorquill wheel has no built {BINARY_NAME} (only the wheels for Linux x86-64 and "
             f"arm64 and for macOS arm64 carry one, and an install for editing has none); build one from the "
             f"repository with {BUILD_HINT}")

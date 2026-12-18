@@ -108,18 +108,43 @@ def test_a_program_installed_with_target_is_found_beside_the_package(no_program,
     assert line.endswith(f"set TENSORQUILL_SERVER_BIN to {program}")
 
 
-def test_a_program_installed_with_target_and_removed_is_said_gone(no_program, monkeypatch, capsys):
+def test_a_program_installed_with_target_and_not_there_names_both_places_and_how_to_get_it(no_program, monkeypatch,
+                                                                                           capsys):
+    """`pip install --target D torch` and then `pip install --target D tensorquill`: pip leaves D/bin as it was, with
+    a warning, so the program is neither in D/bin nor where the RECORD points, above D. Reinstalling into this
+    environment would not put it in D, and `--target D --upgrade` would replace D/bin and the other scripts in it."""
     target = no_program / "deep" / "er" / "target"
     installed_at(target, "../../bin/tensorquill-server")
+    program_file(target / "bin" / "torchrun")
     monkeypatch.syspath_prepend(str(target))
     line = refusal(capsys, no_program)
-    assert "no file is there" in line and line.endswith("so reinstall it: pip install --force-reinstall tensorquill")
+    assert line == (
+        f"python -m tensorquill serve: tensorquill-server was not found: the tensorquill wheel installed in {target} "
+        f"lists it, and no file is at {no_program / 'deep' / 'bin' / 'tensorquill-server'}, where its RECORD points, "
+        f"or at {target / 'bin' / 'tensorquill-server'}, where an install with --target moves it unless "
+        f"{target / 'bin'} was there before; install it into a new folder NEW with "
+        f"pip install --no-deps --target NEW tensorquill=={tensorquill.__version__} and set TENSORQUILL_SERVER_BIN "
+        "to NEW/bin/tensorquill-server")
+
+
+def test_a_program_installed_with_prefix_and_removed_is_not_answered_with_a_reinstall_here(no_program, monkeypatch,
+                                                                                          capsys):
+    prefix = no_program / "prefix"
+    site = installed(prefix, program=True)
+    monkeypatch.syspath_prepend(str(site))
+    line = refusal(capsys, no_program)
+    assert f"no file is at {prefix / 'bin' / 'tensorquill-server'}, where its RECORD points" in line
+    assert line.endswith(f"pip install --no-deps --target NEW tensorquill=={tensorquill.__version__} and set "
+                         "TENSORQUILL_SERVER_BIN to NEW/bin/tensorquill-server")
+    assert "--force-reinstall" not in line
 
 
 def test_a_program_the_wheel_installed_and_that_is_gone_is_said_missing_with_the_reinstall(no_program, monkeypatch,
                                                                                          capsys):
     """As after `pip uninstall tensorquill-server` of a distribution built before the one package: both wrote the same
-    script, and the uninstall removed it."""
+    script, and the uninstall removed it. The environment is this interpreter's, so a reinstall puts the program back
+    where serve looks."""
+    monkeypatch.setattr(sys, "executable", str(no_program / "venv" / "bin" / "python"))
     monkeypatch.syspath_prepend(str(installed(no_program / "venv", program=True)))
     line = refusal(capsys, no_program)
     assert line.startswith("python -m tensorquill serve: tensorquill-server was not found: ")
