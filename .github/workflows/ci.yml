@@ -788,7 +788,7 @@ jobs:
             tests/test_olmo_core_attention_reader.py::test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit_for_bit_as_without_it[returned]
             tests/test_olmo_core_attention_reader.py::test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit_for_bit_as_without_it[inside]
             tests/test_olmo_core_attention_reader.py::test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit_for_bit_as_without_it[after]
-            tests/test_olmo_core_attention_reader.py::test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_read_unavailable
+            tests/test_olmo_core_attention_reader.py::test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_stay_checked_on_the_others
             tests/test_olmo_core_attention_reader.py::test_a_model_with_pytorchs_own_backend_is_read_as_before
             tests/test_olmo_core_attention_reader.py::test_another_threads_forward_during_the_probe_runs_on_the_module_s_own_backend
         run: |

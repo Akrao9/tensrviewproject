@@ -389,7 +389,7 @@ def test_after_the_probe_every_module_holds_its_very_backend_and_training_is_bit
     assert all(torch.equal(a, b) for a, b in zip(model.parameters(), plain.parameters()))
 
 
-def test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_read_unavailable():
+def test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_stay_checked_on_the_others():
     """A backend with a dropout above 0 is not switched (in the probe), nor one with context parallelism on (asked
     directly: a model with it on does not train in one process)."""
     model = _model()
@@ -403,7 +403,8 @@ def test_a_backend_the_reader_does_not_switch_is_named_and_the_attention_kinds_r
             "not apply as every flash backend does")}
     assert model.blocks["1"].attention.backend is own
     kinds = tensorquill.build_evidence(records)["kind_checks"]
-    assert all(kinds[kind]["value"] == "unavailable" for kind in ATTN_KINDS), kinds
+    assert all(kinds[kind]["value"] == "checked" and kinds[kind]["modules_not_judged"] == ["blocks.1"]
+               for kind in ATTN_KINDS), kinds
     attention = _attention(None, 4)
     attention.backend.cp_enabled = True
     with pytest.raises(RuntimeError, match="context parallelism"):

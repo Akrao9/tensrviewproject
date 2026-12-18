@@ -578,7 +578,7 @@ def run_kind_checks(
     }
     _run_parameters_not_judged(checks[_ev_gradients.GRADS_NOT_READ_NAMED], {rank: found[_ev_gradients.GRADS_NOT_READ_NAMED] for rank, found in rank_checks.items()})
     _run_below_precision(checks["stalled_weights"], {rank: found["stalled_weights"] for rank, found in rank_checks.items()})
-    for kind in _ev_activations.LAYERS_NOT_READ_KINDS:
+    for kind in (*_ev_activations.LAYERS_NOT_READ_KINDS, *_ev_common.ATTN_KINDS):
         _run_names_not_judged(checks[kind], {rank: found[kind] for rank, found in rank_checks.items()}, "modules_not_judged")
     for kind, key in (("starved_experts", "routers_not_judged"), ("moe_imbalance", "routers_not_judged"),
                       ("data_stalled", "reasons_not_judged")):

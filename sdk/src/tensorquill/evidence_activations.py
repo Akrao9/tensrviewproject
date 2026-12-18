@@ -59,13 +59,17 @@ def layers_not_read_entry(said: "_Said") -> dict[str, Any] | None:
 def name_modules_not_judged(checks: dict[str, dict[str, Any]], not_checked: Iterable[Mapping[str, Any]]) -> None:
     """Name the modules the capture could not read on each activation kind's entry of `checks`,
     as `modules_not_judged`, when a `layers` entry of `not_checked` lists them with coverage
-    "partial" and the kind is not itself `unavailable`, as `stalled_weights` names parameters."""
-    names = sorted({str(name) for item in not_checked if isinstance(item, Mapping) and item.get("check") == "layers"
-                    and item.get("coverage") == "partial" for name in item.get("modules") or ()})
-    for kind in LAYERS_NOT_READ_KINDS:
-        check = checks.get(kind)
-        if names and isinstance(check, dict) and check.get("value") != "unavailable":
-            check["modules_not_judged"] = names
+    "partial" and the kind is not itself `unavailable`, as `stalled_weights` names parameters; and the modules
+    whose attention the probe did not read on each attention kind's entry, from an `attention_not_read` entry
+    with coverage "partial", the same way."""
+    items = [item for item in not_checked if isinstance(item, Mapping) and item.get("coverage") == "partial"]
+    for check_name, kinds in (("layers", LAYERS_NOT_READ_KINDS), ("attention_not_read", _ev_common.ATTN_KINDS)):
+        names = sorted({str(name) for item in items if item.get("check") == check_name
+                        for name in item.get("modules") or ()})
+        for kind in kinds:
+            check = checks.get(kind)
+            if names and isinstance(check, dict) and check.get("value") != "unavailable":
+                check["modules_not_judged"] = names
 
 
 def _first_in_forward_pass_leads(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -250,7 +254,10 @@ def detect_attention_anomalies(
     when the capture said the probe was given and not run (`{"not_run": why}`, once: a model FSDP1
     shards, or whose ranks' probe options differ). An `attention_not_read` entry names each module a probe record
     lists under `attention_not_read` (an attention reader could not switch it, or met a call it could not compute
-    as the model's own kernel), with the first step and reason, so a model read in part is not read as healthy. Too few probes for
+    as the model's own kernel), with the first step and reason, so a model read in part is not read as healthy: while some probe read the attention of
+    any module its `coverage` is `partial` and the kinds stay checked on the modules read, each naming the others under
+    `modules_not_judged`, as the `layers` entry does; with none read it is `none` and names the kinds, which read
+    `unavailable`. Too few probes for
     a module to be judged and confirmed is not an entry: the kinds are then `checked` without
     enough history yet (`kind_checks`, `RECORDS_NEEDED`), and the run is not degraded for it.
     """
@@ -380,9 +387,11 @@ class _AttentionAnomalies:
             })
         if not_checked is not None and self.not_read:
             names = sorted(self.not_read)
+            read = bool(probe_steps)
             not_checked.append({
                 "check": "attention_not_read",
-                "kinds": list(_ev_common.ATTN_KINDS),
+                "coverage": "partial" if read else "none",
+                **({} if read else {"kinds": list(_ev_common.ATTN_KINDS)}),
                 "modules": names,
                 "reason": "; ".join(f"the probe read no attention of {name}: {self.not_read[name][1]}" for name in names),
                 "step": min(step for step, _ in self.not_read.values()),

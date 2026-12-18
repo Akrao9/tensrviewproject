@@ -144,9 +144,9 @@ def test_after_the_probe_every_module_holds_its_own_kernel_and_training_is_bit_f
 
 
 class _Refusing(KernelReader):
-    """Switches every module but `refuse`, whose switch raises."""
+    """Switches every module but those named in `refuse`, whose switch raises."""
 
-    def __init__(self, refuse: str) -> None:
+    def __init__(self, *refuse: str) -> None:
         self.refuse = refuse
 
     def modules(self, model):
@@ -154,23 +154,84 @@ class _Refusing(KernelReader):
         return super().modules(model)
 
     def switch(self, module, unread):
-        if self.names[id(module)] == self.refuse:
+        if self.names[id(module)] in self.refuse:
             raise RuntimeError("this kernel takes no switch")
         return super().switch(module, unread)
 
 
-def test_a_module_the_reader_cannot_switch_is_named_with_why_and_the_attention_kinds_read_unavailable():
+REFUSED = "switching it raised RuntimeError: this kernel takes no switch"
+
+
+def _listed_in_every_reader(records: list[dict], tmp_path, entry: dict, value: str) -> None:
+    """`entry` is the evidence's one `attention_not_read` entry and each attention kind reads `value`, naming the
+    modules not judged while it is checked: in `build_evidence`, in a `RankJudge` fed one record at a time, in the
+    command line's summary, in the judge's report, and in the MCP tools on the records file; and in the all-ranks
+    view of these records as rank 1 beside a rank that read every module, and its MCP answer."""
+    from tensorquill import evidence as ev
+    from tensorquill import judge as jd
+    from tensorquill.compare import open_run
+
+    from _reader_helpers import call, write
+
+    records = [{**r, "run_id": "attn"} for r in records]
+    evidence = tensorquill.build_evidence(records)
+    judge = ev.RankJudge()
+    for record in records:
+        judge.feed([record])
+    fed = judge.evidence()
+    assert fed["not_checked"] == evidence["not_checked"] and fed["kind_checks"] == evidence["kind_checks"]
+    assert [e for e in evidence["not_checked"] if e["check"] == "attention_not_read"] == [entry]
+    for kind in ATTN_KINDS:
+        check = evidence["kind_checks"][kind]
+        assert check["value"] == value, (kind, check)
+        if value == "checked":
+            assert check["modules_not_judged"] == entry["modules"], (kind, check)
+        else:
+            assert check["check"] == "attention_not_read" and "modules_not_judged" not in check, (kind, check)
+    assert f"Not checked (attention_not_read): {entry['reason']}" in ev.incident_summary(evidence)
+    report = jd.report_from_evidence(fed, attempt=0, last_step=records[-1]["step"], steps=judge.count)
+    assert entry in report["not_checked"]
+    assert all(report["kind_checks"][kind] == evidence["kind_checks"][kind] for kind in ATTN_KINDS)
+    answer = call(write(tmp_path / "file" / "attn.rank0.jsonl", records), "list_incidents")
+    assert entry in answer["not_checked"]
+    if value == "checked":
+        assert all(answer["kind_checks"][kind]["modules_not_judged"] == entry["modules"] for kind in ATTN_KINDS)
+
+    folder = tmp_path / "ranks"
+    write(folder / "attn.rank0.jsonl", [{**r, "run_id": "attn"} for r in _train(Toy(), attention_readers=[KernelReader()])])
+    write(folder / "attn.rank1.jsonl", [{**r, "rank": 1} for r in records])
+    view = open_run("attn", source=folder)["evidence"]
+    assert view["not_checked_by_rank"] == [{"rank": 1, "not_checked": evidence["not_checked"]}]
+    status = call(folder, "get_all_ranks_status")
+    assert {**entry, "ranks": "1"} in status["not_checked"]
+    for kind in ATTN_KINDS:
+        if value == "checked":
+            assert view["kind_checks"][kind]["modules_not_judged"] == entry["modules"]
+            assert view["kind_checks"][kind]["modules_not_judged_by_rank"] == {"1": entry["modules"]}
+            assert status["kind_checks"][kind]["modules_not_judged_by_rank"] == {"1": entry["modules"]}
+
+
+def test_one_module_the_reader_cannot_switch_is_listed_and_the_attention_kinds_stay_checked_on_the_others(tmp_path):
     """The reader names `blocks.1.attn`; the record names it by its block, `blocks.1`, the key its attention would
-    have in `attention`."""
+    have in `attention`. As for modules whose layers were not read, the kinds stay checked on the module that was read
+    and the one that was not is listed, in every reader."""
     records = _train(Toy(), attention_readers=[_Refusing("blocks.1.attn")])
     for probe in _probes(records):
         assert set(probe["attention"]) == {"blocks.0"}
-        assert probe["attention_not_read"] == {"blocks.1": "switching it raised RuntimeError: this kernel takes no switch"}
-    evidence = tensorquill.build_evidence(records)
-    assert all(evidence["kind_checks"][kind]["value"] == "unavailable" for kind in ATTN_KINDS), evidence["kind_checks"]
-    entry = next(e for e in evidence["not_checked"] if e["check"] == "attention_not_read")
-    assert entry["modules"] == ["blocks.1"] and entry["step"] == PROBE_EVERY - 1
-    assert "blocks.1" in entry["reason"] and "this kernel takes no switch" in entry["reason"]
+        assert probe["attention_not_read"] == {"blocks.1": REFUSED}
+    _listed_in_every_reader(records, tmp_path, {
+        "check": "attention_not_read", "coverage": "partial", "modules": ["blocks.1"],
+        "reason": f"the probe read no attention of blocks.1: {REFUSED}", "step": PROBE_EVERY - 1}, "checked")
+
+
+def test_with_no_module_read_the_attention_kinds_read_unavailable(tmp_path):
+    records = _train(Toy(), attention_readers=[_Refusing("blocks.0.attn", "blocks.1.attn")])
+    for probe in _probes(records):
+        assert probe["attention"] == {} and probe["attention_not_read"] == {"blocks.0": REFUSED, "blocks.1": REFUSED}
+    _listed_in_every_reader(records, tmp_path, {
+        "check": "attention_not_read", "coverage": "none", "kinds": list(ATTN_KINDS), "modules": ["blocks.0", "blocks.1"],
+        "reason": f"the probe read no attention of blocks.0: {REFUSED}; the probe read no attention of blocks.1: {REFUSED}",
+        "step": PROBE_EVERY - 1}, "unavailable")
 
 
 class _Unreading(KernelReader):
