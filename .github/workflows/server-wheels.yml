@@ -265,12 +265,32 @@ jobs:
           if [ -n "$TORCH_INDEX_URL" ]; then torch=(--torch-index-url "$TORCH_INDEX_URL"); fi
           python sdk/packaging/installed_package.py --wheels wheels ${torch[@]+"${torch[@]}"}
 
+  release-set:
+    # The set the upload job would be given, checked on every run, so that a run with nothing to upload proves the
+    # check the upload repeats: one wheel a platform and the sdist, one version, each wheel checked again (a platform
+    # wheel built without its program fails here), no file of a tensorquill-server distribution, none over 100 MB.
+    name: The release set
+    needs: [sdist, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (v7.0.1)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7 (v7.1.0)
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (v8.0.2)
+        with:
+          pattern: "{sdist,wheel-*}"
+          merge-multiple: true
+          path: dist
+      - run: python sdk/packaging/check_wheel.py release dist
+
   publish:
     # Runs only when a person starts the workflow and picks a target, after every build and check passed. The upload
     # is authorized by PyPI trusted publishing: PyPI checks this repository, this file's name (server-wheels.yml) and
     # the environment name (testpypi or pypi) against the publisher set up on the project.
     name: Publish to ${{ inputs.publish }}
-    needs: [sdist, build, install, installed]
+    needs: [sdist, build, install, installed, release-set]
     if: >-
       github.event_name == 'workflow_dispatch' &&
       (inputs.publish == 'testpypi' || (inputs.publish == 'pypi' && github.ref == 'refs/heads/main'))
@@ -290,9 +310,7 @@ jobs:
           pattern: "{sdist,wheel-*}"
           merge-multiple: true
           path: dist
-      - name: The whole set, as it will be uploaded
-        # One wheel a platform and the sdist, one version, each wheel checked again (a platform wheel built without
-        # its program fails here), no file of a tensorquill-server distribution, and none over 100 MB.
+      - name: The whole set, as it will be uploaded (the release-set job's check, on the files uploaded)
         run: python sdk/packaging/check_wheel.py release dist
       - name: Upload to TestPyPI
         if: inputs.publish == 'testpypi'

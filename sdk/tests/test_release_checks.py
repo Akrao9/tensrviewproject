@@ -281,6 +281,21 @@ def test_what_one_distribution_must_hold_is_checked(tmp_path, no_objdump, runs_h
     assert message.format(v=VERSION) in str(refused.value), refused.value
 
 
+def test_a_program_of_another_machine_is_not_given_to_objdump(tmp_path, monkeypatch, capsys):
+    """The upload job checks the arm64 Linux wheel on an x86-64 runner, whose objdump may not read an arm64 program;
+    the build job read its symbol versions on its own machine, and manylinux_tag.py reads them on any."""
+    monkeypatch.setattr(check_wheel_module.shutil, "which", lambda name: "/usr/bin/objdump")
+    monkeypatch.setattr(check_wheel_module, "runs_here", lambda platform: False)
+
+    def newest_glibc(program):
+        raise AssertionError("objdump was run on a program of another machine")
+
+    monkeypatch.setattr(check_wheel_module, "newest_glibc", newest_glibc)
+    path = tensorquill_wheel(tmp_path, platform="manylinux2014_aarch64.manylinux_2_17_aarch64")
+    check_wheel_module.check_wheel(path, "manylinux_2_17_aarch64")
+    assert "the program is not run on this machine" in capsys.readouterr().out
+
+
 def release(folder: Path, *, skip: str = "", extra: tuple[str, ...] = ()) -> Path:
     """The files the upload job is given: every platform's wheel, the pure one and the sdist, but `skip`."""
     for platform in (MANYLINUX, "manylinux2014_aarch64.manylinux_2_17_aarch64", "macosx_11_0_arm64", "any"):

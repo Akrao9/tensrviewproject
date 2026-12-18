@@ -13,8 +13,8 @@ tensorquill/__init__.py; both license files and the license expression; that it 
 install and that nothing in it names `tensorquill-server` as a requirement; the two console scripts; that it holds the
 package and, for a platform, the program `tensorquill-<version>.data/scripts/tensorquill-server`, executable, and for
 `any` no program. Where the program can run on this machine (its platform is this one's), it must report the protocol
-of the wheel's own judge.py and `tensorquill-server <the wheel's version>`. For a Linux wheel it also reads the
-program's own GLIBC symbol versions with `objdump`, when that is on PATH.
+of the wheel's own judge.py and `tensorquill-server <the wheel's version>`. There, for a Linux wheel, it also reads
+the program's own GLIBC symbol versions with `objdump`, when that is on PATH (manylinux_tag.py reads them anywhere).
 
 `installed` checks the environment it is run in: the tag in the installed WHEEL file says which wheel pip chose, and
 the program is, or for `any` is not, in the scripts directory; one that is there must report the installed package's
@@ -233,7 +233,7 @@ def check_wheel(path: Path, platform: str) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             program = Path(wheel.extract(script, path=scratch))
             program.chmod(0o755)
-            if platform.startswith("manylinux") and shutil.which("objdump"):
+            if platform.startswith("manylinux") and shutil.which("objdump") and runs_here(platform):
                 newest = newest_glibc(program)
                 if newest > GLIBC_FLOOR:
                     fail(f"{path.name}: the program needs GLIBC_{'.'.join(map(str, newest))}, newer than 2.17")
