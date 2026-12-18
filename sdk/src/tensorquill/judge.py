@@ -100,8 +100,7 @@ BUILD_HINT = (f"cargo build --release --manifest-path server/Cargo.toml and set 
               "server/target/release/tensorquill-server")
 PROTOCOL = 8
 _PROTOCOL_TIMEOUT = 10.0
-_protocols: dict[tuple[str, int, int], int | str] = {}
-_versions: dict[tuple[str, int, int], str | None] = {}
+_answers: dict[tuple[str, int, int, str], tuple[int, str] | str] = {}
 
 
 def _beside_interpreter() -> str | None:
@@ -138,36 +137,42 @@ def find_binary(binary: str | os.PathLike[str] | None = None) -> str | None:
     return str(chosen) if chosen else None
 
 
+def _ask(path: str, argument: str) -> tuple[int, str] | str:
+    """What `path argument` exits with and prints (exit status, standard output), or why it gave no answer (no answer
+    within 10 s, or it cannot be run); asked once per file (path, modification time and size), argument and process.
+    Raises `OSError` when the file cannot be read."""
+    st = os.stat(path)
+    key = (path, st.st_mtime_ns, st.st_size, argument)
+    if key not in _answers:
+        try:
+            done = subprocess.run([path, argument], stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=_PROTOCOL_TIMEOUT)
+            _answers[key] = (done.returncode, done.stdout.decode("ascii", "replace"))
+        except subprocess.TimeoutExpired:
+            _answers[key] = f"no answer in {_PROTOCOL_TIMEOUT:g} s"
+        except OSError as error:
+            _answers[key] = f"it cannot be run: {error}"
+    return _answers[key]
+
+
 def binary_protocol(binary: str | os.PathLike[str]) -> int:
     """The protocol number `binary` reports (`tensorquill-server protocol`), asked once per file (path,
     modification time and size) and process. Raises `RuntimeError` when it reports none: a binary from before
     the number, another program, or one that gives no answer within 10 s."""
     path = str(binary)
     try:
-        st = os.stat(path)
-        key = (path, st.st_mtime_ns, st.st_size)
+        answer = _ask(path, "protocol")
     except OSError as error:
         raise RuntimeError(f"{path} cannot be read: {error}") from error
-    if key not in _protocols:
-        try:
-            done = subprocess.run([path, "protocol"], stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=_PROTOCOL_TIMEOUT)
-            printed = done.stdout.decode("ascii", "replace").strip()
-            if done.returncode == 0 and printed.isdigit():
-                _protocols[key] = int(printed)
-            else:
-                _protocols[key] = f"exit status {done.returncode}" if done.returncode else f"it printed {printed[:40]!r}"
-        except subprocess.TimeoutExpired:
-            _protocols[key] = f"no answer in {_PROTOCOL_TIMEOUT:g} s"
-        except OSError as error:
-            _protocols[key] = f"it cannot be run: {error}"
-    answer = _protocols[key]
-    if isinstance(answer, str):
-        raise RuntimeError(
-            f"{path} does not report a protocol number (`tensorquill-server protocol`: {answer}), so it is older "
-            f"than this tensorquill, which needs protocol {PROTOCOL}: {INSTALL_HINT}, or rebuild it"
-        )
-    return answer
+    if not isinstance(answer, str):
+        code, printed = answer[0], answer[1].strip()
+        if code == 0 and printed.isdigit():
+            return int(printed)
+        answer = f"exit status {code}" if code else f"it printed {printed[:40]!r}"
+    raise RuntimeError(
+        f"{path} does not report a protocol number (`tensorquill-server protocol`: {answer}), so it is older "
+        f"than this tensorquill, which needs protocol {PROTOCOL}: {INSTALL_HINT}, or rebuild it"
+    )
 
 
 def protocol_problem(binary: str | os.PathLike[str]) -> str | None:
@@ -187,21 +192,12 @@ def protocol_problem(binary: str | os.PathLike[str]) -> str | None:
 def binary_version(binary: str | os.PathLike[str]) -> str | None:
     """The version `binary` reports (`tensorquill-server --version` prints `tensorquill-server <version>`), or None
     when it reports none in that form; asked once per file (path, modification time and size) and process."""
-    path = str(binary)
     try:
-        st = os.stat(path)
+        answer = _ask(str(binary), "--version")
     except OSError:
         return None
-    key = (path, st.st_mtime_ns, st.st_size)
-    if key not in _versions:
-        try:
-            done = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=_PROTOCOL_TIMEOUT)
-            found = re.fullmatch(rf"{BINARY_NAME} (\S+)\s*", done.stdout.decode("ascii", "replace"))
-            _versions[key] = found.group(1) if done.returncode == 0 and found else None
-        except (OSError, subprocess.TimeoutExpired):
-            _versions[key] = None
-    return _versions[key]
+    found = None if isinstance(answer, str) or answer[0] else re.fullmatch(rf"{BINARY_NAME} (\S+)\s*", answer[1])
+    return found.group(1) if found else None
 
 
 def version_note(binary: str | os.PathLike[str]) -> str | None:
@@ -217,9 +213,11 @@ def version_note(binary: str | os.PathLike[str]) -> str | None:
             f"{PROTOCOL}, so it is started")
 
 
-def _installed_program() -> str | None:
-    """Where the installed tensorquill wheel put `tensorquill-server`, read from its RECORD, or None when the package
-    was installed without it (the `py3-none-any` wheel, an install for editing) or is not installed at all."""
+def _installed_program() -> tuple[str, str | None] | None:
+    """Where the installed tensorquill wheel's RECORD puts `tensorquill-server`, and the file that is there or None;
+    None when the package was installed without it (the `py3-none-any` wheel, an install for editing) or is not
+    installed at all. `pip install --target DIR` writes its RECORD before it moves the files, so the line points
+    above DIR and the program is in DIR/bin (DIR\\Scripts on Windows), which is looked at too."""
     import csv
     from importlib import metadata
 
@@ -231,20 +229,27 @@ def _installed_program() -> str | None:
     for row in csv.reader((dist.read_text("RECORD") or "").splitlines()):
         entry = metadata.PackagePath(row[0]) if row else None
         if entry is not None and entry.name in (BINARY_NAME, BINARY_NAME + ".exe") and ".." in entry.parts:
-            return os.path.normpath(str(dist.locate_file(entry)))
+            recorded = os.path.normpath(str(dist.locate_file(entry)))
+            moved = os.path.join(str(dist.locate_file("")), "Scripts" if os.name == "nt" else "bin", entry.name)
+            return recorded, next((path for path in (recorded, moved) if os.path.isfile(path)), None)
     return None
 
 
 def missing_program(binary: str | None) -> str:
     """`serve`'s one line when no program is found: `TENSORQUILL_SERVER_BIN` names no file; the wheel installed the
-    program and it is gone (uninstalling a `tensorquill-server` distribution built before the one package removes
-    the script both wrote); or this tensorquill came without one."""
+    program where `serve` does not look (`pip install --prefix` or `--target`), named with the variable to set; the
+    wheel installed it and no file is there (uninstalling a `tensorquill-server` distribution built before the one
+    package removes the script both wrote); or this tensorquill came without one."""
     head = f"{BINARY_NAME} was not found: "
     if binary:
         return f"{head}{BINARY_ENV} names {binary}, which is no file"
-    expected = _installed_program()
-    if expected:
-        return (f"{head}the tensorquill wheel installed it at {expected} and it is gone (uninstalling a "
+    installed = _installed_program()
+    if installed and installed[1]:
+        return (f"{head}the tensorquill wheel installed it at {installed[1]}, where serve does not look (beside this "
+                f"interpreter or on PATH, as an install with --prefix or --target leaves it); set {BINARY_ENV} to "
+                f"{installed[1]}")
+    if installed:
+        return (f"{head}the tensorquill wheel's RECORD puts it at {installed[0]} and no file is there (uninstalling a "
                 f"{BINARY_NAME} package of an earlier build removes it too), so reinstall it: {INSTALL_HINT}")
     return (f"{head}this platform's tensorquill wheel has no built {BINARY_NAME} (only the wheels for Linux x86-64 and "
             f"arm64 and for macOS arm64 carry one, and an install for editing has none); build one from the "

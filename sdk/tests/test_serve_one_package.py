@@ -66,6 +66,56 @@ def test_a_tensorquill_that_came_without_the_program_says_how_to_build_one(no_pr
     assert "pip install" not in line
 
 
+def installed_at(folder: Path, record_line: str) -> None:
+    """A tensorquill distribution's metadata in `folder` (a site-packages or a --target folder), its RECORD listing the
+    program by `record_line`."""
+    info = folder / f"tensorquill-{tensorquill.__version__}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.4\nName: tensorquill\nVersion: {tensorquill.__version__}\n",
+                                   encoding="utf-8")
+    (info / "RECORD").write_text(f"tensorquill/__init__.py,sha256=AAAA,1\n{record_line},sha256=AAAA,1\n", encoding="utf-8")
+
+
+def program_file(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_a_program_installed_where_serve_does_not_look_is_named_with_the_variable(no_program, monkeypatch, capsys):
+    """`pip install --prefix DIR tensorquill` puts the program in DIR/bin, which is neither beside this interpreter nor
+    on PATH: the file is there, so it is named with TENSORQUILL_SERVER_BIN, never said gone."""
+    site = installed(no_program / "prefix", program=True)
+    program = program_file(no_program / "prefix" / "bin" / "tensorquill-server")
+    monkeypatch.syspath_prepend(str(site))
+    line = refusal(capsys, no_program)
+    assert line.startswith("python -m tensorquill serve: tensorquill-server was not found: ")
+    assert f"the tensorquill wheel installed it at {program}, where serve does not look" in line
+    assert line.endswith(f"set TENSORQUILL_SERVER_BIN to {program}")
+    assert "gone" not in line and "reinstall" not in line
+
+
+def test_a_program_installed_with_target_is_found_beside_the_package(no_program, monkeypatch, capsys):
+    """`pip install --target DIR` writes its RECORD before it moves the files: the program's line (../../bin/...)
+    points above DIR, and the file is in DIR/bin."""
+    target = no_program / "deep" / "er" / "target"
+    installed_at(target, "../../bin/tensorquill-server")
+    program = program_file(target / "bin" / "tensorquill-server")
+    monkeypatch.syspath_prepend(str(target))
+    line = refusal(capsys, no_program)
+    assert f"the tensorquill wheel installed it at {program}, where serve does not look" in line
+    assert line.endswith(f"set TENSORQUILL_SERVER_BIN to {program}")
+
+
+def test_a_program_installed_with_target_and_removed_is_said_gone(no_program, monkeypatch, capsys):
+    target = no_program / "deep" / "er" / "target"
+    installed_at(target, "../../bin/tensorquill-server")
+    monkeypatch.syspath_prepend(str(target))
+    line = refusal(capsys, no_program)
+    assert "no file is there" in line and line.endswith("so reinstall it: pip install --force-reinstall tensorquill")
+
+
 def test_a_program_the_wheel_installed_and_that_is_gone_is_said_missing_with_the_reinstall(no_program, monkeypatch,
                                                                                          capsys):
     """As after `pip uninstall tensorquill-server` of a distribution built before the one package: both wrote the same
@@ -73,7 +123,8 @@ def test_a_program_the_wheel_installed_and_that_is_gone_is_said_missing_with_the
     monkeypatch.syspath_prepend(str(installed(no_program / "venv", program=True)))
     line = refusal(capsys, no_program)
     assert line.startswith("python -m tensorquill serve: tensorquill-server was not found: ")
-    assert f"the tensorquill wheel installed it at {no_program / 'venv' / 'bin' / 'tensorquill-server'}" in line
+    assert f"the tensorquill wheel's RECORD puts it at {no_program / 'venv' / 'bin' / 'tensorquill-server'}" in line
+    assert "no file is there" in line
     assert line.endswith("so reinstall it: pip install --force-reinstall tensorquill")
     assert "cargo build" not in line
 
