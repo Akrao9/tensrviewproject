@@ -906,11 +906,15 @@ def _probe_run(n: int, position: str, *, probe: bool, steps: int = 4, backend: s
                 hooks[f"probe at step {step}"] = _hooks(model)
     records = session._sink.records
     hook = _hook_function(model.blocks[0]) if position == "blocks" else None
+    block = model.blocks[0]
+    probe_hooks = [h for h in (*block._forward_pre_hooks.values(), *block._forward_hooks.values())
+                   if h.__name__ in ("pre", "post")]
     session.close()
     hooks["close"] = _hooks(model)
     return {
         "forward": _entries(Block.forward), "forward_after_first_step": after_first, "during_probes": during,
         "hook": _entries(hook) if hook is not None else None, "graphs": count["graphs"] if count else None,
+        "probe_hooks": {h.__name__: _entries(h) for h in probe_hooks},
         "limit_hits": log.limit_hits(), "graph_breaks": dict(torch._dynamo.utils.counters["graph_break"]),
         "records": records, "hooks": hooks,
     }
@@ -928,13 +932,16 @@ def _statistics(records) -> str:
 def test_a_probe_on_blocks_compiled_one_by_one_adds_no_entry_and_does_not_enter_the_compiler(n, position):
     """The probe runs each block's forward without the compiler: no graph is compiled and no compiled call is made
     while it runs, the block's forward has the entries it has without the probe, none is added after the first
-    step, and every step's statistics equal those of the same run without the probe."""
+    step, and every step's statistics equal those of the same run without the probe. The probe's two hooks on a
+    block are read by the compiler once, at the first training forward (PyTorch's compile metrics list them), and
+    hold no compiled entry, since outside a probe they make no tensor call."""
     plain = _probe_run(n, position, probe=False)
     probed = _probe_run(n, position, probe=True)
     assert probed["forward"] == probed["forward_after_first_step"] == plain["forward"]
     if MEASURED:
         assert probed["forward"] == FORWARD_ENTRIES
     assert probed["hook"] == plain["hook"] and probed["graphs"] == plain["graphs"]
+    assert probed["probe_hooks"] == {"pre": 0, "post": 0} and plain["probe_hooks"] == {}
     assert probed["during_probes"] == [(0, 0), (0, 0)]
     assert probed["limit_hits"] == [] and probed["graph_breaks"] == {}
     assert _statistics(probed["records"]) == _statistics(plain["records"])
