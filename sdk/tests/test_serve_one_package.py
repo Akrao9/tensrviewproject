@@ -108,6 +108,22 @@ def test_a_program_installed_with_target_is_found_beside_the_package(no_program,
     assert line.endswith(f"set TENSORQUILL_SERVER_BIN to {program}")
 
 
+def test_the_program_at_the_records_path_is_named_before_one_in_the_package_folders_bin(no_program, monkeypatch,
+                                                                                     capsys):
+    """After `pip install --prefix DIR` the RECORD's path is DIR/bin, where pip put the program; the package folder's
+    bin is looked at only when no file is there (the --target case)."""
+    prefix = no_program / "prefix"
+    site = installed(prefix, program=True)
+    recorded = program_file(prefix / "bin" / "tensorquill-server")
+    program_file(site / "bin" / "tensorquill-server")
+    monkeypatch.syspath_prepend(str(site))
+    line = refusal(capsys, no_program)
+    assert line == (
+        f"python -m tensorquill serve: tensorquill-server was not found: the tensorquill wheel installed it at "
+        f"{recorded}, where serve does not look (beside this interpreter or on PATH, as an install with --prefix or "
+        f"--target leaves it); set TENSORQUILL_SERVER_BIN to {recorded}")
+
+
 def test_a_program_installed_with_target_and_not_there_names_both_places_and_how_to_get_it(no_program, monkeypatch,
                                                                                            capsys):
     """`pip install --target D torch` and then `pip install --target D tensorquill`: pip leaves D/bin as it was, with
@@ -184,3 +200,16 @@ def test_a_program_of_the_same_protocol_and_another_version_is_named_and_started
             f"{tensorquill.__version__}; both speak protocol {judge.PROTOCOL}, so it is started")
     assert (note in said) == (version != tensorquill.__version__), said
     assert (tmp_path / "bin" / "tensorquill-server.ran").exists(), done.stderr
+
+
+@stand_ins
+def test_a_version_query_that_fails_is_no_version_and_no_note(tmp_path):
+    """A program that prints a version line and exits non-zero gave no answer: no version, and serve says nothing."""
+    binary = tmp_path / "bin" / "tensorquill-server"
+    binary.parent.mkdir(parents=True)
+    binary.write_text(f'#!/bin/sh\nif [ "$1" = protocol ]; then echo {judge.PROTOCOL}; exit 0; fi\n'
+                      'echo "tensorquill-server 0.0.9"; exit 1\n', encoding="utf-8")
+    binary.chmod(0o755)
+    assert judge.protocol_problem(binary) is None
+    assert judge.binary_version(binary) is None
+    assert judge.version_note(binary) is None

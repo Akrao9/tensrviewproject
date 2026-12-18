@@ -252,6 +252,30 @@ def test_a_binary_that_never_answers_is_refused_and_not_waited_for(tmp_path, mon
         judge.binary_protocol(stand_in(tmp_path / "hangs", "exec sleep 30"))
 
 
+@stand_ins
+def test_the_refusal_says_whether_the_program_failed_or_printed_something_else(tmp_path):
+    failed = stand_in(tmp_path / "failed", "echo 8; exit 3")
+    worded = stand_in(tmp_path / "worded", "echo one; exit 0")
+    assert judge.protocol_problem(failed) == (
+        f"{failed} does not report a protocol number (`tensorquill-server protocol`: exit status 3), so it is older "
+        "than this tensorquill, which needs protocol 8: pip install --force-reinstall tensorquill, or rebuild it")
+    assert judge.protocol_problem(worded) == (
+        f"{worded} does not report a protocol number (`tensorquill-server protocol`: it printed 'one'), so it is "
+        "older than this tensorquill, which needs protocol 8: pip install --force-reinstall tensorquill, or rebuild it")
+
+
+@stand_ins
+def test_a_program_that_is_there_and_cannot_be_started_is_refused_as_one_that_cannot_be_run(tmp_path):
+    """A file without the permission to execute is read (its size and time) and cannot be started: that is said, not
+    that the file cannot be read."""
+    unrunnable = speaks(tmp_path / "unrunnable", judge.PROTOCOL)
+    unrunnable.chmod(0o644)
+    assert judge.protocol_problem(unrunnable) == (
+        f"{unrunnable} does not report a protocol number (`tensorquill-server protocol`: it cannot be run: [Errno 13] "
+        f"Permission denied: '{unrunnable}'), so it is older than this tensorquill, which needs protocol 8: "
+        "pip install --force-reinstall tensorquill, or rebuild it")
+
+
 # --- finding the binary: the name given, the environment, beside the interpreter, PATH --------
 
 
