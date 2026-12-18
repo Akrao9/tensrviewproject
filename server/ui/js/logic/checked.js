@@ -59,7 +59,12 @@ const PARTIAL_KEYS = [
   ["reasons_not_judged", "data_hash", null],
 ];
 
-const PARTIAL_SOURCE_OF_KIND = { moe_imbalance: { routers_not_judged: "imbalance_traffic" } };
+const PARTIAL_SOURCE_OF_KIND = {
+  moe_imbalance: { routers_not_judged: "imbalance_traffic" },
+  attention_collapse: { modules_not_judged: "attention_not_read" },
+  attention_uniform: { modules_not_judged: "attention_not_read" },
+  attention_logit_growth: { modules_not_judged: "attention_not_read" },
+};
 
 export function partialReason(check, notChecked, kind) {
   if (!check || typeof check !== "object") return "";

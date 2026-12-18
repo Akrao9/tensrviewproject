@@ -22,6 +22,8 @@ const IMBALANCE_PARTIAL = { check: "imbalance_traffic", coverage: "partial", rou
   steps_not_judged: { low: 40 }, assignments: { low: [16, 16] },
   reason: "router low: 40 of 40 recorded steps routed too few assignments (16 assignments) for an expert's share to be told from uniform routing: uniform routing would cross the share threshold more often than the 0.135% its three standard deviations claim, so imbalance was not judged on them" };
 const IMBALANCE_NONE = { ...IMBALANCE_PARTIAL, coverage: "none", kinds: ["moe_imbalance"] };
+const ATTENTION_PARTIAL = { check: "attention_not_read", coverage: "partial", modules: ["blocks.1"], step: 1,
+  reason: "the probe read no attention of blocks.1: switching it raised RuntimeError: this kernel takes no switch" };
 
 const CASES = {
   modules_not_judged: { kind: "dead_activations", check: { value: "checked", modules_not_judged: ["unused"] }, entry: LAYERS, words: "modules unused not judged" },
@@ -29,6 +31,7 @@ const CASES = {
   reasons_not_judged: { kind: "data_stalled", check: { value: "checked", reasons_not_judged: ["same_batch"] }, entry: DATA_HASH, words: "same_batch not looked for" },
   parameters_not_judged: { kind: "stalled_weights", check: { value: "checked", parameters_not_judged: ["w"] }, entry: GRADIENTS, words: "parameters w not judged" },
   imbalance_routers_not_judged: { kind: "moe_imbalance", check: { value: "checked", routers_not_judged: ["low"] }, entry: IMBALANCE_PARTIAL, words: "routers low not judged" },
+  attention_modules_not_judged: { kind: "attention_collapse", check: { value: "checked", modules_not_judged: ["blocks.1"] }, entry: ATTENTION_PARTIAL, words: "modules blocks.1 not judged" },
 };
 
 function report(rank, kind, check, entry) {
@@ -72,6 +75,15 @@ export const tests = {
     equal(L.partialReason({ value: "checked", routers_not_judged: ["low"] }, [STARVE_PARTIAL], "moe_imbalance"), "not judged whole (routers low not judged)");
   },
 
+  "an attention kind that names modules not read reads the reason of the attention entry, not a layers entry"() {
+    const both = { rank: 0, kind_checks: { attention_collapse: { value: "checked", modules_not_judged: ["blocks.1"] },
+      dead_activations: { value: "checked", modules_not_judged: ["unused"] } }, not_checked: [LAYERS, ATTENTION_PARTIAL] };
+    equal(L.checkedParts([both], []).notChecked.map((entry) => [entry.kind, entry.reason]), [
+      ["attention_collapse", "not judged whole (modules blocks.1 not judged): " + ATTENTION_PARTIAL.reason],
+      ["dead_activations", "not judged whole (modules unused not judged): " + LAYERS.reason],
+    ]);
+  },
+
   "a partial key with no entry beside it still keeps the kind out of the clear list"() {
     const parts = L.checkedParts([{ rank: 0, kind_checks: { data_stalled: { value: "checked", reasons_not_judged: ["same_batch"] } } }], []);
     equal(parts.clear, []);
@@ -90,6 +102,7 @@ export const tests = {
       starve_traffic_none: [{ kind: "starved_experts", check: { value: "unavailable", reason: STARVE_NONE.reason }, entry: STARVE_NONE }, ["starve_traffic"]],
       imbalance_traffic_partial: [CASES.imbalance_routers_not_judged, ["imbalance_traffic"]],
       imbalance_traffic_none: [{ kind: "moe_imbalance", check: { value: "unavailable", reason: IMBALANCE_NONE.reason }, entry: IMBALANCE_NONE }, ["imbalance_traffic"]],
+      attention_not_read_partial: [CASES.attention_modules_not_judged, ["attention_not_read"]],
     };
     for (const [name, [item, checks]] of Object.entries(runs)) {
       const status = degraded(checks);
