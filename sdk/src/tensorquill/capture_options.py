@@ -40,7 +40,7 @@ from .identity import BOUNDS as _BOUNDS
 from .distributed import unwrap_local
 from .capture_stats import LayerFilter, _DTensor, _select_layers
 from .capture_routers import Router, _AutoIndices, _AutoLogits, _check_router, _entropy_refusal
-from .capture_updates import check_adapters
+from .capture_updates import check_readers
 
 
 WEIGHT_EVERY = 50
@@ -266,7 +266,7 @@ def _plan_session(
     replica_probe: Any = False,
     optimizers: Any = None,
     updates: bool = False,
-    update_adapters: Any = None,
+    update_readers: Any = None,
     attention_readers: Any = None,
 ) -> _Plan:
     """Every check `init` and `Session` make of the model and the options, and what they work
@@ -328,7 +328,7 @@ def _plan_session(
         if scaler is not None and scaler.is_enabled():
             raise ValueError("ends_step cannot be combined with scaler=: scaler.update() ends each step there")
     _check_given_optimizers(optimizers, model, auto_step)
-    update_table = check_adapters(update_adapters, bool(updates))
+    update_table = check_readers(update_readers, bool(updates))
     readers = check_attention_readers(attention_readers, probe)
     params = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     replicas = _select_replica_params(params, replica_params)

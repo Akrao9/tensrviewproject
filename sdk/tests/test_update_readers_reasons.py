@@ -93,7 +93,7 @@ def test_a_later_reason_is_joined_to_the_first_on_the_record_of_its_step():
     gives step 4."""
     model = _model()
     opt = Plain(model.parameters())
-    records = _train(opt, model, 6, update_adapters={opt: _changing_reader(_plan_two_kinds)})
+    records = _train(opt, model, 6, update_readers={opt: _changing_reader(_plan_two_kinds)})
     assert _said_at(records) == {
         0: {"Plain": "this reader reads no first matrix"},
         4: {"Plain": f"this reader reads no first matrix; and from step 4: {FOREIGN}"},
@@ -103,7 +103,7 @@ def test_a_later_reason_is_joined_to_the_first_on_the_record_of_its_step():
 def test_not_checked_and_the_evidence_carry_the_later_reason_from_the_first_step():
     model = _model()
     opt = Plain(model.parameters())
-    records = _train(opt, model, 6, update_adapters={opt: _changing_reader(_plan_two_kinds)})
+    records = _train(opt, model, 6, update_readers={opt: _changing_reader(_plan_two_kinds)})
     evidence = tensorquill.build_evidence(records)
     entry = next(n for n in evidence["not_checked"] if n["check"] == "update_size")
     joined = f"this reader reads no first matrix; and from step 4: {FOREIGN}"
@@ -165,7 +165,7 @@ def test_at_most_three_kinds_of_reason_are_said_and_a_kind_is_said_once(writer):
     model = _model()
     opt = Plain(model.parameters())
     sink = SlowSink() if writer == "lagging" else None
-    records = _train(opt, model, 7, sink=sink, update_adapters={opt: _changing_reader(plan)})
+    records = _train(opt, model, 7, sink=sink, update_readers={opt: _changing_reader(plan)})
     nan = cu.REASONS["refused_value"].format(name="0.weight")
     assert _said_at(records) == {
         0: {"Plain": "one"},
@@ -260,7 +260,7 @@ def test_a_reader_whose_output_cannot_be_read_is_turned_off_and_capture_goes_on(
 
     model = _model()
     opt = Plain(model.parameters())
-    records = _train(opt, model, 3, update_adapters={opt: reader})
+    records = _train(opt, model, 3, update_readers={opt: reader})
     assert len(calls) == 1 and [r["step"] for r in records] == [0, 1, 2]
     assert all("grad_norm" in r and "update_rms" not in r for r in records)
     assert _said_at(records)[0]["Plain"].startswith("what its update reader gave could not be read (ValueError")
@@ -274,7 +274,7 @@ def test_a_parameter_given_twice_keeps_its_first_value():
 
     model = _model()
     opt = Plain(model.parameters())
-    records = _train(opt, model, 2, update_adapters={opt: reader})
+    records = _train(opt, model, 2, update_readers={opt: reader})
     assert all(list(r["update_rms"]) == NAMES and r["update_rms"]["0.weight"] < 1 for r in records)
 
 
@@ -286,15 +286,15 @@ def test_the_session_keeps_no_optimizer_alive(how):
 
     model = _model()
     opt = (Provides if how == "method" else Plain)(model.parameters())
-    adapters = {} if how == "method" else {"update_adapters": {opt: grad_rms}}
+    readers = {} if how == "method" else {"update_readers": {opt: grad_rms}}
     sink = tensorquill.MemorySink()
-    session = tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), **adapters)
+    session = tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), **readers)
     for _ in range(2):
         opt.zero_grad()
         model(torch.randn(8, 4)).sum().backward()
         opt.step()
     gone = weakref.ref(opt)
-    del opt, adapters
+    del opt, readers
     gc.collect()
     try:
         assert gone() is None
@@ -341,7 +341,7 @@ def test_a_reader_that_reads_before_the_step_does_not_fix_another_optimizers_rea
     opt = HalfAdam([model[0].weight, model[0].bias], [model[2].weight, model[2].bias])
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(),
-                          update_adapters={torch.optim.SGD: SGDReader()}):
+                          update_readers={torch.optim.SGD: SGDReader()}):
         for _ in range(2):
             opt.zero_grad()
             model(torch.randn(8, 4)).sum().backward()

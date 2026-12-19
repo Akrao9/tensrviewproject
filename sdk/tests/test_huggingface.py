@@ -275,3 +275,19 @@ def test_a_resumed_train_over_the_runs_records_is_not_warned_of_and_a_fresh_one_
     assert [r["step"] for r in tensorquill.load_records(path, all_attempts=True)] == [0, 1, 2, 3, 4, 5]
     fresh = train(2)
     assert len(fresh) == 1 and "the last written being step 5" in fresh[0]
+
+
+def test_the_old_name_update_adapters_fails_the_train_as_an_invented_option_does(tmp_path, monkeypatch):
+    """The callback hands its keywords to `init` at the start of training, so `update_adapters=` fails `train()` there
+    with the exception an option name `init` does not have gives, the message the same up to the name, and nothing
+    recorded."""
+    monkeypatch.chdir(tmp_path)
+    said = {}
+    for name in ("update_adapters", "made_up_option"):
+        callback = TensorQuillCallback(updates=True, **{name: {torch.optim.AdamW: lambda optimizer: {}}})
+        with pytest.raises(TypeError) as raised:
+            _trainer(tmp_path / name, Model(), callback).train()
+        assert f"'{name}'" in str(raised.value) and callback.session is None
+        said[name] = (type(raised.value), str(raised.value).partition(f"'{name}'")[0])
+    assert said["update_adapters"] == said["made_up_option"]
+    assert not (tmp_path / "tensorquill-out").exists()

@@ -347,9 +347,9 @@ UPDATE_READER_NOT_PROOF = ("a reader declared or given is not proof that it give
                            "each step, and a parameter it leaves out is said in update_not_read")
 
 
-def _update_reader_check(m: _Model, optimizers: Any, update_adapters: Any) -> dict[str, Any]:
+def _update_reader_check(m: _Model, optimizers: Any, update_readers: Any) -> dict[str, Any]:
     """`update_reader`: for each optimizer given, which reader the session would read its update size with
-    (`capture_updates.resolve`, the session's own resolver, with `update_adapters` checked as `init` checks them), or
+    (`capture_updates.resolve`, the session's own resolver, with `update_readers` checked as `init` checks them), or
     why it would read none. Calls no reader and takes no step; of the optimizer it reads its class and the keys of its
     `state` (`capture._not_adam`), which runs a property of that name where the optimizer's class defines one, and
     calls none of its methods. An observation: a run
@@ -361,15 +361,15 @@ def _update_reader_check(m: _Model, optimizers: Any, update_adapters: Any) -> di
         return _finding("update_reader", OBSERVATION, NOT_CHECKED,
                         f"{given}; which reader reads an optimizer's update size is decided when it steps")
     try:
-        table = _updates.check_adapters(update_adapters, True)
+        table = _updates.check_readers(update_readers, True)
     except ValueError as error:
-        return _finding("update_reader", OBSERVATION, FOUND, f"init would refuse update_adapters: {error}")
+        return _finding("update_reader", OBSERVATION, FOUND, f"init would refuse update_readers: {error}")
     said, unread = [], []
     for index, optimizer in enumerate(given):
         label = _label(index, optimizer)
         found = _updates.resolve(optimizer, table)
         if found.source == _updates.EXPLICIT:
-            said.append(f"{label}: the reader given in update_adapters")
+            said.append(f"{label}: the reader given in update_readers")
         elif found.source == _updates.PROVIDER:
             said.append(f"{label}: its own {_updates.PROVIDER_METHOD}()")
         elif found.source == _updates.BUILTIN:
@@ -396,7 +396,7 @@ _CHECKS: tuple[tuple[str, str, Callable[..., Any]], ...] = (
 
 def scan(
     model: nn.Module, optimizers: Any = None, *, routers: Any = None, frozen_check: Any = None, tokenizer: Any = None,
-    reply_endings: Any = None, update_adapters: Any = None,
+    reply_endings: Any = None, update_readers: Any = None,
 ) -> list[dict[str, Any]]:
     """The pre-flight findings for `model` (and `optimizers`: one optimizer, or a list or tuple of them; and
     `routers`: `"auto"` or a mapping as `init` takes them), in a fixed order: `init_before_compile`,
@@ -406,7 +406,7 @@ def scan(
     `frozen_check_scope` and `frozen_held_by_optimizer`, then, with `tokenizer` (one with a chat template),
     `reply_terminator_template`: whether the template's assistant span ends on a terminator `reply_endings` (a
     `tensorquill.reply_endings.ReplyEndings`) declares (`reply_endings.check_template`; an observation, a template
-    risk), then, with `update_adapters` (as `init` takes them; an empty mapping asks about the optimizers' own and the
+    risk), then, with `update_readers` (as `init` takes them; an empty mapping asks about the optimizers' own and the
     built-in readers alone), `update_reader` (`_update_reader_check`). See the module's docstring. Never raises."""
     findings: list[dict[str, Any]] = []
     try:
@@ -437,9 +437,9 @@ def scan(
             findings.append(check_template(tokenizer, reply_endings))
         except Exception as error:  # noqa: BLE001
             findings.append(_finding(TEMPLATE_CHECK, OBSERVATION, NOT_CHECKED, _raised(error)))
-    if update_adapters is not None:
+    if update_readers is not None:
         try:
-            findings.append(_update_reader_check(m, optimizers, update_adapters))
+            findings.append(_update_reader_check(m, optimizers, update_readers))
         except Exception as error:  # noqa: BLE001
             findings.append(_finding("update_reader", OBSERVATION, NOT_CHECKED, _raised(error)))
     return findings

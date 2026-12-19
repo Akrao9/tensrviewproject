@@ -643,7 +643,7 @@ class Session:
         optimizers: Any = None,
         frozen_check: Any = False,
         frozen_samples: int = FROZEN_SAMPLES,
-        update_adapters: Any = None,
+        update_readers: Any = None,
         attention_readers: Any = None,
         _plan: _Plan | None = None,
         _beat_seconds: float | None = None,
@@ -655,7 +655,7 @@ class Session:
             replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
             replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
             mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
-            replica_probe=replica_probe, optimizers=optimizers, updates=updates, update_adapters=update_adapters,
+            replica_probe=replica_probe, optimizers=optimizers, updates=updates, update_readers=update_readers,
             attention_readers=attention_readers,
         )
         self._update_table = plan.update_table if plan.update_table is not None else _updates.EMPTY
@@ -4876,7 +4876,7 @@ class Session:
 
     def stop(self, error: BaseException) -> None:
         """Stop capture for the rest of this session because `error` was raised by the caller's own code around
-        TensorQuill (a framework adapter's callback, say), and say so once in a warning that names it.
+        TensorQuill (a framework integration's callback, say), and say so once in a warning that names it.
 
         Capture stops as it does when its sink fails: training goes on and does not wait, every public call then
         returns at once, the steps already handed to the writer are still written, and `close()` leaves a stop
@@ -5896,7 +5896,7 @@ def init(
     enabled: bool | None = None,
     quiet: bool | None = None,
     role: str | None = None,
-    update_adapters: Any = None,
+    update_readers: Any = None,
     attention_readers: Any = None,
 ) -> Session | DisabledSession:
     """Start capturing `model`. Call after `model.to(device)` and before the model's first compiled call.
@@ -6188,8 +6188,8 @@ def init(
             on a GPU. It also records the total gradient norm on every step, which the rule
             needs (per-parameter gradient norms, unless clipping was seen that step). Any
             other optimizer is not read, and the evidence says so (`not_checked`), unless it
-            declares a reader (`tensorquill_updates()`) or one is given in `update_adapters`.
-        update_adapters: opt-in: readers of the update size for optimizers other than
+            declares a reader (`tensorquill_updates()`) or one is given in `update_readers`.
+        update_readers: opt-in: readers of the update size for optimizers other than
             Adam and AdamW, as a mapping from an optimizer, or an optimizer class, to a reader
             (`tensorquill.capture_updates`: what a reader gives, and the order an explicit
             reader, the optimizer's own `tensorquill_updates()` and Adam's reading are tried in).
@@ -6210,7 +6210,7 @@ def init(
             Python `int` and `float` (not `bool`), NumPy scalars and 0-D tensors already on the CPU
             are taken; a tensor on a GPU is skipped unread (no sync), and images, tables, strings
             and lists are ignored. A key this session got from `session.log` in the same step
-            (yours, or an adapter's) is kept. The tracker's call, arguments, return value and
+            (yours, or an integration's) is kept. The tracker's call, arguments, return value and
             errors are unchanged; the mirror never raises, reads no API key, calls no server and
             never reads `wandb.run.step`. Only a tracker already imported when `init` runs is
             wrapped (none is imported here): import `wandb` or `mlflow` first. `wandb.init()` may
@@ -6357,7 +6357,7 @@ def init(
         replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
         replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
         mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
-        replica_probe=replica_probe, optimizers=optimizers, updates=updates, update_adapters=update_adapters,
+        replica_probe=replica_probe, optimizers=optimizers, updates=updates, update_readers=update_readers,
         attention_readers=attention_readers,
     )
     undo: list[Callable[[], Any]] = []

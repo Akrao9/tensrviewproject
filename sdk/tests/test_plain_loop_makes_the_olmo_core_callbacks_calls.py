@@ -111,7 +111,7 @@ def plain_loop(folder, steps=6, *, start=0, raise_at=None, own_code_raises_at=No
         optimizer = FactorAdamW(groups, factors=[0.0 if n in (skip_at or ()) else 1.0 for n in range(1, steps + 1)])
     else:
         optimizer = torch.optim.AdamW(groups) if skip_at is None else SkipBySGD(groups, skip_at, wide_flag)
-    reading = {"updates": True, "update_adapters": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}
+    reading = {"updates": True, "update_readers": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}
     session = tensorquill.init(model, run_id=RUN, sink=tensorquill.JsonlSink(str(folder / f"{RUN}.rank0.jsonl")),
                                auto_step=False, start_step=start, every=2, heartbeat_seconds=None, quiet=True,
                                **reading)

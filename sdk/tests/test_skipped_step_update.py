@@ -80,16 +80,16 @@ def _by_hand(order, skip_first_at=(), skip_both_at=(), fused=(True, True), steps
              flush_between=False):
     """The loop of `_two_halves` with `auto_step=False`, its calls in `order`: "read-update-step" (the sizes read
     before `scaler.update()`), "update-read-step" (read after it) or "read-step-update" (the completed verdict is read
-    at `session.step()` before `scaler.update()`). `reader` reads the first optimizer through `update_adapters`."""
+    at `session.step()` before `scaler.update()`). `reader` reads the first optimizer through `update_readers`."""
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 3), nn.Tanh(), nn.Linear(3, 1))
     first = torch.optim.AdamW(model[0].parameters(), lr=1e-2, fused=fused[0])
     second = torch.optim.AdamW(model[2].parameters(), lr=1e-2, fused=fused[1])
     scaler = torch.amp.GradScaler("cpu", init_scale=1024.0)
     sink = tensorquill.MemorySink()
-    adapters = {first: reader} if reader is not None else None
+    readers = {first: reader} if reader is not None else None
     with tensorquill.init(model, sink=sink, every=every, updates=True, weights=False, layers=(), scaler=scaler,
-                          auto_step=False, update_adapters=adapters) as session:
+                          auto_step=False, update_readers=readers) as session:
         for at in range(steps):
             first.zero_grad()
             second.zero_grad()
@@ -185,7 +185,7 @@ def test_by_hand_a_flush_before_scaler_update_already_has_the_verdict():
 
 @pytest.mark.parametrize("order", ["read-update-step", "update-read-step", "read-step-update"])
 def test_by_hand_a_reader_read_optimizer_the_scaler_skipped_has_no_size(order):
-    """An optimizer read by an outside reader (`update_adapters`) is left out the same way, on each order, and nothing
+    """An optimizer read by an outside reader (`update_readers`) is left out the same way, on each order, and nothing
     is said for it."""
     records = _by_hand(order, skip_first_at={1}, reader=_first_moment_reader)
     assert _names(records) == [ALL, sorted(SECOND), ALL, ALL]

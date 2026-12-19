@@ -120,7 +120,7 @@ class TensorQuillCallback(Callback):
       reads skipped by the optimizer with that reason and the evidence lists it as not checked; capture goes on.
     - **Update sizes.** With `updates=True`, the sizes of each update (`update_rms`) are read after the optimizer's step,
       before OLMo-core clears the gradients, by an optimizer step post-hook that calls `session.record_updates`.
-      SkipStepAdamW is read by `capture_updates.SkipStepAdamWReader`, registered for it under any `update_adapters`
+      SkipStepAdamW is read by `capture_updates.SkipStepAdamWReader`, registered for it under any `update_readers`
       given (a reader given for SkipStepAdamW wins); an update it skipped has no size. Another optimizer on OLMo-core's
       skip-step base (SkipStepLion) is named as not read.
     - **No host read.** Device values are passed on as tensors; the callback makes no `.item()`, `.cpu()` or
@@ -237,7 +237,7 @@ class TensorQuillCallback(Callback):
         kwargs.setdefault("system", True)
         kwargs.setdefault("start_step", self.trainer.global_step)
         if kwargs.get("updates") and SkipStepAdamW is not None:
-            kwargs["update_adapters"] = {SkipStepAdamW: SkipStepAdamWReader(), **dict(kwargs.get("update_adapters") or {})}
+            kwargs["update_readers"] = {SkipStepAdamW: SkipStepAdamWReader(), **dict(kwargs.get("update_readers") or {})}
         self.session = init(self.trainer.train_module.model, **kwargs)
         if self.session.updates:
             self.trainer.train_module.optim.register_step_post_hook(self._read_updates)

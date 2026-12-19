@@ -69,7 +69,7 @@ def _run(settings, dtype=torch.float32, steps=4, foreach=False, every=1):
     sink = tensorquill.MemorySink()
     applied = []
     with tensorquill.init(model, sink=sink, every=every, updates=True, weights=False, layers=(),
-                          update_adapters={torch.optim.SGD: cu.SGDReader()}):
+                          update_readers={torch.optim.SGD: cu.SGDReader()}):
         for _ in range(steps):
             opt.zero_grad()
             model(torch.randn(8, 4, dtype=dtype)).pow(2).mean().backward()
@@ -138,7 +138,7 @@ def test_the_rate_is_the_groups_on_the_step_it_was_applied():
     sink = tensorquill.MemorySink()
     applied = []
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(),
-                          update_adapters={opt: cu.SGDReader()}):
+                          update_readers={opt: cu.SGDReader()}):
         for _ in range(4):
             opt.zero_grad()
             model(torch.randn(8, 4)).pow(2).mean().backward()
@@ -157,7 +157,7 @@ def test_a_sparse_gradient_is_said_and_the_dense_parameters_are_read():
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(),
-                          update_adapters={opt: cu.SGDReader()}):
+                          update_readers={opt: cu.SGDReader()}):
         for _ in range(2):
             opt.zero_grad()
             head(embed(torch.tensor([1, 2, 3]))).sum().backward()
@@ -195,7 +195,7 @@ def test_a_step_with_a_closure_reads_the_applied_update(settings):
         return loss
 
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(),
-                          update_adapters={opt: cu.SGDReader()}):
+                          update_readers={opt: cu.SGDReader()}):
         for _ in range(2):
             before = {name: p.detach().clone() for name, p in model.named_parameters()}
             opt.step(closure)
@@ -215,7 +215,7 @@ def test_a_complex_parameter_counts_its_real_view():
     sink = tensorquill.MemorySink()
     applied = []
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(),
-                          update_adapters={opt: cu.SGDReader()}):
+                          update_readers={opt: cu.SGDReader()}):
         for _ in range(3):
             opt.zero_grad()
             (weight.abs() ** 2).sum().backward()
@@ -233,7 +233,7 @@ def _long_run(spike_at=None, factor=30.0):
     opt = torch.optim.SGD(model.parameters(), lr=0.02, momentum=0.9, weight_decay=1e-3)
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, every=8, updates=True, weights=False, layers=(),
-                          update_adapters={torch.optim.SGD: cu.SGDReader()}):
+                          update_readers={torch.optim.SGD: cu.SGDReader()}):
         torch.manual_seed(1)
         for step in range(2 * ev.UPDATE_WINDOW + 8):
             for group in opt.param_groups:

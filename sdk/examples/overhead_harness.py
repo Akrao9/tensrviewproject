@@ -31,7 +31,7 @@ not yet built (a pinned flush, a new detector) needs no change here.
 **Update readers.** An arm may name its `optimizer`: `adamw` (the default, fused on CUDA), `sgd` (momentum,
 Nesterov and coupled decay: the SGD reader's path that reads before the step) or Lion from
 `custom_optimizer_check.py`, plain (`lion`) or with its own `tensorquill_updates()` (`lion-method`); and its `init`
-may name a reader as `"update_adapters": "sgd"` or `"lion"` (`capture_updates.SGDReader`, the example's external
+may name a reader as `"update_readers": "sgd"` or `"lion"` (`capture_updates.SGDReader`, the example's external
 `SignReader`), built in the arm's process. The set `update_readers` (lane update-readers, Dec 14, 2026) has
 the default capture over capture off; AdamW's update sizes over the default capture; and for SGD, Lion with an external
 reader and Lion with its own method, capture off, the default capture over it, and the reader over the default capture,
@@ -123,7 +123,7 @@ COMPILE_MODES = ("none", "default", "reduce-overhead", "max-autotune-no-cudagrap
 CUDA_GRAPH_MODES = ("reduce-overhead", "max-autotune")
 ARM_KEYS = {"name", "init", "env", "limit", "baseline", "log_loss", "optimizer"}
 OPTIMIZERS = ("adamw", "sgd", "lion", "lion-method")
-UPDATE_ADAPTERS = ("sgd", "lion")
+UPDATE_READERS = ("sgd", "lion")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 BASELINE_ARMS = (
@@ -150,11 +150,11 @@ ARM_SETS: dict[str, list[dict]] = {
         {"name": "adamw-updates", "init": {"updates": True}, "baseline": "default", "limit": None},
         {"name": "sgd-off", "init": None, "optimizer": "sgd", "limit": None},
         {"name": "sgd-default", "init": {}, "optimizer": "sgd", "baseline": "sgd-off", "limit": None},
-        {"name": "sgd-reader", "init": {"updates": True, "update_adapters": "sgd"}, "optimizer": "sgd",
+        {"name": "sgd-reader", "init": {"updates": True, "update_readers": "sgd"}, "optimizer": "sgd",
          "baseline": "sgd-default", "limit": None},
         {"name": "lion-off", "init": None, "optimizer": "lion", "limit": None},
         {"name": "lion-default", "init": {}, "optimizer": "lion", "baseline": "lion-off", "limit": None},
-        {"name": "lion-adapter", "init": {"updates": True, "update_adapters": "lion"}, "optimizer": "lion",
+        {"name": "lion-reader", "init": {"updates": True, "update_readers": "lion"}, "optimizer": "lion",
          "baseline": "lion-default", "limit": None},
         {"name": "lion-method-off", "init": None, "optimizer": "lion-method", "limit": None},
         {"name": "lion-method-default", "init": {}, "optimizer": "lion-method", "baseline": "lion-method-off",
@@ -204,9 +204,9 @@ def normalize_arm(spec: Any, *, default_limit: float | None) -> dict:
     optimizer = spec.get("optimizer", OPTIMIZERS[0])
     if optimizer not in OPTIMIZERS:
         raise ArmError(f"arm {name!r}: optimizer must be one of {', '.join(OPTIMIZERS)}, not {optimizer!r}")
-    adapters = (init or {}).get("update_adapters")
-    if adapters is not None and adapters not in UPDATE_ADAPTERS:
-        raise ArmError(f"arm {name!r}: update_adapters names a reader, one of {', '.join(UPDATE_ADAPTERS)}")
+    readers = (init or {}).get("update_readers")
+    if readers is not None and readers not in UPDATE_READERS:
+        raise ArmError(f"arm {name!r}: update_readers names a reader, one of {', '.join(UPDATE_READERS)}")
     return {"name": name, "init": None if init is None else dict(init), "env": dict(env),
             "limit": None if limit is None else float(limit), "baseline": baseline, "log_loss": log_loss,
             **({"optimizer": optimizer} if optimizer != OPTIMIZERS[0] else {})}
@@ -669,8 +669,8 @@ def make_optimizer(name: str, params: list, device) -> Any:
     return (custom.LionWithReader if name == "lion-method" else custom.Lion)(params, lr=1e-5)
 
 
-def update_adapters_for(name: str, optimizer: Any) -> dict:
-    """`update_adapters` for an arm that names a reader: SGD's (`capture_updates.SGDReader`) or Lion's external one."""
+def update_readers_for(name: str, optimizer: Any) -> dict:
+    """`update_readers` for an arm that names a reader: SGD's (`capture_updates.SGDReader`) or Lion's external one."""
     import torch
 
     from tensorquill.capture_updates import SGDReader
@@ -825,8 +825,8 @@ def run_arm(spec: dict) -> dict[str, Any]:
     sink_path.parent.mkdir(exist_ok=True)
     if arm["init"] is not None:
         init = dict(arm["init"])
-        if init.get("update_adapters") is not None:
-            init["update_adapters"] = update_adapters_for(init["update_adapters"], optimizer)
+        if init.get("update_readers") is not None:
+            init["update_readers"] = update_readers_for(init["update_readers"], optimizer)
         session = tensorquill.init(model, **init_kwargs(init, routers, sink=tensorquill.JsonlSink(sink_path),
                                                         run_id=f"{arm['name']}-r{spec['round']}"))
     mode = spec["compile"]

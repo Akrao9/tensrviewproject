@@ -97,7 +97,7 @@ REASONS: dict[str, str] = {
     "manual_pre_step": ("its update reader reads before the step, which only the optimizer hooks do (auto_step=True); "
                         "session.record_updates(optimizer) is called after it"),
     "shared": "{name} is stepped by two optimizers on one step, so neither one's update is the update applied",
-    "ambiguous": ("{cls} is an instance of {types}, each given a reader in update_adapters and none a subclass of the "
+    "ambiguous": ("{cls} is an instance of {types}, each given a reader in update_readers and none a subclass of the "
                   "others: give a reader for {cls} itself"),
     "own_step": "{cls} changes the step of {base}, whose reader was given: give a reader for {cls} itself",
     "pending": ("its update reader's before() gave something other than a detached 0-d tensor, None or a reason for "
@@ -149,15 +149,15 @@ class _ReaderFlag(NamedTuple):
     flag: torch.Tensor
 
 
-class AdapterTable(NamedTuple):
-    """`update_adapters` as `check_adapters` took it: readers by optimizer instance (held weakly, as the session holds
+class ReaderTable(NamedTuple):
+    """`update_readers` as `check_readers` took it: readers by optimizer instance (held weakly, as the session holds
     optimizers) and by type, in the order given."""
 
     instances: "weakref.WeakKeyDictionary[Any, Any]"
     types: tuple[tuple[type, Any], ...]
 
 
-EMPTY = AdapterTable(weakref.WeakKeyDictionary(), ())
+EMPTY = ReaderTable(weakref.WeakKeyDictionary(), ())
 
 
 def _callable_reader(reader: Any) -> str | None:
@@ -172,37 +172,37 @@ def _callable_reader(reader: Any) -> str | None:
     return f"a {type(reader).__name__} is neither callable nor has a callable after()"
 
 
-def check_adapters(update_adapters: Any, updates: bool) -> AdapterTable:
-    """`init`'s `update_adapters=` checked before anything is opened. Returns the table; raises ValueError for a value
+def check_readers(update_readers: Any, updates: bool) -> ReaderTable:
+    """`init`'s `update_readers=` checked before anything is opened. Returns the table; raises ValueError for a value
     that is not a mapping, a key that is neither a `torch.optim.Optimizer` instance nor a subclass of it (a class name
     is not taken), a reader that is not one (`_callable_reader`), and readers given with `updates=False`, which would
     be passed over without a word. A reader that holds its optimizer (a bound method of it) keeps that optimizer
     alive as long as the session is: the table holds each reader for the session's life."""
-    if update_adapters is None:
-        return AdapterTable(weakref.WeakKeyDictionary(), ())
-    if not isinstance(update_adapters, Mapping):
-        raise ValueError(f"update_adapters must be a mapping of optimizers or optimizer types to readers, "
-                         f"not a {type(update_adapters).__name__}")
-    if update_adapters and not updates:
-        raise ValueError("update_adapters= reads update sizes, which updates=True turns on: pass updates=True")
+    if update_readers is None:
+        return ReaderTable(weakref.WeakKeyDictionary(), ())
+    if not isinstance(update_readers, Mapping):
+        raise ValueError(f"update_readers must be a mapping of optimizers or optimizer types to readers, "
+                         f"not a {type(update_readers).__name__}")
+    if update_readers and not updates:
+        raise ValueError("update_readers= reads update sizes, which updates=True turns on: pass updates=True")
     instances: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
     types: list[tuple[type, Any]] = []
-    for key, reader in update_adapters.items():
+    for key, reader in update_readers.items():
         if isinstance(key, type) and issubclass(key, torch.optim.Optimizer):
             kind = f"the reader for {key.__name__}"
         elif isinstance(key, torch.optim.Optimizer):
             kind = f"the reader for this {type(key).__name__}"
         else:
-            raise ValueError(f"update_adapters keys must be torch.optim.Optimizer instances or subclasses, "
+            raise ValueError(f"update_readers keys must be torch.optim.Optimizer instances or subclasses, "
                              f"not {key!r} (a {type(key).__name__})")
         wrong = _callable_reader(reader)
         if wrong is not None:
-            raise ValueError(f"update_adapters: {kind} is not a reader: {wrong}")
+            raise ValueError(f"update_readers: {kind} is not a reader: {wrong}")
         if isinstance(key, type):
             types.append((key, reader))
         else:
             instances[key] = reader
-    return AdapterTable(instances, tuple(types))
+    return ReaderTable(instances, tuple(types))
 
 
 def _profile_wrapper_code() -> Any:
@@ -299,7 +299,7 @@ def _step_changed_below(cls: type, base: type) -> type | None:
     return None
 
 
-def resolve(optimizer: Any, table: AdapterTable = EMPTY) -> Resolved:
+def resolve(optimizer: Any, table: ReaderTable = EMPTY) -> Resolved:
     """The reader for `optimizer`, by the precedence the module docstring gives. It reads classes, the table and, for
     an optimizer with no reader, the keys of its `state` (`_not_adam`); it calls no reader and takes no step; the optimizer's method is found in its class's namespace and bound, never
     looked up on the instance, so a property of that name is not run (and is not a reader). With an empty table and an optimizer without `tensorquill_updates`, the
@@ -434,7 +434,7 @@ class SGDReader(UpdateReader):
     before SGD applies the gradient.
 
     Not read, said by name: a sparse gradient, and `fused=True` (the fused step unscales a GradScaler's gradient inside
-    its kernel). Register it for SGD explicitly: `update_adapters={torch.optim.SGD: SGDReader()}`. Each combination
+    its kernel). Register it for SGD explicitly: `update_readers={torch.optim.SGD: SGDReader()}`. Each combination
     of momentum (and its first step), dampening, `maximize`, `nesterov` and coupled `weight_decay` is checked against
     the parameter's actual float32 change in `tests/test_sgd_update_reader.py` (CPU, Dec 14, 2026)."""
 
@@ -546,7 +546,7 @@ class SkipStepAdamWReader(UpdateReader):
     float32 temporary the size of each parameter's moments (two for moments kept in a lower precision), elementwise
     operations and one norm a parameter.
 
-    Register it for that class: `init(..., updates=True, update_adapters={SkipStepAdamW: SkipStepAdamWReader()})`; the
+    Register it for that class: `init(..., updates=True, update_readers={SkipStepAdamW: SkipStepAdamWReader()})`; the
     OLMo-core callback does so when given `updates=True`. Another optimizer on OLMo-core's skip-step base (SkipStepLion)
     is not read by it and is named as not read. Checked against the weights' change in
     `tests/test_skip_step_update_reader.py` on an optimizer written there to step as SkipStepAdamW 2.6.0 does, and in
@@ -611,7 +611,7 @@ class UpdateTracker:
 
     def __init__(
         self,
-        table: AdapterTable,
+        table: ReaderTable,
         params: list[torch.Tensor],
         param_index: dict[int, int],
         param_names: list[str],

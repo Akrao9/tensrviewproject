@@ -1,5 +1,5 @@
 """`examples/custom_optimizer_check.py`: a custom optimizer, Lion, read through its own method and
-through an external adapter, beside a class with no reader. Each claim of the example is held here on the CPU; the
+through an external reader, beside a class with no reader. Each claim of the example is held here on the CPU; the
 CUDA case runs where CUDA is present.
 """
 
@@ -39,7 +39,7 @@ def test_every_check_of_the_example_passes(checked):
     assert checked["failures"] == []
 
 
-@pytest.mark.parametrize("way", ["method", "adapter"])
+@pytest.mark.parametrize("way", ["method", "reader"])
 def test_a_healthy_run_has_no_spike_and_the_seeded_one_is_found_on_the_spiked_group(checked, way):
     assert (checked[way]["healthy_check"], checked[way]["healthy_spikes"]) == ("checked", 0)
     (step, name), = checked[way]["seeded"]
@@ -50,10 +50,10 @@ def test_the_class_with_no_reader_is_said_and_the_adapter_is_refused_on_the_manu
     assert checked["no reader"] == {"Lion": (
         "Lion is not Adam or AdamW: the update size is worked out from the two moments Adam keeps "
         "(exp_avg and exp_avg_sq), which this optimizer does not have")}
-    assert checked["adapter, manual"]["Lion"] == cu.REASONS["manual_pre_step"]
+    assert checked["reader, manual"]["Lion"] == cu.REASONS["manual_pre_step"]
 
 
-@pytest.mark.parametrize("way", ["method", "adapter"])
+@pytest.mark.parametrize("way", ["method", "reader"])
 def test_each_way_records_the_parameters_actual_change_and_leaves_training_alone(way):
     on, off = ex.run(way, "cpu", 6), ex.run(way, "cpu", 6, capture=False)
     assert all(torch.equal(on["final"][n], off["final"][n]) for n in on["final"])
@@ -62,7 +62,7 @@ def test_each_way_records_the_parameters_actual_change_and_leaves_training_alone
 
 
 def test_the_method_and_the_adapter_give_the_same_sizes():
-    method, adapter = ex.run("method", "cpu", 6), ex.run("adapter", "cpu", 6)
+    method, adapter = ex.run("method", "cpu", 6), ex.run("reader", "cpu", 6)
     for one, other in zip(method["records"], adapter["records"]):
         assert one["update_rms"] == pytest.approx(other["update_rms"], rel=1e-6)
 

@@ -2,7 +2,7 @@
 update-readers, Dec 14, 2026).
 
 `nanochat_muon.update_rms` (one detached 0-d tensor per parameter, no host read) is given to `tensorquill.init` as
-`update_adapters={optimizer: update_rms}`, and the tiny two-layer GPT of `nanochat_muon.py` is trained for
+`update_readers={optimizer: update_rms}`, and the tiny two-layer GPT of `nanochat_muon.py` is trained for
 `UPDATE_WINDOW + 8` steps three ways: healthy, with every rate times 30 at step `UPDATE_WINDOW + 4` (after warm-up), and
 with the loss times 1000 at that step. Measured on the CPU of this machine (Apple M-series, PyTorch 2.15 and 2.6), Dec 14,
 2026: the healthy run has no `update_spike`; the rate spike is an `update_spike` anomaly at its step; the gradient spike is
@@ -57,7 +57,7 @@ def runs(request):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             with tensorquill.init(model, sink=sink, run_id=f"nanochat-{name}", every=4, updates=True, weights=False,
-                                  update_adapters={optimizer: nm.update_rms}, heartbeat_seconds=None,
+                                  update_readers={optimizer: nm.update_rms}, heartbeat_seconds=None,
                                   stack_seconds=None):
                 nm.train(model, optimizer, STEPS, **spike)
         names = [n for n, _ in model.named_parameters()]

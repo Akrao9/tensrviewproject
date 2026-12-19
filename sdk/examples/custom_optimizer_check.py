@@ -1,5 +1,5 @@
 """A custom optimizer's update size through TensorQuill's update readers: its own method, an
-external adapter, and a class with no reader.
+external reader, and a class with no reader.
 
 The optimizer is Lion (Chen et al., 2023, "Symbolic Discovery of Optimization Algorithms"): `c = beta1 * m + (1 - beta1)
 * g`, the update `lr * sign(c)` (with a decoupled decay beside it, left out of the field), then `m = beta2 * m + (1 -
@@ -8,7 +8,7 @@ beta2) * g`. Its direction is gone once the step has updated `m`, so it is read 
 - `LionWithReader` writes each parameter's update size into a 0-d buffer of its own during the step and gives the
   buffers from `tensorquill_updates()` (the optimizer's own method, the buffer written during the step consumed after);
 - `Lion`, which knows nothing of TensorQuill, is read by `SignReader`, an external `UpdateReader` given in
-  `update_adapters`, that works `c` out before the step from the gradient and `m` as they are then;
+  `update_readers`, that works `c` out before the step from the gradient and `m` as they are then;
 - `Lion` with no reader given is the control: `update_not_read` says why, and the kind reads `unavailable`.
 
 `check()` fails unless: training is bit for bit the same with capture off and on, for each way; each recorded
@@ -107,7 +107,7 @@ def groups(model: torch.nn.Module) -> list[dict]:
 
 WAYS = {
     "method": (LionWithReader, None),
-    "adapter": (Lion, lambda optimizer: {optimizer: SignReader()}),
+    "reader": (Lion, lambda optimizer: {optimizer: SignReader()}),
     "no reader": (Lion, None),
 }
 
@@ -116,15 +116,15 @@ def run(way: str, device: str, steps: int, *, capture: bool = True, spike_at: in
         manual: bool = False) -> dict[str, Any]:
     """Train `steps` steps of the toy with `way`; the records, the actual change of each parameter at each step, and
     the parameters at the end."""
-    make, adapters = WAYS[way]
+    make, readers = WAYS[way]
     model = model_for(device)
     optimizer = make(groups(model))
     names = {p: name for name, p in model.named_parameters()}
     sink = tq.MemorySink()
     options: dict[str, Any] = dict(sink=sink, run_id=f"custom-{way}", every=8, updates=True, weights=False,
                                    layers=(), heartbeat_seconds=None, stack_seconds=None)
-    if adapters is not None:
-        options["update_adapters"] = adapters(optimizer)
+    if readers is not None:
+        options["update_readers"] = readers(optimizer)
     if manual:
         options.update(auto_step=False, optimizers=[optimizer])
     session = tq.init(model, **options) if capture else None
@@ -188,10 +188,10 @@ def check(device: str = "cpu") -> dict[str, Any]:
     auto, manual = run("method", device, short), run("method", device, short, manual=True)
     if [r.get("update_rms") for r in auto["records"]] != [r.get("update_rms") for r in manual["records"]]:
         failures.append("method: the manual path recorded other sizes than the automatic one")
-    refused = run("adapter", device, 3, manual=True)["records"]
-    out["adapter, manual"] = refused[0].get("update_not_read", {}) if refused else {}
-    if "reads before the step" not in out["adapter, manual"].get("Lion", ""):
-        failures.append("adapter: the manual path did not refuse a reader that reads before the step")
+    refused = run("reader", device, 3, manual=True)["records"]
+    out["reader, manual"] = refused[0].get("update_not_read", {}) if refused else {}
+    if "reads before the step" not in out["reader, manual"].get("Lion", ""):
+        failures.append("reader: the manual path did not refuse a reader that reads before the step")
     return out
 
 

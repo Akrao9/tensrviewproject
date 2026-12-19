@@ -313,7 +313,7 @@ def rank_switch(shape: tuple[int, int], first: str, then: str, steps: int, switc
     attach(optimizer)
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, run_id="torch-muon-rank", every=4, updates=True, weights=False,
-                               update_adapters={optimizer: update_rms}, heartbeat_seconds=None,
+                               update_readers={optimizer: update_rms}, heartbeat_seconds=None,
                                stack_seconds=None) if capture else None
     kept = []
     try:
