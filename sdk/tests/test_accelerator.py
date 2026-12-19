@@ -217,3 +217,21 @@ def test_load_state_with_no_folder_records_the_folder_accelerate_picks(tmp_path)
     assert evidence["kind_checks"]["resume_incomplete"]["value"] == "checked"
     assert evidence["kind_checks"]["resume_incomplete"]["records"] == 3
     assert [i["kind"] for i in evidence["incidents"]] == []
+
+
+def test_watch_accelerator_refuses_the_old_name_update_adapters_as_an_invented_keyword():
+    """`watch_accelerator` takes a session and its own three keywords, none of `init`'s options: `update_adapters=`
+    is refused there as a name it does not have, and nothing is wrapped."""
+    originals = _patched()
+    accelerator, model, optimizer = _setup()
+    session = tensorquill.init(model, sink=tensorquill.MemorySink())
+    said = {}
+    try:
+        for name in ("update_adapters", "made_up_option"):
+            with pytest.raises(TypeError) as raised:
+                watch_accelerator(session, **{name: {}})
+            assert f"'{name}'" in str(raised.value)
+            said[name] = (type(raised.value), str(raised.value).partition(f"'{name}'")[0])
+    finally:
+        session.close()
+    assert said["update_adapters"] == said["made_up_option"] and _patched() == originals

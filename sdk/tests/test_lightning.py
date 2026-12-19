@@ -272,3 +272,18 @@ def test_pending_load_does_not_leak_into_a_new_fit_if_training_never_starts(tmp_
     _trainer(tmp_path, callback, logger=False).fit(Module())
     assert [r["step"] for r in sink.records] == [0, 1, 2, 3]
     assert not any("load" in r.get("checkpoint", {}) for r in sink.records)
+
+
+def test_the_old_name_update_adapters_fails_the_fit_as_an_invented_option_does(tmp_path, monkeypatch):
+    """The callback hands its keywords to `init` when capture starts, so `update_adapters=` fails the fit there with the
+    exception an option name `init` does not have gives, the message the same up to the name, and nothing recorded."""
+    monkeypatch.chdir(tmp_path)
+    said = {}
+    for name in ("update_adapters", "made_up_option"):
+        callback = TensorQuillCallback(updates=True, **{name: {torch.optim.SGD: lambda optimizer: {}}})
+        with pytest.raises(TypeError) as raised:
+            _trainer(tmp_path / name, callback, logger=False).fit(Module())
+        assert f"'{name}'" in str(raised.value) and callback.session is None
+        said[name] = (type(raised.value), str(raised.value).partition(f"'{name}'")[0])
+    assert said["update_adapters"] == said["made_up_option"]
+    assert not (tmp_path / "tensorquill-out").exists()

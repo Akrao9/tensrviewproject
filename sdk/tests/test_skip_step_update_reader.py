@@ -1,5 +1,5 @@
 """The update size of an AdamW that skips by a factor (OLMo-core's SkipStepAdamW), read by `SkipStepAdamWReader`
-registered through `init(update_adapters=...)`. These run in the plain CI jobs on `FactorAdamW`, written here to step
+registered through `init(update_readers=...)`. These run in the plain CI jobs on `FactorAdamW`, written here to step
 as SkipStepAdamW 2.6.0's for-loop step does, so no OLMo-core is needed; the OLMo-core job runs the reader on
 SkipStepAdamW itself (`test_olmo_core_callback.py`).
 
@@ -106,7 +106,7 @@ def _model() -> torch.nn.Module:
     return torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Tanh(), torch.nn.Linear(8, 3)).double()
 
 
-def _train(factors=SKIPS, *, flag=True, auto=False, optimizer=FactorAdamW, adapters=None, between=None, **opt):
+def _train(factors=SKIPS, *, flag=True, auto=False, optimizer=FactorAdamW, readers=None, between=None, **opt):
     """Train `len(factors)` updates; returns the records and, for each update, each parameter's true update size
     (`||after - before|| / sqrt(n)`). With `auto` the optimizer hooks read the updates and end the steps, so no
     skip flag reaches the record; else the loop calls `record_updates` after the step and gives the flag when `flag`.
@@ -114,9 +114,9 @@ def _train(factors=SKIPS, *, flag=True, auto=False, optimizer=FactorAdamW, adapt
     model = _model()
     optim = optimizer(model.parameters(), factors=factors, **opt)
     sink = tensorquill.MemorySink()
-    adapters = {FactorAdamW: SkipStepAdamWReader()} if adapters is None else adapters
+    readers = {FactorAdamW: SkipStepAdamWReader()} if readers is None else readers
     session = tensorquill.init(model, sink=sink, capture="full", every=4, auto_step=auto, updates=True,
-                               update_adapters=adapters, run_id="factor")
+                               update_readers=readers, run_id="factor")
     truths = []
     for i in range(len(factors)):
         before = {name: p.detach().clone() for name, p in model.named_parameters()}
@@ -186,7 +186,7 @@ def test_a_flag_handed_over_inside_not_a_step_is_not_on_the_next_steps_record():
     optim = FactorAdamW(model.parameters(), factors=[0.0, 1.0, 1.0])
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=4, auto_step=False, updates=True,
-                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+                               update_readers={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
     with session.not_a_step():
         model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
         optim.step()
@@ -210,7 +210,7 @@ def test_a_skipped_given_at_the_step_call_is_the_verdict_and_the_readers_flag_is
     optim = FactorAdamW(model.parameters(), factors=SKIPS)
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=4, auto_step=False, updates=True,
-                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+                               update_readers={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
     for _ in SKIPS:
         model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
         optim.step()
@@ -235,7 +235,7 @@ def _beside_adamw(order, *, auto, every, given_flag=False):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         session = tensorquill.init(model, sink=sink, capture="full", every=every, auto_step=auto, updates=True,
-                                   update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="two")
+                                   update_readers={FactorAdamW: SkipStepAdamWReader()}, run_id="two")
         for _ in SKIPS:
             model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
             for name in order:
@@ -342,7 +342,7 @@ def test_on_another_device_than_the_cpu_the_applied_sizes_are_the_weights_change
     optim = FactorAdamW(model.parameters(), factors=[1.0, 0.0, 1.0, 1.0])
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=2, auto_step=False, updates=True,
-                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+                               update_readers={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
     truths = []
     for _ in range(4):
         before = {name: p.detach().clone() for name, p in model.named_parameters()}
@@ -370,7 +370,7 @@ def test_on_cuda_reading_the_update_sizes_makes_no_sync():
     optim = FactorAdamW(model.parameters(), factors=[1.0, 1.0, 0.0, 1.0, 1.0])
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=8, auto_step=False, updates=True,
-                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+                               update_readers={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
     x = torch.randn(5, 4, device="cuda")
     for update in range(5):
         model(x).square().mean().backward()
@@ -406,7 +406,7 @@ def test_beside_another_optimizer_the_readers_flag_adds_no_host_read(order):
         optimizers = {"a": plain, "f": factor}
         session = tensorquill.init(model, sink=tensorquill.MemorySink(), capture="full", every=16, auto_step=True,
                                    updates=updates, run_id="two",
-                                   **({"update_adapters": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}))
+                                   **({"update_readers": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}))
         with _Syncs() as syncs:
             for _ in SKIPS:
                 model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()
@@ -429,7 +429,7 @@ def test_on_cuda_a_step_that_takes_the_readers_flag_makes_no_sync():
     optim = FactorAdamW(model.parameters(), factors=[1.0, 1.0, 0.0, 1.0, 1.0])
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=8, auto_step=False, updates=True,
-                               update_adapters={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
+                               update_readers={FactorAdamW: SkipStepAdamWReader()}, run_id="factor")
     x = torch.randn(5, 4, device="cuda")
     for update in range(5):
         model(x).square().mean().backward()
@@ -462,7 +462,7 @@ def test_the_reader_makes_no_host_read(auto, given):
         optim = FactorAdamW(model.parameters(), factors=SKIPS)
         session = tensorquill.init(model, sink=tensorquill.MemorySink(), capture="full", every=16, auto_step=auto,
                                    updates=updates, run_id="factor",
-                                   **({"update_adapters": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}))
+                                   **({"update_readers": {FactorAdamW: SkipStepAdamWReader()}} if updates else {}))
         with _Syncs() as syncs:
             for _ in range(len(SKIPS)):
                 model(torch.randn(5, 4, dtype=torch.float64)).square().mean().backward()

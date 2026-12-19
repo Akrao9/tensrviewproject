@@ -777,7 +777,7 @@ def test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call(fore
     optim = SkipStepAdamW(model.parameters(), lr=1e-2, weight_decay=0.0, rolling_interval_length=8, foreach=foreach)
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=4, auto_step=auto, updates=True,
-                               update_adapters={SkipStepAdamW: SkipStepAdamWReader()}, run_id=RUN)
+                               update_readers={SkipStepAdamW: SkipStepAdamWReader()}, run_id=RUN)
     sizes, skipped = [], []
     for update in range(1, 17):
         before = {n: p.detach().clone() for n, p in model.named_parameters()}
@@ -815,7 +815,7 @@ def test_with_updates_a_reader_given_for_skip_step_adamw_wins_over_the_callbacks
 
     trainer = _build(_configs(tmp_path, optim="skip_step_adamw"))
     trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN, updates=True,
-                                                            update_adapters={SkipStepAdamW: Refuses()}))
+                                                            update_readers={SkipStepAdamW: Refuses()}))
     trainer.fit()
     records = _records(out)
     assert all("update_rms" not in r for r in records)
@@ -1025,3 +1025,15 @@ def test_each_record_says_how_many_microbatches_olmo_core_split_its_batch_into(t
     assert forwards == dict.fromkeys(range(1, 7), worked_out)
     assert [(r["step"], r["microbatches"]) for r in _records(out)] == list(forwards.items())
     assert not any("microbatches_noted" in r for r in _records(out))
+
+
+def test_the_callback_refuses_the_old_name_update_adapters_when_made_as_an_invented_option():
+    """The callback checks its keywords against `init`'s options when it is made: `update_adapters=` is none of them
+    and is refused there with the same exception and message as a made-up name, never passed on or translated."""
+    said = {}
+    for name in ("update_adapters", "made_up_option"):
+        with pytest.raises(TypeError) as raised:
+            TensorQuillCallback(run_id=RUN, updates=True, **{name: {}})
+        said[name] = (type(raised.value), str(raised.value).replace(name, "<name>"))
+        assert name in str(raised.value)
+    assert said["update_adapters"] == said["made_up_option"]

@@ -114,7 +114,7 @@ def test_a_close_made_while_a_reason_is_joined_returns():
 
             sink = tensorquill.MemorySink()
             session = held["session"] = tensorquill.init(model, sink=sink, every=1, updates=True, weights=False,
-                                                         layers=(), update_adapters={opt: reader})
+                                                         layers=(), update_readers={opt: reader})
             joins = [0]
 
             def tracer(frame, event, arg):
@@ -206,7 +206,7 @@ def test_a_reason_said_while_the_writer_places_the_reasons_reaches_its_record(mo
     threading.settrace(tracer)
     try:
         session = tensorquill.init(model, sink=sink, every=2, updates=True, weights=False, layers=(),
-                                   pinned_flush=True, update_adapters={opt: reader})
+                                   pinned_flush=True, update_readers={opt: reader})
     finally:
         threading.settrace(None)
     try:
@@ -305,7 +305,7 @@ def test_a_before_that_gives_a_full_size_tensor_is_refused_as_pending():
     opt = Plain(model.parameters())
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, every=1, updates=True, weights=False, layers=(),
-                          update_adapters={opt: Hoarder()}) as session:
+                          update_readers={opt: Hoarder()}) as session:
         for _ in range(3):
             opt.zero_grad()
             _loss(model).backward()
@@ -329,7 +329,7 @@ def test_an_unread_instance_is_named_after_a_reader_of_its_class_spoke():
 
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, every=1, updates=True, weights=False, layers=(),
-                          update_adapters={read: reader}):
+                          update_readers={read: reader}):
         for _ in range(3):
             read.zero_grad()
             unread.zero_grad()
@@ -347,7 +347,7 @@ def test_an_after_that_gives_none_is_said_to_have_given_none():
     calls = []
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, every=1, updates=True, weights=False, layers=(),
-                          update_adapters={opt: lambda optimizer: calls.append(1)}):
+                          update_readers={opt: lambda optimizer: calls.append(1)}):
         for _ in range(3):
             opt.zero_grad()
             _loss(model).backward()
@@ -396,7 +396,7 @@ def test_sgd_reader_under_a_compiled_model_reads_the_change_with_no_graph_break(
     opt = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9, nesterov=True, weight_decay=0.01, foreach=True)
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, every=3, updates=True, weights=False,
-                               update_adapters={torch.optim.SGD: cu.SGDReader()})
+                               update_readers={torch.optim.SGD: cu.SGDReader()})
     compiled = torch.compile(model, backend=backend)
     torch._dynamo.utils.counters.clear()
     changes = []
@@ -504,7 +504,7 @@ def _scenario(name, sink, pinned):
     options = dict(sink=sink, every=1, updates=True, weights=False, layers=(), pinned_flush=pinned)
     if name in ("automatic", "hand_driven"):
         opt = Plain(model.parameters())
-        session = tensorquill.init(model, update_adapters={opt: _planned(1)}, auto_step=name == "automatic",
+        session = tensorquill.init(model, update_readers={opt: _planned(1)}, auto_step=name == "automatic",
                                    **options)
         for _ in range(7):
             opt.zero_grad()
@@ -526,7 +526,7 @@ def _scenario(name, sink, pinned):
                 values[next(iter(values))] = "late"
             return values
 
-        session = tensorquill.init(model, update_adapters={opt: late}, **options)
+        session = tensorquill.init(model, update_readers={opt: late}, **options)
         for _ in range(9):
             unread.zero_grad()
             opt.zero_grad()
@@ -538,7 +538,7 @@ def _scenario(name, sink, pinned):
         params = list(model.parameters())
         opt, second = Plain(params[:2]), Plain(params[2:])
         first, reader = opt, _planned(2)
-        session = tensorquill.init(model, update_adapters={first: reader, second: reader}, **options)
+        session = tensorquill.init(model, update_readers={first: reader, second: reader}, **options)
         for _ in range(7):
             first.zero_grad()
             second.zero_grad()
@@ -550,7 +550,7 @@ def _scenario(name, sink, pinned):
     else:
         raising = name == "before_raises"
         opt = Plain(model.parameters()) if raising else Failing(model.parameters(), fail_at=3)
-        session = tensorquill.init(model, update_adapters={opt: BeforeReader(3)}, **options)
+        session = tensorquill.init(model, update_readers={opt: BeforeReader(3)}, **options)
         try:
             for _ in range(6):
                 opt.zero_grad()

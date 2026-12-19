@@ -92,12 +92,12 @@ class Buffered(Plain):
                 if "tq_rms" in self.state[p]}
 
 
-def _run(make, steps=3, adapters=None, **init):
-    """`steps` steps of `make(model)` on the toy, with update sizes on; `adapters(optimizer)` gives `update_adapters`."""
+def _run(make, steps=3, readers=None, **init):
+    """`steps` steps of `make(model)` on the toy, with update sizes on; `readers(optimizer)` gives `update_readers`."""
     model = _model()
     opt = make(model)
     sink = tensorquill.MemorySink()
-    extra = {} if adapters is None else {"update_adapters": adapters(opt)}
+    extra = {} if readers is None else {"update_readers": readers(opt)}
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), **init, **extra):
         for _ in range(steps):
             opt.zero_grad()
@@ -389,34 +389,36 @@ def test_resolve_orders_instance_type_method_builtin():
     params = [nn.Parameter(torch.zeros(2))]
     by_instance, by_type, by_base = (lambda o: {}), (lambda o: {}), (lambda o: {})
     provided = Provided(params)
-    table = cu.check_adapters({provided: by_instance, Provided: by_type, Plain: by_base}, True)
+    table = cu.check_readers({provided: by_instance, Provided: by_type, Plain: by_base}, True)
     assert cu.resolve(provided, table) == cu.Resolved(cu.EXPLICIT, by_instance, None)
     other = Provided(params)
     assert cu.resolve(other, table) == cu.Resolved(cu.EXPLICIT, by_type, None)
-    assert cu.resolve(other, cu.check_adapters({Plain: by_base}, True)) == cu.Resolved(cu.EXPLICIT, by_base, None)
+    assert cu.resolve(other, cu.check_readers({Plain: by_base}, True)) == cu.Resolved(cu.EXPLICIT, by_base, None)
     found = cu.resolve(other)
     assert (found.source, found.reader.__func__) == (cu.PROVIDER, Provided.tensorquill_updates)
     adam = ADAMW(params)
     assert cu.resolve(adam) == cu.Resolved(cu.BUILTIN, None, None)
-    assert cu.resolve(adam, cu.check_adapters({ADAMW: by_type}, True)) == cu.Resolved(cu.EXPLICIT, by_type, None)
+    assert cu.resolve(adam, cu.check_readers({ADAMW: by_type}, True)) == cu.Resolved(cu.EXPLICIT, by_type, None)
     assert cu.resolve(torch.optim.SGD(params, lr=0.1)).source is None
 
 
 def test_resolve_calls_two_unrelated_registered_types_ambiguous():
     params = [nn.Parameter(torch.zeros(2))]
-    table = cu.check_adapters({_A: _reader, _B: _reader}, True)
+    table = cu.check_readers({_A: _reader, _B: _reader}, True)
     found = cu.resolve(_AB(params), table)
-    assert found.source is None and "_AB is an instance of _A, _B" in found.why and "none a subclass" in found.why
+    assert found.source is None and found.why == (
+        "_AB is an instance of _A, _B, each given a reader in update_readers and none a subclass of the others: give a "
+        "reader for _AB itself")
     assert cu.resolve(_A(params), table).source == cu.EXPLICIT
-    nested = cu.check_adapters({_A: _reader, Plain: _reader}, True)
+    nested = cu.check_readers({_A: _reader, Plain: _reader}, True)
     assert cu.resolve(_A(params), nested) == cu.Resolved(cu.EXPLICIT, _reader, None)
 
 
 def test_resolve_refuses_a_type_reader_for_a_subclass_that_changes_the_step():
     params = [nn.Parameter(torch.zeros(2))]
-    found = cu.resolve(_ASteps(params), cu.check_adapters({_A: _reader}, True))
+    found = cu.resolve(_ASteps(params), cu.check_readers({_A: _reader}, True))
     assert found == cu.Resolved(None, None, "_ASteps changes the step of _A, whose reader was given: give a reader for _ASteps itself")
-    assert cu.resolve(_ASteps(params), cu.check_adapters({_ASteps: _reader}, True)).source == cu.EXPLICIT
+    assert cu.resolve(_ASteps(params), cu.check_readers({_ASteps: _reader}, True)).source == cu.EXPLICIT
 
     class Stepping(Provided):
         @torch.no_grad()
@@ -427,22 +429,25 @@ def test_resolve_refuses_a_type_reader_for_a_subclass_that_changes_the_step():
         "Stepping changes the step of Provided, whose reader was given: give a reader for Stepping itself")
 
 
-@pytest.mark.parametrize("adapters, updates, words", [
-    ([(_A, _reader)], True, "must be a mapping"),
-    ({"SGD": _reader}, True, "keys must be torch.optim.Optimizer instances or subclasses"),
-    ({nn.Linear: _reader}, True, "keys must be torch.optim.Optimizer instances or subclasses"),
-    ({_A: 3}, True, "is neither callable nor has a callable after()"),
-    ({_A: type("Half", (cu.UpdateReader,), {"reads_before_step": True, "before": None})()}, True, "no callable before()"),
-    ({_A: _reader}, False, "pass updates=True"),
+@pytest.mark.parametrize("readers, updates, words", [
+    ([(_A, _reader)], True,
+     "update_readers must be a mapping of optimizers or optimizer types to readers, not a list"),
+    ({"SGD": _reader}, True, "update_readers keys must be torch.optim.Optimizer instances or subclasses"),
+    ({nn.Linear: _reader}, True, "update_readers keys must be torch.optim.Optimizer instances or subclasses"),
+    ({_A: 3}, True,
+     "update_readers: the reader for _A is not a reader: a int is neither callable nor has a callable after()"),
+    ({_A: type("Half", (cu.UpdateReader,), {"reads_before_step": True, "before": None})()}, True,
+     "update_readers: the reader for _A is not a reader: reads_before_step is true and it has no callable before()"),
+    ({_A: _reader}, False, "update_readers= reads update sizes, which updates=True turns on: pass updates=True"),
 ], ids=["not-a-mapping", "a-class-name", "not-an-optimizer-type", "not-a-reader", "before-missing", "updates-off"])
-def test_check_adapters_refuses(adapters, updates, words):
+def test_check_readers_refuses(readers, updates, words):
     with pytest.raises(ValueError, match=words.replace("(", r"\(").replace(")", r"\)")):
-        cu.check_adapters(adapters, updates)
+        cu.check_readers(readers, updates)
 
 
-def test_check_adapters_takes_none_and_an_empty_mapping_with_updates_off():
+def test_check_readers_takes_none_and_an_empty_mapping_with_updates_off():
     for given in (None, {}):
-        table = cu.check_adapters(given, False)
+        table = cu.check_readers(given, False)
         assert len(table.instances) == 0 and table.types == ()
 
 
@@ -520,7 +525,7 @@ def test_is_stale_sees_an_in_place_write_in_a_compiled_function():
 def test_adapters_that_do_not_apply_leave_adams_values_bit_for_bit():
     plain, _, _ = _run(lambda m: ADAMW(m.parameters(), lr=1e-2, weight_decay=0.1), steps=4)
     given, _, _ = _run(lambda m: ADAMW(m.parameters(), lr=1e-2, weight_decay=0.1), steps=4,
-                       adapters=lambda opt: {torch.optim.SGD: grad_rms, Plain: grad_rms})
+                       readers=lambda opt: {torch.optim.SGD: grad_rms, Plain: grad_rms})
     assert [r["update_rms"] for r in given] == [r["update_rms"] for r in plain]
     assert all("update_not_read" not in r for r in given)
 
@@ -532,7 +537,7 @@ def test_a_readers_values_are_recorded_and_match_the_update_applied(how):
     model = _model()
     opt = make(model)
     sink = tensorquill.MemorySink()
-    extra = {"update_adapters": {opt: grad_rms}} if how == "explicit" else {}
+    extra = {"update_readers": {opt: grad_rms}} if how == "explicit" else {}
     applied = []
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), **extra):
         for _ in range(3):
@@ -555,7 +560,7 @@ def test_a_reader_that_raises_leaves_training_running_and_is_named():
         calls.append(1)
         raise KeyError("tq_rms")
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), steps=4, adapters=lambda opt: {opt: broken})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), steps=4, readers=lambda opt: {opt: broken})
     assert [r["step"] for r in records] == [0, 1, 2, 3] and len(calls) == 1
     assert _said(records) == {"Plain": "its update reader raised KeyError: 'tq_rms'"}
     assert all("update_rms" not in r for r in records)
@@ -569,7 +574,7 @@ def test_a_value_of_the_wrong_shape_is_refused(shape):
         out[p] = {"one-element": out[p].reshape(1), "matrix": out[p].expand(2, 2), "parameter-shaped": p.grad * 0.1}[shape]
         return out
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), adapters=lambda opt: {opt: reader})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), readers=lambda opt: {opt: reader})
     assert all(list(r["update_rms"]) == NAMES[1:] for r in records)
     assert "not a 0-d tensor" in _said(records)["Plain"] and "0.weight" in _said(records)["Plain"]
 
@@ -581,7 +586,7 @@ def test_a_value_on_another_device_is_refused():
         out[p] = torch.zeros((), device="meta")
         return out
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), adapters=lambda opt: {opt: reader})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), readers=lambda opt: {opt: reader})
     assert all(list(r["update_rms"]) == NAMES[1:] for r in records)
     assert "on meta, not on the parameter's device cpu" in _said(records)["Plain"]
 
@@ -592,7 +597,7 @@ def test_a_value_for_a_tensor_that_is_not_a_held_parameter_is_refused():
     def reader(optimizer):
         return {**grad_rms(optimizer), stranger: torch.tensor(0.5)}
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), adapters=lambda opt: {opt: reader})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), readers=lambda opt: {opt: reader})
     assert all(list(r["update_rms"]) == NAMES for r in records)
     assert _said(records) == {"Plain": cu.REASONS["foreign"]}
 
@@ -602,7 +607,7 @@ def test_a_parameter_of_another_model_in_the_same_optimizer_is_passed_over_silen
     model = _model()
     opt = Plain([*model.parameters(), *other.parameters()])
     sink = tensorquill.MemorySink()
-    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: grad_rms}):
+    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_readers={opt: grad_rms}):
         for _ in range(2):
             opt.zero_grad()
             (model(torch.randn(8, 4)).sum() + 1e6 * other(torch.randn(8, 2)).sum()).backward()
@@ -619,7 +624,7 @@ def test_a_value_that_is_not_a_real_float_is_refused(dtype):
         out[p] = torch.ones((), dtype=dtype)
         return out
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), adapters=lambda opt: {opt: reader})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), readers=lambda opt: {opt: reader})
     assert all(list(r["update_rms"]) == NAMES[1:] for r in records)
     assert "not a real floating-point one" in _said(records)["Plain"]
 
@@ -632,7 +637,7 @@ def test_a_value_that_requires_grad_is_refused():
             out[p] = p.norm()
         return out
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), adapters=lambda opt: {opt: reader})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), readers=lambda opt: {opt: reader})
     assert all(list(r["update_rms"]) == NAMES[1:] for r in records)
     assert "requires grad" in _said(records)["Plain"]
 
@@ -645,7 +650,7 @@ def test_a_nonfinite_or_negative_value_is_left_out_and_said(bad):
         out[p] = torch.tensor(bad)
         return out
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), adapters=lambda opt: {opt: reader})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), readers=lambda opt: {opt: reader})
     assert all(list(r["update_rms"]) == NAMES[1:] for r in records)
     assert "not a finite number of 0 or more" in _said(records)["Plain"]
 
@@ -682,7 +687,7 @@ def test_partial_results_record_the_measured_and_name_the_rest():
         out[params[1]] = None
         return out
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), adapters=lambda opt: {opt: reader})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), readers=lambda opt: {opt: reader})
     assert all(list(r["update_rms"]) == NAMES[2:] for r in records)
     assert _said(records) == {"Plain": cu.REASONS["omitted"].format(count=1, name="0.weight")}
 
@@ -696,7 +701,7 @@ def test_a_genuine_zero_is_recorded_and_missing_values_are_absent():
         out[params[2]] = "this reader reads no matrices"
         return out
 
-    records, _, _ = _run(lambda m: Plain(m.parameters()), adapters=lambda opt: {opt: reader})
+    records, _, _ = _run(lambda m: Plain(m.parameters()), readers=lambda opt: {opt: reader})
     assert all(r["update_rms"] == {"0.weight": 0.0, "2.bias": r["update_rms"]["2.bias"]} for r in records)
     assert _said(records) == {"Plain": "this reader reads no matrices"}
 
@@ -733,7 +738,7 @@ def test_a_step_that_raised_leaves_no_reading_behind():
     model = _model()
     opt = Fails(model.parameters())
     sink = tensorquill.MemorySink()
-    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: Before()}):
+    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_readers={opt: Before()}):
         for _ in range(3):
             opt.zero_grad()
             model(torch.randn(8, 4)).pow(2).mean().backward()
@@ -757,7 +762,7 @@ def test_a_scaler_skip_calls_no_reader_and_records_no_update():
     scaler = torch.amp.GradScaler("cpu", init_scale=1024.0)
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), scaler=scaler,
-                          update_adapters={opt: reader}):
+                          update_readers={opt: reader}):
         for i in range(4):
             opt.zero_grad()
             scaler.scale(model(torch.ones(2, 4)).sum()).backward()
@@ -794,7 +799,7 @@ def test_a_closure_called_twice_is_read_once_after_the_step():
         loss.backward()
         return loss
 
-    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: reader}):
+    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_readers={opt: reader}):
         for _ in range(3):
             opt.step(closure)
     assert len(calls) == 3 and all(list(r["update_rms"]) == NAMES for r in sink.records)
@@ -827,7 +832,7 @@ def test_a_reader_that_reads_before_the_step_needs_one_closure_return(calls):
         loss.backward()
         return loss
 
-    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: Before()}):
+    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_readers={opt: Before()}):
         for _ in range(2):
             opt.step(closure)
     assert len(sink.records) == 2
@@ -850,7 +855,7 @@ def test_accumulated_gradients_are_read_once_per_optimizer_step():
     opt = Plain(model.parameters())
     sink = tensorquill.MemorySink()
     applied = []
-    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: reader}):
+    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_readers={opt: reader}):
         for _ in range(2):
             opt.zero_grad()
             for _ in range(4):
@@ -863,13 +868,13 @@ def test_accumulated_gradients_are_read_once_per_optimizer_step():
         assert record["update_rms"] == pytest.approx(sizes, rel=1e-5)
 
 
-def _two_optimizers(lead_first=True, shared=False, adapters=None):
+def _two_optimizers(lead_first=True, shared=False, readers=None):
     model = _model()
     first = Plain([model[0].weight, model[0].bias] + ([model[2].bias] if shared else []))
     second = Provided([model[2].weight, model[2].bias])
     order = [first, second] if lead_first else [second, first]
     sink = tensorquill.MemorySink()
-    extra = {"update_adapters": adapters(first, second)} if adapters else {}
+    extra = {"update_readers": readers(first, second)} if readers else {}
     with tensorquill.init(model, sink=sink, every=2, updates=True, weights=False, layers=(), **extra):
         for _ in range(4):
             for opt in order:
@@ -881,19 +886,19 @@ def _two_optimizers(lead_first=True, shared=False, adapters=None):
 
 
 def test_two_optimizers_are_each_read_by_their_own_reader():
-    records = _two_optimizers(adapters=lambda first, second: {first: grad_rms})
+    records = _two_optimizers(readers=lambda first, second: {first: grad_rms})
     assert all(sorted(r["update_rms"]) == sorted(NAMES) for r in records) and _said(records) == {}
 
 
 def test_a_parameter_two_optimizers_step_is_not_read_as_one_update():
-    records = _two_optimizers(shared=True, adapters=lambda first, second: {first: grad_rms})
+    records = _two_optimizers(shared=True, readers=lambda first, second: {first: grad_rms})
     assert all(sorted(r["update_rms"]) == ["0.bias", "0.weight", "2.weight"] for r in records)
     assert any("2.bias is stepped by two optimizers" in why for why in _said(records).values())
 
 
 def test_an_optimizer_that_steps_after_the_lead_is_read_onto_the_leads_record():
-    records = _two_optimizers(lead_first=True, adapters=lambda first, second: {first: grad_rms})
-    late = _two_optimizers(lead_first=False, adapters=lambda first, second: {first: grad_rms})
+    records = _two_optimizers(lead_first=True, readers=lambda first, second: {first: grad_rms})
+    late = _two_optimizers(lead_first=False, readers=lambda first, second: {first: grad_rms})
     assert [r["step"] for r in late] == [0, 1, 2, 3]
     assert all(sorted(r["update_rms"]) == sorted(NAMES) for r in late)
     assert [sorted(r["update_rms"]) for r in late] == [sorted(r["update_rms"]) for r in records]
@@ -1001,7 +1006,7 @@ def test_a_reader_that_reads_before_the_step_is_refused_on_the_manual_path():
     opt = Plain(model.parameters())
     sink = tensorquill.MemorySink()
     with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), auto_step=False,
-                          optimizers=[opt], update_adapters={opt: Before()}) as session:
+                          optimizers=[opt], update_readers={opt: Before()}) as session:
         for _ in range(2):
             opt.zero_grad()
             model(torch.randn(8, 4)).sum().backward()
@@ -1019,20 +1024,20 @@ def test_an_explicit_reader_wins_over_the_optimizers_method_in_a_run():
         used.append(1)
         return grad_rms(optimizer)
 
-    records, _, _ = _run(lambda m: Provided(m.parameters()), adapters=lambda opt: {Provided: mine})
+    records, _, _ = _run(lambda m: Provided(m.parameters()), readers=lambda opt: {Provided: mine})
     assert len(used) == 3 and Provided.calls == 0
     assert all(list(r["update_rms"]) == NAMES for r in records)
 
 
 @pytest.mark.parametrize("given", ["a-class-name", "updates-off"])
-def test_update_adapters_are_checked_at_init(given, tmp_path, monkeypatch):
+def test_update_readers_are_checked_at_init(given, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     model = _model()
-    adapters = {"Plain": grad_rms} if given == "a-class-name" else {Plain: grad_rms}
-    with pytest.raises(ValueError, match="update_adapters"):
-        tensorquill.init(model, run_id="checked", updates=given != "updates-off", update_adapters=adapters)
+    readers = {"Plain": grad_rms} if given == "a-class-name" else {Plain: grad_rms}
+    with pytest.raises(ValueError, match="update_readers"):
+        tensorquill.init(model, run_id="checked", updates=given != "updates-off", update_readers=readers)
     assert not list(tmp_path.iterdir())
-    with tensorquill.init(model, sink=tensorquill.MemorySink(), updates=True, update_adapters={Plain: grad_rms}) as s:
+    with tensorquill.init(model, sink=tensorquill.MemorySink(), updates=True, update_readers={Plain: grad_rms}) as s:
         assert s.updates
 
 
@@ -1066,7 +1071,7 @@ def test_a_step_taken_back_drops_what_its_reader_staged(monkeypatch):
     model = _model()
     opt = Plain(model.parameters())
     sink = tensorquill.MemorySink()
-    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_adapters={opt: reader}):
+    with tensorquill.init(model, sink=sink, updates=True, weights=False, layers=(), update_readers={opt: reader}):
         for _ in range(3):
             opt.zero_grad()
             model(torch.randn(8, 4)).pow(2).mean().backward()

@@ -43,7 +43,7 @@ def test_no_fabricated_record_for_reason_after_last_flush():
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     sink = tq.MemorySink()
     session = tq.init(model, auto_step=False, sink=sink, updates=True, layers=(), weights=False,
-                      update_adapters={opt: lambda opt: {model.weight: "probe unavailable"}})
+                      update_readers={opt: lambda opt: {model.weight: "probe unavailable"}})
     session.step()
     session.flush()
     session.record_updates(opt)
@@ -183,7 +183,7 @@ def test_a_row_two_optimizers_wrote_stays_unread_on_every_step_when_the_second_e
     if reader == "provider":
         other, extra = Provider(model.parameters(), lr=0.1), {}
     else:
-        other, extra = torch.optim.SGD(model.parameters(), lr=0.1), {"update_adapters": {torch.optim.SGD: SGDReader()}}
+        other, extra = torch.optim.SGD(model.parameters(), lr=0.1), {"update_readers": {torch.optim.SGD: SGDReader()}}
     sink = tq.MemorySink()
     with tq.init(model, sink=sink, updates=True, layers=(), weights=False, ends_step=other, **extra):
         for _ in range(3):
@@ -228,7 +228,7 @@ def test_a_reading_made_before_a_step_that_raised_is_not_given_to_the_next_step(
         loss.backward()
         return loss
 
-    with tq.init(model, sink=sink, updates=True, layers=(), weights=False, update_adapters={opt: Before()}):
+    with tq.init(model, sink=sink, updates=True, layers=(), weights=False, update_readers={opt: Before()}):
         with pytest.raises(RuntimeError, match="after its closure"):
             opt.step(closure)
         opt.fail = False

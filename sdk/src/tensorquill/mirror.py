@@ -30,7 +30,7 @@ tensors already on the CPU, of a real dtype. A tensor anywhere else is skipped u
 ignored. W&B's `step` and `commit` and MLflow's `step` are ignored: the value is recorded through
 `session.log`, on the step it would give it, so several calls in one step (`commit=False`) add up there, and a key mirrored twice in a
 step keeps its last value. A key the session got from `session.log` itself in this step (the
-caller, or an adapter) is never replaced by a mirrored one. Under `phase("eval")` that step is the
+caller, or an integration) is never replaced by a mirrored one. Under `phase("eval")` that step is the
 newest one still in memory (`Session.log`), and the same holds there: neither an explicit value
 logged after it ended nor its own value from before is replaced by a mirrored one.
 
@@ -333,7 +333,7 @@ def _take(marks: dict[tuple[str, int], dict[str, Any]], where: tuple[str, int], 
     has written what this returns, unchanged, so the objects remembered here are the ones in the row.
 
     `marks` (the session's `_mirror_marks`) holds, for each of the last two such places, the object the mirror
-    stored under each key: a key holding anything else was logged by the caller or an adapter, or was the step's
+    stored under each key: a key holding anything else was logged by the caller or an integration, or was the step's
     own before it ended, and is kept. A float the session got from the mirror is a new object (`_Mirrored` read
     by `float()`); an integer would be the caller's own or CPython's shared one, so the mirror stores an equal
     `_MirroredInt` instead, and an explicit `session.log` of that integer stores another object, kept from then on."""
