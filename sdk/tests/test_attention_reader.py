@@ -297,6 +297,61 @@ def test_a_reader_that_failed_to_list_its_modules_at_one_probe_leaves_the_kinds_
         "reason": LIST_FAILED.format("_ModulesRaiseOnce"), "step": PROBE_EVERY - 1}, "unavailable")
 
 
+def test_a_reader_that_cannot_list_its_modules_at_a_probe_that_raises_is_on_its_error_record(tmp_path):
+    """The first probe's reader fails to list its modules and its pass then raises; the later probes read every module.
+    The error record names the reader under `attention_reader_failed` as a probe record that did not raise does, and
+    the attention kinds read unavailable from that probe on, beside the probe's own entry, in `build_evidence` and in
+    a `RankJudge` fed one record at a time and in two parts at every cut; the command line's summary, the judge's report
+    (read back as `build_evidence`, `_j5`) and MCP `list_incidents` give the entry; training is not raised into under
+    `-W error`. The kinds' own reason is the probe entry's, which comes first."""
+    import warnings
+
+    from tensorquill import evidence as ev
+    from tensorquill import judge as jd
+
+    from _reader_helpers import call, write
+    from test_judge_report import _j5
+
+    calls = []
+
+    def probe(m):
+        calls.append(1)
+        m(PROBE)
+        if len(calls) == 1:
+            raise RuntimeError("planted after the forward")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        records = _train(Toy(), steps=3 * PROBE_EVERY, probe=probe, attention_readers=[_ModulesRaiseOnce()])
+    records = [{**r, "run_id": "attn"} for r in records]
+    first, *later = _probes(records)
+    assert first == {"error": "RuntimeError: planted after the forward",
+                     "attention_reader_failed": {"_ModulesRaiseOnce": "its modules() raised RuntimeError: planted in modules()"}}
+    assert later and all("error" not in p and set(p["attention"]) == {"blocks.0", "blocks.1"}
+                         and "attention_reader_failed" not in p for p in later)
+    entry = {"check": "attention_not_read", "coverage": "partial", "kinds": list(ATTN_KINDS),
+             "readers": ["_ModulesRaiseOnce"], "reason": LIST_FAILED.format("_ModulesRaiseOnce"), "step": PROBE_EVERY - 1}
+    evidence = tensorquill.build_evidence(records)
+    assert [e for e in evidence["not_checked"] if e["check"] == "attention_not_read"] == [entry]
+    assert all(evidence["kind_checks"][kind]["value"] == "unavailable" for kind in ATTN_KINDS), evidence["kind_checks"]
+    judge = ev.RankJudge()
+    for record in records:
+        judge.feed([record])
+    fed = judge.evidence()
+    assert fed["not_checked"] == evidence["not_checked"] and fed["kind_checks"] == evidence["kind_checks"]
+    for cut in range(len(records) + 1):
+        judge = ev.RankJudge()
+        judge.feed(records[:cut])
+        judge.feed(records[cut:])
+        fed = judge.evidence()
+        assert fed["not_checked"] == evidence["not_checked"] and fed["kind_checks"] == evidence["kind_checks"], cut
+    assert f"Not checked (attention_not_read): {entry['reason']}" in ev.incident_summary(evidence)
+    report = jd.report_from_evidence(fed, attempt=0, last_step=records[-1]["step"], steps=judge.count)
+    assert entry in report["not_checked"]
+    assert _j5(tmp_path / "report", records) == []
+    assert entry in call(write(tmp_path / "file" / "attn.rank0.jsonl", records), "list_incidents")["not_checked"]
+
+
 def test_a_module_listed_as_not_read_at_one_probe_is_still_judged_on_the_probes_that_read_it():
     """`blocks.1` is not read at the second probe and read at every other, then collapses: what was read of it is
     judged, the incident on it stands, and the attention kinds still list it under `modules_not_judged`, in

@@ -3740,7 +3740,7 @@ class Session:
         versions = [b._version for b in hooked]
         state = self._probe_state
         state.reshard_failed, state.left_gathered = {}, []
-        state.attention_restore_failed = {}
+        state.attention_restore_failed, state.attention_reader_failed = {}, {}
         try:
             given = input_signature(self._probe_input) if self._compare else None
             result = self._run_probe()
@@ -3768,6 +3768,8 @@ class Session:
                 failed["reshard_failed"] = dict(state.reshard_failed)
             if state.attention_restore_failed:
                 failed["attention_restore_failed"] = dict(state.attention_restore_failed)
+            if state.attention_reader_failed:
+                failed["attention_reader_failed"] = dict(state.attention_reader_failed)
             return failed
         finally:
             if hooked:
