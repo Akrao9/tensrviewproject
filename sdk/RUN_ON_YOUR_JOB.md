@@ -110,7 +110,7 @@ routers = {
 ### Hugging Face Trainer (and TRL)
 
 ```python
-from tensorquill.huggingface import TensorQuillCallback
+from tensorquill.integrations.huggingface import TensorQuillCallback
 
 trainer = Trainer(model=model, args=args, train_dataset=data, callbacks=[TensorQuillCallback()])
 ```
@@ -120,7 +120,7 @@ Install the `huggingface` extra (section 1). For registered MoE classes (Mixtral
 ### PyTorch Lightning
 
 ```python
-from tensorquill.lightning import TensorQuillCallback
+from tensorquill.integrations.lightning import TensorQuillCallback
 
 trainer = L.Trainer(callbacks=[TensorQuillCallback()], logger=MLFlowLogger(...))
 ```
@@ -212,7 +212,7 @@ The [framework check](examples/FRAMEWORK_CHECKS.md) ran the ZeRO-2 recipe with D
 ### Hugging Face Accelerate, in your own loop
 
 ```python
-from tensorquill.accelerator import watch_accelerator
+from tensorquill.integrations.accelerator import watch_accelerator
 
 session = tensorquill.init(model, scaler=accelerator.scaler)  # before accelerator.prepare if it compiles the model
 watch_accelerator(session)

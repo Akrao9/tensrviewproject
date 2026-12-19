@@ -43,7 +43,7 @@ def test_the_warning_the_page_describes_is_the_capture_s():
 
 
 def test_the_hugging_face_callback_logs_with_the_suggested_step():
-    hf = (SDK / "src" / "tensorquill" / "huggingface.py").read_text(encoding="utf-8")
+    hf = (SDK / "src" / "tensorquill" / "integrations" / "huggingface.py").read_text(encoding="utf-8")
     assert "step=" in hf and "_suggested_step" in hf
 
 
@@ -278,7 +278,7 @@ def test_hugging_face_s_eval_on_start_baseline_reaches_the_store_as_a_scalar_onl
     import transformers
     from torch import nn
 
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     for name in ("wandb", "mlflow", "mlflow.tracking", "mlflow.tracking.fluent", "wandb.sdk", "wandb.sdk.wandb_run"):
         monkeypatch.delitem(sys.modules, name, raising=False)

@@ -39,7 +39,7 @@ def test_with_block_closes_after_watch_accelerator(tmp_path, monkeypatch, raises
     pytest.importorskip("accelerate")
     from accelerate import Accelerator
 
-    from tensorquill import accelerator as watched
+    from tensorquill.integrations import accelerator as watched
 
     monkeypatch.chdir(tmp_path)
     original = Accelerator.clip_grad_norm_
@@ -68,7 +68,7 @@ def test_with_block_closes_after_watch_accelerator(tmp_path, monkeypatch, raises
 
 def test_close_after_watch_accelerator_still_takes_no_arguments(tmp_path, monkeypatch):
     pytest.importorskip("accelerate")
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     monkeypatch.chdir(tmp_path)
     session = tensorquill.init(nn.Linear(4, 1), run_id="plain-close")
@@ -140,7 +140,7 @@ def _accelerate_loop(frozen: bool, clip) -> tuple[list[dict], list[float]]:
     pytest.importorskip("accelerate")
     from accelerate import Accelerator
 
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     model = _frozen_first(frozen)
     accelerator = Accelerator(cpu=True)

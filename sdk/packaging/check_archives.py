@@ -7,8 +7,9 @@ hook, the toolchain pin and the crate cargo builds the program from (Cargo.toml,
 ui/), and none of the crate's tests, examples or build output. Fails (exit 1) if tests, examples, experiments or
 bytecode ship in the sdist, if it lacks exactly one PKG-INFO, if that lacks the dual license expression or carries
 author or maintainer fields the project owner has not chosen yet or a License classifier, or if either license file is
-missing, truncated, or differs between the two archives. The wheel itself (its contents, metadata, requirements and
-console scripts) is checked by packaging/check_wheel.py, which every job that runs this also runs on the wheel.
+missing, truncated, or differs between the two archives, and if either archive lacks one of PACKAGE_FILES (the package's
+sub-folders and the modules in them). The wheel itself (its contents, metadata, requirements and console scripts) is
+checked by packaging/check_wheel.py, which every job that runs this also runs on the wheel.
 """
 import re
 import sys
@@ -19,6 +20,10 @@ from pathlib import Path
 LICENSES = ["LICENSE-APACHE", "LICENSE-MIT"]
 FORBIDDEN_TOP = {"tests", "test", "examples", "experiments", "docs"}
 FORBIDDEN_SERVER = {"target", "tests", "examples", "fuzz", "packaging"}
+PACKAGE_FILES = ["tensorquill/integrations/__init__.py", "tensorquill/integrations/accelerator.py",
+                 "tensorquill/integrations/huggingface.py", "tensorquill/integrations/lightning.py",
+                 "tensorquill/integrations/olmo_core.py", "tensorquill/readers/__init__.py",
+                 "tensorquill/readers/olmo_core.py"]
 SDIST_CRATE = ["hatch_build.py", "rust-toolchain.toml", "server/Cargo.toml", "server/Cargo.lock", "server/src/main.rs",
                "server/ui/index.html"]
 problems: list[str] = []
@@ -47,6 +52,8 @@ if wheels:
     with zipfile.ZipFile(wheels[0]) as z:
         names = z.namelist()
         print(f"wheel {wheels[0].name}: {len(names)} files")
+        for needed in PACKAGE_FILES:
+            check(needed in names, f"wheel: {needed} missing")
         for lic in LICENSES:
             member = next((n for n in names if n.endswith(f".dist-info/licenses/{lic}")), None)
             if member:
@@ -63,7 +70,8 @@ if sdists:
             check(len(parts) < 2 or parts[1] not in FORBIDDEN_TOP, f"sdist: ships {n}")
             check(len(parts) < 3 or parts[1] != "server" or parts[2] not in FORBIDDEN_SERVER, f"sdist: ships {n}")
             check("__pycache__" not in n and not n.endswith((".pyc", ".pyo")), f"sdist: bytecode shipped: {n}")
-        for needed in [*LICENSES, "README.md", "pyproject.toml", "PKG-INFO", "src/tensorquill/__init__.py", *SDIST_CRATE]:
+        for needed in [*LICENSES, "README.md", "pyproject.toml", "PKG-INFO", "src/tensorquill/__init__.py",
+                       *(f"src/{name}" for name in PACKAGE_FILES), *SDIST_CRATE]:
             check(f"{root}/{needed}" in names, f"sdist: {needed} missing")
         for lic in LICENSES:
             if f"{root}/{lic}" in names:

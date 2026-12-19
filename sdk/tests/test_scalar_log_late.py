@@ -275,13 +275,15 @@ def test_the_package_passes_step_to_session_log_only_where_wave_al_put_it():
     for path in list((SDK / "examples").rglob("*.py")) + list((SDK / "src").rglob("*.py")):
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if call.search(line):
-                found.append((path.name, line.strip()))
-    assert sorted(name for name, _ in found) == ["capture.py", "huggingface.py", "olmo_core.py", "olmo_core.py",
-                                                 "olmo_core.py"]
-    assert all("value}}, step={self._suggested_step()}" in line for name, line in found if name == "capture.py")
+                found.append((path.relative_to(SDK).as_posix(), line.strip()))
+    package = "src/tensorquill/"
+    assert sorted(name for name, _ in found) == [f"{package}capture.py", f"{package}integrations/huggingface.py",
+                                                 *[f"{package}integrations/olmo_core.py"] * 3]
+    assert all("value}}, step={self._suggested_step()}" in line for name, line in found
+               if name == f"{package}capture.py")
     assert all(line == "self.session.log(values, step=self.session._suggested_step())"
-               for name, line in found if name == "huggingface.py")
-    assert sorted(line for name, line in found if name == "olmo_core.py") == [
+               for name, line in found if name == f"{package}integrations/huggingface.py")
+    assert sorted(line for name, line in found if name == f"{package}integrations/olmo_core.py") == [
         "self.session.log(values, step=step, whole=whole)", "self.session.log({name: value}, step=step, whole=whole)",
         "when it runs one) are logged with `session.log(values, step=step)`: scalar rows on the step OLMo-core names,"]
 

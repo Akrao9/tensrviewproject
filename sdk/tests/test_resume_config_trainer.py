@@ -25,7 +25,7 @@ pytest.importorskip("accelerate")
 
 import tensorquill  # noqa: E402
 from tensorquill import evidence as ev  # noqa: E402
-from tensorquill.huggingface import TensorQuillCallback, trainer_config  # noqa: E402
+from tensorquill.integrations.huggingface import TensorQuillCallback, trainer_config  # noqa: E402
 
 KIND = "resume_config_mismatch"
 

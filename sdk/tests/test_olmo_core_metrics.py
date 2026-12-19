@@ -31,7 +31,7 @@ from olmo_core.data.utils import get_labels  # noqa: E402
 from olmo_core.train.callbacks import Callback, EvaluatorCallback  # noqa: E402
 
 import tensorquill  # noqa: E402
-from tensorquill.olmo_core import LEFT_OUT, TensorQuillCallback  # noqa: E402
+from tensorquill.integrations.olmo_core import LEFT_OUT, TensorQuillCallback  # noqa: E402
 from test_olmo_core_callback import (RUN, STEPS, _SaveReported, _build, _configs, _end, _held,  # noqa: E402
                                      _parameters, _records, _rows, _said, out)  # noqa: F401
 
@@ -288,7 +288,7 @@ def test_every_option_of_init_is_taken_and_passed_on_unchanged_and_the_callbacks
     """Each `init` option is accepted, given to `init` as it was given, and one not given is not passed, so its
     default is `init`'s own; the callback sets only manual steps, the mirror off, system readings on and the start
     step, and refuses by name a value of its own two that differs. A name `init` does not take is refused by name."""
-    import tensorquill.olmo_core as adapter
+    import tensorquill.integrations.olmo_core as integration
 
     given = []
 
@@ -296,7 +296,7 @@ def test_every_option_of_init_is_taken_and_passed_on_unchanged_and_the_callbacks
         given.append(kwargs)
         return tensorquill.init(model, enabled=False)
 
-    monkeypatch.setattr(adapter, "init", recorded)
+    monkeypatch.setattr(integration, "init", recorded)
     sentinels = {name: object() for name in _init_options() if name not in ("auto_step", "mirror_scalars", "updates")}
     sentinels["updates"] = False
     for options in ({}, sentinels, {"auto_step": False, "mirror_scalars": False, "system": False}):
@@ -496,7 +496,7 @@ def test_an_error_while_noting_the_dry_runs_metrics_forwards_none_said_once_and_
     `python -W error`: the warning is then logged instead."""
     import warnings
 
-    import tensorquill.olmo_core as adapter
+    import tensorquill.integrations.olmo_core as integration
 
     def raises(*args, **kwargs):
         raise _Planted("name planted")
@@ -505,7 +505,7 @@ def test_an_error_while_noting_the_dry_runs_metrics_forwards_none_said_once_and_
     reference.fit()
     spy = _Metrics()
     trainer = _fit(tmp_path / "broken", ("spy", spy), interval=1, start=False)
-    monkeypatch.setattr(adapter, "_recorded_name", raises)
+    monkeypatch.setattr(integration, "_recorded_name", raises)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         if as_errors:

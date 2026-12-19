@@ -228,7 +228,7 @@ def test_an_evaluation_batch_cannot_refuse_a_router(tmp_path):
 
 def test_lightning_validation_and_its_sanity_check_are_in_no_record(tmp_path, monkeypatch):
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class Module(L.LightningModule):
         def __init__(self) -> None:
@@ -272,7 +272,7 @@ def test_lightning_validation_and_its_sanity_check_are_in_no_record(tmp_path, mo
 def test_the_hugging_face_trainer_evaluation_is_in_no_record(tmp_path):
     transformers = pytest.importorskip("transformers")
     pytest.importorskip("accelerate")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     class Model(nn.Module):
         def __init__(self) -> None:
@@ -307,7 +307,7 @@ def test_an_accelerate_loop_that_evaluates_with_no_grad_leaves_it_out(tmp_path):
     pytest.importorskip("accelerate")
     from accelerate import Accelerator
 
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     torch.manual_seed(0)
     model = Net()

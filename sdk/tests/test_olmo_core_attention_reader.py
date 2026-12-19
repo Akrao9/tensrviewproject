@@ -33,7 +33,8 @@ from olmo_core.nn.attention.backend import (  # noqa: E402
 from olmo_core.nn.transformer import TransformerConfig  # noqa: E402
 
 import tensorquill  # noqa: E402
-from tensorquill.olmo_core import OlmoCoreAttentionReader, TensorQuillCallback  # noqa: E402
+from tensorquill.integrations.olmo_core import TensorQuillCallback  # noqa: E402
+from tensorquill.readers.olmo_core import OlmoCoreAttentionReader  # noqa: E402
 
 VOCAB, SEQ, STEPS, PROBE_EVERY = 32, 16, 4, 2
 BLOCKS = ("blocks.0", "blocks.1", "blocks.2")

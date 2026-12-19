@@ -462,7 +462,7 @@ def test_the_comparison_on_several_thousand_tensors_takes_little_time():
 
 def test_lightning_compares_its_state_dict_at_a_resume(tmp_path):
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class Module(L.LightningModule):
         def __init__(self, drop=False):

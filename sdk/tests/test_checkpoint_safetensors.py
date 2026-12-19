@@ -559,7 +559,7 @@ def test_a_trainer_resume_from_a_folder_missing_a_tensor(tmp_path):
     `model.safetensors`, resume. The Trainer loads it with `strict=False` and goes on; the callback
     records the folder and the evidence names the tensor."""
     transformers = pytest.importorskip("transformers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     config = transformers.LlamaConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1,
                                       num_attention_heads=2, num_key_value_heads=2, vocab_size=32)
@@ -652,7 +652,7 @@ def test_a_trainer_resume_of_a_moe_model_names_the_experts_it_did_not_restore(tm
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "MixtralForCausalLM"):
         pytest.skip("no Mixtral in this transformers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     config = transformers.MixtralConfig(hidden_size=16, intermediate_size=16, num_hidden_layers=1,
                                         num_attention_heads=2, num_key_value_heads=2, vocab_size=32,

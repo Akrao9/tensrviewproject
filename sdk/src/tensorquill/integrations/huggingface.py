@@ -20,10 +20,10 @@ from typing import Any
 from transformers import TrainerCallback
 from transformers.trainer_callback import CallbackHandler
 
-from . import router_registry as _router_registry
+from .. import router_registry as _router_registry
 from .accelerator import Watch, watch_accelerator
-from .capture import Session, init
-from .data import (
+from ..capture import Session, init
+from ..data import (
     _FIFO_LIMIT,
     _Fifo,
     _plain_copy,
@@ -31,9 +31,9 @@ from .data import (
     batch_token_stats,
     dataset_info,
 )
-from .disabled import DisabledSession
-from .resume_config import build_config
-from .reply_endings import reply_endings_for
+from ..disabled import DisabledSession
+from ..resume_config import build_config
+from ..reply_endings import reply_endings_for
 
 
 class TensorQuillCallback(TrainerCallback):
@@ -53,7 +53,8 @@ class TensorQuillCallback(TrainerCallback):
       `scaler=`, so steps the scaler skips are counted and marked.
     - **Clipping and loss.** `Trainer` clips and back-propagates through its
       `Accelerator`, and gives callbacks neither value. While a session is open the
-      callback watches the `Accelerator` (`tensorquill.accelerator.watch_accelerator`) to
+      callback watches the `Accelerator`
+      (`tensorquill.integrations.accelerator.watch_accelerator`) to
       record the gradient norm before clipping and the loss, as `loss_name`, for each
       optimizer step (the sum over gradient-accumulation microbatches of the loss
       `Trainer` back-propagates, which is their mean). Both stay tensors on the device,

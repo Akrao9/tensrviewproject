@@ -422,7 +422,7 @@ except ImportError:  # the core SDK does not need Lightning: only these tests ar
 needs_lightning = pytest.mark.skipif(L is None, reason="needs lightning")
 
 if L is not None:
-    from tensorquill.lightning import TensorQuillCallback, _logger_run_id
+    from tensorquill.integrations.lightning import TensorQuillCallback, _logger_run_id
 
     class Module(L.LightningModule):
         def __init__(self):

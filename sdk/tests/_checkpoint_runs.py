@@ -288,7 +288,7 @@ class _Data(torch.utils.data.Dataset):
 
 
 def _trainer(transformers, tmp_path, sink, steps, model=None, **more):
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     args = transformers.TrainingArguments(output_dir=str(tmp_path / "out"), max_steps=steps, save_steps=2,
                                           per_device_train_batch_size=8, report_to=[], use_cpu=True, logging_steps=1,
@@ -325,7 +325,7 @@ def hf_best(tmp_path, save_only_model=False, peft_model=False):
 
 def lightning_resume(tmp_path):
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class Module(L.LightningModule):
         def __init__(self):
@@ -359,7 +359,7 @@ def lightning_resume(tmp_path):
 
 def accelerate_load(tmp_path, where):
     accelerate = pytest.importorskip("accelerate")
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     def attempt(sink, start, steps, load_at=None, save_at=None):
         torch.manual_seed(0)

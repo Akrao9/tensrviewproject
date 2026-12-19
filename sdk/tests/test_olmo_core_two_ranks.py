@@ -173,7 +173,7 @@ def test_metrics_olmo_core_reduced_across_ranks_are_forwarded_once_a_rank_and_sa
     dry-run batch records on step 0; those OLMo-core reduced across ranks (the loss, the data loading time) are the
     same on both ranks and marked the job's value (`"whole": true`), and a rank's own (`experiment/rank`, recorded
     with no reduction) is unmarked and differs."""
-    from tensorquill.olmo_core import LEFT_OUT
+    from tensorquill.integrations.olmo_core import LEFT_OUT
     from test_olmo_core_metrics import DRY_RUN
 
     folder = _fit(tmp_path, "metrics")

@@ -53,7 +53,7 @@ def test_the_huggingface_callback_marks_evaluation_and_checkpoints():
     pytest.importorskip("accelerate")  # the huggingface extra needs both
     from types import SimpleNamespace
 
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     beat = Beat()
     callback = TensorQuillCallback()
@@ -75,7 +75,7 @@ def test_the_huggingface_callback_marks_evaluation_and_checkpoints():
 
 def test_the_lightning_callback_marks_validation():
     L = pytest.importorskip("lightning")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class Model(L.LightningModule):
         def __init__(self):
@@ -125,7 +125,7 @@ def test_a_committed_step_ends_a_pause_and_ticks_count_as_work():
 def test_a_real_trainer_announces_each_evaluation_and_save(tmp_path):
     transformers = pytest.importorskip("transformers")
     pytest.importorskip("accelerate")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     class Regressor(nn.Module):
         def __init__(self):

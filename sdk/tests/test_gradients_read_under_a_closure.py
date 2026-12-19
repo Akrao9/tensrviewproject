@@ -681,7 +681,7 @@ def test_closure_steps_under_warnings_as_errors(tmp_path):
 
 def test_a_lightning_fit_with_foreach_nesterov_sgd_records_the_gradient_as_formed(tmp_path, monkeypatch):
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class Module(L.LightningModule):
         def __init__(self):

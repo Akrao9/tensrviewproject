@@ -357,7 +357,7 @@ def test_the_usual_amp_loop_with_two_optimizers_ends_the_step_after_both():
 @pytest.mark.parametrize("every", [50, 1])
 def test_lightning_manual_optimization_with_two_optimizers_and_two_backward_passes(tmp_path, monkeypatch, every):
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class TwoLosses(L.LightningModule):
         def __init__(self):

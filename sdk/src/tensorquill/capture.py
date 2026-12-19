@@ -6195,7 +6195,7 @@ def init(
             reader, the optimizer's own `tensorquill_updates()` and Adam's reading are tried in).
             Needs `updates=True`; checked before anything is opened. Ignored when capture is off.
         attention_readers: opt-in: a list of attention readers (`tensorquill.probe.AttentionReader`;
-            `tensorquill.olmo_core.OlmoCoreAttentionReader` for OLMo-core), each of which makes the modules it
+            `tensorquill.readers.olmo_core.OlmoCoreAttentionReader` for OLMo-core), each of which makes the modules it
             knows compute their attention through `scaled_dot_product_attention` for the probe's pass only and
             puts them back after it, so the probe reads attention a kernel of another kind computes. A module
             a reader could not switch, or a call it could not compute as the model's own kernel, is named under

@@ -36,7 +36,7 @@ import tensorquill  # noqa: E402
 from tensorquill import judge  # noqa: E402
 from tensorquill.beatfile import beat_file_path  # noqa: E402
 from tensorquill.evidence import read_watchdog  # noqa: E402
-from tensorquill.olmo_core import TensorQuillCallback  # noqa: E402
+from tensorquill.integrations.olmo_core import TensorQuillCallback  # noqa: E402
 from test_olmo_core_callback import RUN, SEQ, STEPS, VOCAB, _build, _configs, _records, _rows, out  # noqa: E402,F401
 
 
@@ -427,13 +427,13 @@ def test_a_save_whose_step_cannot_be_read_from_its_folder_is_recorded_and_nothin
 
     from olmo_core.train.checkpoint import Checkpointer
 
-    import tensorquill.olmo_core as adapter
+    import tensorquill.integrations.olmo_core as integration
 
     if trouble == "reading-the-step-raises":
         def raises(*args):
             raise RuntimeError("the step could not be read")
 
-        monkeypatch.setattr(adapter, "_saved_step", raises)
+        monkeypatch.setattr(integration, "_saved_step", raises)
 
     class NoStep(Checkpointer):
         CHECKPOINT_DIR = "latest"

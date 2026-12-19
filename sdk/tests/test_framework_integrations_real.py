@@ -90,7 +90,7 @@ def test_lightning_loss_under_a_grad_scaler_is_the_loss_not_the_scaled_loss(tmp_
     L = _lightning()
     from lightning.pytorch.plugins.precision.amp import MixedPrecision
 
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     sink = MemorySink()
     scaler = torch.amp.GradScaler("cpu", init_scale=1024.0, enabled=True)
@@ -110,7 +110,7 @@ def test_lightning_loss_under_a_grad_scaler_with_accumulation_is_the_mean_of_the
     L = _lightning()
     from lightning.pytorch.plugins.precision.amp import MixedPrecision
 
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     sink = MemorySink()
     scaler = torch.amp.GradScaler("cpu", init_scale=2.0**16, enabled=True)
@@ -128,7 +128,7 @@ def test_lightning_16_mixed_on_mps_records_the_loss_not_the_scaled_loss(tmp_path
     L = _lightning()
     if not (torch.backends.mps.is_available()):
         pytest.skip("16-mixed with a GradScaler needs a GPU; this machine has no MPS device")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     sink = MemorySink()
     module = _lightning_module(L, target=2.0)
@@ -144,7 +144,7 @@ def test_lightning_a_failed_fit_leaves_no_loss_to_the_next_fit(tmp_path, monkeyp
     """The first fit raises from `on_after_backward` (loss 100); the second, through the same callback, has
     loss 1: its first step records 1.0, not 101.0."""
     L = _lightning()
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     monkeypatch.chdir(tmp_path)
     sink = MemorySink()
@@ -159,7 +159,7 @@ def test_lightning_a_failed_fit_leaves_no_loss_to_the_next_fit(tmp_path, monkeyp
 def test_lightning_loss_without_a_scaler_is_as_before(tmp_path):
     """Pin: full precision, no scaler: the loss Lightning back-propagates, as it was."""
     L = _lightning()
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     sink = MemorySink()
     _lightning_trainer(L, TensorQuillCallback(every=1, sink=sink, mirror_scalars=False), max_steps=2,
@@ -239,7 +239,7 @@ def test_second_evaluation_dataset_is_recorded_on_the_step_the_evaluation_follow
     mirror logs) is on step 1, with "a"'s, and not on step 2; and "b"'s slow loader is not step 2's
     `data_wait`."""
     transformers = _transformers()
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     sink = MemorySink()
     callback = TensorQuillCallback(sink=sink, every=1, mirror_scalars=False)
@@ -257,7 +257,7 @@ def test_second_evaluation_dataset_is_recorded_on_the_step_the_evaluation_follow
 def test_first_of_several_evaluation_datasets_slow_is_not_the_next_steps_data_wait(tmp_path):
     """Pin beside it: with the slow dataset first, its time was already out of training's; it stays out."""
     _transformers()
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     sink = MemorySink()
     _hf_trainer(tmp_path / "out", _Model(), [TensorQuillCallback(sink=sink, every=1, mirror_scalars=False)],
@@ -273,7 +273,7 @@ def test_one_evaluation_dataset_then_training_counts_the_next_fetch(tmp_path):
     """Pin: after an evaluation, the next training step's own fetch is still its `data_wait` (the "eval"
     phase ends at the last `on_evaluate`, before the Trainer fetches the next step's batches)."""
     _transformers()
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     class SlowTrain(_Data):
         def __getitem__(self, index):
@@ -294,7 +294,7 @@ def test_eval_on_start_is_not_training_data_wait(tmp_path):
     """`eval_on_start=True` evaluates before the first training step, with no event before it: its slow
     loader is not step 0's `data_wait`."""
     _transformers()
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     sink = MemorySink()
     _hf_trainer(tmp_path / "out", _Model(), [TensorQuillCallback(sink=sink, every=1, mirror_scalars=False)],
@@ -309,7 +309,7 @@ def test_eval_on_start_is_not_training_data_wait(tmp_path):
 
 def test_eval_on_start_with_several_datasets_records_both_and_waits_for_neither(tmp_path):
     _transformers()
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     sink = MemorySink()
     _hf_trainer(tmp_path / "out", _Model(), [TensorQuillCallback(sink=sink, every=1, mirror_scalars=False)],
@@ -326,7 +326,7 @@ def test_eval_on_start_with_several_datasets_records_both_and_waits_for_neither(
 
 def _saved_checkpoint(tmp_path):
     """A real checkpoint of one step, `output/checkpoint-1`; its `model.safetensors` is what the load compares."""
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     output = tmp_path / "output"
     _hf_trainer(output, _Model(), [TensorQuillCallback(sink=MemorySink(), every=1, mirror_scalars=False)],
@@ -340,7 +340,7 @@ def test_resume_from_a_checkpoint_given_to_train_records_the_load(tmp_path):
     """`trainer.train(resume_from_checkpoint=<a folder outside output_dir>)`: the resumed step records the
     checkpoint load of that folder, its tensors compared, as a resume given in `TrainingArguments` does."""
     _transformers()
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     output, usual = _saved_checkpoint(tmp_path)
     external = tmp_path / "external"
@@ -359,7 +359,7 @@ def test_resume_given_to_train_is_the_folder_recorded_not_the_one_under_output_d
     """A decoy at the conventional `output/checkpoint-1` with its `optimizer.pt` removed, and the resume
     from an intact copy elsewhere: what is recorded is the folder the Trainer loaded, with its optimizer."""
     _transformers()
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     output, usual = _saved_checkpoint(tmp_path)
     external = tmp_path / "external"
@@ -376,7 +376,7 @@ def test_resume_true_records_the_newest_checkpoint_under_output_dir(tmp_path):
     """Pin: `train(resume_from_checkpoint=True)` resumes from the newest checkpoint under `output_dir`,
     which is the folder recorded."""
     _transformers()
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     output, _usual = _saved_checkpoint(tmp_path)
     sink = MemorySink()
@@ -403,7 +403,7 @@ def test_accelerate_a_backward_that_raises_adds_no_loss(tmp_path):
     """A backward that raises (a loss with no gradient) and is caught; the next microbatch's loss is 1.0,
     and that is the step's `train/loss`, not 51.0."""
     accelerate = _accelerate()
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     accelerator = accelerate.Accelerator(cpu=True)
     model = _zero_linear()
@@ -427,7 +427,7 @@ def test_accelerate_a_step_that_ends_inside_backward_keeps_its_loss(tmp_path, mo
     (`DeepSpeedEngineWrapper.backward` calls `engine.step()`). Stood in here by a backward that steps: each
     step's loss, the mean of its two microbatches, is on that step and not the next."""
     accelerate = _accelerate()
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     model = _zero_linear()
     optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
@@ -457,7 +457,7 @@ def test_accelerate_watch_close_stops_the_loader_timing_it_started(tmp_path):
     """A session opened without `data_wait`; a default watch (which times loaders) opened and closed; then a
     fetch from a `DataLoader` that sleeps: the step has no `data_wait`, as before the watch."""
     _accelerate()
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     sink = MemorySink()
     with tensorquill.init(nn.Linear(1, 1), sink=sink, auto_step=False, mirror_scalars=False) as session:
@@ -475,7 +475,7 @@ def test_accelerate_watch_close_stops_the_loader_timing_it_started(tmp_path):
 def test_accelerate_watch_close_leaves_loader_timing_the_session_had(tmp_path):
     """Pin: a session that times loaders itself (`data_wait=True` at `init`) still does after the watch closes."""
     _accelerate()
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     sink = MemorySink()
     with tensorquill.init(nn.Linear(1, 1), sink=sink, auto_step=False, data_wait=True, mirror_scalars=False) as session:
@@ -493,7 +493,7 @@ def test_accelerate_watch_close_leaves_loader_timing_the_session_had(tmp_path):
 def test_accelerate_open_watch_times_loaders_until_closed(tmp_path):
     """Pin: while the default watch is open, the loader is timed; after its close, it is not."""
     _accelerate()
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     def slow(batch):
         time.sleep(0.12)
@@ -516,7 +516,7 @@ def test_accelerate_watch_close_leaves_time_data_timing(tmp_path):
     """Pin: a session that records `data_wait` through `time_data` (no `DataLoader` timer) still does after
     a default watch, which turned the `DataLoader` timer on, closes."""
     _accelerate()
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     class Slow:
         def __iter__(self):

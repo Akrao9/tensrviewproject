@@ -10,7 +10,7 @@ pytest.importorskip("accelerate")
 import tensorquill  # noqa: E402
 from tensorquill import evidence as ev  # noqa: E402
 from accelerate import Accelerator  # noqa: E402
-from tensorquill.accelerator import watch_accelerator  # noqa: E402
+from tensorquill.integrations.accelerator import watch_accelerator  # noqa: E402
 
 
 def _patched():

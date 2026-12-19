@@ -50,7 +50,7 @@ from olmo_core.train.train_module import TransformerTrainModuleConfig  # noqa: E
 from olmo_core.utils import seed_all  # noqa: E402
 
 import tensorquill  # noqa: E402
-from tensorquill.olmo_core import TensorQuillCallback  # noqa: E402
+from tensorquill.integrations.olmo_core import TensorQuillCallback  # noqa: E402
 
 RUN = "olmo-tiny"
 SEQ, VOCAB = 16, 32
@@ -356,13 +356,13 @@ CORE_CALLS = ["init", "record_grads", "record_grad_norm", "step", "close", "reco
 
 
 def _break(monkeypatch, call):
-    import tensorquill.olmo_core as adapter
+    import tensorquill.integrations.olmo_core as integration
 
     def raises(*args, **kwargs):
         raise _Planted(f"{call} planted")
 
     if call == "init":
-        monkeypatch.setattr(adapter, "init", raises)
+        monkeypatch.setattr(integration, "init", raises)
     else:
         monkeypatch.setattr(tensorquill.Session, call, raises)
 
@@ -443,11 +443,11 @@ def test_a_callback_method_missing_from_another_olmo_core_leaves_capture_off_wit
     without it would have; OLMo-core's own callbacks keep theirs, so the trainer runs as before."""
     reference = _build(_configs(tmp_path / "reference"))
     reference.fit()
-    import tensorquill.olmo_core as adapter
+    import tensorquill.integrations.olmo_core as integration
 
     older = type("Callback", (), {name: getattr(Callback, name) for name in
                                   ("post_attach", "pre_train", "post_train_batch", "post_step", "on_error", "close")})
-    monkeypatch.setattr(adapter, "Callback", older)
+    monkeypatch.setattr(integration, "Callback", older)
     trainer = _build(_configs(tmp_path / "older"))
     trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
     with warnings.catch_warnings(record=True) as caught:
@@ -515,7 +515,7 @@ def test_the_callback_makes_no_host_read_of_a_tensor_on_the_training_thread(tmp_
     """Every way a tensor's value reaches the host is watched while the run trains, and a call made by the
     callback's own code on the training thread is kept. TensorQuill's flush, inside `Session.step`, is the core's
     and is not counted here; on a GPU its sync is OLMo-core's sync-debug matter, held by the test below."""
-    import tensorquill.olmo_core as adapter
+    import tensorquill.integrations.olmo_core as integration
 
     made = []
     training = threading.current_thread()
@@ -524,7 +524,7 @@ def test_the_callback_makes_no_host_read_of_a_tensor_on_the_training_thread(tmp_
 
         def spy(self, *args, _real=real, _name=name, **kwargs):
             caller = sys._getframe(1).f_code.co_filename
-            if caller == adapter.__file__ and threading.current_thread() is training:
+            if caller == integration.__file__ and threading.current_thread() is training:
                 made.append(_name)
             return _real(self, *args, **kwargs)
 
@@ -541,7 +541,7 @@ def test_the_calls_that_can_flush_run_inside_olmo_cores_sync_debug_mode_0(tmp_pa
     closing call run inside it with mode 0, and nothing else of the session does."""
     import contextlib
 
-    import tensorquill.olmo_core as adapter
+    import tensorquill.integrations.olmo_core as integration
 
     inside, calls = [], []
 
@@ -564,7 +564,7 @@ def test_the_calls_that_can_flush_run_inside_olmo_cores_sync_debug_mode_0(tmp_pa
 
     for name in ("step", "close", "__exit__", "record_grads", "record_grad_norm"):
         seen(name)
-    monkeypatch.setattr(adapter, "cuda_sync_debug_mode", watched)
+    monkeypatch.setattr(integration, "cuda_sync_debug_mode", watched)
     trainer = _build(_configs(tmp_path, steps=3))
     trainer.add_callback("tensorquill", TensorQuillCallback(run_id=RUN))
     trainer.fit()
@@ -770,7 +770,7 @@ def test_a_plain_loop_on_skip_step_adamw_registers_the_reader_with_one_call(fore
     `step`, and with the optimizer hooks ending the steps, where the reader hands the flag over. Nothing is said."""
     from olmo_core.optim import SkipStepAdamW
 
-    from tensorquill.capture_updates import SkipStepAdamWReader
+    from tensorquill.readers.olmo_core import SkipStepAdamWReader
 
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Tanh(), torch.nn.Linear(8, 3)).double()

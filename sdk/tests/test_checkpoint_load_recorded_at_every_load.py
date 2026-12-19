@@ -314,7 +314,7 @@ def test_the_trainers_load_of_the_best_model_at_the_end_is_recorded_and_judged(t
     from safetensors import safe_open
     from safetensors import torch as safetensors_torch
 
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     config = transformers.LlamaConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1,
                                       num_attention_heads=2, num_key_value_heads=2, vocab_size=32)

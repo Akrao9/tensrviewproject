@@ -19,7 +19,7 @@ def _resume_findings(records):
 
 def test_lightning_records_its_checkpoints_and_the_resume_that_loads_one(tmp_path):
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class Module(L.LightningModule):
         def __init__(self):
@@ -61,7 +61,7 @@ def test_lightning_records_its_checkpoints_and_the_resume_that_loads_one(tmp_pat
 def test_the_trainer_records_its_checkpoint_folders_and_a_complete_resume_finds_nothing(tmp_path):
     transformers = pytest.importorskip("transformers")
     pytest.importorskip("accelerate")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     class Model(nn.Module):
         def __init__(self):
@@ -97,7 +97,7 @@ def test_the_trainer_records_its_checkpoint_folders_and_a_complete_resume_finds_
 def test_accelerate_save_and_load_state_are_recorded(tmp_path):
     pytest.importorskip("accelerate")
     from accelerate import Accelerator
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     torch.manual_seed(0)
     model = nn.Linear(4, 1)
@@ -135,7 +135,7 @@ def test_a_checkpoint_with_a_non_finite_counter_is_read_and_the_lightning_load_h
     manifest = checkpoint_manifest(state)
     assert "epoch" not in manifest.get("counters", {}) and manifest["counters"]["global_step"] == 3
     pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     callback = TensorQuillCallback(sink=tensorquill.MemorySink())
     callback.on_load_checkpoint(None, nn.Linear(2, 2), state)

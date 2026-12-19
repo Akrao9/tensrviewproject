@@ -89,7 +89,7 @@ def _run_trainer(
     fingerprint: str = "fp-sft-rev1",
 ) -> tuple[Path, list[dict[str, Any]], dict[str, Any]]:
     transformers = pytest.importorskip("transformers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     model = _tiny_causal_lm()
     ds = _ListDataset(items, fingerprint=fingerprint)
@@ -483,7 +483,7 @@ def test_trainer_llama_multi_step_accumulation_attributes_exact_step_and_sample_
     step 1 has empty mb 0 ([2]) followed by valid mb 1 ([3]). Verifies exact step & ref attribution
     across accumulated and prefetched steps."""
     transformers = pytest.importorskip("transformers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     cfg = transformers.LlamaConfig(
         vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
@@ -622,7 +622,7 @@ def test_trainer_batch_watch_defers_non_cpu_batches_on_both_paths():
     """Both `_on_batch_samples` and the `_on_training_step` fallback defer non-CPU batches
     without calling `.item()` (verified with `meta` tensors that crash on `.item()`)."""
     pytest.importorskip("transformers")
-    from tensorquill.huggingface import _TrainerBatchWatch
+    from tensorquill.integrations.huggingface import _TrainerBatchWatch
 
     recorded: list[dict[str, Any]] = []
 
@@ -870,7 +870,7 @@ def test_real_trl_sft_trainer_detects_shifted_empty_microbatch_long_answer_and_p
     datasets = pytest.importorskip("datasets")
     transformers = pytest.importorskip("transformers")
     tokenizers = pytest.importorskip("tokenizers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     vocab = {"<pad>": 0, "<eos>": 1, "q": 2, "a": 3, "b": 4, "c": 5, "d": 6, "e": 7}
     tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token="<pad>"))
@@ -1020,7 +1020,7 @@ def test_bug1_trainer_mid_epoch_checkpoint_resume_records_exact_epoch_batch_inde
     resumes to consume samples 1 and 2 in epoch 1, then samples 0..2 in epoch 2), recorded
     `epoch`, `batch_index`, and sample `indices` must match what actually entered `training_step`."""
     transformers = pytest.importorskip("transformers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     # 3 distinct samples: tag token 0 with (10 + idx) so we verify the exact tensor entering training_step.
     items = [

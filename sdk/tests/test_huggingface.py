@@ -9,7 +9,7 @@ pytest.importorskip("accelerate")
 
 import tensorquill  # noqa: E402
 from accelerate import Accelerator  # noqa: E402
-from tensorquill.huggingface import TensorQuillCallback  # noqa: E402
+from tensorquill.integrations.huggingface import TensorQuillCallback  # noqa: E402
 
 
 class Model(nn.Module):
