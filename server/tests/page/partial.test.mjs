@@ -42,7 +42,7 @@ const CASES = {
   reasons_not_judged: { kind: "data_stalled", check: { value: "checked", reasons_not_judged: ["same_batch"] }, entry: DATA_HASH, words: "same_batch not looked for" },
   parameters_not_judged: { kind: "stalled_weights", check: { value: "checked", parameters_not_judged: ["w"] }, entry: GRADIENTS, words: "parameters w not judged" },
   imbalance_routers_not_judged: { kind: "moe_imbalance", check: { value: "checked", routers_not_judged: ["low"] }, entry: IMBALANCE_PARTIAL, words: "routers low not judged" },
-  attention_modules_not_judged: { kind: "attention_collapse", check: { value: "checked", modules_not_judged: ["blocks.1"] }, entry: ATTENTION_PARTIAL, words: "modules blocks.1 not judged" },
+  attention_modules_not_judged: { kind: "attention_collapse", check: { value: "checked", modules_not_judged: ["blocks.1"] }, entry: ATTENTION_PARTIAL, words: "modules blocks.1 not read at one probe or more" },
 };
 
 function report(rank, kind, check, entry) {
@@ -90,9 +90,20 @@ export const tests = {
     const both = { rank: 0, kind_checks: { attention_collapse: { value: "checked", modules_not_judged: ["blocks.1"] },
       dead_activations: { value: "checked", modules_not_judged: ["unused"] } }, not_checked: [LAYERS, ATTENTION_PARTIAL] };
     equal(L.checkedParts([both], []).notChecked.map((entry) => [entry.kind, entry.reason]), [
-      ["attention_collapse", "not judged whole (modules blocks.1 not judged): " + ATTENTION_PARTIAL.reason],
+      ["attention_collapse", "not judged whole (modules blocks.1 not read at one probe or more): " + ATTENTION_PARTIAL.reason],
       ["dead_activations", "not judged whole (modules unused not judged): " + LAYERS.reason],
     ]);
+  },
+
+  "each attention kind says its modules were not read at one probe or more, and a layers kind still says not judged"() {
+    const check = { value: "checked", modules_not_judged: ["blocks.0", "<b>blocks.1</b>"] };
+    for (const kind of ATTENTION_KINDS) {
+      equal(L.partialReason(check, [LAYERS, ATTENTION_PARTIAL], kind),
+        "not judged whole (modules blocks.0, <b>blocks.1</b> not read at one probe or more): " + ATTENTION_PARTIAL.reason, kind);
+    }
+    for (const kind of ["dead_activations", "activation_spike"]) {
+      equal(L.partialReason(check, [LAYERS, ATTENTION_PARTIAL], kind), "not judged whole (modules blocks.0, <b>blocks.1</b> not judged): " + LAYERS.reason, kind);
+    }
   },
 
   "the attention kinds with no module read, or beside a reader that could not list its modules, are not checked with the entry's reason"() {

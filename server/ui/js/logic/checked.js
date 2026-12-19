@@ -66,6 +66,14 @@ const PARTIAL_SOURCE_OF_KIND = {
   attention_logit_growth: { modules_not_judged: "attention_not_read" },
 };
 
+const NOT_READ_AT_SOME_PROBE = { modules_not_judged: "not read at one probe or more" };
+
+const PARTIAL_WORDS_OF_KIND = {
+  attention_collapse: NOT_READ_AT_SOME_PROBE,
+  attention_uniform: NOT_READ_AT_SOME_PROBE,
+  attention_logit_growth: NOT_READ_AT_SOME_PROBE,
+};
+
 export function partialReason(check, notChecked, kind) {
   if (!check || typeof check !== "object") return "";
   for (const [key, shared, noun] of PARTIAL_KEYS) {
@@ -74,7 +82,8 @@ export function partialReason(check, notChecked, kind) {
     const own = Object.prototype.hasOwnProperty.call(PARTIAL_SOURCE_OF_KIND, kind) ? PARTIAL_SOURCE_OF_KIND[kind] : null;
     const from = own && own[key] ? own[key] : shared;
     const entry = (Array.isArray(notChecked) ? notChecked : []).find((item) => item && item.check === from && reasonOf(item));
-    const what = noun ? noun + " " + names.join(", ") + " not judged" : names.join(", ") + " not looked for";
+    const said = Object.prototype.hasOwnProperty.call(PARTIAL_WORDS_OF_KIND, kind) ? PARTIAL_WORDS_OF_KIND[kind][key] : null;
+    const what = noun ? noun + " " + names.join(", ") + " " + (said || "not judged") : names.join(", ") + " not looked for";
     return "not judged whole (" + what + ")" + (entry ? ": " + reasonOf(entry) : "");
   }
   return "";
