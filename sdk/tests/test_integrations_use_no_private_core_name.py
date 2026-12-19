@@ -3,8 +3,9 @@
 An integration is a module of the package that imports, at its top level, a package that is neither the standard
 library, PyTorch nor this one: today accelerator.py, huggingface.py, lightning.py and olmo_core.py, all four under
 integrations/, where every integration sits. Every other module is the core, wherever it sits (a reader module under
-readers/ imports no library at its top level, so it is the core). The test reads the package's source text beside this file with the standard library's ast module;
-it imports neither tensorquill, torch nor any framework, so it judges the tree it sits in and runs in every job.
+readers/ imports no library at its top level, so it is the core). The test reads the package's source text beside this
+file with the standard library's ast module; it imports neither tensorquill, torch nor any framework, so it judges the
+tree it sits in and runs in every job.
 
 What it reads:
 
