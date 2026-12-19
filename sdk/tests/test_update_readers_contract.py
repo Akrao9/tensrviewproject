@@ -522,7 +522,7 @@ def test_is_stale_sees_an_in_place_write_in_a_compiled_function():
     assert not cu.is_stale(buffer, last)
 
 
-def test_adapters_that_do_not_apply_leave_adams_values_bit_for_bit():
+def test_readers_that_do_not_apply_leave_adams_values_bit_for_bit():
     plain, _, _ = _run(lambda m: ADAMW(m.parameters(), lr=1e-2, weight_decay=0.1), steps=4)
     given, _, _ = _run(lambda m: ADAMW(m.parameters(), lr=1e-2, weight_decay=0.1), steps=4,
                        readers=lambda opt: {torch.optim.SGD: grad_rms, Plain: grad_rms})
