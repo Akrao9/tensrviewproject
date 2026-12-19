@@ -60,8 +60,8 @@ def name_modules_not_judged(checks: dict[str, dict[str, Any]], not_checked: Iter
     """Name the modules the capture could not read on each activation kind's entry of `checks`,
     as `modules_not_judged`, when a `layers` entry of `not_checked` lists them with coverage
     "partial" and the kind is not itself `unavailable`, as `stalled_weights` names parameters; and the modules
-    whose attention the probe did not read on each attention kind's entry, from an `attention_not_read` entry
-    with coverage "partial", the same way."""
+    whose attention the probe did not read at one probe or more on each attention kind's entry, from an
+    `attention_not_read` entry with coverage "partial", the same way (what was read of them is still judged)."""
     items = [item for item in not_checked if isinstance(item, Mapping) and item.get("coverage") == "partial"]
     for check_name, kinds in (("layers", LAYERS_NOT_READ_KINDS), ("attention_not_read", _ev_common.ATTN_KINDS)):
         names = sorted({str(name) for item in items if item.get("check") == check_name
@@ -256,11 +256,14 @@ def detect_attention_anomalies(
     record lists under `attention_not_read` (an attention reader could not switch it, or met a call it could not
     compute as the model's own kernel) or under `attention_restore_failed` (from that probe on: it may still hold
     what the reader switched it to), with the first step and reason, and under `readers` each reader a probe record
-    lists under `attention_reader_failed`, so a model read in part is not read as healthy. While some probe read the
-    attention of any module its `coverage` is `partial` and the kinds stay checked on the modules read, each naming
-    the others under `modules_not_judged`, as the `layers` entry does; with none read it is `none` and names the
-    kinds, which read `unavailable`. Too few probes for a module to be judged and confirmed is not an entry: the kinds
-    are then `checked` without
+    lists under `attention_reader_failed` (its `modules` raised), so a model read in part is not read as healthy. While
+    some probe read the attention of any module its `coverage` is `partial` and the kinds stay checked, each naming
+    the modules listed under `modules_not_judged`, as the `layers` entry does: what the probes read of a listed module
+    is still judged, and an incident on it stands. With none read the coverage is `none`; with none read, or with a
+    reader listed under `readers`, the entry names the kinds, which read `unavailable` (a reader that could not list
+    its modules leaves unknown which modules went unread). A probe record's `attention_note_failed` (a reader's
+    `note` raised) makes no entry: nothing went unread. Too few probes for a module to be judged and confirmed is not
+    an entry: the kinds are then `checked` without
     enough history yet (`kind_checks`, `RECORDS_NEEDED`), and the run is not degraded for it.
     """
     return _AttentionAnomalies().feed(sorted(records, key=lambda r: r["step"])).result(not_checked)
@@ -407,7 +410,7 @@ class _AttentionAnomalies:
             not_checked.append({
                 "check": "attention_not_read",
                 "coverage": "partial" if read else "none",
-                **({} if read else {"kinds": list(_ev_common.ATTN_KINDS)}),
+                **({} if read and not readers else {"kinds": list(_ev_common.ATTN_KINDS)}),
                 **({"modules": names} if names else {}),
                 **({"readers": readers} if readers else {}),
                 "reason": "; ".join([*(part for name in names for part in said[name]), *(

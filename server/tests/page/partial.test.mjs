@@ -24,6 +24,17 @@ const IMBALANCE_PARTIAL = { check: "imbalance_traffic", coverage: "partial", rou
 const IMBALANCE_NONE = { ...IMBALANCE_PARTIAL, coverage: "none", kinds: ["moe_imbalance"] };
 const ATTENTION_PARTIAL = { check: "attention_not_read", coverage: "partial", modules: ["blocks.1"], step: 1,
   reason: "the probe read no attention of blocks.1: switching it raised RuntimeError: this kernel takes no switch" };
+const ATTENTION_KINDS = ["attention_collapse", "attention_uniform", "attention_logit_growth"];
+const ATTENTION_NONE = { check: "attention_not_read", coverage: "none", kinds: ATTENTION_KINDS, modules: ["blocks.0", "blocks.1"], step: 1,
+  reason: "the probe read no attention of blocks.0: switching it raised RuntimeError: this kernel takes no switch; the probe read no attention of blocks.1: switching it raised RuntimeError: this kernel takes no switch" };
+const ATTENTION_READER = { check: "attention_not_read", coverage: "partial", kinds: ATTENTION_KINDS, readers: ["_BrokenModules"], step: 1,
+  reason: "the attention reader _BrokenModules failed: its modules() raised RuntimeError: planted in modules()" };
+
+function attentionUnavailable(entry) {
+  const checks = { grad_spike: { value: "checked" } };
+  for (const kind of ATTENTION_KINDS) checks[kind] = { value: "unavailable", check: entry.check, reason: entry.reason };
+  return { rank: 0, kind_checks: checks, not_checked: [entry] };
+}
 
 const CASES = {
   modules_not_judged: { kind: "dead_activations", check: { value: "checked", modules_not_judged: ["unused"] }, entry: LAYERS, words: "modules unused not judged" },
@@ -84,6 +95,14 @@ export const tests = {
     ]);
   },
 
+  "the attention kinds with no module read, or beside a reader that could not list its modules, are not checked with the entry's reason"() {
+    for (const [name, entry] of Object.entries({ none: ATTENTION_NONE, reader_failed: ATTENTION_READER })) {
+      const parts = L.checkedParts([attentionUnavailable(entry)], []);
+      equal(parts.clear, ["grad_spike"], name + ": no attention kind is clear");
+      equal(parts.notChecked, ATTENTION_KINDS.slice().sort().map((kind) => ({ kind, reason: entry.reason, value: "not_checked", ranks: null })), name);
+    }
+  },
+
   "a partial key with no entry beside it still keeps the kind out of the clear list"() {
     const parts = L.checkedParts([{ rank: 0, kind_checks: { data_stalled: { value: "checked", reasons_not_judged: ["same_batch"] } } }], []);
     equal(parts.clear, []);
@@ -103,17 +122,19 @@ export const tests = {
       imbalance_traffic_partial: [CASES.imbalance_routers_not_judged, ["imbalance_traffic"]],
       imbalance_traffic_none: [{ kind: "moe_imbalance", check: { value: "unavailable", reason: IMBALANCE_NONE.reason }, entry: IMBALANCE_NONE }, ["imbalance_traffic"]],
       attention_not_read_partial: [CASES.attention_modules_not_judged, ["attention_not_read"]],
+      attention_not_read_none: [{ kind: "attention_collapse", report: attentionUnavailable(ATTENTION_NONE) }, ["attention_not_read"], 3],
+      attention_reader_failed: [{ kind: "attention_collapse", report: attentionUnavailable(ATTENTION_READER) }, ["attention_not_read"], 3],
     };
-    for (const [name, [item, checks]] of Object.entries(runs)) {
+    for (const [name, [item, checks, off = 1]] of Object.entries(runs)) {
       const status = degraded(checks);
-      const parts = L.checkedParts([report(0, item.kind, item.check, item.entry)], []);
+      const parts = L.checkedParts([item.report || report(0, item.kind, item.check, item.entry)], []);
       check(!parts.clear.includes(item.kind), name + ": the kind is not listed clear");
       const standing = L.runStanding({ incidents: [], ranks, status, first: 0, last: 69 });
       equal([standing.look, standing.partial, standing.mark], [false, true, "not_checked"], name + ": no check mark");
       equal(standing.words, "Not judged whole: the server says degraded: not checked: " + checks.join(", "), name);
       const verdict = L.verdictLines({ incidents: [], parts, first: 0, last: 69, ranks, status });
       equal(verdict.lead, "The server does not call this run healthy (degraded): not checked: " + checks.join(", ") + ".", name);
-      equal(verdict.second, "Nothing fired in 1 kind checked over steps 0 to 69; 1 kind was not checked.", name);
+      equal(verdict.second, "Nothing fired in 1 kind checked over steps 0 to 69; " + (off === 1 ? "1 kind was" : off + " kinds were") + " not checked.", name);
       for (const text of [verdict.lead, verdict.second, standing.words]) check(!/up to date/.test(text), name + ": " + text);
     }
   },

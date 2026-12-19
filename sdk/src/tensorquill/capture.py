@@ -6198,7 +6198,8 @@ def init(
             puts them back after it, so the probe reads attention a kernel of another kind computes. A module
             a reader could not switch, or a call it could not compute as the model's own kernel, is named under
             the probe record's `attention_not_read`, and the evidence lists it under `not_checked`: the attention
-            kinds stay checked on the modules read and read unavailable only when no module was read. Needs `probe=`;
+            kinds stay checked, naming it, and read unavailable when no module was read or a reader could not list
+            its modules. Needs `probe=`;
             checked before anything is opened. Ignored when capture is off.
         mirror_scalars: also record, as `session.log` would, the plain numbers this process logs
             through `wandb.log` / `wandb.Run.log` and `mlflow.log_metric` / `mlflow.log_metrics`,

@@ -71,6 +71,7 @@ class ProbeState:
         self.attention_not_read: dict[str, str] = {}
         self.attention_restore_failed: dict[str, str] = {}
         self.attention_reader_failed: dict[str, str] = {}
+        self.attention_note_failed: dict[str, str] = {}
 
 
 def install_probe_hooks(blocks: list[tuple[str, nn.Module]], state: ProbeState) -> list[Any]:
@@ -986,15 +987,16 @@ class AttentionReader:
     record names a module by the probe block that holds it (`blocks.3` for `blocks.3.attn`, the key its attention
     has under `attention`), else by the name `modules` gave. A `switch` that raises leaves its module out, under the
     probe record's `attention_not_read` with the error; a `modules` that raises leaves the reader out, under
-    `attention_reader_failed` by the reader's class name, where a `note` that raises is named too (the base's note
-    is said); a reason given to `unread` that cannot be made text still names the module. One restore that raises is
-    under `attention_restore_failed`, said in a warning, and the others are still made; the evidence lists that
-    module under `attention_not_read` from that probe on, since it may still hold what the reader switched it to. A
-    switched module that meets a call it cannot compute as the model's own kernel would computes it with that kernel
-    and calls `unread(why)`, which names the module under `attention_not_read`; it never records a different
-    attention. The probe record's `attention_note` says `note` when a module was switched. A forward another thread
-    makes while the probe runs is the switched module's to route; `OlmoCoreAttentionReader` gives it the model's own
-    kernel."""
+    `attention_reader_failed` by the reader's class name, and the evidence reads the attention kinds unavailable from
+    that probe on; a `note` that raises is named under `attention_note_failed` instead and the base's note is said,
+    which leaves nothing unread; a reason given to `unread` that cannot be made text still names the module. One
+    restore that raises is under `attention_restore_failed`, said in a warning, and the others are still made; the
+    evidence lists that module under `attention_not_read` from that probe on, since it may still hold what the reader
+    switched it to. A switched module that meets a call it cannot compute as the model's own kernel would computes it
+    with that kernel and calls `unread(why)`, which names the module under `attention_not_read`; it never records a
+    different attention. The probe record's `attention_note` says `note` when a module was switched. A forward
+    another thread makes while the probe runs is the switched module's to route; `OlmoCoreAttentionReader` gives it
+    the model's own kernel."""
 
     note = "attention switched to scaled_dot_product_attention for the probe"
 
@@ -1057,7 +1059,7 @@ def _readers_switched(model: nn.Module, state: ProbeState) -> Iterator[list[str]
                 try:
                     notes.append(str(getattr(reader, "note", AttentionReader.note)))
                 except Exception as error:  # noqa: BLE001  the probe's record is kept
-                    state.attention_reader_failed[type(reader).__name__] = f"its note raised {_short_error(error)}"
+                    state.attention_note_failed[type(reader).__name__] = f"its note raised {_short_error(error)}"
                     notes.append(AttentionReader.note)
         yield notes
     finally:
@@ -1338,6 +1340,8 @@ def run_probe(
         result["attention_restore_failed"] = dict(state.attention_restore_failed)
     if state.attention_reader_failed:
         result["attention_reader_failed"] = dict(state.attention_reader_failed)
+    if state.attention_note_failed:
+        result["attention_note_failed"] = dict(state.attention_note_failed)
     if not state.head_off:
         result["head"] = _head_result(state)
     if state.compare:
@@ -1348,7 +1352,7 @@ def run_probe(
     state.histograms, state.attention, state.block = {}, {}, None
     state.head_calls, state.head_problem = [], None
     state.compare_blocks, state.compare_unread, state.compare_buffers = {}, {}, []
-    state.attention_not_read, state.attention_reader_failed = {}, {}
+    state.attention_not_read, state.attention_reader_failed, state.attention_note_failed = {}, {}, {}
     return result
 
 
@@ -1365,7 +1369,7 @@ def _run_held(model: nn.Module, fn: Callable[[nn.Module], Any], state: ProbeStat
     state.histograms_unread = {}
     state.head_calls, state.head_problem = [], None
     state.compare_blocks, state.compare_unread = {}, {}
-    state.attention_not_read, state.attention_reader_failed = {}, {}
+    state.attention_not_read, state.attention_reader_failed, state.attention_note_failed = {}, {}, {}
     state.thread = threading.get_ident()
     try:
         for module in training:

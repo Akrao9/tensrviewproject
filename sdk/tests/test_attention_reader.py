@@ -190,7 +190,8 @@ def _listed_in_every_reader(records: list[dict], tmp_path, entry: dict, value: s
         if value == "checked":
             assert check["modules_not_judged"] == entry["modules"], (kind, check)
         else:
-            assert check["check"] == "attention_not_read" and "modules_not_judged" not in check, (kind, check)
+            assert check["check"] == "attention_not_read" and check["reason"] == entry["reason"], (kind, check)
+            assert "modules_not_judged" not in check, (kind, check)
     assert f"Not checked (attention_not_read): {entry['reason']}" in ev.incident_summary(evidence)
     report = jd.report_from_evidence(fed, attempt=0, last_step=records[-1]["step"], steps=judge.count)
     assert entry in report["not_checked"]
@@ -198,6 +199,8 @@ def _listed_in_every_reader(records: list[dict], tmp_path, entry: dict, value: s
     assert all(report["kind_checks"][kind] == evidence["kind_checks"][kind] for kind in ATTN_KINDS)
     answer = call(write(tmp_path / "file" / "attn.rank0.jsonl", records), "list_incidents")
     assert entry in answer["not_checked"]
+    assert all((answer["kinds"]["unavailable"].get(kind) == entry["reason"]) == (value == "unavailable")
+               for kind in ATTN_KINDS), answer["kinds"]["unavailable"]
     if value == "checked":
         assert all(answer["kind_checks"][kind]["modules_not_judged"] == entry["modules"] for kind in ATTN_KINDS)
 
@@ -211,6 +214,8 @@ def _listed_in_every_reader(records: list[dict], tmp_path, entry: dict, value: s
     status = call(folder, "get_all_ranks_status")
     assert {**entry, "ranks": "1"} in status["not_checked"]
     for kind in ATTN_KINDS:
+        assert view["kind_checks"][kind]["value"] == value, kind
+        assert (kind in status["kinds"]["unavailable"]) == (value == "unavailable"), kind
         if value == "checked":
             assert view["kind_checks"][kind]["modules_not_judged"] == entry["modules"]
             assert view["kind_checks"][kind]["modules_not_judged_by_rank"] == {"1": entry["modules"]}
@@ -238,6 +243,82 @@ def test_with_no_module_read_the_attention_kinds_read_unavailable(tmp_path):
         "check": "attention_not_read", "coverage": "none", "kinds": list(ATTN_KINDS), "modules": ["blocks.0", "blocks.1"],
         "reason": f"the probe read no attention of blocks.0: {REFUSED}; the probe read no attention of blocks.1: {REFUSED}",
         "step": PROBE_EVERY - 1}, "unavailable")
+
+
+class _ModulesRaiseOnce(KernelReader):
+    """Its modules() raises at the first probe only; later probes switch every module."""
+
+    def __init__(self) -> None:
+        self.raised = False
+
+    def modules(self, model):
+        if not self.raised:
+            self.raised = True
+            raise RuntimeError("planted in modules()")
+        return super().modules(model)
+
+
+LIST_FAILED = "the attention reader {} failed: its modules() raised RuntimeError: planted in modules()"
+
+
+def test_a_reader_that_cannot_list_its_modules_beside_a_block_read_natively_leaves_the_attention_kinds_unavailable(tmp_path):
+    """`blocks.0` calls PyTorch's attention and is read without the reader; the reader's modules() raises, so nobody
+    knows which modules went unread. The kinds read unavailable with the entry's reason, never checked, in every
+    reader."""
+    model = Toy()
+    model.blocks[0].attn.kernel = SdpaKernel()
+    records = _train(model, attention_readers=[_BrokenModules()])
+    assert all(set(p["attention"]) == {"blocks.0"} for p in _probes(records))
+    _listed_in_every_reader(records, tmp_path, {
+        "check": "attention_not_read", "coverage": "partial", "kinds": list(ATTN_KINDS), "readers": ["_BrokenModules"],
+        "reason": LIST_FAILED.format("_BrokenModules"), "step": PROBE_EVERY - 1}, "unavailable")
+
+
+def test_a_reader_that_failed_to_list_its_modules_at_one_probe_leaves_the_kinds_unavailable_from_it_on(tmp_path):
+    """The first probe's reader fails to list its modules; the later probes read every module. The kinds read
+    unavailable from that probe on, in `build_evidence` and in a `RankJudge` fed the records in two parts at every
+    cut, the failing probe in one and the clean ones in the other."""
+    from tensorquill import evidence as ev
+
+    records = [{**r, "run_id": "attn"} for r in _train(Toy(), steps=3 * PROBE_EVERY, attention_readers=[_ModulesRaiseOnce()])]
+    first, *later = _probes(records)
+    assert first["attention_reader_failed"] == {"_ModulesRaiseOnce": "its modules() raised RuntimeError: planted in modules()"}
+    assert later and all(set(p["attention"]) == {"blocks.0", "blocks.1"} and "attention_reader_failed" not in p
+                         for p in later)
+    evidence = tensorquill.build_evidence(records)
+    for cut in range(len(records) + 1):
+        judge = ev.RankJudge()
+        judge.feed(records[:cut])
+        judge.feed(records[cut:])
+        fed = judge.evidence()
+        assert fed["not_checked"] == evidence["not_checked"] and fed["kind_checks"] == evidence["kind_checks"], cut
+    _listed_in_every_reader(records, tmp_path, {
+        "check": "attention_not_read", "coverage": "partial", "kinds": list(ATTN_KINDS), "readers": ["_ModulesRaiseOnce"],
+        "reason": LIST_FAILED.format("_ModulesRaiseOnce"), "step": PROBE_EVERY - 1}, "unavailable")
+
+
+def test_a_module_listed_as_not_read_at_one_probe_is_still_judged_on_the_probes_that_read_it():
+    """`blocks.1` is not read at the second probe and read at every other, then collapses: what was read of it is
+    judged, the incident on it stands, and the attention kinds still list it under `modules_not_judged`, in
+    `build_evidence` and in a `RankJudge` fed one record at a time."""
+    from tensorquill import evidence as ev
+
+    from test_attention import probe_run, steady
+
+    def unread(i, probe):
+        if i == 1:
+            probe["attention_not_read"] = {"blocks.1": "planted: not read at this probe"}
+
+    records = probe_run({"blocks.0": steady(), "blocks.1": lambda i: None if i == 1 else (0.15 if i >= 5 else 0.4, 10.0)},
+                        8, extra=unread)
+    judge = ev.RankJudge()
+    for record in records:
+        judge.feed([record])
+    for evidence in (tensorquill.build_evidence(records), judge.evidence()):
+        assert [(i["kind"], [m["module"] for m in i["modules"]]) for i in evidence["incidents"]
+                if i["kind"] in ATTN_KINDS] == [("attention_collapse", ["blocks.1"])]
+        assert all(evidence["kind_checks"][kind]["value"] == "checked"
+                   and evidence["kind_checks"][kind]["modules_not_judged"] == ["blocks.1"] for kind in ATTN_KINDS)
 
 
 def test_modules_switched_before_one_whose_switch_raises_are_put_back():
@@ -416,10 +497,28 @@ class _UnreadingUnsayable(KernelReader):
 
 
 def test_a_note_or_a_reason_that_cannot_be_read_loses_no_probe_record_and_is_named():
-    for probe in _probes(_train(Toy(), attention_readers=[_NoteRaises()])):
+    """A note that raised while every module was read is named under its own key, `attention_note_failed`, apart from
+    a reader that failed to list its modules: nothing went unread, so the evidence has no entry for it, the kinds stay
+    checked and the run reads as with a reader whose note was said, in `build_evidence` and in a `RankJudge` fed one
+    record at a time."""
+    from tensorquill import evidence as ev
+
+    records = _train(Toy(), attention_readers=[_NoteRaises()])
+    for probe in _probes(records):
         assert "error" not in probe and set(probe["attention"]) == {"blocks.0", "blocks.1"}
-        assert probe["attention_reader_failed"] == {"_NoteRaises": "its note raised RuntimeError: planted in note"}
+        assert probe["attention_note_failed"] == {"_NoteRaises": "its note raised RuntimeError: planted in note"}
+        assert "attention_reader_failed" not in probe
         assert probe["attention_note"] == AttentionReader.note
+    evidence = tensorquill.build_evidence(records)
+    judge = ev.RankJudge()
+    for record in records:
+        judge.feed([record])
+    fed = judge.evidence()
+    said = tensorquill.build_evidence(_train(Toy(), attention_readers=[KernelReader()]))
+    for found in (evidence, fed):
+        assert "not_checked" not in found and found["run_state"] == said["run_state"] == {"state": "healthy", "reasons": []}
+        assert all(found["kind_checks"][kind] == said["kind_checks"][kind] and found["kind_checks"][kind]["value"] == "checked"
+                   for kind in ATTN_KINDS)
     for probe in _probes(_train(Toy(), attention_readers=[_UnreadingUnsayable()])):
         assert "error" not in probe and probe["attention"] == {}
         assert probe["attention_not_read"] == {
