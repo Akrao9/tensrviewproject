@@ -172,7 +172,7 @@ def test_a_manual_step_cut_and_called_again_keeps_the_scalers_skip():
     assert [r.get("grad_scale") for r in sink.records] == [4.0, 4.0, 2.0]
 
 
-@pytest.mark.parametrize("reader", ["provider", "adapter"])
+@pytest.mark.parametrize("reader", ["provider", "explicit"])
 def test_a_row_two_optimizers_wrote_stays_unread_on_every_step_when_the_second_ends_the_step(reader):
     """With `ends_step` the lead's step does not start a new record, so the claims on a record's rows must outlive
     it: cleared there, Adam's size for the shared weight was recorded from the second step on."""

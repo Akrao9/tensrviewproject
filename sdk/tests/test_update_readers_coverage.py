@@ -149,7 +149,7 @@ def test_an_optimizer_that_keeps_the_moments_only_in_its_state_is_said_so_before
                                  f"so once it has stepped); {UPDATE_READER_NOT_PROOF}")
 
 
-def test_no_optimizer_given_is_not_checked_and_bad_adapters_are_found():
+def test_no_optimizer_given_is_not_checked_and_bad_readers_are_found():
     model = _model()
     assert _finding(model, None, {})["status"] == "not_checked"
     bad = _finding(model, Plain(model.parameters()), {"Plain": grad_rms})

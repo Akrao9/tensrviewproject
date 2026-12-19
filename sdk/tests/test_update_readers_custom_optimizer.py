@@ -46,7 +46,7 @@ def test_a_healthy_run_has_no_spike_and_the_seeded_one_is_found_on_the_spiked_gr
     assert step == 2 * tq.evidence.UPDATE_WINDOW + 4 and name.startswith("2.")
 
 
-def test_the_class_with_no_reader_is_said_and_the_adapter_is_refused_on_the_manual_path(checked):
+def test_the_class_with_no_reader_is_said_and_the_external_reader_is_refused_on_the_manual_path(checked):
     assert checked["no reader"] == {"Lion": (
         "Lion is not Adam or AdamW: the update size is worked out from the two moments Adam keeps "
         "(exp_avg and exp_avg_sq), which this optimizer does not have")}
@@ -61,9 +61,9 @@ def test_each_way_records_the_parameters_actual_change_and_leaves_training_alone
         assert record["update_rms"] == pytest.approx(sizes, rel=1e-5)
 
 
-def test_the_method_and_the_adapter_give_the_same_sizes():
-    method, adapter = ex.run("method", "cpu", 6), ex.run("reader", "cpu", 6)
-    for one, other in zip(method["records"], adapter["records"]):
+def test_the_method_and_the_external_reader_give_the_same_sizes():
+    method, reader = ex.run("method", "cpu", 6), ex.run("reader", "cpu", 6)
+    for one, other in zip(method["records"], reader["records"]):
         assert one["update_rms"] == pytest.approx(other["update_rms"], rel=1e-6)
 
 

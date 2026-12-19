@@ -100,3 +100,16 @@ def test_an_arm_that_names_the_old_key_is_refused_at_init_as_an_arm_with_an_inve
         assert f"'{key}'" in str(raised.value)
         said[key] = (type(raised.value), str(raised.value).partition(f"'{key}'")[0])
     assert said["update_adapters"] == said["made_up_option"]
+
+
+def test_an_arm_that_names_a_reader_under_update_readers_runs_with_that_reader(tmp_path):
+    """`run_arm` builds the reader an arm names under `update_readers` (`update_readers_for`) and gives it to
+    `tensorquill.init`: an arm reading SGD with `"sgd"` runs, and its records carry `update_rms`."""
+    arm = oh.normalize_arm({"name": "sgd-reader", "init": {"updates": True, "update_readers": "sgd"},
+                            "optimizer": "sgd"}, default_limit=None)
+    spec = {"arm": arm, "device": "cpu", "result": str(tmp_path / "result.json"), "round": 0, "model": "toy",
+            "warmup": 2, "steps": 2, "window": 2, "data_seed": 0, "compile": "none", "backend": None}
+    result = oh.run_arm(spec)
+    assert result["state"] == "measured" and result["optimizer"] == "sgd"
+    assert result["capture"]["records"] == 4 and result["capture"]["with_update_rms"] == 4
+    assert result["capture"]["update_not_read"] == {}
