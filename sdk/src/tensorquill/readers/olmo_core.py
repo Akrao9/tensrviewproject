@@ -49,7 +49,7 @@ class SkipStepAdamWReader(UpdateReader):
     corrections are worked out in the step count's own dtype (float32), as SkipStepAdamW works them out: in float64
     the size of its first update at beta2 = 0.999 differs from the update applied by a relative 6.7e-6. The decoupled
     decay is left out, as AdamW's is. Under FSDP2 the moments are the rank's shard and, as with the built-in Adam
-    reading, the size is the shard's, not the whole parameter's this module's measurement asks for.
+    reading, the size is the shard's, not the whole parameter's the measurement of `capture_updates` asks for.
 
     A skipped update is never given a size: the value is divided by `step_skipped == 0` on the device, so a skipped
     step, or a factor that is neither 0 nor 1, gives a value that is not finite. The reader hands the optimizer's
