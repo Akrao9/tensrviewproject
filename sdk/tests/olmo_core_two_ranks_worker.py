@@ -39,7 +39,7 @@ def main(tmp: Path, case: str | None) -> None:
     from olmo_core.train.train_module.transformer.config import TransformerDataParallelConfig
 
     import test_olmo_core_callback as base
-    from tensorquill.olmo_core import TensorQuillCallback
+    from tensorquill.integrations.olmo_core import TensorQuillCallback
 
     init_distributed(backend="gloo", timeout=timedelta(seconds=60))
     try:

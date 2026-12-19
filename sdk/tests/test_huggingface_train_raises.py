@@ -26,7 +26,7 @@ pytest.importorskip("accelerate")
 
 import tensorquill  # noqa: E402
 from tensorquill import capture  # noqa: E402
-from tensorquill import huggingface as hf  # noqa: E402
+from tensorquill.integrations import huggingface as hf  # noqa: E402
 from accelerate import Accelerator  # noqa: E402
 
 SRC = str(Path(tensorquill.__file__).resolve().parents[1])
@@ -71,7 +71,7 @@ _SCRIPT = """
 import os, signal, sys, torch
 from torch import nn
 import transformers
-from tensorquill.huggingface import TensorQuillCallback
+from tensorquill.integrations.huggingface import TensorQuillCallback
 
 class Model(nn.Module):
     def __init__(self):

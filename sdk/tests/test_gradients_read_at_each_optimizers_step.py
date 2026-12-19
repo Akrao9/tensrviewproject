@@ -295,7 +295,7 @@ def test_an_optimizer_the_scaler_skips_is_read_at_the_update():
 @pytest.mark.parametrize("every", [50, 1])
 def test_lightning_manual_optimization_reads_each_optimizer_at_its_step(tmp_path, monkeypatch, every):
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class TwoLosses(L.LightningModule):
         def __init__(self):

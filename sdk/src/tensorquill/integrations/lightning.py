@@ -10,10 +10,10 @@ from typing import Any
 import lightning.pytorch as L
 import torch
 
-from . import router_registry as _router_registry
-from .capture import Session, init
-from .disabled import DisabledSession
-from .tracker import _brief, _say
+from .. import router_registry as _router_registry
+from ..capture import Session, init
+from ..disabled import DisabledSession
+from ..tracker import _brief, _say
 
 
 class TensorQuillCallback(L.Callback):
@@ -134,7 +134,7 @@ class TensorQuillCallback(L.Callback):
             self.session.checkpoint(checkpoint, event="save")
 
     def on_load_checkpoint(self, trainer: L.Trainer, pl_module: L.LightningModule, checkpoint: dict[str, Any]) -> None:
-        from .data import load_manifest
+        from ..data import load_manifest
 
         self._loaded = load_manifest(checkpoint, pl_module, model_state=checkpoint.get("state_dict"))
         step = checkpoint.get("global_step")

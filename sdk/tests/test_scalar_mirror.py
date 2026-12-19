@@ -372,7 +372,7 @@ def test_an_explicit_session_log_wins_over_a_mirrored_key_on_the_same_step(wandb
     assert _scalars(sink) == [{"loss": 1.0, "other": other}, {"loss": 7.0}]
 
 
-def test_an_adapters_explicit_loss_wins_over_the_mirrored_one(wandb_):
+def test_an_integrations_explicit_loss_wins_over_the_mirrored_one(wandb_):
     """The Accelerate adapter logs its loss with `session.log` before the step ends; a tracker
     logging the same key in the same step (Accelerate's own `WandBTracker` calls `run.log`) does
     not replace it."""

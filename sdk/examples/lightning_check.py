@@ -1,4 +1,4 @@
-"""Check `tensorquill.lightning.TensorQuillCallback` on a real `LightningModule` under DDP or FSDP.
+"""Check `tensorquill.integrations.lightning.TensorQuillCallback` on a real `LightningModule` under DDP or FSDP.
 
 The module wraps a small dense Hugging Face causal LM (SmolLM2-360M on WikiText-2, or a tiny
 random Llama with `--toy`) and, from `--seed-step`, scales part of one middle block's output by
@@ -86,7 +86,7 @@ def build(args):
     import lightning.pytorch as L
     from transformers import AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
 
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class CheckModule(L.LightningModule):
         """A causal LM with a planted outlier, logging what it did on every training step."""

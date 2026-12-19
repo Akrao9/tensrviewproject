@@ -177,7 +177,7 @@ def main() -> None:
         AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM, Trainer, TrainerCallback, TrainingArguments,
     )
 
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     cuda = torch.cuda.is_available()
     device = torch.device("cuda" if cuda else "cpu")

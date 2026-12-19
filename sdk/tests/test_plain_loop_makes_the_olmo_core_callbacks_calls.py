@@ -31,7 +31,7 @@ import torch
 from torch import nn
 
 import tensorquill
-from tensorquill.capture_updates import SkipStepAdamWReader
+from tensorquill.readers.olmo_core import SkipStepAdamWReader
 from test_skip_step_update_reader import FactorAdamW
 
 RUN = "plain-loop"

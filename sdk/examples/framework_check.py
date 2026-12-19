@@ -164,7 +164,7 @@ def huggingface(args, folder, sink):
     the run's history holds the batches the resumed attempt replays. The texts each microbatch trained on are kept in
     `args.seen[arm]` as `(attempt, step, microbatch, texts)`."""
     from transformers import Trainer, TrainingArguments
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     sft = args.case == "trl"
     if sft:
@@ -318,7 +318,7 @@ def accelerate_loop(args, folder, sink):
     """A standalone Accelerate loop with clipping, accumulation and a resume. The records are read after both sessions
     have closed, because `flush()` only enqueues."""
     from accelerate import Accelerator
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     expected = []
     accelerator = Accelerator(cpu=args.device == "cpu", gradient_accumulation_steps=ACCUM,
@@ -369,7 +369,7 @@ def lightning(args, folder, sink, base=None):
     attempt's callback is given an explicit `start_step` (`base` and `base + SAVE`), which must win over the step the
     trainer restores."""
     import lightning.pytorch as L
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class LateRestore(L.strategies.SingleDeviceStrategy):
         @property

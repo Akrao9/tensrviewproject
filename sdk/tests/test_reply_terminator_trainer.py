@@ -52,7 +52,7 @@ def collate(features):
 
 
 def run(tmp_path, rows, spec, name):
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     config = transformers.GPT2Config(vocab_size=64, n_positions=32, n_embd=16, n_layer=1, n_head=2, pad_token_id=PAD)
     torch.manual_seed(0)

@@ -47,7 +47,7 @@ WORKER = textwrap.dedent(
     dist.init_process_group("gloo", store=store, rank=rank, world_size=2, timeout=timeout)
     if plan.get("hf"):
         # Imported before the stand-in: Transformers looks up wandb's import spec.
-        from tensorquill.huggingface import TensorQuillCallback
+        from tensorquill.integrations.huggingface import TensorQuillCallback
     if plan.get("wandb") and rank == 0:
         run = types.SimpleNamespace(id="wandb-abc", project="proj-w", name="name-w", group="group-w")
         sys.modules["wandb"] = types.SimpleNamespace(run=run)

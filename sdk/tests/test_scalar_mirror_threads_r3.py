@@ -284,7 +284,7 @@ def test_every_take_of_the_scalars_lock_is_kept_in_a_local_named_locked_in_captu
 
     takers = {"_take", "_take_for_newest"}
     source = pathlib.Path(capture.__file__)
-    for path in sorted(source.parent.glob("*.py")):
+    for path in sorted(source.parent.rglob("*.py")):
         text = path.read_text(encoding="utf-8")
         assert "_scalars_lock" not in text or path == source, path.name
     tree = ast.parse(source.read_text(encoding="utf-8"))

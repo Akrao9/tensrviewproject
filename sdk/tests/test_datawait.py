@@ -233,7 +233,7 @@ def test_accelerate_times_the_shards_fetch_not_send_to_device(monkeypatch):
     pytest.importorskip("accelerate")
     import accelerate.data_loader
     from accelerate import Accelerator
-    from tensorquill.accelerator import watch_accelerator
+    from tensorquill.integrations.accelerator import watch_accelerator
 
     original = accelerate.data_loader.send_to_device
 
@@ -261,7 +261,7 @@ def test_hugging_face_trainer_records_the_wait(tmp_path, monkeypatch):
     transformers = pytest.importorskip("transformers")
     pytest.importorskip("accelerate")
     import accelerate.data_loader
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     original = accelerate.data_loader.send_to_device
 
@@ -295,7 +295,7 @@ def test_hugging_face_trainer_records_the_wait(tmp_path, monkeypatch):
 def test_hugging_face_data_wait_can_be_turned_off(tmp_path):
     transformers = pytest.importorskip("transformers")
     pytest.importorskip("accelerate")  # the huggingface extra needs both
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     class Model(nn.Module):
         def __init__(self):
@@ -318,7 +318,7 @@ def test_hugging_face_data_wait_can_be_turned_off(tmp_path):
 
 def test_lightning_times_the_fetch_not_the_transfer(tmp_path, monkeypatch):
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     monkeypatch.chdir(tmp_path)
 

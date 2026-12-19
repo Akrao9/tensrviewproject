@@ -3,7 +3,7 @@
 `trainer_check.py`'s run under `torchrun`: the same small dense model, the same outlier planted in
 one middle block from `--seed-step` on every rank, `torch_compile=True`, gradient clipping and, on
 CUDA, fp16 with Accelerate's `GradScaler`. Each rank writes its own capture through
-`tensorquill.huggingface.TensorQuillCallback`; a second callback keeps, on every rank, the
+`tensorquill.integrations.huggingface.TensorQuillCallback`; a second callback keeps, on every rank, the
 `Trainer`'s own `global_step` at each `on_step_end` and whether Accelerate skipped that optimizer
 step (`AcceleratedOptimizer.step_was_skipped`, the flag `Trainer` itself reads before stepping its
 scheduler). Rank 0 waits for every rank, then fails unless:
@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         import accelerate  # noqa: F401  Trainer needs it for every run
         from transformers import AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM, Trainer, TrainerCallback, TrainingArguments
 
-        from tensorquill.huggingface import TensorQuillCallback
+        from tensorquill.integrations.huggingface import TensorQuillCallback
     except ImportError as error:
         print(f"trainer_ddp_check.py: cannot run: {error}; install transformers and accelerate")
         return EXIT_CANNOT_RUN

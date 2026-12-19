@@ -11,6 +11,7 @@ Each test runs a fresh interpreter, because the package's own import is what is 
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
@@ -107,13 +108,90 @@ def test_a_plain_import_leaves_torch_unimported(tmp_path):
     assert done.stdout.strip() == "[]", done.stdout
 
 
-def test_a_plain_import_leaves_olmo_core_unimported_and_only_its_adapter_imports_it(tmp_path):
+def test_a_plain_import_leaves_olmo_core_unimported_and_only_its_integration_imports_it(tmp_path):
     done = _run(tmp_path, "import sys, tensorquill\nprint(sorted(m for m in sys.modules if m.split('.')[0] == 'olmo_core'))")
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "[]", done.stdout
-    importers = sorted(path.name for path in (SRC / "tensorquill").rglob("*.py")
+    package = SRC / "tensorquill"
+    importers = sorted(path.relative_to(package).as_posix() for path in package.rglob("*.py")
                        if re.search(r"^\s*(from|import)\s+olmo_core\b", path.read_text(encoding="utf-8"), re.M))
-    assert importers == ["olmo_core.py"], importers
+    assert importers == ["integrations/olmo_core.py"], importers
+
+
+@pytest.mark.parametrize("package", ["tensorquill", "tensorquill.integrations", "tensorquill.readers"])
+def test_the_package_and_its_integrations_and_readers_folders_import_no_optional_package(tmp_path, package):
+    """`import tensorquill.integrations` and `import tensorquill.readers` import none of their modules: with torch
+    blocked, none of the optional packages is loaded."""
+    done = _run(tmp_path, BLOCK + f"""
+import json
+import {package}
+print(json.dumps(sorted({{m.split(".")[0] for m in sys.modules if sys.modules[m] is not None}})))
+""")
+    assert done.returncode == 0, done.stdout + done.stderr
+    loaded = json.loads(done.stdout.strip().splitlines()[-1])
+    assert "tensorquill" in loaded and not set(loaded) & set(OPTIONAL), loaded
+
+
+MOVED = {
+    "tensorquill.lightning": "tensorquill.integrations.lightning",
+    "tensorquill.huggingface": "tensorquill.integrations.huggingface",
+    "tensorquill.accelerator": "tensorquill.integrations.accelerator",
+    "tensorquill.olmo_core": "tensorquill.integrations.olmo_core",
+}
+
+
+def test_the_old_paths_of_the_moved_modules_and_readers_are_gone_and_the_new_ones_found(tmp_path):
+    """The four integrations sit under `tensorquill.integrations` and OLMo-core's readers in
+    `tensorquill.readers.olmo_core`; no old path is kept, so importing one raises Python's own error naming it. Read
+    in the tree beside this file, with torch blocked, so no framework and no torch is imported."""
+    done = _run(tmp_path, BLOCK + f"""
+import importlib, importlib.util, json
+moved = {MOVED!r}
+said = {{}}
+for old in moved:
+    try:
+        importlib.import_module(old)
+    except ModuleNotFoundError as error:
+        said[old] = error.name
+found = {{name: importlib.util.find_spec(name) is not None for name in [*moved, *moved.values(), "tensorquill.readers",
+                                                                   "tensorquill.readers.olmo_core"]}}
+print(json.dumps([said, found]))
+""")
+    assert done.returncode == 0, done.stdout + done.stderr
+    said, found = json.loads(done.stdout.strip().splitlines()[-1])
+    bound, there = (
+        sorted(name.id if isinstance(name, ast.Name) else name.name
+               for node in ast.parse((SRC / "tensorquill" / module).read_text(encoding="utf-8")).body
+               for name in ([node] if isinstance(node, ast.ClassDef) else getattr(node, "targets", None)
+                            or [getattr(node, "target", None)])
+               if isinstance(name, (ast.Name, ast.ClassDef)))
+        for module in ("capture_updates.py", "readers/olmo_core.py"))
+    assert said == {old: old for old in MOVED}, said
+    assert found == {**{old: False for old in MOVED}, **{new: True for new in MOVED.values()},
+                     "tensorquill.readers": True, "tensorquill.readers.olmo_core": True}, found
+    assert "SGDReader" in bound and "UpdateReader" in bound, bound
+    assert "SkipStepAdamWReader" not in bound and "SKIP_STEP_REASONS" not in bound, bound
+    assert {"OlmoCoreAttentionReader", "SkipStepAdamWReader", "SKIP_STEP_REASONS"} <= set(there), there
+
+
+FIRST = ["readers.olmo_core", "capture_updates", "probe", "integrations.lightning", "integrations.huggingface",
+         "integrations.accelerator", "integrations.olmo_core"]
+FRAMEWORK = {"integrations.lightning": "lightning", "integrations.huggingface": "transformers",
+             "integrations.accelerator": "accelerate", "integrations.olmo_core": "olmo_core"}
+
+
+@pytest.mark.parametrize("first", FIRST)
+def test_no_order_of_importing_the_moved_modules_is_circular(tmp_path, first):
+    """Whichever module a fresh interpreter imports first, the readers' module, the update readers, the probe or an
+    integration, the others import after it. An integration's row needs its framework."""
+    pytest.importorskip("torch")
+    if first in FRAMEWORK:
+        pytest.importorskip(FRAMEWORK[first])
+    rest = [name for name in FIRST if name != first and name not in FRAMEWORK]
+    code = "\n".join(f"import tensorquill.{name}" for name in [first, *rest])
+    done = _run(tmp_path, code + "\nfrom tensorquill.readers.olmo_core import OlmoCoreAttentionReader, SkipStepAdamWReader\n"
+                                  "print('ok')")
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stdout + done.stderr
 
 
 def test_a_name_that_needs_torch_without_it_raises_one_import_error_naming_the_extra(tmp_path):

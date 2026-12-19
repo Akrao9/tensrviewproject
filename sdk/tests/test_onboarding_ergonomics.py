@@ -122,7 +122,7 @@ def test_auto_refused_registered_layout_keeps_router_only_and_warns_with_class_n
 
 def test_hf_callback_enables_auto_routers_only_for_registered_classes():
     pytest.importorskip("transformers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     state = types.SimpleNamespace(global_step=0)
     args = types.SimpleNamespace(eval_on_start=False)
@@ -174,7 +174,7 @@ def test_lightning_callback_enables_auto_routers_for_real_lightning_module_wrapp
     on `self.model`: `TensorQuillCallback()` must locate `self.model`, turn on `routers="auto"`
     in cheap router-only mode, count every step, and record every router's expert counts."""
     L = pytest.importorskip("lightning.pytorch")
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     class _LitMixtral(L.LightningModule):
         def __init__(self, inner: nn.Module) -> None:
@@ -282,7 +282,7 @@ def test_hf_callback_enables_auto_routers_under_real_fsdp2_and_fsdp1_wrapper():
     pytest.importorskip("transformers")
     import torch.distributed as dist
     from torch.distributed.fsdp import fully_shard
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     state = types.SimpleNamespace(global_step=0)
     args = types.SimpleNamespace(eval_on_start=False)

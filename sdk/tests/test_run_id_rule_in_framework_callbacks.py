@@ -38,7 +38,7 @@ def test_today_a_lightning_loggers_run_id_that_breaks_the_rule_stops_the_fit_at_
     torch = pytest.importorskip("torch")
     pytest.importorskip("lightning")
     from tensorquill import manifest
-    from tensorquill.lightning import TensorQuillCallback
+    from tensorquill.integrations.lightning import TensorQuillCallback
 
     monkeypatch.chdir(tmp_path)
     callback = TensorQuillCallback(heartbeat_seconds=None)
@@ -61,7 +61,7 @@ def test_today_a_lightning_loggers_run_id_that_breaks_the_rule_stops_the_fit_at_
 def test_a_run_id_given_to_the_hugging_face_callback_is_the_users_and_refused_when_it_breaks_the_rule(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     monkeypatch.chdir(tmp_path)
     callback = TensorQuillCallback(run_id="exp/1", heartbeat_seconds=None)

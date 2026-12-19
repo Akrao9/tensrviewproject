@@ -32,7 +32,7 @@ pytest.importorskip("accelerate")
 
 import tensorquill  # noqa: E402
 from tensorquill import capture  # noqa: E402
-from tensorquill import huggingface as hf  # noqa: E402
+from tensorquill.integrations import huggingface as hf  # noqa: E402
 from accelerate import Accelerator  # noqa: E402
 
 from _ports import run_with_a_port  # noqa: E402
@@ -172,7 +172,7 @@ _SCRIPT = """
 import os, signal, sys, torch
 from torch import nn
 import transformers
-from tensorquill.huggingface import TensorQuillCallback
+from tensorquill.integrations.huggingface import TensorQuillCallback
 
 how, who = sys.argv[1], sys.argv[2]  # error | sigint | close; "all" or one rank
 rank = int(os.environ["RANK"])

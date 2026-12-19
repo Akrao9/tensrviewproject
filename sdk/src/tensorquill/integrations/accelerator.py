@@ -1,7 +1,7 @@
 """Hugging Face Accelerate: record the loss and the clipping norm of a custom loop.
 
     session = tensorquill.init(model, scaler=accelerator.scaler)
-    tensorquill.accelerator.watch_accelerator(session)
+    tensorquill.integrations.accelerator.watch_accelerator(session)
 
 Accelerate is imported only by this module, so the core SDK keeps no dependency on it.
 """
@@ -14,9 +14,9 @@ from typing import Any
 import torch
 from accelerate import Accelerator
 
-from . import datawait
-from .capture import Session, _clip_is_l2, _clips_session
-from .disabled import DisabledSession
+from .. import datawait
+from ..capture import Session, _clip_is_l2, _clips_session
+from ..disabled import DisabledSession
 
 _active: list["Watch"] = []
 _patches: dict[str, tuple[Any, Any]] = {}

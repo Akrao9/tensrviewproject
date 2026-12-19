@@ -17,6 +17,7 @@ temporary directories. Nothing needs the server binary, torch or pyarrow.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import io
 import json
@@ -58,15 +59,23 @@ SDK_METADATA = (
 SDIST_CRATE = ("hatch_build.py", "rust-toolchain.toml", "server/Cargo.toml", "server/Cargo.lock", "server/src/main.rs",
                "server/ui/index.html")
 SDK_INFO = "tensorquill-0.0.1.dist-info"
+PACKAGE_FILES = ("tensorquill/integrations/__init__.py", "tensorquill/integrations/accelerator.py",
+                 "tensorquill/integrations/huggingface.py", "tensorquill/integrations/lightning.py",
+                 "tensorquill/integrations/olmo_core.py", "tensorquill/readers/__init__.py",
+                 "tensorquill/readers/olmo_core.py")
 
 
 def sdk_archives(folder: Path, metadata: list[str] | None = None, text: str = SDK_METADATA,
-                 sdist_files: tuple[str, ...] = SDIST_CRATE) -> Path:
+                 sdist_files: tuple[str, ...] = SDIST_CRATE, left_out: tuple[str, str] = ("", "")) -> Path:
     """A wheel and an sdist shaped as `python -m build` writes them; `metadata` lists the paths
-    the wheel holds the metadata record at (default: the one right place)."""
+    the wheel holds the metadata record at (default: the one right place); `left_out` names an archive ("wheel" or
+    "sdist") and one of PACKAGE_FILES it lacks."""
     folder.mkdir(parents=True)
     with zipfile.ZipFile(folder / "tensorquill-0.0.1-py3-none-any.whl", "w") as wheel:
         wheel.writestr("tensorquill/__init__.py", "")
+        for name in PACKAGE_FILES:
+            if left_out != ("wheel", name):
+                wheel.writestr(name, "")
         for path in [f"{SDK_INFO}/METADATA"] if metadata is None else metadata:
             wheel.writestr(path, text)
         wheel.writestr(f"{SDK_INFO}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
@@ -77,7 +86,8 @@ def sdk_archives(folder: Path, metadata: list[str] | None = None, text: str = SD
         wheel.writestr(f"{SDK_INFO}/RECORD", "")
     with tarfile.open(folder / "tensorquill-0.0.1.tar.gz", "w:gz") as sdist:
         files = {**LICENSES, "README.md": b"readme", "pyproject.toml": b"[project]", "PKG-INFO": SDK_METADATA.encode(),
-                 "src/tensorquill/__init__.py": b"", **{name: b"x" for name in sdist_files}}
+                 "src/tensorquill/__init__.py": b"", **{name: b"x" for name in sdist_files},
+                 **{f"src/{name}": b"" for name in PACKAGE_FILES if left_out != ("sdist", name)}}
         for name, data in files.items():
             info = tarfile.TarInfo(f"tensorquill-0.0.1/{name}")
             info.size = len(data)
@@ -100,6 +110,24 @@ def test_an_sdist_without_what_cargo_builds_the_program_from_fails(tmp_path, mis
     folder = sdk_archives(tmp_path / "dist", sdist_files=tuple(name for name in SDIST_CRATE if name != missing))
     result = check_archives(folder)
     assert result.returncode == 1 and f"FAIL: sdist: {missing} missing" in result.stdout, result.stdout
+
+
+def test_the_archives_list_every_file_of_the_package_s_folders():
+    """PACKAGE_FILES here and in check_archives.py are one list, and it names every file of the two folders."""
+    checker = CHECK_ARCHIVES.read_text(encoding="utf-8")
+    written = ast.literal_eval(checker.split("PACKAGE_FILES = ", 1)[1].split("\nSDIST_CRATE", 1)[0])
+    on_disk = sorted(path.relative_to(SDK / "src").as_posix() for folder in ("integrations", "readers")
+                     for path in (SDK / "src" / "tensorquill" / folder).glob("*.py"))
+    assert list(PACKAGE_FILES) == written and sorted(written) == on_disk, (written, on_disk)
+
+
+@pytest.mark.parametrize("archive", ["wheel", "sdist"])
+@pytest.mark.parametrize("missing", PACKAGE_FILES)
+def test_an_archive_without_a_file_of_the_package_s_folders_fails(tmp_path, archive, missing):
+    result = check_archives(sdk_archives(tmp_path / "dist", left_out=(archive, missing)))
+    where = missing if archive == "wheel" else f"src/{missing}"
+    assert result.returncode == 1 and result.stdout.count("FAIL: ") == 1, result.stdout
+    assert f"FAIL: {archive}: {where} missing" in result.stdout, result.stdout
 
 
 @pytest.mark.parametrize("extra", ["server/target/release/tensorquill-server", "server/tests/ingest.rs", "tests/test_x.py"])

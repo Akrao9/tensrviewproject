@@ -15,7 +15,7 @@ import pytest
 import torch
 
 import tensorquill
-from tensorquill.capture_updates import SkipStepAdamWReader
+from tensorquill.readers.olmo_core import SkipStepAdamWReader
 
 
 class FactorSkipBase(torch.optim.Optimizer):

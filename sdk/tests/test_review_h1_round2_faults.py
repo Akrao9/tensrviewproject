@@ -201,7 +201,7 @@ def test_load_best_model_at_end_with_save_only_model_raises_nothing(tmp_path):
     load, which round 2 records on the last step, raises optimizer, scheduler and rng `missing`. Fix: as above, a load
     with `after_step` is judged on its tensors alone."""
     transformers = pytest.importorskip("transformers")
-    from tensorquill.huggingface import TensorQuillCallback
+    from tensorquill.integrations.huggingface import TensorQuillCallback
 
     config = transformers.LlamaConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
                                       num_key_value_heads=2, vocab_size=32)

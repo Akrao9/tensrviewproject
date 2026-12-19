@@ -340,7 +340,7 @@ def test_the_hugging_face_callback_keeps_the_pause_for_the_trainers_own_datasets
     """The callback reads the datasets from the `Trainer` it holds (`huggingface._more_datasets_follow`),
     so a dictionary given to `evaluate()` alone is not among them: the page says so."""
     pytest.importorskip("transformers")
-    from tensorquill.huggingface import _more_datasets_follow
+    from tensorquill.integrations.huggingface import _more_datasets_follow
 
     trainer = SimpleNamespace(eval_dataset={"a": [0], "b": [1]})
     assert _more_datasets_follow(trainer, {"eval_a_runtime": 0.1}) is True

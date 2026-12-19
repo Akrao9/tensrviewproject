@@ -7,7 +7,7 @@ from torch import nn
 L = pytest.importorskip("lightning.pytorch")
 
 import tensorquill  # noqa: E402
-from tensorquill.lightning import TensorQuillCallback  # noqa: E402
+from tensorquill.integrations.lightning import TensorQuillCallback  # noqa: E402
 
 
 class Module(L.LightningModule):
