@@ -159,19 +159,41 @@ print(json.dumps([said, found]))
 """)
     assert done.returncode == 0, done.stdout + done.stderr
     said, found = json.loads(done.stdout.strip().splitlines()[-1])
-    bound, there = (
-        sorted(name.id if isinstance(name, ast.Name) else name.name
-               for node in ast.parse((SRC / "tensorquill" / module).read_text(encoding="utf-8")).body
-               for name in ([node] if isinstance(node, ast.ClassDef) else getattr(node, "targets", None)
-                            or [getattr(node, "target", None)])
-               if isinstance(name, (ast.Name, ast.ClassDef)))
-        for module in ("capture_updates.py", "readers/olmo_core.py"))
     assert said == {old: old for old in MOVED}, said
     assert found == {**{old: False for old in MOVED}, **{new: True for new in MOVED.values()},
                      "tensorquill.readers": True, "tensorquill.readers.olmo_core": True}, found
-    assert "SGDReader" in bound and "UpdateReader" in bound, bound
-    assert "SkipStepAdamWReader" not in bound and "SKIP_STEP_REASONS" not in bound, bound
-    assert {"OlmoCoreAttentionReader", "SkipStepAdamWReader", "SKIP_STEP_REASONS"} <= set(there), there
+    updates = ast.parse((SRC / "tensorquill" / "capture_updates.py").read_text(encoding="utf-8"))
+    assert {"SGDReader", "UpdateReader"} <= {n.name for n in updates.body if isinstance(n, ast.ClassDef)}
+    assert _ways_to_the_moved_readers(updates) == []
+    readers = ast.parse((SRC / "tensorquill" / "readers" / "olmo_core.py").read_text(encoding="utf-8"))
+    there = {n.name for n in readers.body if isinstance(n, ast.ClassDef)}
+    assert {"OlmoCoreAttentionReader", "SkipStepAdamWReader"} <= there, there
+
+
+def _ways_to_the_moved_readers(tree: ast.Module) -> list[str]:
+    """What in capture_updates.py could still hand out the two names that left it: any mention of either name (a
+    name, an attribute, an import, an alias, a string), an import of the readers package, or a module-level
+    __getattr__, which could hand out any name. Read from the source, so it runs with torch blocked."""
+    moved = {"SkipStepAdamWReader", "SKIP_STEP_REASONS"}
+    found = []
+    for node in ast.walk(tree):
+        named = {getattr(node, "id", None), getattr(node, "attr", None)}
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            named.add(node.value)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            named.update(n for alias in node.names for n in (alias.name, alias.asname))
+            if isinstance(node, ast.Import):
+                paths = [alias.name for alias in node.names]
+            else:
+                base = "tensorquill" + (f".{node.module}" if node.module else "") if node.level else node.module or ""
+                paths = [base, *(f"{base}.{alias.name}" for alias in node.names)]
+            if any(path == "tensorquill.readers" or path.startswith("tensorquill.readers.") for path in paths):
+                found.append(f"line {node.lineno}: imports the readers package")
+        if named & moved:
+            found.append(f"line {node.lineno}: names {', '.join(sorted(named & moved))}")
+    found += [f"line {n.lineno}: a module-level __getattr__" for n in tree.body
+              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "__getattr__"]
+    return found
 
 
 FIRST = ["readers.olmo_core", "capture_updates", "probe", "integrations.lightning", "integrations.huggingface",
