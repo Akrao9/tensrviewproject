@@ -1,47 +1,52 @@
-"""No integration module uses a private name of the core, except the uses listed here.
+"""No module under integrations/ uses a private name of the core, except the uses listed here.
 
 An integration is a module of the package that imports, at its top level, a package that is neither the standard
 library, PyTorch nor this one: today accelerator.py, huggingface.py, lightning.py and olmo_core.py, all four under
-integrations/, where every integration sits. Every other module is the core, wherever it sits (a reader module under
-readers/ imports no library at its top level, so it is the core). The test reads the package's source text beside this
-file with the standard library's ast module; it imports neither tensorquill, torch nor any framework, so it judges the
-tree it sits in and runs in every job.
+integrations/, where every integration sits. Every module under integrations/ is read for private uses, sub-folders,
+__init__.py and a helper that imports no framework included, and so is any module elsewhere that imports a framework
+(which fails as not listed). Every other module is the core, wherever it sits, readers/ included. The test reads the
+package's source text beside this file with the standard library's ast module; it imports neither tensorquill, torch
+nor any framework, so it judges the tree it sits in and runs in every job.
 
 What it reads:
 
 - An integration is found by an import statement not inside a function (inside if, try, with and class bodies of the
   module too, but not under "if TYPE_CHECKING:") whose top-level package is not in sys.stdlib_module_names, is not
   torch, is not tensorquill and is not relative. The set found must equal INTEGRATIONS, and every module listed there
-  must sit under integrations/: so no module outside that folder imports a framework at its top level.
+  must sit under integrations/: so no module outside that folder imports a framework at its top level. A helper under
+  integrations/ that imports no framework is not listed there, and needs no entry anywhere while it uses nothing
+  private.
 - A private name of the core has one leading underscore and not two, and is bound by a core module: a def or a class at
   any depth; a name bound at module level or in a class body (assigned, annotated, imported, under an alias or not); a
   name a function declares global; an attribute assigned on any object anywhere; a string in __slots__. A function's
-  local names are not counted.
-- A use, anywhere in an integration, is: an import from a relative module or from tensorquill of a name with one
-  leading underscore, whatever the name; an attribute something._x, read, assigned or deleted, where _x is a private
-  name of the core and something is not the bare name self or cls; a call of getattr, setattr, hasattr or delattr by
-  that bare name whose second argument is a literal private name of the core and whose first is not bare self or cls;
-  an import that names a private module of the core, as from .._x import y, from .. import _x, import tensorquill._x
-  (with or without as) or from tensorquill._x import y, the relative ones resolved from where the integration sits,
-  with a private part anywhere in the dotted path (from .._x.y import z). A private module of the core is a module or
-  a folder of the package whose name has one leading underscore and not two and that is not an integration, wherever it
-  sits; the name counted is that module's (its first private part), and an integration named so is never counted.
+  local names are not counted. A name bound only by modules read for uses is theirs, not the core's.
+- A use, anywhere in a module read for uses, is: an import from a relative module or from tensorquill of a name with
+  one leading underscore, whatever the name, also from a module under integrations/; an attribute something._x, read,
+  assigned or deleted, where _x is a private name of the core and something is not the bare name self or cls; a call of
+  getattr, setattr, hasattr or delattr by that bare name whose second argument is a literal private name of the core
+  and whose first is not bare self or cls; an import that names a private module of the core, as from .._x import y,
+  from .. import _x, import tensorquill._x (with or without as) or from tensorquill._x import y, the relative ones
+  resolved from where the module sits, with a private part anywhere in the dotted path (from .._x.y import z). A
+  private module of the core is a module or a folder of the package whose name has one leading underscore and not two,
+  wherever it sits, but a module read for uses and a folder under integrations/; the name counted is that module's (its
+  first private part). So an import of a module or folder under integrations/ is not a use of the core, whatever its
+  name: from ._common import thing, from . import _common, import tensorquill.integrations._common, from ._shared.x
+  import thing.
 - A place is one import statement that names the name (once, also when it names it as a module and as a name, as
-  from .. import _x does), one attribute node, or one such call. ALLOWED holds, by module
-  and name, the number of places. More places than listed fails, and so does a name not listed; fewer places than
-  listed fails until the number is lowered, and an entry with no place fails until it is removed. The list only shrinks.
+  from .. import _x does), one attribute node, or one such call. ALLOWED holds, by the path of the module read and by
+  name, the number of places. More places than listed fails, and so does a name not listed; fewer places than listed
+  fails until the number is lowered, and an entry with no place fails until it is removed. The list only shrinks.
 
 Limits, each shown by a case below that passes unseen: a name built at run time; a private name read through
-vars(x)["_y"] or x.__dict__; a module that imports its framework only inside a function, or only under
-"if TYPE_CHECKING:", which is not seen as an integration at all; a class of an integration that inherits from a
-core class and reaches an inherited private name through self; and a helper module under integrations/ that imports
-no framework, which is the core by this rule, so its own uses of private names are not read and an integration that
-imports it under a public name uses nothing private. An integration's own attribute that has the name of a
-core private and is reached through another name than self or cls is counted as the core's. If the core later binds a
-name that a framework also uses as its private (_orig_mod, say), this test fails for the integration that reads the
-framework's; the answer is another name in the core, never a new entry. If a later Python drops from its standard
-library a module that a core module imports at its top level, that module reads as an integration there and the test
-fails on that Python.
+vars(x)["_y"] or x.__dict__; a module outside integrations/ that imports its framework only inside a function, or only
+under "if TYPE_CHECKING:", which is not seen as an integration at all; a class of an integration that inherits from a
+core class and reaches an inherited private name through self; and a module under readers/ (as any other core module)
+that uses a private name of the core, since it is the core and its uses are not read. An integration's own attribute
+that has the name of a core private and is reached through another name than self or cls is counted as the core's. If
+the core later binds a name that a framework also uses as its private (_orig_mod, say), this test fails for the
+integration that reads the framework's; the answer is another name in the core, never a new entry. If a later Python
+drops from its standard library a module that a core module imports at its top level, that module reads as an
+integration there and the test fails on that Python.
 
 The test never skips: a module that cannot be read or parsed, or a missing source folder, fails it.
 """
@@ -221,14 +226,21 @@ def _dotted(path: str) -> tuple[str, ...]:
     return parts[:-1] if parts[-1] == "__init__" else parts
 
 
-def private_modules(sources: Collection[str], integrations: Collection[str]) -> frozenset[tuple[str, ...]]:
+def own_modules(read: Collection[str]) -> frozenset[tuple[str, ...]]:
+    """The dotted paths of the modules read for uses and of every folder under integrations/ that holds one."""
+    own = {_dotted(path) for path in read}
+    own.update(_dotted(path)[:i] for path in read if in_the_folder(path) for i in range(1, len(_dotted(path))))
+    return frozenset(own)
+
+
+def private_modules(sources: Collection[str], own: Collection[tuple[str, ...]]) -> frozenset[tuple[str, ...]]:
     """The private modules of the core, as dotted paths: every module or folder of the package whose name has one
-    leading underscore and not two, but the integrations."""
+    leading underscore and not two, but the modules and folders read for uses."""
     found = set()
     for path in sources:
         parts = _dotted(path)
         found.update(parts[: i + 1] for i, part in enumerate(parts) if _private(part))
-    return frozenset(found - {_dotted(path) for path in integrations})
+    return frozenset(found - set(own))
 
 
 def _imported_modules(node: ast.Import | ast.ImportFrom, path: str) -> list[tuple[str, ...]]:
@@ -257,13 +269,12 @@ def private_uses(
     core: Collection[str],
     path: str = "",
     modules: Collection[tuple[str, ...]] = frozenset(),
-    integrations: Collection[str] = (),
+    own: Collection[tuple[str, ...]] = frozenset(),
 ) -> dict[str, list[int]]:
-    """The places an integration at path uses a private core name, by name, as the line of each place; modules are
-    the private modules of the core and integrations the integrations' paths, so one named with an underscore is not
-    counted when imported."""
+    """The places a module read for uses at path uses a private core name, by name, as the line of each place; modules
+    are the private modules of the core and own the dotted paths of the modules and folders read for uses, so one
+    named with an underscore is not counted when imported."""
     uses: dict[str, list[int]] = {}
-    named_integrations = {_dotted(p) for p in integrations}
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             dotted = _imported_modules(node, path)
@@ -271,7 +282,7 @@ def private_uses(
             if isinstance(node, ast.ImportFrom) and _from_the_package(node):
                 base = dotted[0] if dotted else ()
                 names.update(alias.name for alias in node.names
-                             if _private(alias.name) and base + (alias.name,) not in named_integrations)
+                             if _private(alias.name) and base + (alias.name,) not in own)
             for name in sorted(names):
                 uses.setdefault(name, []).append(node.lineno)
         elif isinstance(node, ast.Attribute) and node.attr in core and not _is_self(node.value):
@@ -303,12 +314,21 @@ def find_integrations(sources: Mapping[str, str]) -> set[str]:
     return {path for path, text in sources.items() if _outside(path, text)}
 
 
+def in_the_folder(path: str) -> bool:
+    return path.startswith("integrations/")
+
+
+def read_for_uses(sources: Mapping[str, str]) -> set[str]:
+    """The modules read for private uses: every module under integrations/ and every module that imports a framework."""
+    return find_integrations(sources) | {path for path in sources if in_the_folder(path)}
+
+
 def core_names(sources: Mapping[str, str]) -> dict[str, list[str]]:
     """Every private name the core binds, with the core modules that bind it."""
-    integrations = find_integrations(sources)
+    read = read_for_uses(sources)
     found: dict[str, list[str]] = {}
     for path, text in sorted(sources.items()):
-        if path not in integrations:
+        if path not in read:
             for name in _bound(path, text):
                 found.setdefault(name, []).append(path)
     return found
@@ -320,7 +340,7 @@ def problems(
     """What the sources break against the list of integrations and the allowed list; empty when they keep both."""
     out = [
         f"{path} is in INTEGRATIONS but sits outside integrations/: an integration is a module of that folder"
-        for path in sorted(integrations) if not path.startswith("integrations/")
+        for path in sorted(integrations) if not in_the_folder(path)
     ]
     found = find_integrations(sources)
     for path in sorted(found - set(integrations)):
@@ -334,9 +354,11 @@ def problems(
             "INTEGRATIONS is out of date, remove it there"
         )
     core = core_names(sources)
-    modules = private_modules(sources, found)
-    uses = {path: private_uses(_parse(path, sources[path]), core, path, modules, found) for path in found}
-    for path in sorted(found):
+    read = read_for_uses(sources)
+    own = own_modules(read)
+    modules = private_modules(sources, own)
+    uses = {path: private_uses(_parse(path, sources[path]), core, path, modules, own) for path in read}
+    for path in sorted(read):
         listed = allowed.get(path, {})
         for name, lines in sorted(uses[path].items()):
             where = ", ".join(str(n) for n in sorted(lines))
@@ -627,13 +649,10 @@ def test_an_import_of_a_private_core_module_in_an_integration_fails_by_module_na
          "_private_pkg"),
         ({"plain/__init__.py": "", "plain/_inner.py": "z = 1\n"}, "from ..plain._inner import z", "_inner"),
         ({"plain/__init__.py": "", "plain/_inner.py": "z = 1\n"}, "from ..plain import _inner", "_inner"),
-        ({"integrations/_helper.py": "z = 1\n"}, "from ._helper import z", "_helper"),
-        ({"integrations/_helper.py": "z = 1\n"}, "import tensorquill.integrations._helper", "_helper"),
         ({"readers/_shared.py": "z = 1\n"}, "from ..readers._shared import z", "_shared"),
     ],
     ids=["private folder", "private folder imported", "private module of a public folder",
-         "private module of a public folder from the folder", "private helper beside the integrations",
-         "private helper beside the integrations imported", "private module beside the readers"],
+         "private module of a public folder from the folder", "private module beside the readers"],
 )
 def test_a_private_part_anywhere_in_the_path_and_wherever_the_module_sits_counts_once(planted, text, name):
     path = "integrations/olmo_core.py"
@@ -682,11 +701,142 @@ def test_a_listed_integration_outside_the_folder_fails_by_name():
     ]
 
 
-def test_a_helper_beside_the_integrations_that_imports_no_framework_is_the_core_and_passes_unseen():
+def _unlisted_use(path: str, name: str, line: int) -> str:
+    return (
+        f"{path} uses the private core name {name} on line {line}, which ALLOWED does not list: "
+        "use a public call of the core instead"
+    )
+
+
+def test_a_helper_beside_the_integrations_that_imports_no_framework_is_read_and_fails_by_its_path():
     name = _a_core_name()
-    helper = f"def closed(session):\n    return session.{name}\n"
     sources, _ = _appended("integrations/accelerator.py", "from .common import closed")
-    sources["integrations/common.py"] = helper
+    sources["integrations/common.py"] = f"def closed(session):\n    return session.{name}\n"
+    assert find_integrations(sources) == set(INTEGRATIONS)
+    assert problems(sources, INTEGRATIONS, ALLOWED) == [_unlisted_use("integrations/common.py", name, 2)]
+
+
+_HELPERS = {
+    "a helper": {"integrations/common.py": '"""A helper beside the integrations."""\n'},
+    "the folder's __init__": {"integrations/__init__.py": None},
+    "a helper of a sub-folder": {
+        "integrations/shared/__init__.py": "", "integrations/shared/common.py": '"""A helper of a sub-folder."""\n'},
+}
+
+
+@pytest.mark.parametrize("kind", (*_KINDS, "private module"))
+@pytest.mark.parametrize("helper", _HELPERS)
+def test_a_private_use_in_any_module_of_the_folder_fails_by_its_path_name_and_line(helper, kind):
+    *_, path = _HELPERS[helper]
+    sources = _tree_with({p: t for p, t in _HELPERS[helper].items() if t is not None})
+    text = sources[path].rstrip("\n") + "\n" if sources[path] else ""
+    line = text.count("\n") + 1
+    core = core_names(_real())
+    if kind == "private module":
+        assert "_flight_shutdown.py" in _real()
+        name, planted = "_flight_shutdown", f"from {'.' * path.count('/') + '.'}_flight_shutdown import install"
+    else:
+        name = _a_core_name()
+        planted = _plant(kind, name, core[name][0], path)
+    sources[path] = text + planted + "\n"
+    assert find_integrations(sources) == set(INTEGRATIONS)
+    assert problems(sources, INTEGRATIONS, ALLOWED) == [_unlisted_use(path, name, line)]
+
+
+def test_a_helper_that_uses_nothing_private_needs_no_entry_anywhere():
+    sources, _ = _appended("integrations/accelerator.py", "from .common import closed")
+    sources["integrations/common.py"] = (
+        "from ..capture import Session\ndef closed(session: Session):\n    return session.closed\n")
+    assert find_integrations(sources) == set(INTEGRATIONS)
+    assert problems(sources, INTEGRATIONS, ALLOWED) == []
+
+
+_OWN_IMPORTS = (
+    "from ._common import thing",
+    "from . import _common",
+    "import tensorquill.integrations._common",
+    "import tensorquill.integrations._common as common",
+    "from tensorquill.integrations import _common",
+    "from tensorquill.integrations._common import thing",
+    "from ._shared.x import thing",
+    "from ._shared import x",
+    "from . import _shared",
+    "import tensorquill.integrations._shared.x",
+)
+_OWN_MODULES = {"integrations/_common.py": "thing = 1\n", "integrations/_shared/__init__.py": "",
+                "integrations/_shared/x.py": "thing = 1\n"}
+
+
+@pytest.mark.parametrize("text", _OWN_IMPORTS)
+@pytest.mark.parametrize("path", ["integrations/accelerator.py", "integrations/common.py"])
+def test_an_import_of_a_module_of_the_folder_is_not_a_use_of_the_core(path, text):
+    sources = _tree_with({**_OWN_MODULES, "integrations/common.py": '"""A helper."""\n'})
+    sources[path] = sources[path].rstrip("\n") + "\n" + text + "\n"
+    assert problems(sources, INTEGRATIONS, ALLOWED) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ("from .. import _flight_shutdown", "_flight_shutdown"),
+        ("from .._flight_shutdown import install", "_flight_shutdown"),
+        ("from ._common import _thing", "_thing"),
+        ("from . import _thing", "_thing"),
+    ],
+)
+@pytest.mark.parametrize("path", ["integrations/accelerator.py", "integrations/common.py"])
+def test_the_same_imports_pointed_at_the_core_or_naming_a_private_name_still_count(path, text, name):
+    sources = _tree_with({**_OWN_MODULES, "integrations/common.py": '"""A helper."""\n'})
+    text_before = sources[path].rstrip("\n") + "\n"
+    sources[path] = text_before + text + "\n"
+    assert problems(sources, INTEGRATIONS, ALLOWED) == [_unlisted_use(path, name, text_before.count("\n") + 1)]
+
+
+def test_a_helper_that_hands_a_core_private_on_counts_in_both_modules():
+    sources, line = _appended("integrations/accelerator.py", "from .common import _say")
+    sources["integrations/common.py"] = "from ..tracker import _say\n"
+    assert "_say" not in ALLOWED["integrations/accelerator.py"]
+    assert problems(sources, INTEGRATIONS, ALLOWED) == [
+        _unlisted_use("integrations/accelerator.py", "_say", line), _unlisted_use("integrations/common.py", "_say", 1)]
+    allowed = _allowed_with("integrations/common.py", "_say", 1)
+    assert problems(sources, INTEGRATIONS, allowed) == [_unlisted_use("integrations/accelerator.py", "_say", line)]
+
+
+def test_a_name_bound_only_in_the_folder_is_the_folders_own_but_one_the_core_binds_counts():
+    name = _unlisted("integrations/accelerator.py")
+    for own, counted in (("_only_in_the_folder", False), (name, True)):
+        assert (own in core_names(_real())) is counted
+        sources, line = _appended("integrations/accelerator.py", f"from .common import Helper; Helper().{own}")
+        sources["integrations/common.py"] = f"class Helper:\n    def __init__(self):\n        self.{own} = 1\n"
+        expected = [_unlisted_use("integrations/accelerator.py", own, line)] if counted else []
+        assert problems(sources, INTEGRATIONS, ALLOWED) == expected
+
+
+@pytest.mark.parametrize("path", ["integrations_extra/x.py", "integrations.py", "readers/integrations/x.py"])
+def test_a_module_whose_path_only_resembles_the_folder_is_the_core(path):
+    name = _a_core_name()
+    sources, line = _appended("integrations/accelerator.py", "session._bound_by_the_look_alike")
+    sources[path] = f"_bound_by_the_look_alike = 1\ndef f(session):\n    return session.{name}\n"
+    assert problems(sources, INTEGRATIONS, ALLOWED) == [
+        _unlisted_use("integrations/accelerator.py", "_bound_by_the_look_alike", line)]
+    sources = _tree_with({path: "import transformers\n"})
+    assert problems(sources, (*INTEGRATIONS, path), ALLOWED) == [
+        f"{path} is in INTEGRATIONS but sits outside integrations/: an integration is a module of that folder"
+    ]
+
+
+@pytest.mark.parametrize("helper", [None, "def closed(session):\n    return session.closed\n"], ids=["gone", "clean"])
+def test_an_entry_for_a_helper_that_no_longer_uses_the_name_fails_until_it_is_removed(helper):
+    sources = _tree_with({"integrations/common.py": helper} if helper else {})
+    assert problems(sources, INTEGRATIONS, _allowed_with("integrations/common.py", "_say", 1)) == [
+        "ALLOWED lists _say for integrations/common.py, which no longer uses it: remove the entry"
+    ]
+
+
+def test_a_reader_module_that_uses_a_private_core_name_passes_unseen():
+    name = _a_core_name()
+    text = f"from ..tracker import _say\nfrom .. import _flight_shutdown\ndef f(session):\n    return session.{name}\n"
+    sources = _tree_with({"readers/mine.py": text})
     assert find_integrations(sources) == set(INTEGRATIONS)
     assert problems(sources, INTEGRATIONS, ALLOWED) == []
 
@@ -714,9 +864,10 @@ def test_the_private_names_a_core_module_binds(text, bound):
     assert core_private_names(ast.parse(text)) == bound
 
 
-def test_a_module_that_does_not_parse_fails():
+@pytest.mark.parametrize("path", ["broken.py", "integrations/broken.py"])
+def test_a_module_that_does_not_parse_fails(path):
     with pytest.raises(SyntaxError):
-        problems(_tree_with({"broken.py": "def f(:\n"}), INTEGRATIONS, ALLOWED)
+        problems(_tree_with({path: "def f(:\n"}), INTEGRATIONS, ALLOWED)
 
 
 def test_a_missing_source_folder_fails():
