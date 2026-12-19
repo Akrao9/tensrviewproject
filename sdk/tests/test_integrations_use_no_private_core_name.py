@@ -229,7 +229,8 @@ def _dotted(path: str) -> tuple[str, ...]:
 def own_modules(read: Collection[str]) -> frozenset[tuple[str, ...]]:
     """The dotted paths of the modules read for uses and of every folder under integrations/ that holds one."""
     own = {_dotted(path) for path in read}
-    own.update(_dotted(path)[:i] for path in read if in_the_folder(path) for i in range(1, len(_dotted(path))))
+    own.update(
+        _dotted(path)[:i] for path in read if in_the_integrations_folder(path) for i in range(1, len(_dotted(path))))
     return frozenset(own)
 
 
@@ -314,13 +315,13 @@ def find_integrations(sources: Mapping[str, str]) -> set[str]:
     return {path for path, text in sources.items() if _outside(path, text)}
 
 
-def in_the_folder(path: str) -> bool:
+def in_the_integrations_folder(path: str) -> bool:
     return path.startswith("integrations/")
 
 
 def read_for_uses(sources: Mapping[str, str]) -> set[str]:
     """The modules read for private uses: every module under integrations/ and every module that imports a framework."""
-    return find_integrations(sources) | {path for path in sources if in_the_folder(path)}
+    return find_integrations(sources) | {path for path in sources if in_the_integrations_folder(path)}
 
 
 def core_names(sources: Mapping[str, str]) -> dict[str, list[str]]:
@@ -340,7 +341,7 @@ def problems(
     """What the sources break against the list of integrations and the allowed list; empty when they keep both."""
     out = [
         f"{path} is in INTEGRATIONS but sits outside integrations/: an integration is a module of that folder"
-        for path in sorted(integrations) if not in_the_folder(path)
+        for path in sorted(integrations) if not in_the_integrations_folder(path)
     ]
     found = find_integrations(sources)
     for path in sorted(found - set(integrations)):
@@ -401,10 +402,11 @@ def _tree_with(changes: Mapping[str, str | None]) -> dict[str, str]:
     return sources
 
 
-def _appended(path: str, line: str) -> tuple[dict[str, str], int]:
-    """The real sources with one line added at the end of path, and that line's number."""
-    text = _real()[path].rstrip("\n") + "\n"
-    return _tree_with({path: text + line + "\n"}), text.count("\n") + 1
+def _appended(path: str, line: str, added: Mapping[str, str] = {}) -> tuple[dict[str, str], int]:
+    """The real sources with the modules of added put in and one line added at the end of path, and that line's
+    number; added is only read."""
+    text = {**_real(), **added}[path].rstrip("\n") + "\n"
+    return _tree_with({**added, path: text + line + "\n"}), text.count("\n") + 1
 
 
 def _a_core_name() -> str:
@@ -545,6 +547,19 @@ def test_a_listed_integration_that_imports_its_framework_only_inside_a_function_
         "integrations/lightning.py is in INTEGRATIONS but is no longer a module that imports a framework at its top level: "
         "INTEGRATIONS is out of date, remove it there"
     )
+
+
+def test_a_listed_integration_that_imports_its_framework_only_inside_a_function_is_still_read_for_uses():
+    path = "integrations/lightning.py"
+    name = _unlisted(path)
+    text = f"def load():\n    import lightning.pytorch as L\n    return L\ndef f(session):\n    return session.{name}\n"
+    assert problems(_tree_with({path: text}), INTEGRATIONS, ALLOWED) == [
+        f"{path} is in INTEGRATIONS but is no longer a module that imports a framework at its top level: "
+        "INTEGRATIONS is out of date, remove it there",
+        _unlisted_use(path, name, 5),
+        *(f"ALLOWED lists {listed} for {path}, which no longer uses it: remove the entry"
+          for listed in sorted(ALLOWED[path])),
+    ]
 
 
 def test_what_is_not_a_use_is_not_counted():
@@ -717,20 +732,19 @@ def test_a_helper_beside_the_integrations_that_imports_no_framework_is_read_and_
 
 
 _HELPERS = {
-    "a helper": {"integrations/common.py": '"""A helper beside the integrations."""\n'},
-    "the folder's __init__": {"integrations/__init__.py": None},
-    "a helper of a sub-folder": {
-        "integrations/shared/__init__.py": "", "integrations/shared/common.py": '"""A helper of a sub-folder."""\n'},
+    "a helper": ("integrations/common.py", {"integrations/common.py": '"""A helper beside the integrations."""\n'}),
+    "the folder's __init__": ("integrations/__init__.py", {}),
+    "a helper of a sub-folder": (
+        "integrations/shared/common.py",
+        {"integrations/shared/__init__.py": "", "integrations/shared/common.py": '"""A helper of a sub-folder."""\n'},
+    ),
 }
 
 
 @pytest.mark.parametrize("kind", (*_KINDS, "private module"))
 @pytest.mark.parametrize("helper", _HELPERS)
 def test_a_private_use_in_any_module_of_the_folder_fails_by_its_path_name_and_line(helper, kind):
-    *_, path = _HELPERS[helper]
-    sources = _tree_with({p: t for p, t in _HELPERS[helper].items() if t is not None})
-    text = sources[path].rstrip("\n") + "\n" if sources[path] else ""
-    line = text.count("\n") + 1
+    path, added = _HELPERS[helper]
     core = core_names(_real())
     if kind == "private module":
         assert "_flight_shutdown.py" in _real()
@@ -738,7 +752,7 @@ def test_a_private_use_in_any_module_of_the_folder_fails_by_its_path_name_and_li
     else:
         name = _a_core_name()
         planted = _plant(kind, name, core[name][0], path)
-    sources[path] = text + planted + "\n"
+    sources, line = _appended(path, planted, added)
     assert find_integrations(sources) == set(INTEGRATIONS)
     assert problems(sources, INTEGRATIONS, ALLOWED) == [_unlisted_use(path, name, line)]
 
@@ -770,8 +784,7 @@ _OWN_MODULES = {"integrations/_common.py": "thing = 1\n", "integrations/_shared/
 @pytest.mark.parametrize("text", _OWN_IMPORTS)
 @pytest.mark.parametrize("path", ["integrations/accelerator.py", "integrations/common.py"])
 def test_an_import_of_a_module_of_the_folder_is_not_a_use_of_the_core(path, text):
-    sources = _tree_with({**_OWN_MODULES, "integrations/common.py": '"""A helper."""\n'})
-    sources[path] = sources[path].rstrip("\n") + "\n" + text + "\n"
+    sources, _ = _appended(path, text, {**_OWN_MODULES, "integrations/common.py": '"""A helper."""\n'})
     assert problems(sources, INTEGRATIONS, ALLOWED) == []
 
 
@@ -786,10 +799,8 @@ def test_an_import_of_a_module_of_the_folder_is_not_a_use_of_the_core(path, text
 )
 @pytest.mark.parametrize("path", ["integrations/accelerator.py", "integrations/common.py"])
 def test_the_same_imports_pointed_at_the_core_or_naming_a_private_name_still_count(path, text, name):
-    sources = _tree_with({**_OWN_MODULES, "integrations/common.py": '"""A helper."""\n'})
-    text_before = sources[path].rstrip("\n") + "\n"
-    sources[path] = text_before + text + "\n"
-    assert problems(sources, INTEGRATIONS, ALLOWED) == [_unlisted_use(path, name, text_before.count("\n") + 1)]
+    sources, line = _appended(path, text, {**_OWN_MODULES, "integrations/common.py": '"""A helper."""\n'})
+    assert problems(sources, INTEGRATIONS, ALLOWED) == [_unlisted_use(path, name, line)]
 
 
 def test_a_helper_that_hands_a_core_private_on_counts_in_both_modules():
@@ -804,11 +815,11 @@ def test_a_helper_that_hands_a_core_private_on_counts_in_both_modules():
 
 def test_a_name_bound_only_in_the_folder_is_the_folders_own_but_one_the_core_binds_counts():
     name = _unlisted("integrations/accelerator.py")
-    for own, counted in (("_only_in_the_folder", False), (name, True)):
-        assert (own in core_names(_real())) is counted
-        sources, line = _appended("integrations/accelerator.py", f"from .common import Helper; Helper().{own}")
-        sources["integrations/common.py"] = f"class Helper:\n    def __init__(self):\n        self.{own} = 1\n"
-        expected = [_unlisted_use("integrations/accelerator.py", own, line)] if counted else []
+    for attribute, counted in (("_only_in_the_folder", False), (name, True)):
+        assert (attribute in core_names(_real())) is counted
+        sources, line = _appended("integrations/accelerator.py", f"from .common import Helper; Helper().{attribute}")
+        sources["integrations/common.py"] = f"class Helper:\n    def __init__(self):\n        self.{attribute} = 1\n"
+        expected = [_unlisted_use("integrations/accelerator.py", attribute, line)] if counted else []
         assert problems(sources, INTEGRATIONS, ALLOWED) == expected
 
 
